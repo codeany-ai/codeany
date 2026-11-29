@@ -141,7 +141,22 @@ jobs:
             echo "The CDN already offers $live; leaving latest.json as it is"
             exit 0
           fi
-          printf '{"windows":{"version":"%s"},"linux":{"version":"%s"}}\n' "$VERSION" "$VERSION" > latest.json
+          # The in-app updater reads the packages and their SHA-256 from here.
+          python3 - "$VERSION" "$CDN" > latest.json <<'PY'
+          import hashlib, json, sys
+          version, cdn = sys.argv[1], sys.argv[2]
+          def package(kind, name):
+              with open(f"packages/{name}", "rb") as f:
+                  digest = hashlib.sha256(f.read()).hexdigest()
+              return {"kind": kind, "url": f"{cdn}/releases/{version}/{name}", "sha256": digest}
+          print(json.dumps({
+              "windows": {"version": version, "files": [package("setup", f"CodeAny_{version}_x64_setup.exe")]},
+              "linux": {"version": version, "files": [
+                  package("deb", f"codeany_{version}_amd64.deb"),
+                  package("tar", f"CodeAny_{version}_linux_x86_64.tar.gz"),
+              ]},
+          }))
+          PY
           "${wrangler[@]}" r2 object put "$BUCKET/releases/desktop/latest.json" --remote \
             --file latest.json --content-type 'application/json' \
             --cache-control 'no-cache, max-age=0, must-revalidate'

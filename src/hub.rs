@@ -1027,8 +1027,12 @@ impl Hub {
             Incoming::Put(thread) | Incoming::Mirror(thread) => {
                 let id = thread.id;
                 let mut s = self.sm();
-                // A turn under way here owns the thread until it ends.
+                // A turn under way here owns the thread until it ends. The
+                // writer is shown the record again, not left believing it wrote.
                 if s.is_busy(id) {
+                    if let Some(here) = s.thread_mut(id) {
+                        crate::sync::refused(here);
+                    }
                     return;
                 }
                 let shown = s.is_shown(id);

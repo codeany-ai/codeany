@@ -127,7 +127,39 @@ pub struct TerminalView {
     _events_task: Task<()>,
 }
 
-pub struct TerminalExited;
+/// A command line for this device's shell (PowerShell on Windows, `sh`
+/// elsewhere) that starts `program` with `args`, and `env` set for it alone.
+pub(crate) fn shell_command(program: &str, args: &[&str], env: &[(String, String)]) -> String {
+    let quote = |s: &str| {
+        if cfg!(windows) {
+            format!("'{}'", s.replace('\'', "''"))
+        } else {
+            format!("'{}'", s.replace('\'', r"'\''"))
+        }
+    };
+    let mut line = String::new();
+    for (name, value) in env {
+        if cfg!(windows) {
+            line.push_str(&format!("$env:{name}={}; ", quote(value)));
+        } else {
+            line.push_str(&format!("{name}={} ", quote(value)));
+        }
+    }
+    if cfg!(windows) {
+        line.push_str("& ");
+    }
+    line.push_str(&quote(program));
+    for arg in args {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    line
+}
+
+/// The shell or command ended; `success` is its exit status, when known.
+pub struct TerminalExited {
+    pub success: Option<bool>,
+}
 
 impl EventEmitter<TerminalExited> for TerminalView {}
 
@@ -277,9 +309,14 @@ impl TerminalView {
             TermEvent::TextAreaSizeRequest(format) => {
                 self.write(format(self.size.window_size()).into_bytes());
             }
-            TermEvent::Exit | TermEvent::ChildExit(_) if !self.exited => {
+            // The child's status comes before `Exit`.
+            TermEvent::ChildExit(status) if !self.exited => {
                 self.exited = true;
-                cx.emit(TerminalExited);
+                cx.emit(TerminalExited { success: Some(status.success()) });
+            }
+            TermEvent::Exit if !self.exited => {
+                self.exited = true;
+                cx.emit(TerminalExited { success: None });
             }
             _ => {}
         }
@@ -292,6 +329,11 @@ impl TerminalView {
                 let _ = remote.send(RemoteMsg::Input(bytes.into().into_owned()));
             }
         }
+    }
+
+    /// Type a command into the shell and run it, as if typed.
+    pub(crate) fn run_command(&mut self, command: &str) {
+        self.input(format!("{command}\r").into_bytes());
     }
 
     fn input(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -991,5 +1033,18 @@ mod remote_tests {
         let text = screen(&term);
         assert!(text.contains("mini") && text.contains("unknown service"), "{text}");
         assert!(text.contains("Update CodeAny"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod shell_command_tests {
+    use super::shell_command;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn quotes_the_program_and_sets_env() {
+        let env = vec![("API_KEY".to_string(), "it's".to_string())];
+        assert_eq!(shell_command("/opt/my agent/codex", &["login"], &env), r"API_KEY='it'\''s' '/opt/my agent/codex' login");
+        assert_eq!(shell_command("/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
     }
 }

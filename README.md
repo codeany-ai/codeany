@@ -149,15 +149,19 @@ The `Linux & Windows` GitHub Actions workflow (`.github/workflows/linux-windows.
 builds, tests and packages CodeAny on each push to `main`, each `v*` tag and on
 demand. Its artifacts are a `.deb` and a `.tar.gz` for x86_64 Linux, and an
 Inno Setup installer (`*_setup.exe`) and a `.zip` for x64 Windows. These builds
-are not signed and do not update themselves yet. Linux needs WebKitGTK 4.1 and
+are not signed. Release builds check `releases/desktop/latest.json` on the CDN
+and install a newer version from Settings → About (Windows: the installer, run
+silently; Linux: the `.deb` through `pkexec`, or the tarball's executable
+replaced in place). Linux needs WebKitGTK 4.1 and
 Vulkan; packaging files live in `packaging/`.
 
 On a `v*` tag the packages are attached to the GitHub Release and also uploaded
 to `https://cdn.codeany.ai/releases/<version>/` (the job uses the Cloudflare
 secrets of the `macos-release` environment). It then writes
 `releases/desktop/latest.json`, e.g.
-`{"windows":{"version":"0.2.0"},"linux":{"version":"0.2.0"}}`, which the
-codeany.ai download page reads; macOS comes from `appcast.xml`.
+`{"windows":{"version":"0.2.0","files":[{"kind":"setup","url":…,"sha256":…}]},"linux":{…}}`,
+which the codeany.ai download page and the in-app updater read; macOS comes
+from `appcast.xml`.
 
 ## Layout
 

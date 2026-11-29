@@ -92,6 +92,10 @@ pub enum AgentPanelEvent {
     OpenSettings,
     /// A scheduled task was added, changed, removed, or ran.
     TasksChanged,
+    /// Run a command in the terminal on this device.
+    RunInTerminal(String),
+    /// Open Settings → Agents, to install or turn on an agent.
+    OpenAgentSettings,
 }
 
 pub struct AgentPanel {
@@ -138,7 +142,6 @@ pub struct AgentPanel {
     ungrouped_expanded: bool,
     /// Archived threads are listed at the foot of the sidebar, folded.
     archived_expanded: bool,
-    sort_repositories_by_name: bool,
     all_flat_threads: bool,
     navigation_history: Vec<u64>,
     navigation_index: usize,
@@ -208,7 +211,11 @@ impl AgentPanel {
                         }
                         this.project_filter_open = false;
                     }
-                    ProjectFilterEvent::SortByName(by_name) => this.sort_repositories_by_name = *by_name,
+                    ProjectFilterEvent::Sort(sort) => {
+                        this.sm().store.project_sort = *sort;
+                        this.s().store.save();
+                        cx.refresh_windows();
+                    }
                     ProjectFilterEvent::FlatByTime(flat) => {
                         this.sm().store.flat_project_threads = *flat;
                         this.s().store.save();
@@ -326,7 +333,6 @@ impl AgentPanel {
             projects_expanded: true,
             ungrouped_expanded: true,
             archived_expanded: false,
-            sort_repositories_by_name: false,
             all_flat_threads: false,
             navigation_history: Vec::new(),
             navigation_index: 0,
@@ -1307,6 +1313,14 @@ impl AgentPanel {
                     self.focus_composer(window, cx);
                 }
             }
+            ModelPickerEvent::OpenAgentSettings => {
+                self.picker_open = false;
+                cx.emit(AgentPanelEvent::OpenAgentSettings);
+            }
+            ModelPickerEvent::SignIn { command } => {
+                self.picker_open = false;
+                cx.emit(AgentPanelEvent::RunInTerminal(command.clone()));
+            }
             ModelPickerEvent::ToggleFavorite { agent, model } => {
                 let key = (agent.clone(), model.clone());
                 if let Some(ix) = self.s().store.favorites.iter().position(|f| *f == key) {
@@ -2165,9 +2179,9 @@ impl AgentPanel {
                     let projects = this.device_projects();
                     let icons = this.s().store.workspaces.iter().find(|ws| Some(&ws.id) == this.workspace.as_ref())
                         .map(|ws| ws.project_icons.clone()).unwrap_or_default();
-                    let (shown, by_name) = (this.shown_project.clone(), this.sort_repositories_by_name);
+                    let (shown, sort) = (this.shown_project.clone(), this.s().store.project_sort);
                     let flat = this.s().store.flat_project_threads;
-                    this.project_filter.update(cx, |filter, cx| filter.open(projects, icons, shown, by_name, flat, window, cx));
+                    this.project_filter.update(cx, |filter, cx| filter.open(projects, icons, shown, sort, flat, window, cx));
                 }
                 cx.notify();
             }))
@@ -2612,8 +2626,8 @@ impl AgentPanel {
                 });
             }
 
-            // Projects, most recently active first.
-            // The workspace's own, and the folders its threads work in.
+            // The workspace's own as they were added, then the folders its
+            // threads work in.
             let mut projects: Vec<PathBuf> = self.s().store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()).map(|w| w.projects.clone()).unwrap_or_default();
             for project in groups.keys().flatten() {
                 if !projects.contains(project) {
@@ -2631,16 +2645,19 @@ impl AgentPanel {
                     .map(Entry::updated)
                     .unwrap_or(0)
             };
-            // By last activity, so opening a project never moves it. The path
-            // breaks ties: without it the list reorders on every hover.
-            projects.sort_by(|a, b| {
-                let rank = |p: &PathBuf| std::cmp::Reverse(activity(p).max(u64::from(self.s().store.projects.contains(p))));
-                if self.sort_repositories_by_name {
+            // Left as added unless asked otherwise, so a project stays put
+            // while its threads run. The path breaks ties: without it the
+            // list reorders on every hover.
+            match shared.store.project_sort {
+                crate::threads::ProjectSort::Added => {}
+                crate::threads::ProjectSort::Name => projects.sort_by(|a, b| {
                     project_label(a).to_lowercase().cmp(&project_label(b).to_lowercase()).then_with(|| a.cmp(b))
-                } else {
+                }),
+                crate::threads::ProjectSort::Recent => projects.sort_by(|a, b| {
+                    let rank = |p: &PathBuf| std::cmp::Reverse(activity(p).max(u64::from(shared.store.projects.contains(p))));
                     rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
-                }
-            });
+                }),
+            }
             if let ProjectSelection::Project(shown) = selection {
                 projects.retain(|p| p == shown);
                 if projects.is_empty() {
@@ -4068,6 +4085,25 @@ impl AgentPanel {
                     })
                     .into_any_element()
             }
+            // Installed but every one turned off: Settings → Agents turns
+            // them on (the choice holds for every device).
+            (Some(Ok(agents)), None) if agents.iter().any(|a| a.available) => Button::new("enable-agents")
+                .ghost()
+                .small()
+                .text_color(theme.muted_foreground)
+                .app_icon(IconName::Bot)
+                .app_label(t("Enable an agent first"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentPanelEvent::OpenAgentSettings)))
+                .into_any_element(),
+            // Settings → Agents installs this device's agents.
+            (Some(Ok(_)), None) if self.agents_machine.is_none() => Button::new("install-agents")
+                .ghost()
+                .small()
+                .text_color(theme.muted_foreground)
+                .app_icon(IconName::Bot)
+                .app_label(t("Install a local agent first"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentPanelEvent::OpenAgentSettings)))
+                .into_any_element(),
             (Some(Ok(_)), None) => div()
                 .px_2()
                 .text_size(TEXT)
