@@ -130,6 +130,13 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 });
 static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether `machine` keeps its own threads and workspaces for this device
+/// to mirror. A server reached over SSH runs no CodeAny: what runs there is
+/// kept here alone.
+fn mirrors(machine: &str) -> bool {
+    !crate::ssh::is_ssh(machine)
+}
+
 /// Start syncing; the agent panel applies what arrives. Call once.
 pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     let (tx, rx) = mpsc::unbounded();
@@ -171,7 +178,7 @@ pub fn saved(threads: &[Thread]) {
     }
     // A thread nobody wrote in yet is not worth showing elsewhere.
     for thread in threads.iter().filter(|t| !t.items.is_empty()) {
-        let Some(machine) = &thread.machine else { continue };
+        let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) else { continue };
         let key = (machine.clone(), thread.id);
         let fp = Fingerprint::of(thread);
         if state.known.get(&key) != Some(&fp) {
@@ -188,6 +195,9 @@ pub fn saved_workspaces(workspaces: &[Workspace]) {
 
 /// Make a workspace on the device it lives on (it keeps the record).
 pub async fn put_workspace(machine: String, mut workspace: Workspace) -> anyhow::Result<()> {
+    if !mirrors(&machine) {
+        return Ok(());
+    }
     workspace.device = None;
     workspace.device_name = None;
     agl_bridge::backend_for(Some(&machine), SERVICE)
@@ -198,6 +208,9 @@ pub async fn put_workspace(machine: String, mut workspace: Workspace) -> anyhow:
 
 /// The workspaces that live on `machine`, to mount one here.
 pub async fn device_workspaces(machine: String) -> anyhow::Result<Vec<Workspace>> {
+    if !mirrors(&machine) {
+        return Ok(Vec::new());
+    }
     let list = agl_bridge::backend_for(Some(&machine), SERVICE).call("workspaces.list", json!({})).await?;
     Ok(serde_json::from_value(list)?)
 }
@@ -221,7 +234,7 @@ pub fn refused(thread: &Thread) {
 pub fn resend(threads: &[Thread]) {
     let mut state = STATE.lock().unwrap();
     for thread in threads {
-        if let Some(machine) = &thread.machine {
+        if let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) {
             state.dirty.insert((machine.clone(), thread.id), thread.clone());
         }
     }
@@ -229,6 +242,9 @@ pub fn resend(threads: &[Thread]) {
 
 /// Deleted here: delete it on its device too.
 pub fn deleted(machine: &str, id: u64, checkout: Option<WorktreeCheckout>) {
+    if !mirrors(machine) {
+        return;
+    }
     let mut state = STATE.lock().unwrap();
     let key = (machine.to_string(), id);
     state.known.remove(&key);

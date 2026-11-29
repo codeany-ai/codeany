@@ -564,6 +564,10 @@ impl WorkspaceMenu {
         let theme = cx.theme().clone();
         let Some(w) = self.workspaces.iter().find(|w| w.id == id) else { return div() };
         let question = match &w.device {
+            Some(_) if w.on_ssh_server() => tf(
+                "Delete {name}? Its conversations are deleted from this machine. Nothing on the server is touched.",
+                &[("name", w.title.clone())],
+            ),
             Some(_) => tf(
                 "Remove {name} from this window? It stays on {device}, with its conversations.",
                 &[("name", w.title.clone()), ("device", w.device_name.clone().unwrap_or_default())],

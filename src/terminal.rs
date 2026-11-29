@@ -171,7 +171,7 @@ impl Focusable for TerminalView {
 
 impl TerminalView {
     pub fn new(cwd: Option<PathBuf>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
-        Self::local(cwd, None, cx)
+        Self::local(cwd, None, Vec::new(), cx)
     }
 
     pub(crate) fn installer(command: String, cx: &mut App) -> anyhow::Result<Entity<Self>> {
@@ -179,10 +179,10 @@ impl TerminalView {
         let shell = tty::Shell::new("powershell.exe".into(), vec!["-NoProfile".into(), "-Command".into(), command]);
         #[cfg(not(windows))]
         let shell = tty::Shell::new("/bin/sh".into(), vec!["-c".into(), command]);
-        Self::local(Some(crate::paths::home()), Some(shell), cx)
+        Self::local(Some(crate::paths::home()), Some(shell), Vec::new(), cx)
     }
 
-    fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+    fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, extra_env: Vec<(String, String)>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -202,6 +202,7 @@ impl TerminalView {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "codeany".to_string());
+        env.extend(extra_env);
         let installing = shell.is_some();
         if installing {
             env.insert("PATH".to_string(), crate::surfaces::shell_path().to_string_lossy().into_owned());
@@ -226,6 +227,12 @@ impl TerminalView {
     /// A shell in `cwd` on another device. It opens at once and says so in
     /// the terminal when that device cannot be reached.
     pub fn remote(machine: String, cwd: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+        // A server reached over SSH: its shell is `ssh` itself, run here.
+        if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref()) {
+            if let Ok(view) = Self::local(None, Some(tty::Shell::new(program, args)), env, cx) {
+                return view;
+            }
+        }
         let size = TermSize {
             columns: 80,
             lines: 24,

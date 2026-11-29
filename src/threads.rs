@@ -899,10 +899,18 @@ impl Workspace {
         }
     }
 
-    /// Whether `id` may be deleted: every device keeps at least one workspace.
+    /// Whether `id` may be deleted: every device keeps at least one
+    /// workspace. A server reached over SSH need not: its workspaces are
+    /// kept here alone, and go with their conversations (it may be gone
+    /// from Settings, and they are all that is left of it).
     pub fn deletable(all: &[Workspace], id: &str) -> bool {
         let Some(ws) = all.iter().find(|w| w.id == id) else { return false };
-        all.iter().any(|w| w.id != ws.id && w.device == ws.device)
+        ws.on_ssh_server() || all.iter().any(|w| w.id != ws.id && w.device == ws.device)
+    }
+
+    /// Whether it lives on a server reached over SSH (see `crate::ssh`).
+    pub fn on_ssh_server(&self) -> bool {
+        self.device.as_deref().is_some_and(crate::ssh::is_ssh)
     }
 }
 
@@ -1489,6 +1497,10 @@ mod workspace_tests {
         assert!(!super::Workspace::deletable(&all, "m"));
         let left: Vec<_> = all.into_iter().filter(|w| w.id != "a").collect();
         assert!(!super::Workspace::deletable(&left, "b"));
+        // A server's only workspace can go: nothing else keeps it.
+        let mut s = super::Workspace::new("s".into(), None, Some("ssh:1".into()), None);
+        s.id = "s".into();
+        assert!(super::Workspace::deletable(&[left[0].clone(), s], "s"));
     }
 
     use super::*;
