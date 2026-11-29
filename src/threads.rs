@@ -292,6 +292,9 @@ pub struct Thread {
     /// Done with: kept, but listed apart.
     #[serde(default)]
     pub settled: bool,
+    /// The scheduled task that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     pub items: Vec<ChatItem>,
     pub updated_at: u64,
 }
@@ -317,6 +320,7 @@ impl Thread {
             worktree: None,
             start_branch: None,
             settled: false,
+            task: None,
             items: Vec::new(),
             updated_at: now_secs(),
         }
@@ -776,6 +780,12 @@ pub struct Store {
     /// none shows `theme`.
     #[serde(default)]
     pub workspace_themes: HashMap<String, String>,
+    /// The scheduled tasks this device runs: the `scheduled_tasks` table.
+    #[serde(skip)]
+    pub tasks: Vec<crate::tasks::ScheduledTask>,
+    /// The table's [`Db::tasks_stamp`] when `tasks` was last read from it.
+    #[serde(skip)]
+    tasks_stamp: (i64, i64),
     #[serde(skip)]
     db: Option<Db>,
 }
@@ -980,6 +990,8 @@ impl Default for Store {
             active_workspace: None,
             windows: Vec::new(),
             workspace_themes: HashMap::new(),
+            tasks: Vec::new(),
+            tasks_stamp: (0, 0),
             db: None,
         }
     }
@@ -1099,6 +1111,8 @@ impl Store {
                 active_workspace: db.setting("active_workspace").flatten(),
                 windows: db.setting("windows").unwrap_or_default(),
                 workspace_themes: db.setting("workspace_themes").unwrap_or_default(),
+                tasks: db.load_tasks(),
+                tasks_stamp: db.tasks_stamp(),
                 db: Some(db),
             },
             Err(err) => {
@@ -1130,6 +1144,55 @@ impl Store {
         names
     }
 
+    /// Open a run of task `id` (see [`Db::begin_task_run`]): its record,
+    /// when one could be kept. `Err` when another CodeAny on this database
+    /// already took the run that was due at `due_at`.
+    pub fn begin_task_run(&self, id: &str, due_at: Option<i64>) -> Result<Option<i64>, ()> {
+        let Some(db) = &self.db else { return Ok(None) };
+        match db.begin_task_run(id, due_at, now_secs() as i64) {
+            Ok(None) if due_at.is_some() => Err(()),
+            Ok(run) => Ok(run),
+            // Running without a record beats not running: the claim only guards a rare overlap.
+            Err(err) => {
+                eprintln!("codeany: recording a scheduled run failed: {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn finish_task_run(&self, run: i64, status: crate::tasks::RunStatus, error: Option<&str>, thread: Option<u64>) {
+        if let Some(db) = &self.db {
+            db.finish_task_run(run, status, error, thread, now_secs() as i64);
+        }
+    }
+
+    pub fn record_missed_run(&self, id: &str, due_at: i64, error: &str) {
+        if let Some(db) = &self.db {
+            db.record_missed_run(id, due_at, error, now_secs() as i64);
+        }
+    }
+
+    pub fn fail_open_task_runs(&self, id: &str, error: &str) {
+        if let Some(db) = &self.db {
+            db.fail_open_task_runs(id, error, now_secs() as i64);
+        }
+    }
+
+    /// Take the scheduled tasks as another CodeAny on this database last
+    /// wrote them, when any row changed; whether they differ from these.
+    pub fn reload_tasks(&mut self) -> bool {
+        let Some(db) = &self.db else { return false };
+        let stamp = db.tasks_stamp();
+        if stamp == self.tasks_stamp {
+            return false;
+        }
+        let tasks = db.load_tasks();
+        let changed = tasks != self.tasks;
+        self.tasks = tasks;
+        self.tasks_stamp = stamp;
+        changed
+    }
+
     /// Write what changed.
     pub fn save(&self) {
         self.publish_project_names();
@@ -1155,6 +1218,9 @@ impl Store {
         db.set_setting("active_workspace", &self.active_workspace);
         db.set_setting("windows", &self.windows);
         db.set_setting("workspace_themes", &self.workspace_themes);
+        if let Err(err) = db.save_tasks(&self.tasks) {
+            eprintln!("codeany: saving scheduled tasks failed: {err}");
+        }
         // A copy is cheap next to serializing every item to see what changed;
         // that happens on the writer's thread.
         if !crate::db::save_in_background(self.threads.clone()) {

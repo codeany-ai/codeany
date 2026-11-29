@@ -16,6 +16,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::Value;
 
+use crate::tasks::{Owner, RunStatus, ScheduledTask, Target};
 use crate::threads::Thread;
 
 const SCHEMA: &str = "
@@ -35,7 +36,35 @@ const SCHEMA: &str = "
         data TEXT NOT NULL,
         PRIMARY KEY (thread_id, seq)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS scheduled_tasks (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        thread_id INTEGER,
+        enabled INTEGER NOT NULL,
+        next_run_at INTEGER,
+        updated_at INTEGER NOT NULL,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS scheduled_tasks_due
+        ON scheduled_tasks (next_run_at) WHERE enabled = 1 AND next_run_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS scheduled_tasks_owner ON scheduled_tasks (owner);
+    CREATE INDEX IF NOT EXISTS scheduled_tasks_thread ON scheduled_tasks (thread_id) WHERE thread_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS task_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        due_at INTEGER,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        status TEXT NOT NULL,
+        error TEXT,
+        thread_id INTEGER,
+        UNIQUE (task_id, due_at)
+    );
+    CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs (task_id, started_at);
 ";
+
+/// How long a task's runs are kept.
+const RUN_HISTORY_SECS: i64 = 90 * 24 * 60 * 60;
 
 /// What was last written for a thread: its metadata and each item, hashed.
 #[derive(Default)]
@@ -48,6 +77,8 @@ pub struct Db {
     conn: Connection,
     written: RefCell<HashMap<u64, Written>>,
     settings: RefCell<HashMap<String, u64>>,
+    /// Each scheduled task as last read or written, hashed.
+    tasks: RefCell<HashMap<String, u64>>,
 }
 
 impl std::fmt::Debug for Db {
@@ -145,6 +176,7 @@ impl Db {
             conn,
             written: RefCell::default(),
             settings: RefCell::default(),
+            tasks: RefCell::default(),
         })
     }
 
@@ -175,6 +207,113 @@ impl Db {
         {
             self.settings.borrow_mut().insert(key.to_string(), digest);
         }
+    }
+
+    /// Every scheduled task, in the order they were made.
+    pub fn load_tasks(&self) -> Vec<ScheduledTask> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT data FROM scheduled_tasks ORDER BY rowid") else {
+            return Vec::new();
+        };
+        let texts: Vec<String> =
+            stmt.query_map([], |row| row.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default();
+        let mut written = self.tasks.borrow_mut();
+        written.clear();
+        texts
+            .iter()
+            .filter_map(|text| {
+                let task = serde_json::from_str::<ScheduledTask>(text).ok()?;
+                written.insert(task.id.clone(), hash(text));
+                Some(task)
+            })
+            .collect()
+    }
+
+    /// Changes whenever a task row is added, written or removed, by any
+    /// process: a cheap way to tell that [`Db::load_tasks`] would differ.
+    pub fn tasks_stamp(&self) -> (i64, i64) {
+        self.conn
+            .query_row("SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM scheduled_tasks", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Write the task rows that changed and remove the ones gone, with
+    /// their runs. A task this process never saw is left alone, so one
+    /// another process just added survives.
+    pub fn save_tasks(&self, tasks: &[ScheduledTask]) -> rusqlite::Result<()> {
+        let mut written = self.tasks.borrow_mut();
+        let now = chrono::Utc::now().timestamp_millis();
+        let tx = self.conn.unchecked_transaction()?;
+        for task in tasks {
+            let data = serde_json::to_string(task).unwrap_or_default();
+            let digest = hash(&data);
+            if written.get(&task.id) == Some(&digest) {
+                continue;
+            }
+            let owner = match &task.owner {
+                Owner::User => "user".to_string(),
+                Owner::Bot(id) => format!("bot:{id}"),
+            };
+            let thread = match task.target {
+                Target::Thread(id) => Some(id as i64),
+                Target::NewThread => None,
+            };
+            tx.execute(
+                "INSERT INTO scheduled_tasks (id, owner, thread_id, enabled, next_run_at, updated_at, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, thread_id = excluded.thread_id,
+                     enabled = excluded.enabled, next_run_at = excluded.next_run_at,
+                     updated_at = excluded.updated_at, data = excluded.data",
+                params![task.id, owner, thread, task.enabled, task.next_run_at, now, data],
+            )?;
+            written.insert(task.id.clone(), digest);
+        }
+        let gone: Vec<String> = written.keys().filter(|id| !tasks.iter().any(|task| &task.id == *id)).cloned().collect();
+        for id in gone {
+            tx.execute("DELETE FROM scheduled_tasks WHERE id = ?1", [&id])?;
+            tx.execute("DELETE FROM task_runs WHERE task_id = ?1", [&id])?;
+            written.remove(&id);
+        }
+        tx.commit()
+    }
+
+    /// Open a run of task `task`: the one its schedule called for at
+    /// `due_at`, or one started by hand (`None`). `Ok(None)` when another
+    /// process already took that scheduled run: several CodeAny on one
+    /// database each have a clock, and this keeps a run from starting twice.
+    pub fn begin_task_run(&self, task: &str, due_at: Option<i64>, now: i64) -> rusqlite::Result<Option<i64>> {
+        self.conn.execute("DELETE FROM task_runs WHERE started_at < ?1", [now - RUN_HISTORY_SECS])?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO task_runs (task_id, due_at, started_at, status) VALUES (?1, ?2, ?3, 'running')",
+            params![task, due_at, now],
+        )?;
+        Ok((inserted == 1).then(|| self.conn.last_insert_rowid()))
+    }
+
+    /// Record how run `run` ended.
+    pub fn finish_task_run(&self, run: i64, status: RunStatus, error: Option<&str>, thread: Option<u64>, now: i64) {
+        let _ = self.conn.execute(
+            "UPDATE task_runs SET status = ?2, error = ?3, thread_id = ?4, finished_at = ?5 WHERE id = ?1",
+            params![run, status.as_str(), error, thread.map(|id| id as i64), now],
+        );
+    }
+
+    /// Record a run that did not happen: skipped as missed, at `due_at`.
+    pub fn record_missed_run(&self, task: &str, due_at: i64, error: &str, now: i64) {
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO task_runs (task_id, due_at, started_at, finished_at, status, error)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+            params![task, due_at, now, RunStatus::Missed.as_str(), error],
+        );
+    }
+
+    /// Close the runs of `task` left open by a process that quit.
+    pub fn fail_open_task_runs(&self, task: &str, error: &str, now: i64) {
+        let _ = self.conn.execute(
+            "UPDATE task_runs SET status = ?2, error = ?3, finished_at = ?4 WHERE task_id = ?1 AND status = 'running'",
+            params![task, RunStatus::Failed.as_str(), error, now],
+        );
     }
 
     /// Every thread, newest first.
@@ -314,6 +453,93 @@ mod tests {
         // Deleting in this process removes the rows.
         reopened.save_threads(&[]).unwrap();
         assert!(Db::open(&path).unwrap().load_threads().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn task(title: &str) -> ScheduledTask {
+        ScheduledTask::new(
+            title.into(),
+            "prompt".into(),
+            crate::tasks::Schedule::every(3600),
+            Target::NewThread,
+            crate::tasks::RunContext::default(),
+        )
+    }
+
+    #[test]
+    fn a_scheduled_run_is_claimed_once() {
+        let (a, path) = temp_db("claim");
+        let b = Db::open(&path).unwrap();
+        let run = a.begin_task_run("task", Some(1_000), 1_000).unwrap();
+        assert!(run.is_some());
+        assert_eq!(b.begin_task_run("task", Some(1_000), 1_001).unwrap(), None);
+        assert_eq!(a.begin_task_run("task", Some(1_000), 1_002).unwrap(), None);
+        // The next time, and another task's same time, are theirs to take.
+        assert!(b.begin_task_run("task", Some(2_000), 2_000).unwrap().is_some());
+        assert!(b.begin_task_run("other", Some(1_000), 1_000).unwrap().is_some());
+        // Runs started by hand never collide.
+        assert!(a.begin_task_run("task", None, 3_000).unwrap().is_some());
+        assert!(a.begin_task_run("task", None, 3_000).unwrap().is_some());
+
+        a.finish_task_run(run.unwrap(), RunStatus::Failed, Some("offline"), Some(7), 1_500);
+        let row: (String, String, i64, i64) = b
+            .conn
+            .query_row("SELECT status, error, thread_id, finished_at FROM task_runs WHERE id = ?1", [run.unwrap()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("failed".into(), "offline".into(), 7, 1_500));
+        // A skipped time is on record too, and cannot be run after all.
+        a.record_missed_run("task", 5_000, "asleep", 6_000);
+        assert_eq!(b.begin_task_run("task", Some(5_000), 6_001).unwrap(), None);
+        // Old runs go, so the table stays small.
+        a.begin_task_run("task", Some(9_000), RUN_HISTORY_SECS + 9_000).unwrap();
+        let left: i64 = a.conn.query_row("SELECT COUNT(*) FROM task_runs", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tasks_are_rows_written_one_at_a_time() {
+        let (a, path) = temp_db("tasks");
+        let b = Db::open(&path).unwrap();
+        let mut first = task("first");
+        let second = task("second");
+        a.save_tasks(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(b.load_tasks(), vec![first.clone(), second.clone()]);
+        let stamp = b.tasks_stamp();
+
+        // An unchanged save writes nothing; a change writes that row only.
+        a.save_tasks(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(b.tasks_stamp(), stamp);
+        first.enabled = false;
+        first.target = Target::Thread(42);
+        first.owner = Owner::Bot("grok".into());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        a.save_tasks(&[first.clone(), second.clone()]).unwrap();
+        assert_ne!(b.tasks_stamp(), stamp);
+        let row: (String, i64, bool) = b
+            .conn
+            .query_row("SELECT owner, thread_id, enabled FROM scheduled_tasks WHERE id = ?1", [&first.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("bot:grok".into(), 42, false));
+
+        // `b` adds one `a` never saw: `a` saving its own list leaves it be.
+        let third = task("third");
+        let mut theirs = b.load_tasks();
+        theirs.push(third.clone());
+        b.save_tasks(&theirs).unwrap();
+        a.save_tasks(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(a.load_tasks().len(), 3);
+
+        // Deleting a task takes its runs along.
+        a.begin_task_run(&second.id, Some(1_000), 1_000).unwrap();
+        a.save_tasks(&[first, third]).unwrap();
+        assert_eq!(b.load_tasks().len(), 2);
+        let runs: i64 = b.conn.query_row("SELECT COUNT(*) FROM task_runs", [], |r| r.get(0)).unwrap();
+        assert_eq!(runs, 0);
         let _ = std::fs::remove_file(path);
     }
 

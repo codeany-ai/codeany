@@ -127,6 +127,10 @@ pub struct TerminalView {
     _events_task: Task<()>,
 }
 
+pub struct TerminalExited;
+
+impl EventEmitter<TerminalExited> for TerminalView {}
+
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -135,6 +139,18 @@ impl Focusable for TerminalView {
 
 impl TerminalView {
     pub fn new(cwd: Option<PathBuf>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+        Self::local(cwd, None, cx)
+    }
+
+    pub(crate) fn installer(command: String, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+        #[cfg(windows)]
+        let shell = tty::Shell::new("powershell.exe".into(), vec!["-NoProfile".into(), "-Command".into(), command]);
+        #[cfg(not(windows))]
+        let shell = tty::Shell::new("/bin/sh".into(), vec!["-c".into(), command]);
+        Self::local(Some(crate::paths::home()), Some(shell), cx)
+    }
+
+    fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -154,17 +170,21 @@ impl TerminalView {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "codeany".to_string());
+        let installing = shell.is_some();
+        if installing {
+            env.insert("PATH".to_string(), crate::surfaces::shell_path().to_string_lossy().into_owned());
+        }
         let options = tty::Options {
-            shell: None,
+            shell,
             working_directory: cwd,
-            drain_on_exit: false,
+            drain_on_exit: installing,
             env,
             // Windows only: quote the shell's arguments, as Alacritty does by default.
             #[cfg(windows)]
             escape_args: true,
         };
         let pty = tty::new(&options, size.window_size(), 0)?;
-        let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
+        let event_loop = EventLoop::new(term.clone(), listener, pty, installing, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
@@ -257,7 +277,10 @@ impl TerminalView {
             TermEvent::TextAreaSizeRequest(format) => {
                 self.write(format(self.size.window_size()).into_bytes());
             }
-            TermEvent::Exit | TermEvent::ChildExit(_) => self.exited = true,
+            TermEvent::Exit | TermEvent::ChildExit(_) if !self.exited => {
+                self.exited = true;
+                cx.emit(TerminalExited);
+            }
             _ => {}
         }
     }

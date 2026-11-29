@@ -122,6 +122,15 @@ fn protocol_name(protocol: agl::agents::Protocol) -> &'static str {
     }
 }
 
+/// What an update check found for one agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentUpdate {
+    /// The newest published version, when agl knows where to look.
+    pub latest: Option<String>,
+    /// The installed version is older than `latest`.
+    pub available: bool,
+}
+
 pub fn builtin_agent_ids() -> &'static std::collections::HashSet<String> {
     static IDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
     IDS.get_or_init(|| {
@@ -192,6 +201,12 @@ pub fn delete_agent(agent: String) -> impl Future<Output = Result<()>> + Send + 
         backend(None).call("env.reload", json!({})).await?;
         Ok(())
     })
+}
+
+/// Look at this machine again after an agent CLI was installed, updated or
+/// removed: agl re-reads the PATH a new terminal would get.
+pub async fn reload_environment() {
+    let _ = backend(None).call("env.reload", json!({})).await;
 }
 
 fn update_agent_launch(
@@ -604,6 +619,19 @@ impl Backend {
             let mut agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
             agents.sort_by_key(|agent| builtin_agent_ids().contains(&agent.id));
             Ok(agents)
+        }
+    }
+
+    /// Each agent's newest published version and whether the installed one
+    /// is behind it, by agent. Asks the network: on demand only.
+    pub fn check_updates(&self) -> impl Future<Output = Result<HashMap<String, AgentUpdate>>> + Send + 'static {
+        let call = self.call("agents.list", json!({ "check_updates": true }));
+        async move {
+            let agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
+            Ok(agents
+                .into_iter()
+                .map(|agent| (agent.id, AgentUpdate { latest: agent.latest_version, available: agent.update.as_deref() == Some("available") }))
+                .collect())
         }
     }
 

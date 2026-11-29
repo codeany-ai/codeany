@@ -5,7 +5,7 @@
 //! - `tf("Generated {n} images", &[("n", n.to_string())])` fills `{name}`
 //!   placeholders after translating, so each language orders its own words.
 //!
-//! The choice is "System" (follow macOS) or one language, saved as the
+//! The choice is "System" (follow the operating system) or one language, saved as the
 //! `language` setting. Dictionaries live in `dict_*.rs`, one per part of the
 //! app, each with a table per language.
 
@@ -20,6 +20,7 @@ use std::{
 mod dict_agent;
 mod dict_app;
 mod dict_misc;
+mod dict_tasks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -90,12 +91,12 @@ impl Language {
             Language::ALL
                 .iter()
                 .map(|language| {
-                    let parts: [&[(&str, &str)]; 3] = match language {
-                        Language::En => [&[], &[], &[]],
-                        Language::ZhCn => [dict_app::ZH_CN, dict_agent::ZH_CN, dict_misc::ZH_CN],
-                        Language::ZhTw => [dict_app::ZH_TW, dict_agent::ZH_TW, dict_misc::ZH_TW],
-                        Language::Ja => [dict_app::JA, dict_agent::JA, dict_misc::JA],
-                        Language::Ko => [dict_app::KO, dict_agent::KO, dict_misc::KO],
+                    let parts: [&[(&str, &str)]; 4] = match language {
+                        Language::En => [&[], &[], &[], &[]],
+                        Language::ZhCn => [dict_app::ZH_CN, dict_agent::ZH_CN, dict_misc::ZH_CN, dict_tasks::ZH_CN],
+                        Language::ZhTw => [dict_app::ZH_TW, dict_agent::ZH_TW, dict_misc::ZH_TW, dict_tasks::ZH_TW],
+                        Language::Ja => [dict_app::JA, dict_agent::JA, dict_misc::JA, dict_tasks::JA],
+                        Language::Ko => [dict_app::KO, dict_agent::KO, dict_misc::KO, dict_tasks::KO],
                     };
                     parts.into_iter().flatten().copied().collect()
                 })
@@ -136,7 +137,7 @@ pub fn system_language() -> Language {
     })
 }
 
-/// The user's languages, most preferred first: macOS's list, then `LANG`.
+/// The user's preferred UI languages, with locale variables as fallbacks.
 fn system_tags() -> Vec<String> {
     let mut tags = Vec::new();
     #[cfg(target_os = "macos")]
@@ -149,6 +150,8 @@ fn system_tags() -> Vec<String> {
                 .filter(|l| !l.is_empty()),
         );
     }
+    #[cfg(windows)]
+    tags.extend(windows_ui_languages());
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(value) = std::env::var(var) {
             let tag = value.split('.').next().unwrap_or_default().to_string();
@@ -158,6 +161,41 @@ fn system_tags() -> Vec<String> {
         }
     }
     tags
+}
+
+#[cfg(windows)]
+fn windows_ui_languages() -> Vec<String> {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+
+    let mut count = 0;
+    let mut len = 0;
+    // A null buffer requests the required number of UTF-16 code units.
+    let sized = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut len)
+    };
+    if sized == 0 || len == 0 {
+        return Vec::new();
+    }
+
+    let mut buffer = vec![0u16; len as usize];
+    // The buffer is writable for exactly the capacity supplied in len.
+    let read = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer.as_mut_ptr(), &mut len)
+    };
+    if read == 0 {
+        return Vec::new();
+    }
+    decode_windows_language_list(&buffer, count as usize)
+}
+
+#[cfg(any(windows, test))]
+fn decode_windows_language_list(buffer: &[u16], count: usize) -> Vec<String> {
+    buffer
+        .split(|&unit| unit == 0)
+        .take(count)
+        .take_while(|tag| !tag.is_empty())
+        .filter_map(|tag| String::from_utf16(tag).ok())
+        .collect()
 }
 
 /// `text` (English) in the current language.
@@ -180,6 +218,14 @@ pub fn tf(text: &'static str, args: &[(&str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_display_languages_keep_preference_order() {
+        let buffer: Vec<_> = "fr-FR\0zh-Hans-CN\0en-US\0\0".encode_utf16().collect();
+        let tags = decode_windows_language_list(&buffer, 3);
+        assert_eq!(tags, ["fr-FR", "zh-Hans-CN", "en-US"]);
+        assert_eq!(tags.iter().find_map(|tag| Language::matching(tag)), Some(Language::ZhCn));
+    }
 
     #[test]
     fn matches_system_tags() {

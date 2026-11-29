@@ -1065,6 +1065,10 @@ impl Workspace {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
             }
             AgentPanelEvent::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+            AgentPanelEvent::TasksChanged => {
+                self.settings.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            }
             AgentPanelEvent::TurnFinished => {
                 self.file_tree.update(cx, |tree, cx| tree.refresh(cx));
                 self.surfaces.update(cx, |surfaces, cx| surfaces.refresh(window, cx));
@@ -2028,7 +2032,112 @@ impl Workspace {
                 row("overview-diff", IconName::FileDiff, diff, IconName::ChevronRight)
                     .on_click(open_surface("diff")),
             ))
+            .child(self.overview_tasks(workspace, cx))
             .into_any_element()
+    }
+
+    /// The open thread's scheduled tasks: the ones that continue it, and
+    /// the one that started it. With no thread open, a way to the rest.
+    fn overview_tasks(&self, workspace: WeakEntity<Self>, cx: &App) -> AnyElement {
+        use crate::tasks::RunStatus;
+        let theme = cx.theme();
+        let (thread, tasks) = match self.agent_panel.read(cx).thread_tasks() {
+            Some((thread, tasks)) => (Some(thread), tasks),
+            None => (None, Vec::new()),
+        };
+        let now = chrono::Local::now().timestamp();
+        // Open Settings on its tasks, then do `then` there.
+        let in_settings = |then: std::rc::Rc<dyn Fn(&mut crate::settings::Settings, &mut Window, &mut Context<crate::settings::Settings>)>| {
+            let workspace = workspace.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = workspace.update(cx, |this, cx| {
+                    this.set_overview_open(false, cx);
+                    this.settings.update(cx, |settings, cx| {
+                        settings.show_tasks(cx);
+                        then(settings, window, cx);
+                    });
+                    this.open_settings(&OpenSettings, window, cx);
+                });
+            }
+        };
+        let action = |id: &'static str, icon: IconName, label: &'static str| {
+            div().id(id).size(layout::CONTROL).flex_none().rounded(layout::RADIUS)
+                .flex().items_center().justify_center()
+                .text_color(theme.muted_foreground)
+                .cursor_pointer().hover(|this| this.bg(theme.list_hover))
+                .aria_label(t(label))
+                .child(Icon::new(icon).size(ICON))
+        };
+        let header = div().mt(layout::SPACE_1).pt(layout::SPACE_1).border_t_1().border_color(theme.border)
+            .pl(layout::SPACE_2).flex().items_center().gap(layout::SPACE_1)
+            .child(div().flex_1().min_w_0().text_color(theme.muted_foreground).child(t("Scheduled tasks")))
+            .child(
+                action("overview-tasks-new", IconName::Plus, "New task")
+                    .on_click(in_settings(std::rc::Rc::new(move |settings, window, cx| settings.new_task(thread, window, cx)))),
+            )
+            .child(
+                action("overview-tasks-all", IconName::SlidersHorizontal, "All scheduled tasks")
+                    .on_click(in_settings(std::rc::Rc::new(|_, _, _| {}))),
+            );
+        let rows = tasks.into_iter().enumerate().map(|(ix, task)| {
+            let dot = match task.last_status {
+                RunStatus::Succeeded => Some(theme.success),
+                RunStatus::Failed => Some(theme.danger),
+                RunStatus::Missed => Some(theme.warning),
+                RunStatus::Running => Some(theme.primary),
+                RunStatus::Never => None,
+            };
+            let running = task.last_status == RunStatus::Running;
+            let edit = {
+                let id = task.id.clone();
+                in_settings(std::rc::Rc::new(move |settings, window, cx| settings.edit_task(&id, window, cx)))
+            };
+            let run = {
+                let panel = self.agent_panel.downgrade();
+                let id = task.id.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = panel.update(cx, |panel, cx| panel.run_task_now(&id, cx));
+                }
+            };
+            let toggle = {
+                let panel = self.agent_panel.downgrade();
+                let id = task.id.clone();
+                move |on: &bool, _: &mut Window, cx: &mut App| {
+                    let _ = panel.update(cx, |panel, cx| panel.set_task_enabled(&id, *on, cx));
+                }
+            };
+            div().h(px(44.)).pl(layout::SPACE_2).flex().items_center().gap(layout::SPACE_2).min_w_0()
+                .child(
+                    div().relative().flex_none()
+                        .child(Icon::new(IconName::CalendarClock).size(ICON).text_color(theme.muted_foreground))
+                        .when_some(dot, |this, color| this.child(
+                            div().absolute().top(px(-2.)).right(px(-2.)).size(px(6.)).rounded_full().bg(color),
+                        )),
+                )
+                .child(
+                    div().id(("overview-task", ix)).flex_1().min_w_0().flex().flex_col().cursor_pointer()
+                        .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(task.title.clone()))
+                        .child(
+                            div().text_color(theme.muted_foreground).overflow_hidden().text_ellipsis().whitespace_nowrap()
+                                .child(task.summary(now)),
+                        )
+                        .on_click(edit),
+                )
+                .child(
+                    div().id(("overview-task-run", ix)).size(layout::CONTROL).flex_none().rounded(layout::RADIUS)
+                        .flex().items_center().justify_center()
+                        .text_color(theme.muted_foreground)
+                        .aria_label(t("Run now"))
+                        .child(Icon::new(if running { IconName::LoaderCircle } else { IconName::Play }).size(ICON))
+                        .when(!running, |this| this.cursor_pointer().hover(|this| this.bg(theme.list_hover)).on_click(run)),
+                )
+                .child(
+                    gpui_kit::component::switch::Switch::new(("overview-task-enabled", ix))
+                        .checked(task.enabled)
+                        .on_click(toggle),
+                )
+        });
+        div().flex().flex_col().child(header).children(rows).into_any_element()
     }
 
     fn render_header(&mut self, reserve_window_buttons: bool, cx: &mut Context<Self>) -> impl IntoElement {

@@ -18,11 +18,17 @@ use crate::{
     git,
     i18n::{t, tf},
     remote,
-    threads::{ChatItem, Store, Thread, UserMessage, delete_thread_files},
+    tasks::{self, RunStatus, ScheduledTask, Target},
+    threads::{ChatItem, Store, Thread, UserMessage, Worktree, delete_thread_files},
 };
 
 /// How often the account's other machines are looked up while signed in.
 const HOSTS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often scheduled tasks are checked for one that is due.
+const TASKS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+/// A run with no end after this long is given up on, so its task runs again.
+const TASK_RUN_TIMEOUT_SECS: i64 = 24 * 60 * 60;
 
 /// A thread's live agl session, for its current agent.
 pub(crate) struct Session {
@@ -101,6 +107,11 @@ pub(crate) struct Shared {
     detecting: HashSet<Option<String>>,
     /// Each window's agent panel and what it shows.
     pub views: HashMap<EntityId, View>,
+    /// The turns scheduled tasks are waiting on, by turn id: the task and
+    /// the thread it runs in.
+    task_runs: HashMap<String, (String, u64)>,
+    /// The record of each task's run under way, by task id.
+    task_rows: HashMap<String, i64>,
 }
 
 impl Shared {
@@ -213,6 +224,15 @@ impl Shared {
         pending
     }
 
+    /// Close the record of task `id`'s run under way with how the task
+    /// says it went.
+    fn close_task_row(&mut self, id: &str) {
+        let Some(row) = self.task_rows.remove(id) else { return };
+        if let Some(task) = self.store.tasks.iter().find(|task| task.id == id) {
+            self.store.finish_task_run(row, task.last_status, task.last_error.as_deref(), task.last_thread);
+        }
+    }
+
     pub fn pending_prompt_mut(&mut self, id: u64, turn_id: &str) -> Option<&mut PendingPrompt> {
         self.pending_prompts.get_mut(&id)?.front_mut().filter(|p| p.turn_id == turn_id)
     }
@@ -231,6 +251,8 @@ pub enum HubEvent {
     AgentsChanged,
     /// A workspace was deleted.
     WorkspacesChanged,
+    /// A scheduled task was added, changed, removed, or ran.
+    TasksChanged,
 }
 
 impl Hub {
@@ -319,6 +341,31 @@ impl Hub {
         })
         .detach();
 
+        // A run CodeAny quit in the middle of never reports how it ended.
+        let mut interrupted = false;
+        let mut interrupted_ids = Vec::new();
+        for task in store.tasks.iter_mut().filter(|task| task.last_status == RunStatus::Running) {
+            task.last_status = RunStatus::Failed;
+            task.last_error = Some(t("CodeAny quit before the run finished.").into());
+            interrupted_ids.push(task.id.clone());
+            interrupted = true;
+        }
+        for id in &interrupted_ids {
+            store.fail_open_task_runs(id, t("CodeAny quit before the run finished."));
+        }
+        if interrupted {
+            store.save();
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TASKS_INTERVAL).await;
+                if this.update(cx, |this, cx| this.run_due_tasks(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // The account's other machines come online and go.
         cx.spawn(async move |this, cx| {
             loop {
@@ -348,6 +395,8 @@ impl Hub {
                 agents_cache: HashMap::new(),
                 detecting: HashSet::new(),
                 views: HashMap::new(),
+                task_runs: HashMap::new(),
+                task_rows: HashMap::new(),
             })),
         }
     }
@@ -424,11 +473,15 @@ impl Hub {
 
     // ---- Turns --------------------------------------------------------------
 
-    /// Queue `message` on thread `id` and send it when the agent can take it.
-    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) {
-        self.sm().pending_prompts.entry(id).or_default().push_back(PendingPrompt::new(message));
+    /// Queue `message` on thread `id` and send it when the agent can take
+    /// it; the id of the turn it will be.
+    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> String {
+        let pending = PendingPrompt::new(message);
+        let turn_id = pending.turn_id.clone();
+        self.sm().pending_prompts.entry(id).or_default().push_back(pending);
         self.dispatch_prompt(id, false, cx);
         self.s().store.save();
+        turn_id
     }
 
     /// Open the thread's agl session and subscribe to it; the session id.
@@ -602,8 +655,9 @@ impl Hub {
                     if let Some(pending) = this.sm().pending_prompt_mut(id, &turn_id)
                         && matches!(pending.state, PromptState::Sending)
                     {
-                        pending.state = PromptState::Failed(err);
+                        pending.state = PromptState::Failed(err.clone());
                     }
+                    this.finish_task_run(&turn_id, Some(err), cx);
                     cx.notify();
                 })
                 .ok();
@@ -625,6 +679,7 @@ impl Hub {
                 s.pending_prompts.remove(&id);
             }
         }
+        self.finish_task_run(turn_id, Some(t("The message was removed before it was sent.").into()), cx);
         self.dispatch_prompt(id, false, cx);
         cx.notify();
     }
@@ -686,10 +741,281 @@ impl Hub {
             set.retain_threads(|t| t != id);
         }
         s.unread.remove(&id);
+        // A task that continued this thread has nowhere to run; one that was
+        // running in it will never hear how the turn ended.
+        let tasks = s.store.tasks.len();
+        s.store.tasks.retain(|task| task.target != Target::Thread(id));
+        let mut tasks_changed = s.store.tasks.len() != tasks;
+        let stranded: Vec<String> = s.task_runs.iter().filter(|(_, run)| run.1 == id).map(|(turn, _)| turn.clone()).collect();
+        for turn in stranded {
+            if let Some((task_id, _)) = s.task_runs.remove(&turn)
+                && let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == task_id)
+            {
+                task.last_status = RunStatus::Failed;
+                task.last_error = Some(t("The thread was deleted during the run.").into());
+                tasks_changed = true;
+                s.close_task_row(&task_id);
+            }
+        }
         s.store.save();
         drop(s);
         cx.emit(HubEvent::ThreadRemoved(id));
+        if tasks_changed {
+            cx.emit(HubEvent::TasksChanged);
+        }
         cx.notify();
+    }
+
+    // ---- Scheduled tasks ----------------------------------------------------
+
+    /// Add a task, or replace the one with its id. Its next run is worked
+    /// out again unless neither its schedule nor its switch changed.
+    pub fn save_task(&mut self, mut task: ScheduledTask, cx: &mut Context<Self>) {
+        {
+            let mut s = self.sm();
+            let existing = s.store.tasks.iter().position(|t| t.id == task.id);
+            let unchanged = existing
+                .map(|ix| &s.store.tasks[ix])
+                .is_some_and(|old| old.schedule == task.schedule && old.enabled == task.enabled);
+            if !unchanged {
+                task.reschedule(chrono::Local::now().timestamp());
+            }
+            match existing {
+                Some(ix) => s.store.tasks[ix] = task,
+                None => s.store.tasks.push(task),
+            }
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
+    }
+
+    pub fn delete_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        {
+            let mut s = self.sm();
+            s.store.tasks.retain(|task| task.id != id);
+            s.task_runs.retain(|_, run| run.0 != id);
+            // Its runs' records go with its row.
+            s.task_rows.remove(id);
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
+    }
+
+    /// Pause a task or let it run again, from now.
+    pub fn set_task_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        {
+            let mut s = self.sm();
+            let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == id) else { return };
+            task.enabled = enabled;
+            task.reschedule(chrono::Local::now().timestamp());
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
+    }
+
+    /// Run a task now, whatever its schedule says; that stays as it is.
+    pub fn run_task_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.start_task_run(id, None, cx);
+    }
+
+    /// Start every task whose time has come.
+    fn run_due_tasks(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Local::now();
+        let mut to_run = Vec::new();
+        let mut changed = false;
+        let reloaded;
+        {
+            let mut s = self.sm();
+            // Another CodeAny on this database may have changed or run them.
+            reloaded = s.store.reload_tasks();
+            let mut timed_out = Vec::new();
+            let mut missed = Vec::new();
+            for task in &mut s.store.tasks {
+                if task.last_status == RunStatus::Running
+                    && task.last_run_at.is_some_and(|at| now.timestamp() - at > TASK_RUN_TIMEOUT_SECS)
+                {
+                    task.last_status = RunStatus::Failed;
+                    task.last_error = Some(t("The run did not finish within a day.").into());
+                    timed_out.push(task.id.clone());
+                    changed = true;
+                }
+                match tasks::due(task, now.timestamp()) {
+                    tasks::Due::Run => to_run.push((task.id.clone(), task.next_run_at.unwrap_or_default())),
+                    tasks::Due::Missed => {
+                        missed.push((task.id.clone(), task.next_run_at.unwrap_or_default()));
+                        task.last_status = RunStatus::Missed;
+                        task.last_error = Some(t("CodeAny was not running at the scheduled time.").into());
+                        task.reschedule(now.timestamp());
+                        changed = true;
+                    }
+                    tasks::Due::No => {}
+                }
+            }
+            s.task_runs.retain(|_, run| !timed_out.contains(&run.0));
+            for id in &timed_out {
+                s.close_task_row(id);
+            }
+            for (id, due_at) in missed {
+                s.store.record_missed_run(&id, due_at, t("CodeAny was not running at the scheduled time."));
+            }
+            if changed {
+                s.store.save();
+            }
+        }
+        if changed || reloaded {
+            self.announce(HubEvent::TasksChanged, cx);
+        }
+        for (id, due_at) in to_run {
+            self.start_task_run(&id, Some(due_at), cx);
+        }
+    }
+
+    /// Send a task's prompt. `due_at`: this is the run its schedule called
+    /// for at that time, so the next one is set; `None` is a run by hand.
+    fn start_task_run(&mut self, task_id: &str, due_at: Option<i64>, cx: &mut Context<Self>) {
+        let now = chrono::Local::now();
+        let scheduled = due_at.is_some();
+        let task = {
+            let mut s = self.sm();
+            if !s.store.tasks.iter().any(|task| task.id == task_id && task.last_status != RunStatus::Running) {
+                return;
+            }
+            let row = s.store.begin_task_run(task_id, due_at);
+            let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == task_id) else { return };
+            let Ok(row) = row else {
+                // Another CodeAny on this database started this run; wait for the next.
+                task.reschedule(now.timestamp());
+                s.store.save();
+                drop(s);
+                self.announce(HubEvent::TasksChanged, cx);
+                return;
+            };
+            task.last_status = RunStatus::Running;
+            task.last_error = None;
+            task.last_run_at = Some(now.timestamp());
+            task.run_count += 1;
+            if scheduled {
+                if task.schedule.kind == tasks::Kind::At {
+                    task.enabled = false;
+                }
+                task.reschedule(now.timestamp());
+            }
+            let task = task.clone();
+            if let Some(row) = row {
+                s.task_rows.insert(task.id.clone(), row);
+            }
+            s.store.save();
+            task
+        };
+        self.announce(HubEvent::TasksChanged, cx);
+        match task.target {
+            Target::Thread(id) => {
+                let problem = match self.s().thread(id) {
+                    None => Some(t("The thread it continues was deleted.")),
+                    Some(thread) if thread.settled => Some(t("The thread it continues is archived. Unarchive it to let the task run.")),
+                    Some(_) => None,
+                };
+                match problem {
+                    Some(problem) => self.fail_task(&task.id, problem.into(), cx),
+                    None => self.send_task_prompt(&task, id, cx),
+                }
+            }
+            Target::NewThread => {
+                let context = &task.context;
+                let Some(project) = context.project.clone().filter(|_| context.worktree) else {
+                    self.start_task_thread(&task, None, cx);
+                    return;
+                };
+                // A worktree is named and placed by the project's repository.
+                let machine = context.machine.clone();
+                cx.spawn(async move |this, cx| {
+                    let git = match machine.as_deref() {
+                        Some(machine) => agl_bridge::backend_for(Some(machine), crate::sync::SERVICE)
+                            .call("git.project", serde_json::json!({ "path": project }))
+                            .await
+                            .map_err(|err| format!("{err:#}"))
+                            .map(|reply| serde_json::from_value::<Option<git::ProjectGit>>(reply).ok().flatten()),
+                        None => Ok(cx.background_executor().spawn(async move { git::ProjectGit::read(&project) }).await),
+                    };
+                    this.update(cx, |this, cx| match git {
+                        Ok(Some(git)) => this.start_task_thread(&task, Some(git), cx),
+                        Ok(None) => this.fail_task(&task.id, t("The project is not a Git repository, so no worktree could be made.").into(), cx),
+                        Err(err) => this.fail_task(&task.id, err, cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Start a thread for one run of `task`, as the composer would.
+    fn start_task_thread(&mut self, task: &ScheduledTask, git: Option<git::ProjectGit>, cx: &mut Context<Self>) {
+        let context = &task.context;
+        let mut thread = Thread::new(context.project.clone(), context.agent.clone(), context.access.clone());
+        let id = {
+            let mut s = self.sm();
+            while s.thread(thread.id).is_some() {
+                thread.id += 1;
+            }
+            thread.machine_name = context.machine.as_deref().map(|machine| s.machine_name(machine, context.machine_name.as_deref()));
+            thread.machine = context.machine.clone();
+            // A workspace deleted since leaves the thread in its device's first.
+            thread.workspace = context.workspace.clone().filter(|id| s.store.workspaces.iter().any(|w| &w.id == id));
+            thread.model = context.model.clone();
+            thread.effort = context.effort.clone();
+            thread.title = task.title.chars().take(60).collect();
+            thread.task = Some(task.id.clone());
+            if let Some(git) = &git {
+                thread.worktree = Some(Worktree::from_project(git, thread.id, &thread.title));
+            }
+            thread.start_branch = context.start_branch.clone();
+            let id = thread.id;
+            s.store.threads.insert(0, thread);
+            id
+        };
+        self.send_task_prompt(task, id, cx);
+    }
+
+    fn send_task_prompt(&mut self, task: &ScheduledTask, thread: u64, cx: &mut Context<Self>) {
+        let turn_id = self.enqueue(thread, task.prompt.clone().into(), cx);
+        {
+            let mut s = self.sm();
+            s.task_runs.insert(turn_id, (task.id.clone(), thread));
+            if let Some(task) = s.store.tasks.iter_mut().find(|t| t.id == task.id) {
+                task.last_thread = Some(thread);
+            }
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
+        cx.emit(HubEvent::ThreadChanged(thread));
+    }
+
+    /// A run that never reached an agent.
+    fn fail_task(&mut self, task_id: &str, error: String, cx: &mut Context<Self>) {
+        {
+            let mut s = self.sm();
+            let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == task_id) else { return };
+            task.last_status = RunStatus::Failed;
+            task.last_error = Some(error);
+            s.close_task_row(task_id);
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
+    }
+
+    /// Turn `turn_id` ended; when a task was waiting on it, record how.
+    fn finish_task_run(&mut self, turn_id: &str, error: Option<String>, cx: &mut Context<Self>) {
+        {
+            let mut s = self.sm();
+            let Some((task_id, _)) = s.task_runs.remove(turn_id) else { return };
+            let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == task_id) else { return };
+            task.last_status = if error.is_some() { RunStatus::Failed } else { RunStatus::Succeeded };
+            task.last_error = error;
+            s.close_task_row(&task_id);
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
     }
 
     // ---- What arrives -------------------------------------------------------
@@ -789,6 +1115,7 @@ impl Hub {
         let mut s = self.sm();
         let mut sent = None;
         let mut idle = false;
+        let mut task_done = None;
         match &event {
             AgentEvent::Status { status } => {
                 // starting, running and waiting (on an approval) are all busy.
@@ -821,11 +1148,14 @@ impl Hub {
                 if let Some(pending) = s.pending_prompt_mut(id, turn_id) {
                     // The agent could not launch this turn. Keep the message
                     // and its attachments available for retry.
-                    pending.state = PromptState::Failed(error.clone().unwrap_or_else(|| t("The turn did not start").into()));
+                    let error = error.clone().unwrap_or_else(|| t("The turn did not start").into());
+                    pending.state = PromptState::Failed(error.clone());
                     drop(s);
+                    self.finish_task_run(turn_id, Some(error), cx);
                     cx.notify();
                     return;
                 }
+                task_done = Some((turn_id.clone(), error.clone()));
             }
             AgentEvent::Retrying { message } => {
                 s.notes.insert(id, tf("Retrying… {message}", &[("message", message.clone())]));
@@ -858,6 +1188,9 @@ impl Hub {
             s.notes.remove(&id);
         }
         drop(s);
+        if let Some((turn_id, error)) = task_done {
+            self.finish_task_run(&turn_id, error, cx);
+        }
         if turn_ended {
             cx.emit(HubEvent::TurnFinished);
         }

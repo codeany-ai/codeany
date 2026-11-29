@@ -32,6 +32,7 @@ mod style;
 mod surface_host;
 mod sync;
 mod surfaces;
+mod tasks;
 mod terminal;
 mod themes;
 mod threads;

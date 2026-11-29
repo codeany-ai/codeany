@@ -40,6 +40,7 @@ use crate::{
     project_filter::{ProjectFilter, ProjectFilterEvent, ProjectSelection},
     workspace_switcher::{MenuDevice, WorkspaceMenu, WorkspaceMenuEvent},
     remote,
+    tasks::{RunContext, ScheduledTask},
     project_picker::{ProjectPicker, ProjectPickerEvent},
     threads::{
         ACCESS_LEVELS, ChatItem, Thread, ToolStatus, access_name, agent_name,
@@ -89,6 +90,8 @@ pub enum AgentPanelEvent {
     SwitchProject(Option<PathBuf>),
     TurnFinished,
     OpenSettings,
+    /// A scheduled task was added, changed, removed, or ran.
+    TasksChanged,
 }
 
 pub struct AgentPanel {
@@ -1019,6 +1022,89 @@ impl AgentPanel {
         self.s().machine_name(id, fallback)
     }
 
+    // ---- Scheduled tasks ----------------------------------------------------
+
+    /// Every scheduled task of this device.
+    pub(crate) fn tasks(&self) -> Vec<ScheduledTask> {
+        self.s().store.tasks.clone()
+    }
+
+    /// The open thread, and the tasks that continue it or started it.
+    pub(crate) fn thread_tasks(&self) -> Option<(u64, Vec<ScheduledTask>)> {
+        let thread = self.active_thread()?;
+        let tasks = self.s().store.tasks.iter().filter(|task| task.concerns(&thread)).cloned().collect();
+        Some((thread.id, tasks))
+    }
+
+    pub(crate) fn thread_title(&self, id: u64) -> Option<String> {
+        self.s().thread(id).map(|thread| thread.title.clone())
+    }
+
+    /// What a task made now starts its threads with: thread `thread`'s own
+    /// choices, or the ones under the composer for the next new thread.
+    pub(crate) fn task_context(&self, thread: Option<u64>) -> Option<RunContext> {
+        if let Some(id) = thread {
+            return self.s().thread(id).map(RunContext::of_thread);
+        }
+        let project = self.picked_project(None);
+        let git = self.project_git.is_some() && self.git_project == self.project_target(None);
+        Some(RunContext {
+            machine: self.machine.clone(),
+            machine_name: self.machine.as_deref().map(|machine| self.machine_name(machine, None)),
+            project,
+            workspace: self.workspace.clone(),
+            agent: self.agent.clone()?,
+            access: self.access.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            worktree: git && self.use_worktree,
+            start_branch: self.start_branch.clone().filter(|_| git),
+        })
+    }
+
+    /// "Codex · GPT-5 · Mac mini · codeany-desktop · New worktree".
+    pub(crate) fn task_context_label(&self, context: &RunContext, cx: &App) -> String {
+        let agent = self
+            .local_agents()
+            .and_then(|agents| agents.into_iter().find(|a| a.id == context.agent).map(|a| a.name))
+            .unwrap_or_else(|| agent_name(&context.agent));
+        let mut parts = vec![agent];
+        if context.model.is_some() {
+            parts.push(self.model_label(&context.agent, context.model.as_deref(), cx));
+        }
+        parts.push(match context.machine.as_deref() {
+            Some(machine) => self.machine_name(machine, context.machine_name.as_deref()),
+            None => t("This device").to_string(),
+        });
+        parts.push(match &context.project {
+            Some(project) => crate::threads::project_label(project),
+            None => t("No project").to_string(),
+        });
+        if context.worktree {
+            parts.push(t("New worktree").to_string());
+        }
+        if let Some(branch) = &context.start_branch {
+            parts.push(branch.clone());
+        }
+        parts.join(" · ")
+    }
+
+    pub(crate) fn save_task(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
+        self.hub.update(cx, |hub, cx| hub.save_task(task, cx));
+    }
+
+    pub(crate) fn delete_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.hub.update(cx, |hub, cx| hub.delete_task(id, cx));
+    }
+
+    pub(crate) fn set_task_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        self.hub.update(cx, |hub, cx| hub.set_task_enabled(id, enabled, cx));
+    }
+
+    pub(crate) fn run_task_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.hub.update(cx, |hub, cx| hub.run_task_now(id, cx));
+    }
+
 
     /// Look the account's machines up now, e.g. right after signing in.
     pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
@@ -1196,6 +1282,7 @@ impl AgentPanel {
             }
             HubEvent::AgentsChanged => self.show_agents(cx),
             HubEvent::WorkspacesChanged => self.leave_gone_workspace(window, cx),
+            HubEvent::TasksChanged => cx.emit(AgentPanelEvent::TasksChanged),
         }
         cx.notify();
     }
@@ -1911,6 +1998,10 @@ impl AgentPanel {
                     .when(open, |this| this.font_weight(FontWeight::MEDIUM))
                     .child(display_title(&thread.title)),
             )
+            // A scheduled task started it, not someone typing.
+            .when(thread.task.is_some(), |this| {
+                this.child(Icon::new(IconName::CalendarClock).size(ICON).flex_none().text_color(theme.muted_foreground))
+            })
             // The sidebar shows one device at a time; only a thread from
             // another one (in a tab, say) names its device.
             .when_some(thread.machine.as_deref().filter(|m| self.machine.as_deref() != Some(*m)), |this, machine| {
@@ -3083,7 +3174,27 @@ impl AgentPanel {
                             .bg(theme.secondary)
                             .text_size(TEXT)
                             .line_height(relative(1.6))
-                            .child(message.text.clone()),
+                            .child(gpui_kit::base::SelectableText::new(("user-message", ix), message.text.clone())),
+                    )
+                })
+                .when(!message.text.is_empty() || !message.images.is_empty(), |this| {
+                    let message = message.clone();
+                    this.child(
+                        Button::new(("resend-user-message", ix))
+                            .ghost()
+                            .small()
+                            .text_color(theme.muted_foreground)
+                            .app_icon(IconName::RotateCcw)
+                            .accessibility_label(t("Resend"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.attachments.clone_from(&message.images);
+                                this.composer.update(cx, |composer, cx| {
+                                    composer.set_value(message.text.clone(), window, cx);
+                                    composer.focus(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .app_tooltip(t("Resend")),
                     )
                 })
                 .into_any_element(),

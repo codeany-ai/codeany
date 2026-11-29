@@ -152,6 +152,13 @@ Inno Setup installer (`*_setup.exe`) and a `.zip` for x64 Windows. These builds
 are not signed and do not update themselves yet. Linux needs WebKitGTK 4.1 and
 Vulkan; packaging files live in `packaging/`.
 
+On a `v*` tag the packages are attached to the GitHub Release and also uploaded
+to `https://cdn.codeany.ai/releases/<version>/` (the job uses the Cloudflare
+secrets of the `macos-release` environment). It then writes
+`releases/desktop/latest.json`, e.g.
+`{"windows":{"version":"0.2.0"},"linux":{"version":"0.2.0"}}`, which the
+codeany.ai download page reads; macOS comes from `appcast.xml`.
+
 ## Layout
 
 | File | What it does |

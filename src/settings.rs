@@ -30,6 +30,9 @@ use crate::{
 use crate::style::size::{TEXT, ICON};
 use crate::i18n::{t, tf};
 
+#[path = "settings_tasks.rs"]
+mod tasks_pane;
+
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;
 pub const HEIGHT: f32 = 720.;
@@ -52,16 +55,18 @@ enum Section {
     General,
     Appearance,
     Agents,
+    Tasks,
     Devices,
     Shortcuts,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
+        Section::Tasks,
         Section::Devices,
         Section::Shortcuts,
         Section::About,
@@ -72,6 +77,7 @@ impl Section {
             Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
+            Section::Tasks => "Scheduled tasks",
             Section::Devices => "Devices",
             Section::Shortcuts => "Shortcuts",
             Section::About => "About",
@@ -83,6 +89,7 @@ impl Section {
             Section::General => IconName::Settings,
             Section::Appearance => IconName::Palette,
             Section::Agents => IconName::Bot,
+            Section::Tasks => IconName::CalendarClock,
             Section::Devices => IconName::Monitor,
             Section::Shortcuts => IconName::Keyboard,
             Section::About => IconName::Info,
@@ -155,6 +162,32 @@ fn logo() -> Arc<Image> {
     .clone()
 }
 
+/// What a command run from the Agents page does to an agent's CLI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentOperationKind {
+    Install,
+    Update,
+    Uninstall,
+}
+
+/// An install, update or uninstall command from agl, running in a terminal
+/// under the agent's row.
+struct AgentOperation {
+    agent: String,
+    kind: AgentOperationKind,
+    command: String,
+    terminal: Result<Entity<crate::terminal::TerminalView>, String>,
+    finished: bool,
+    _exit: Option<Subscription>,
+}
+
+/// Looking up the agents' newest published versions.
+enum AgentUpdates {
+    Unchecked,
+    Checking,
+    Checked(HashMap<String, crate::agl_bridge::AgentUpdate>),
+}
+
 pub struct Settings {
     section: Section,
     agent_panel: WeakEntity<AgentPanel>,
@@ -195,6 +228,18 @@ pub struct Settings {
     agent_editor: Option<AgentEditor>,
     /// Connection tests, by agent: running, or how the last one went.
     agent_tests: HashMap<String, AgentTest>,
+    /// The install, update or uninstall under way or just finished.
+    agent_operation: Option<AgentOperation>,
+    /// Newer versions found for this machine's agents.
+    agent_updates: AgentUpdates,
+    /// The agent whose uninstall waits for a second click.
+    agent_uninstall: Option<String>,
+    /// The scheduled task being made or changed, with its inputs.
+    task_editor: Option<tasks_pane::TaskEditor>,
+    /// The task waiting for its deletion to be confirmed.
+    task_delete: Option<String>,
+    /// Why a task could not be started on.
+    task_error: Option<String>,
     /// Measuring every way to every device.
     measuring: bool,
     _devices_poll: Option<Task<()>>,
@@ -250,6 +295,12 @@ impl Settings {
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
+            agent_operation: None,
+            agent_updates: AgentUpdates::Unchecked,
+            agent_uninstall: None,
+            task_editor: None,
+            task_delete: None,
+            task_error: None,
             renaming: None,
             confirm: None,
             link: None,
@@ -982,8 +1033,66 @@ impl Settings {
         cx.notify();
     }
 
+    /// Run agl's command for `agent` in a terminal under its row, then look
+    /// at this machine's agents again.
+    fn run_agent_operation(&mut self, agent: String, kind: AgentOperationKind, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_operation.as_ref().is_some_and(|operation| !operation.finished) {
+            return;
+        }
+        let terminal = crate::terminal::TerminalView::installer(command.clone(), cx).map_err(|err| format!("{err:#}"));
+        let exit = terminal.as_ref().ok().map(|terminal| {
+            terminal.read(cx).focus_handle(cx).focus(window, cx);
+            cx.subscribe(terminal, move |this, _, _: &crate::terminal::TerminalExited, cx| {
+                if let Some(operation) = &mut this.agent_operation {
+                    operation.finished = true;
+                }
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    crate::agl_bridge::reload_environment().await;
+                    this.update(cx, |this, cx| {
+                        this.agent_panel.update(cx, |panel, cx| panel.redetect_local_agents(cx)).ok();
+                        this.check_agent_updates(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+            })
+        });
+        let finished = terminal.is_err();
+        self.agent_uninstall = None;
+        if kind == AgentOperationKind::Uninstall && self.agent_editor.as_ref().is_some_and(|editor| editor.id == agent) {
+            self.agent_editor = None;
+        }
+        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, finished, _exit: exit });
+        cx.notify();
+    }
+
+    /// Ask for the agents' newest published versions (one request per
+    /// agent): when the page opens, on Detect again and after an operation.
+    fn check_agent_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.agent_updates, AgentUpdates::Checking) {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.agent_updates, AgentUpdates::Checking);
+        let check = crate::agl_bridge::backend(None).check_updates();
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            this.update(cx, |this, cx| {
+                this.agent_updates = match (result, previous) {
+                    (Ok(updates), _) => AgentUpdates::Checked(updates),
+                    // Offline: what the last check found still stands.
+                    (Err(_), AgentUpdates::Checked(updates)) => AgentUpdates::Checked(updates),
+                    (Err(_), _) => AgentUpdates::Checked(HashMap::new()),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn render_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let _ = window;
         let theme = cx.theme().clone();
         let result = self.agent_panel.upgrade().and_then(|panel| panel.read(cx).local_agents_result());
         if result.is_none() {
@@ -994,7 +1103,12 @@ impl Settings {
                 panel.update(cx, |panel, cx| panel.redetect_local_agents(cx)).ok();
             });
         }
+        if matches!(self.agent_updates, AgentUpdates::Unchecked) {
+            cx.defer_in(window, |this, _, cx| this.check_agent_updates(cx));
+        }
+        let checking_updates = matches!(self.agent_updates, AgentUpdates::Checking);
         let (status, status_color) = match &result {
+            Some(Ok(_)) if checking_updates => (t("Checking for updates…").to_string(), theme.muted_foreground),
             Some(Ok(agents)) => {
                 let count = agents.iter().filter(|agent| agent.available).count().to_string();
                 (tf("Detected {n} agents", &[("n", count)]), theme.muted_foreground)
@@ -1016,6 +1130,7 @@ impl Settings {
                     .disabled(result.is_none())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.agent_panel.update(cx, |panel, cx| panel.retry_local_agents(cx)).ok();
+                        this.check_agent_updates(cx);
                         cx.notify();
                     })),
             )
@@ -1069,6 +1184,31 @@ impl Settings {
                 Some(version) => version.clone(),
                 None => t("Version unknown").to_string(),
             };
+            let operation = self.agent_operation.as_ref().filter(|operation| operation.agent == id);
+            let busy = self.agent_operation.as_ref().is_some_and(|operation| !operation.finished);
+            // agl describes only its built-in agents, for this platform.
+            let install = agent.install.clone().unwrap_or_default();
+            let update = match &self.agent_updates {
+                AgentUpdates::Checked(updates) if agent.available => updates.get(&id).filter(|update| update.available).cloned(),
+                _ => None,
+            };
+            let action = if !agent.available {
+                install.install_command.clone().map(|command| (AgentOperationKind::Install, t("Install").to_string(), command))
+            } else {
+                update.as_ref().and_then(|update| {
+                    let label = match &update.latest {
+                        Some(version) => tf("Update to {version}", &[("version", version.clone())]),
+                        None => t("Update").to_string(),
+                    };
+                    install.update_command.clone().map(|command| (AgentOperationKind::Update, label, command))
+                })
+            };
+            // Nothing to run here: say what is new, or where to get it.
+            let note = match (&action, &update) {
+                (None, Some(update)) => update.latest.clone().map(|version| tf("{version} available", &[("version", version)])),
+                _ => None,
+            };
+            let guide = (!agent.available && action.is_none()).then(|| install.guide.clone()).flatten();
             let detected = agent.path.clone();
             let mut row = div()
                 .py_3()
@@ -1092,13 +1232,37 @@ impl Settings {
                                 .gap(px(2.))
                                 .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(agent.name.clone()))
                                 .child(
-                                    div()
-                                        .text_size(TEXT)
-                                        .text_color(theme.muted_foreground)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(detail),
+                                    div().flex().items_center().gap_2()
+                                        .child(
+                                            div().text_size(TEXT).text_color(theme.muted_foreground)
+                                                .overflow_hidden().text_ellipsis().whitespace_nowrap().child(detail),
+                                        )
+                                        .when_some(note, |this, note| {
+                                            this.child(div().text_size(TEXT).text_color(theme.muted_foreground).child(note))
+                                        })
+                                        .when_some(action, |this, (kind, label, command)| {
+                                            let id = id.clone();
+                                            this.child(
+                                                Button::new(("agent-operation", ix))
+                                                    .small()
+                                                    .outline()
+                                                    .app_label(label)
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.run_agent_operation(id.clone(), kind, command.clone(), window, cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when_some(guide, |this, guide| {
+                                            this.child(
+                                                Button::new(("agent-guide", ix))
+                                                    .small()
+                                                    .ghost()
+                                                    .app_icon(IconName::ExternalLink)
+                                                    .app_label(t("Install guide"))
+                                                    .on_click(move |_, _, cx| cx.open_url(&guide)),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
@@ -1132,6 +1296,41 @@ impl Settings {
             if editing {
                 row = row.child(self.render_agent_editor(&id, cx));
             }
+            if let Some(operation) = operation {
+                let output = match &operation.terminal {
+                    Ok(terminal) => div().h(px(216.)).child(terminal.clone()).into_any_element(),
+                    Err(error) => div().text_size(TEXT).text_color(theme.danger).child(error.clone()).into_any_element(),
+                };
+                let title = match (operation.kind, operation.finished) {
+                    (_, true) => t("Finished"),
+                    (AgentOperationKind::Install, _) => t("Installing…"),
+                    (AgentOperationKind::Update, _) => t("Updating…"),
+                    (AgentOperationKind::Uninstall, _) => t("Uninstalling…"),
+                };
+                row = row.child(
+                    div().ml(px(44.)).flex().flex_col().gap_2()
+                        .child(
+                            div().flex().items_center().gap_2()
+                                .child(div().flex_none().text_size(TEXT).text_color(theme.muted_foreground).child(title))
+                                .child(
+                                    div().flex_1().min_w_0().text_size(TEXT)
+                                        .overflow_hidden().text_ellipsis().whitespace_nowrap()
+                                        .child(operation.command.clone()),
+                                )
+                                .child(
+                                    Button::new("close-agent-operation")
+                                        .small()
+                                        .ghost()
+                                        .app_label(t("Close"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.agent_operation = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(output),
+                );
+            }
             rows = rows.child(row);
         }
         section.child(Self::card(rows, cx)).into_any_element()
@@ -1146,6 +1345,15 @@ impl Settings {
             .upgrade()
             .and_then(|p| p.read(cx).local_agents().map(|a| a.iter().any(|a| a.id == agent && a.available)))
             .unwrap_or(false);
+        // agl knows how this installation is removed.
+        let uninstall_command = self
+            .agent_panel
+            .upgrade()
+            .and_then(|p| p.read(cx).local_agents())
+            .and_then(|agents| agents.into_iter().find(|a| a.id == agent && a.available))
+            .and_then(|a| a.install.and_then(|install| install.uninstall_command));
+        let busy = self.agent_operation.as_ref().is_some_and(|operation| !operation.finished);
+        let confirm_uninstall = self.agent_uninstall.as_deref() == Some(agent);
         let test = self.agent_tests.get(agent).cloned();
         let testing = matches!(test, Some(AgentTest::Running));
         let env_changed = parse_env(&editor.env.read(cx).value()).ok().as_ref() != Some(&editor.original_env);
@@ -1408,6 +1616,22 @@ impl Settings {
                                 })),
                         )
                     })
+                    .when(!editor.is_draft() && uninstall_command.is_some(), |this| {
+                        this.child(
+                            Button::new("agent-uninstall")
+                                .danger()
+                                .outline()
+                                .app_label(t("Uninstall"))
+                                .disabled(editor.saving || busy || confirm_uninstall)
+                                .on_click(cx.listener({
+                                    let id = agent.to_string();
+                                    move |this, _, _, cx| {
+                                        this.agent_uninstall = Some(id.clone());
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
                     .child(div().flex_1().min_w_0().child(test_line))
                     .child(
                         Button::new("agent-cancel")
@@ -1427,6 +1651,37 @@ impl Settings {
                             .on_click(cx.listener(|this, _, _, cx| this.save_agent(cx))),
                     ),
             )
+            .when_some(uninstall_command.filter(|_| confirm_uninstall), |this, command| {
+                this.child(
+                    div().flex().items_center().gap_2()
+                        .child(
+                            div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                                .child(div().text_size(TEXT).child(t("Uninstall this agent from this computer? Its settings and sign-in are kept.")))
+                                .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(command.clone())),
+                        )
+                        .child(
+                            Button::new("agent-uninstall-cancel")
+                                .ghost()
+                                .app_label(t("Cancel"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_uninstall = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("agent-uninstall-confirm")
+                                .danger()
+                                .app_label(t("Uninstall"))
+                                .disabled(busy)
+                                .on_click(cx.listener({
+                                    let id = agent.to_string();
+                                    move |this, _, window, cx| {
+                                        this.run_agent_operation(id.clone(), AgentOperationKind::Uninstall, command.clone(), window, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
             .when(editor.confirm_delete, |this| {
                 this.child(
                     div().flex().items_center().gap_2()
@@ -1727,6 +1982,7 @@ impl Render for Settings {
             Section::General => self.render_general(window, cx),
             Section::Appearance => self.render_appearance(window, cx),
             Section::Agents => self.render_agents(window, cx),
+            Section::Tasks => self.render_tasks(window, cx),
             Section::Devices => self.render_devices(window, cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),

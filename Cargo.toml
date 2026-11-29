@@ -1,6 +1,6 @@
 [package]
 name = "codeany"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2024"
 description = "A local-first coding agent"
 license = "MIT"
@@ -55,7 +55,7 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.23" }
+agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.24" }
 nex = { git = "https://github.com/thinkany-ai/nex", rev = "12ea252" }
 tokio-tungstenite = "0.26"
 tokio-util = "0.7"
@@ -69,10 +69,16 @@ hkdf = "0.12"
 sha2 = "0.10"
 local-ip-address = "0.6"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+croner = "5"
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSURL"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Globalization"] }
 
 [profile.dev]
 opt-level = 1
