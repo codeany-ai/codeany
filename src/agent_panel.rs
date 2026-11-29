@@ -2373,6 +2373,19 @@ impl AgentPanel {
                         }
                     }
                 }
+                // A server's workspace is kept here alone: its conversations
+                // go with it, or they would bring it right back.
+                if ws.on_ssh_server() {
+                    let threads: Vec<u64> = {
+                        let s = self.s();
+                        s.store.threads.iter().filter(|t| s.store.workspace_of(t).is_some_and(|w| &w.id == id)).map(|t| t.id).collect()
+                    };
+                    self.hub.update(cx, |hub, cx| {
+                        for thread in threads {
+                            hub.remove_thread(thread, false, cx);
+                        }
+                    });
+                }
                 self.sm().store.workspaces.retain(|w| &w.id != id);
                 self.sm().store.ensure_workspaces(&remote::this_name());
                 self.s().store.save();

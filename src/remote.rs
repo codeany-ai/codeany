@@ -229,6 +229,9 @@ pub fn this_name() -> String {
 
 /// A device's name, for messages.
 pub fn name_of(id: &str) -> String {
+    if crate::ssh::is_ssh(id) {
+        return crate::ssh::name_of(id).unwrap_or_else(|| id.to_string());
+    }
     if let Some(device) = DEVICES.lock().unwrap().iter().find(|d| d.id == id) {
         return device.name.clone();
     }
@@ -500,6 +503,8 @@ pub struct Device {
     /// Round trip through the relay, like a ping.
     pub relay_rtt: Option<u32>,
     pub last_seen_at: Option<i64>,
+    /// A server reached over SSH (see [`crate::ssh`]), not a CodeAny.
+    pub ssh: bool,
 }
 
 impl Device {
@@ -527,11 +532,15 @@ impl Device {
 
     /// Reachable some way right now.
     pub fn online(&self) -> bool {
-        self.is_self || self.account_online || self.direct_ok()
+        self.is_self || self.ssh || self.account_online || self.direct_ok()
     }
 
     /// Can run conversations for this one now.
     pub fn usable(&self) -> bool {
+        // A server shows whether it answers when it is used.
+        if self.ssh {
+            return true;
+        }
         !self.is_self
             && self.shares
             && !self.requires_pairing
@@ -651,6 +660,7 @@ pub async fn devices() -> Result<Vec<Device>> {
                     shares: if info.is_self { hosting() } else { shares },
                     peer,
                     last_seen_at: info.last_seen_at,
+                    ssh: false,
                 });
             }
         }
@@ -671,6 +681,7 @@ pub async fn devices() -> Result<Vec<Device>> {
             direct: None,
             relay_rtt: None,
             last_seen_at: None,
+            ssh: false,
         });
     }
     for p in peers.into_iter().filter(|p| !matched.contains(&p.public_key)) {
@@ -687,6 +698,7 @@ pub async fn devices() -> Result<Vec<Device>> {
             direct,
             relay_rtt: None,
             last_seen_at: None,
+            ssh: false,
             peer: Some(p),
         });
     }
@@ -747,6 +759,13 @@ pub async fn remeasure() -> Result<()> {
 /// its LAN / tailnet address, or the relay (end-to-end encrypted when
 /// paired, plain otherwise).
 pub async fn connect(device: &str, service: &str) -> Result<Ws> {
+    if crate::ssh::is_ssh(device) {
+        // Only agl runs on a server.
+        if service != SERVICE {
+            anyhow::bail!(t("not available on a server reached over SSH"));
+        }
+        return crate::ssh::connect(device).await;
+    }
     if let Some(p) = peer::find(device) {
         let (ws, _) = peer::connect(&p, service).await?;
         return Ok(ws);

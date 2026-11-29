@@ -18,6 +18,7 @@ mod icons;
 mod keymap;
 mod model_picker;
 mod settings;
+mod ssh;
 mod panel_views;
 mod paths;
 mod peer;
@@ -144,6 +145,10 @@ pub fn set_app_menus(cx: &mut App) {
 }
 
 fn main() {
+    // `ssh` asking for a server's password (see `ssh::askpass`).
+    if let Some(code) = ssh::askpass() {
+        std::process::exit(code);
+    }
     // Agents and computer use run as CodeAny itself (see `agl_bridge::set_home`);
     // those launches come back here first.
     if let Some(code) = agl::app::hold_from_args() {

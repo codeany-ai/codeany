@@ -32,6 +32,8 @@ use crate::i18n::{t, tf};
 
 #[path = "settings_tasks.rs"]
 mod tasks_pane;
+#[path = "settings_ssh.rs"]
+mod ssh_pane;
 
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;
@@ -212,6 +214,10 @@ pub struct Settings {
     auth_input: Option<Entity<InputState>>,
     /// The connection code typed to verify one.
     verify_input: Option<Entity<InputState>>,
+    /// The SSH server being added or changed, with its inputs.
+    ssh_form: Option<ssh_pane::SshForm>,
+    /// Why a server could not be removed.
+    ssh_error: Option<String>,
     /// Enter in each input does what its button does.
     _input_subscriptions: Vec<Subscription>,
     /// The device being renamed.
@@ -258,6 +264,8 @@ enum Confirm {
     Unpair(String),
     /// Remove a device from the account.
     Revoke(String),
+    /// Delete the SSH server with this id.
+    RemoveSsh(String),
 }
 
 enum Link {
@@ -292,6 +300,8 @@ impl Settings {
             name_input: None,
             auth_input: None,
             verify_input: None,
+            ssh_form: None,
+            ssh_error: None,
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
@@ -2489,6 +2499,7 @@ impl Settings {
         }
         page.child(self.render_this_device(window, cx))
             .child(self.render_other_devices(window, cx))
+            .child(self.render_ssh_servers(window, cx))
             .into_any_element()
     }
 
