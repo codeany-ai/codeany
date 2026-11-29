@@ -15,6 +15,7 @@ use crate::i18n::t;
 use crate::project_avatar::ProjectAvatar;
 use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
+use crate::threads::ProjectSort;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum ProjectSelection {
@@ -36,8 +37,8 @@ impl ProjectSelection {
 
 pub enum ProjectFilterEvent {
     Pick(ProjectSelection),
-    /// Sort by name (true) or by last activity.
-    SortByName(bool),
+    /// Order the projects another way.
+    Sort(ProjectSort),
     FlatByTime(bool),
 }
 
@@ -46,7 +47,7 @@ pub struct ProjectFilter {
     projects: Vec<PathBuf>,
     icons: std::collections::HashMap<PathBuf, crate::threads::ProjectIcon>,
     selected: ProjectSelection,
-    by_name: bool,
+    sort: ProjectSort,
     flat: bool,
     _subscription: Subscription,
 }
@@ -72,7 +73,7 @@ impl ProjectFilter {
             }
             _ => {}
         });
-        Self { input, projects: Vec::new(), icons: Default::default(), selected: ProjectSelection::All, by_name: false, flat: false, _subscription }
+        Self { input, projects: Vec::new(), icons: Default::default(), selected: ProjectSelection::All, sort: ProjectSort::default(), flat: false, _subscription }
     }
 
     /// What to list as the menu opens: a fresh search, focused.
@@ -81,7 +82,7 @@ impl ProjectFilter {
         projects: Vec<PathBuf>,
         icons: std::collections::HashMap<PathBuf, crate::threads::ProjectIcon>,
         selected: ProjectSelection,
-        by_name: bool,
+        sort: ProjectSort,
         flat: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -89,7 +90,7 @@ impl ProjectFilter {
         self.projects = projects;
         self.icons = icons;
         self.selected = selected;
-        self.by_name = by_name;
+        self.sort = sort;
         self.flat = flat;
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -228,17 +229,21 @@ impl Render for ProjectFilter {
                     .text_color(theme.muted_foreground)
                     .child(t("Sort projects")),
             )
-            .children([("Recently active", false), ("Name", true)].into_iter().map(|(label, value)| {
-                let on = self.by_name == value;
-                row(SharedString::from(format!("sort-{value}")).into(), false)
-                    .child(div().flex_1().child(t(label)))
-                    .child(check(on))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.by_name = value;
-                        cx.emit(ProjectFilterEvent::SortByName(value));
-                        cx.notify();
-                    }))
-            }));
+            .children(
+                [("Order added", ProjectSort::Added), ("Name", ProjectSort::Name), ("Recently active", ProjectSort::Recent)]
+                    .into_iter()
+                    .map(|(label, value)| {
+                        let on = self.sort == value;
+                        row(SharedString::from(format!("sort-{value:?}")).into(), false)
+                            .child(div().flex_1().child(t(label)))
+                            .child(check(on))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sort = value;
+                                cx.emit(ProjectFilterEvent::Sort(value));
+                                cx.notify();
+                            }))
+                    }),
+            );
 
         div()
             .w(px(240.))

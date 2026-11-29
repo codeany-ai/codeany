@@ -135,7 +135,7 @@ impl Render for PanelDivider {
 
 /// Room for the macOS traffic lights in the transparent title bar; on Linux
 /// the window buttons drawn by [`Workspace::render_window_buttons`] sit there.
-const TRAFFIC_LIGHTS_WIDTH: f32 = 86.;
+pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 86.;
 /// How far a press in the title bar travels before it drags the window, so
 /// a click on one of its buttons stays a click.
 const WINDOW_DRAG_SLOP: Pixels = px(4.);
@@ -341,13 +341,18 @@ impl Workspace {
             ),
             cx.subscribe_in(&surfaces, window, |this, _, event: &SurfaceHostEvent, window, cx| match event {
                 SurfaceHostEvent::OpenFile { machine, path } => this.show_file(machine.clone(), path.clone(), window, cx),
+                SurfaceHostEvent::ToggleSidebar => this.toggle_sidebar(&ToggleSidebar, window, cx),
+                SurfaceHostEvent::Navigate(forward) => {
+                    let forward = *forward;
+                    this.agent_panel.update(cx, |panel, cx| panel.navigate(forward, window, cx));
+                    this.sync_chrome(cx);
+                }
             }),
             cx.observe(&surfaces, |_, _, cx| cx.notify()),
             // The system went light or dark: each window redraws in its theme.
             cx.observe_window_appearance(window, |_, _, cx| crate::style::changed(cx)),
         ];
         if mode == Mode::Agent {
-            #[cfg(target_os = "macos")]
             subscriptions.push(
                 cx.observe_global::<crate::updater::AvailableUpdate>(|_, cx| cx.notify()),
             );
@@ -364,6 +369,7 @@ impl Workspace {
                     this.remote = remote;
                     this.sync_surfaces(window, cx);
                 }
+                this.sync_chrome(cx);
                 cx.notify();
             }));
         }
@@ -761,7 +767,19 @@ impl Workspace {
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.show_sidebar = !self.show_sidebar;
+        self.sync_chrome(cx);
         cx.notify();
+    }
+
+    /// Hand the header's left controls to the panel, which shows them when
+    /// expanded over the conversation.
+    fn sync_chrome(&self, cx: &mut Context<Self>) {
+        let navigation = (self.mode == Mode::Agent).then(|| {
+            let panel = self.agent_panel.read(cx);
+            (panel.can_navigate(false), panel.can_navigate(true))
+        });
+        let chrome = crate::surface_host::Chrome { sidebar_hidden: !self.show_sidebar, navigation };
+        self.surfaces.update(cx, |surfaces, cx| surfaces.set_chrome(chrome, cx));
     }
 
     fn toggle_git_panel(&mut self, _: &ToggleGitPanel, window: &mut Window, cx: &mut Context<Self>) {
@@ -1065,6 +1083,13 @@ impl Workspace {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
             }
             AgentPanelEvent::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+            AgentPanelEvent::OpenAgentSettings => {
+                self.settings.update(cx, |settings, cx| settings.show_agents(cx));
+                self.open_settings(&OpenSettings, window, cx);
+            }
+            AgentPanelEvent::RunInTerminal(command) => {
+                self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
+            }
             AgentPanelEvent::TasksChanged => {
                 self.settings.update(cx, |_, cx| cx.notify());
                 cx.notify();
@@ -1596,13 +1621,10 @@ impl Workspace {
     /// Settings and the optional app update in the sidebar footer.
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        #[cfg(target_os = "macos")]
         let update = cx
             .try_global::<crate::updater::AvailableUpdate>()
             .and_then(|update| update.0.clone())
             .filter(|_| self.mode == Mode::Agent);
-        #[cfg(not(target_os = "macos"))]
-        let update: Option<String> = None;
         div()
             .h(px(52.))
             .flex_none()
@@ -1638,10 +1660,7 @@ impl Workspace {
                                 .bg(theme.foreground)
                                 .child(Icon::new(IconName::Download).size(size * 0.62).text_color(theme.background)),
                         )
-                        .on_click(|_, _, _| {
-                            #[cfg(target_os = "macos")]
-                            crate::updater::check();
-                        })
+                        .on_click(|_, _, _| crate::updater::check())
                         .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)])),
                 )
             })
@@ -2360,6 +2379,8 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().min_w_0().child(content));
 
         let surfaces_visible = self.surfaces.read(cx).is_visible();
+        // Expanded, the panel takes the conversation's place.
+        let expanded = self.surfaces.read(cx).is_expanded();
         let inset = window_paddings(window);
         let width = window.viewport_size().width - inset.left - inset.right;
         let (sidebar_width, surfaces_width) = self.side_widths(width, surfaces_visible);
@@ -2382,14 +2403,15 @@ impl Render for Workspace {
                         .child(Self::panel_divider(PanelDivider::Sidebar, cx)),
                 )
             })
-            .child(center)
-            .when(surfaces_visible, |main| {
+            .when(!expanded, |main| main.child(center))
+            .when(surfaces_visible && !expanded, |main| {
                 main.child(
                     div().relative().flex_none().w(surfaces_width).h_full()
                         .child(self.surfaces.clone())
                         .child(Self::panel_divider(PanelDivider::Surfaces, cx)),
                 )
-            });
+            })
+            .when(expanded, |main| main.child(div().flex_1().min_w_0().h_full().child(self.surfaces.clone())));
 
         div()
             .key_context("Workspace")

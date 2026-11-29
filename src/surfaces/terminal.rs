@@ -31,6 +31,10 @@ impl Extension for TerminalExt {
         &self.manifest
     }
 
+    fn multiple(&self) -> bool {
+        true
+    }
+
     fn build(&self, ctx: &SurfaceContext, _host: Host, window: &mut Window, cx: &mut App) -> Box<dyn Surface> {
         Box::new(cx.new(|cx| TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), window, cx)))
     }
@@ -41,35 +45,88 @@ pub struct TerminalSurface {
     machine: Option<String>,
     cwd: Option<PathBuf>,
     terminal: Result<Entity<TerminalView>, String>,
+    /// It runs a command (an agent's CLI): it stays as it is when the
+    /// workspace moves to another project.
+    pinned: bool,
 }
 
 impl TerminalSurface {
     fn new(machine: Option<String>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let terminal = match machine.clone() {
-            None => TerminalView::new(cwd.clone(), cx).map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))])),
+        let terminal = Self::shell(machine.clone(), cwd.clone(), cx);
+        let this = Self { machine, cwd, terminal, pinned: false };
+        this.focus(window, cx);
+        this
+    }
+
+    fn shell(machine: Option<String>, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Result<Entity<TerminalView>, String> {
+        match machine {
+            None => TerminalView::new(cwd, cx).map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))])),
             // The workspace is on another device: so is its shell.
-            Some(machine) => Ok(TerminalView::remote(machine, cwd.clone(), cx)),
-        };
-        if let Ok(terminal) = &terminal {
+            Some(machine) => Ok(TerminalView::remote(machine, cwd, cx)),
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(terminal) = &self.terminal {
             terminal.read(cx).focus_handle(cx).focus(window, cx);
         }
-        Self { machine, cwd, terminal }
     }
+}
+
+/// A tab's name for a command line: the program it starts, e.g. `gemini`.
+pub(crate) fn command_title(command: &str) -> String {
+    // `shell_command` quotes the program last, after any variables' values.
+    let program = command
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .last()
+        .unwrap_or(command)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command);
+    let program = program.strip_suffix(".exe").or_else(|| program.strip_suffix(".cmd")).unwrap_or(program);
+    if program.is_empty() { command.to_string() } else { program.to_string() }
 }
 
 impl SurfaceView for TerminalSurface {
     fn set_context(&mut self, ctx: &SurfaceContext, window: &mut Window, cx: &mut Context<Self>) {
         // A new project or device gets a fresh shell in its directory.
-        if ctx.project != self.cwd || ctx.machine != self.machine {
+        if !self.pinned && (ctx.project != self.cwd || ctx.machine != self.machine) {
             *self = Self::new(ctx.machine.clone(), ctx.project.clone(), window, cx);
             cx.notify();
         }
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let (true, Ok(terminal)) = (active, &self.terminal) {
-            terminal.read(cx).focus_handle(cx).focus(window, cx);
+        if active {
+            self.focus(window, cx);
         }
+    }
+
+    /// The host opens a new terminal for each command, so it never types
+    /// into a program already running in one (an agent's CLI, say).
+    fn run_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The command names this device's programs: not for a shell elsewhere.
+        if self.machine.is_some() {
+            return false;
+        }
+        // It runs where chats without a project do, not in the project:
+        // signing in to an agent has nothing to do with it, and the CLI
+        // would otherwise ask to trust the project's folder.
+        let chats = crate::paths::home().join("threads");
+        let cwd = std::fs::create_dir_all(&chats).ok().map(|_| chats);
+        let terminal = match Self::shell(None, cwd.clone(), cx) {
+            Ok(terminal) => terminal,
+            Err(_) => return false,
+        };
+        terminal.update(cx, |terminal, _| terminal.run_command(command));
+        self.terminal = Ok(terminal);
+        self.cwd = cwd;
+        self.pinned = true;
+        self.focus(window, cx);
+        cx.notify();
+        true
     }
 }
 
@@ -79,5 +136,17 @@ impl Render for TerminalSurface {
             Ok(terminal) => div().size_full().child(terminal.clone()).into_any_element(),
             Err(err) => empty_state(err.clone(), cx).into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_title;
+
+    #[test]
+    fn names_a_tab_after_its_program() {
+        assert_eq!(command_title("'/Users/u/.local/bin/gemini'"), "gemini");
+        assert_eq!(command_title("API_KEY='x' '/opt/bin/hermes' login"), "hermes");
+        assert_eq!(command_title(r"& 'C:\Users\u\AppData\Roaming\npm\codex.cmd' login"), "codex");
     }
 }

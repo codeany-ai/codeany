@@ -15,6 +15,8 @@ mod files;
 mod pull_request;
 mod terminal;
 
+pub(crate) use terminal::command_title;
+
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName;
@@ -74,6 +76,12 @@ pub trait Extension {
         None
     }
 
+    /// Whether opening it again adds another (terminals), rather than
+    /// showing the one already open.
+    fn multiple(&self) -> bool {
+        false
+    }
+
     fn build(&self, ctx: &SurfaceContext, host: Host, window: &mut Window, cx: &mut App) -> Box<dyn Surface>;
 }
 
@@ -91,6 +99,11 @@ pub trait SurfaceView: Render {
 
     /// Called when the user asks to open a URL.
     fn open_url(&mut self, _url: &str, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Run a command on this device (the terminal); whether it was run.
+    fn run_command(&mut self, _command: &str, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        false
+    }
 }
 
 /// An open surface, type-erased for the host.
@@ -100,6 +113,7 @@ pub trait Surface {
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn refresh(&self, window: &mut Window, cx: &mut App);
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut App);
+    fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool;
 }
 
 impl<V: SurfaceView> Surface for Entity<V> {
@@ -121,6 +135,10 @@ impl<V: SurfaceView> Surface for Entity<V> {
 
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.open_url(url, window, cx));
+    }
+
+    fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |view, cx| view.run_command(command, window, cx))
     }
 }
 

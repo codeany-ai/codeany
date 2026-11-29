@@ -295,6 +295,14 @@ async fn upload_attachments(machine: &str, paths: &[std::path::PathBuf]) -> Resu
         if too_big {
             return Err(tf("{name} is too large to send to another device (25 MB at most)", &[("name", name)]));
         }
+        // A server has no CodeAny to take the file: it goes over SSH.
+        if crate::ssh::is_ssh(machine) {
+            let remote = crate::ssh::upload(machine, path)
+                .await
+                .map_err(|err| format!("{}: {err:#}", t("Could not send the attachment to the other device")))?;
+            uploaded.push(remote);
+            continue;
+        }
         let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         let reply = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE)
@@ -305,6 +313,15 @@ async fn upload_attachments(machine: &str, paths: &[std::path::PathBuf]) -> Resu
         uploaded.push(std::path::PathBuf::from(remote));
     }
     Ok(uploaded)
+}
+
+/// Every machine agents can run on besides this one: the user's devices
+/// (as last listed, when the relay does not answer) and the servers reached
+/// over SSH.
+async fn other_machines() -> Vec<remote::Device> {
+    let mut machines = remote::devices().await.unwrap_or_else(|_| remote::cached_devices());
+    machines.extend(crate::ssh::devices());
+    machines
 }
 
 pub fn delete_pasted_images(images: &[std::path::PathBuf]) {
@@ -369,12 +386,8 @@ impl Hub {
         // The account's other machines come online and go.
         cx.spawn(async move |this, cx| {
             loop {
-                let hosts = remote::devices().await.ok();
-                let alive = this.update(cx, |this, cx| {
-                    if let Some(hosts) = hosts {
-                        this.set_hosts(hosts, cx);
-                    }
-                });
+                let hosts = other_machines().await;
+                let alive = this.update(cx, |this, cx| this.set_hosts(hosts, cx));
                 if alive.is_err() {
                     break;
                 }
@@ -443,7 +456,7 @@ impl Hub {
     /// Look the account's machines up now, e.g. right after signing in.
     pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let hosts = remote::devices().await.unwrap_or_default();
+            let hosts = other_machines().await;
             this.update(cx, |this, cx| this.set_hosts(hosts, cx)).ok();
         })
         .detach();
@@ -495,9 +508,14 @@ impl Hub {
         let name = thread.session_name();
         // Another device's thread with no project works in a folder of its own
         // there, as one here does; a device too old to make one uses its home.
-        let remote_dir = (thread.machine.is_some() && thread.project.is_none()).then(|| {
-            let backend = agl_bridge::backend_for(thread.machine.as_deref(), "codeany");
-            async move { backend.call("threads.dir", serde_json::json!({ "id": id })).await }
+        let remote_dir = thread.machine.clone().filter(|_| thread.project.is_none()).map(|machine| {
+            async move {
+                // A server has no CodeAny to ask: the folder is made through agl.
+                if crate::ssh::is_ssh(&machine) {
+                    return crate::ssh::thread_dir(&machine, id).await.map(|path| serde_json::json!({ "path": path }));
+                }
+                agl_bridge::backend_for(Some(&machine), "codeany").call("threads.dir", serde_json::json!({ "id": id })).await
+            }
         });
         let mut opts = SessionOptions {
             agent: thread.agent.clone(),
@@ -616,7 +634,8 @@ impl Hub {
         // A new session here learns about the other devices and the command
         // that reaches them.
         let briefing = if machine.is_none() && session.is_none() && !running {
-            let names: Vec<String> = s.hosts.iter().map(|h| h.name.clone()).collect();
+            // The command reaches CodeAny on a device, which a server has not.
+            let names: Vec<String> = s.hosts.iter().filter(|h| !h.ssh).map(|h| h.name.clone()).collect();
             crate::device_cli::briefing(id, &names).unwrap_or_default()
         } else {
             String::new()
@@ -1027,8 +1046,12 @@ impl Hub {
             Incoming::Put(thread) | Incoming::Mirror(thread) => {
                 let id = thread.id;
                 let mut s = self.sm();
-                // A turn under way here owns the thread until it ends.
+                // A turn under way here owns the thread until it ends. The
+                // writer is shown the record again, not left believing it wrote.
                 if s.is_busy(id) {
+                    if let Some(here) = s.thread_mut(id) {
+                        crate::sync::refused(here);
+                    }
                     return;
                 }
                 let shown = s.is_shown(id);

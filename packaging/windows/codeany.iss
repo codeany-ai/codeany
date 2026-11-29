@@ -42,3 +42,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Run]
 Filename: "{app}\codeany.exe"; Description: "{cm:LaunchProgram,CodeAny}"; Flags: nowait postinstall skipifsilent
+; The in-app updater runs Setup silently with /RELAUNCH=1: start the new version.
+Filename: "{app}\codeany.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;

@@ -32,6 +32,8 @@ use crate::i18n::{t, tf};
 
 #[path = "settings_tasks.rs"]
 mod tasks_pane;
+#[path = "settings_ssh.rs"]
+mod ssh_pane;
 
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;
@@ -178,6 +180,8 @@ struct AgentOperation {
     command: String,
     terminal: Result<Entity<crate::terminal::TerminalView>, String>,
     finished: bool,
+    /// The command ended with an error (or its status is unknown).
+    failed: bool,
     _exit: Option<Subscription>,
 }
 
@@ -212,6 +216,10 @@ pub struct Settings {
     auth_input: Option<Entity<InputState>>,
     /// The connection code typed to verify one.
     verify_input: Option<Entity<InputState>>,
+    /// The SSH server being added or changed, with its inputs.
+    ssh_form: Option<ssh_pane::SshForm>,
+    /// Why a server could not be removed.
+    ssh_error: Option<String>,
     /// Enter in each input does what its button does.
     _input_subscriptions: Vec<Subscription>,
     /// The device being renamed.
@@ -246,6 +254,9 @@ pub struct Settings {
     _link_poll: Option<Task<()>>,
     /// Re-render About when an update turns up.
     _update_watch: Option<Subscription>,
+    /// Redraws About as a Windows or Linux update progresses.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    _update_activity_watch: Option<Subscription>,
     /// The shortcut waiting for its new keystroke.
     recording: Option<&'static str>,
     _recorder: Option<Subscription>,
@@ -258,6 +269,8 @@ enum Confirm {
     Unpair(String),
     /// Remove a device from the account.
     Revoke(String),
+    /// Delete the SSH server with this id.
+    RemoveSsh(String),
 }
 
 enum Link {
@@ -292,6 +305,8 @@ impl Settings {
             name_input: None,
             auth_input: None,
             verify_input: None,
+            ssh_form: None,
+            ssh_error: None,
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
@@ -310,6 +325,7 @@ impl Settings {
             _devices_poll: None,
             _link_poll: None,
             _update_watch: None,
+            _update_activity_watch: None,
             recording: None,
             _recorder: None,
         }
@@ -375,6 +391,10 @@ impl Settings {
 
     pub(crate) fn show_devices(&mut self, cx: &mut Context<Self>) {
         self.select_section(Section::Devices, cx);
+    }
+
+    pub(crate) fn show_agents(&mut self, cx: &mut Context<Self>) {
+        self.select_section(Section::Agents, cx);
     }
 
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -1042,16 +1062,42 @@ impl Settings {
         let terminal = crate::terminal::TerminalView::installer(command.clone(), cx).map_err(|err| format!("{err:#}"));
         let exit = terminal.as_ref().ok().map(|terminal| {
             terminal.read(cx).focus_handle(cx).focus(window, cx);
-            cx.subscribe(terminal, move |this, _, _: &crate::terminal::TerminalExited, cx| {
+            let agent = agent.clone();
+            cx.subscribe(terminal, move |this, _, exited: &crate::terminal::TerminalExited, cx| {
+                let succeeded = exited.success == Some(true);
                 if let Some(operation) = &mut this.agent_operation {
                     operation.finished = true;
+                    operation.failed = !succeeded;
+                }
+                // A new install is offered right away, as an added agent is.
+                if succeeded && kind == AgentOperationKind::Install {
+                    if let Some(panel) = this.agent_panel.upgrade() {
+                        panel.update(cx, |panel, cx| panel.set_agent_enabled(&agent, true, cx));
+                    }
                 }
                 cx.notify();
+                let agent = agent.clone();
                 cx.spawn(async move |this, cx| {
                     crate::agl_bridge::reload_environment().await;
                     this.update(cx, |this, cx| {
                         this.agent_panel.update(cx, |panel, cx| panel.redetect_local_agents(cx)).ok();
                         this.check_agent_updates(cx);
+                    })
+                    .ok();
+                    if !succeeded {
+                        return;
+                    }
+                    // It worked: the output has nothing more to say. A
+                    // failure stays open to read.
+                    cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                    this.update(cx, |this, cx| {
+                        let same = this.agent_operation.as_ref().is_some_and(|operation| {
+                            operation.agent == agent && operation.kind == kind && operation.finished && !operation.failed
+                        });
+                        if same {
+                            this.agent_operation = None;
+                            cx.notify();
+                        }
                     })
                     .ok();
                 })
@@ -1063,7 +1109,7 @@ impl Settings {
         if kind == AgentOperationKind::Uninstall && self.agent_editor.as_ref().is_some_and(|editor| editor.id == agent) {
             self.agent_editor = None;
         }
-        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, finished, _exit: exit });
+        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, finished, failed: finished, _exit: exit });
         cx.notify();
     }
 
@@ -1302,6 +1348,7 @@ impl Settings {
                     Err(error) => div().text_size(TEXT).text_color(theme.danger).child(error.clone()).into_any_element(),
                 };
                 let title = match (operation.kind, operation.finished) {
+                    (_, true) if operation.failed => t("Failed"),
                     (_, true) => t("Finished"),
                     (AgentOperationKind::Install, _) => t("Installing…"),
                     (AgentOperationKind::Update, _) => t("Updating…"),
@@ -1311,7 +1358,11 @@ impl Settings {
                     div().ml(px(44.)).flex().flex_col().gap_2()
                         .child(
                             div().flex().items_center().gap_2()
-                                .child(div().flex_none().text_size(TEXT).text_color(theme.muted_foreground).child(title))
+                                .child(
+                                    div().flex_none().text_size(TEXT)
+                                        .text_color(if operation.failed && operation.finished { theme.danger } else { theme.muted_foreground })
+                                        .child(title),
+                                )
                                 .child(
                                     div().flex_1().min_w_0().text_size(TEXT)
                                         .overflow_hidden().text_ellipsis().whitespace_nowrap()
@@ -1354,8 +1405,19 @@ impl Settings {
             .and_then(|a| a.install.and_then(|install| install.uninstall_command));
         let busy = self.agent_operation.as_ref().is_some_and(|operation| !operation.finished);
         let confirm_uninstall = self.agent_uninstall.as_deref() == Some(agent);
+        // Where the agent's CLI is, to open it in a terminal (e.g. to sign in).
+        let cli = self
+            .agent_panel
+            .upgrade()
+            .and_then(|p| p.read(cx).local_agents())
+            .and_then(|agents| agents.into_iter().find(|a| a.id == agent && a.available))
+            .and_then(|a| a.path);
         let test = self.agent_tests.get(agent).cloned();
         let testing = matches!(test, Some(AgentTest::Running));
+        let test_error = match &test {
+            Some(AgentTest::Failed(err)) => Some(err.clone()),
+            _ => None,
+        };
         let env_changed = parse_env(&editor.env.read(cx).value()).ok().as_ref() != Some(&editor.original_env);
         // The test runs what agl has saved.
         let path_changed = editor.new_protocol.is_some() || editor.source.is_some() || editor.path.read(cx).value().trim() != editor.original_command.trim() || env_changed;
@@ -1380,14 +1442,15 @@ impl Settings {
                 .child(Icon::new(IconName::CircleCheck).size(ICON).flex_none())
                 .child(tf("Connected · {s}s", &[("s", format!("{:.1}", took.as_secs_f32()))]))
                 .into_any_element(),
-            Some(AgentTest::Failed(err)) => div()
+            // The output itself goes below the buttons.
+            Some(AgentTest::Failed(_)) => div()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_1()
                 .text_size(TEXT)
                 .text_color(theme.danger)
-                .child(Icon::new(IconName::CircleAlert).size(ICON).mt(px(2.)).flex_none())
-                .child(div().min_w_0().child(err))
+                .child(Icon::new(IconName::CircleAlert).size(ICON).flex_none())
+                .child(t("Connection failed"))
                 .into_any_element(),
             _ => div().into_any_element(),
         };
@@ -1592,6 +1655,30 @@ impl Settings {
                                 move |this, _, _, cx| this.test_agent(id.clone(), cx)
                             })),
                     )
+                    .when_some(cli.filter(|_| !path_changed), |this, path| {
+                        // The CLI with the saved environment, in the terminal:
+                        // to sign in, or see what it says.
+                        let env: Vec<(String, String)> = editor
+                            .original_env
+                            .iter()
+                            .filter(|(_, value)| !value.is_empty())
+                            .map(|(name, value)| (name.clone(), agl::shellenv::expand(value)))
+                            .collect();
+                        let command = crate::terminal::shell_command(&path, &[], &env);
+                        this.child(
+                            Button::new("agent-open-terminal")
+                                .outline()
+                                .app_icon(IconName::SquareTerminal)
+                                .app_label(t("Open in terminal"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    window.close_dialog(cx);
+                                    let command = command.clone();
+                                    this.agent_panel
+                                        .update(cx, |_, cx| cx.emit(crate::agent_panel::AgentPanelEvent::RunInTerminal(command)))
+                                        .ok();
+                                })),
+                        )
+                    })
                     .when(editor.new_protocol.is_none() && editor.source.is_none() && editable, |this| {
                         this.child(
                             Button::new("agent-duplicate")
@@ -1680,6 +1767,26 @@ impl Settings {
                                     }
                                 })),
                         ),
+                )
+            })
+            .when_some(test_error, |this, error| {
+                // Agents can print a lot: kept short and scrollable, in the
+                // terminal's font, and selectable to copy.
+                this.child(
+                    div()
+                        .id("agent-test-output")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.3))
+                        .bg(theme.danger.opacity(0.06))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(TEXT)
+                        .text_color(theme.foreground.opacity(0.85))
+                        .child(gpui_kit::base::SelectableText::new("agent-test-error", error)),
                 )
             })
             .when(editor.confirm_delete, |this| {
@@ -1848,7 +1955,8 @@ impl Settings {
 
     fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        // The updater runs in the released app only (Sparkle in the bundle).
+        // The updater runs in the released app only (Sparkle in the bundle,
+        // or a release build on Windows and Linux).
         let update = cx
             .try_global::<crate::updater::AvailableUpdate>()
             .map(|update| update.0.clone());
@@ -1873,6 +1981,31 @@ impl Settings {
                 .text_color(theme.muted_foreground)
                 .child(t("Automatic updates are available in the released app."))
                 .into_any_element(),
+        };
+        // Windows and Linux install updates themselves: say how it goes.
+        #[cfg(not(target_os = "macos"))]
+        let update_row: AnyElement = {
+            use crate::updater::{Activity, UpdateActivity};
+            let activity = cx.try_global::<UpdateActivity>().map(|a| a.0.clone()).unwrap_or(Activity::Idle);
+            if cx.has_global::<UpdateActivity>() && self._update_activity_watch.is_none() {
+                self._update_activity_watch = Some(cx.observe_global::<UpdateActivity>(|_, cx| cx.notify()));
+            }
+            let (note, color): (Option<String>, Hsla) = match &activity {
+                Activity::Checking => (Some(t("Checking for updates…").into()), theme.muted_foreground),
+                Activity::UpToDate => (Some(t("CodeAny is up to date.").into()), theme.muted_foreground),
+                Activity::Downloading => (Some(t("Downloading the update…").into()), theme.muted_foreground),
+                Activity::Installing => (Some(t("Installing the update…").into()), theme.muted_foreground),
+                Activity::Failed(error) => (Some(tf("The update failed: {error}", &[("error", error.clone())])), theme.danger),
+                Activity::Idle => (None, theme.muted_foreground),
+            };
+            let working = matches!(activity, Activity::Checking | Activity::Downloading | Activity::Installing);
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .when(!working, |this| this.child(update_row))
+                .when_some(note, |this, note| this.child(div().text_size(TEXT).text_color(color).child(note)))
+                .into_any_element()
         };
         let links = ABOUT_LINKS.iter().enumerate().map(|(ix, (label, url))| {
             let url = *url;
@@ -2489,6 +2622,7 @@ impl Settings {
         }
         page.child(self.render_this_device(window, cx))
             .child(self.render_other_devices(window, cx))
+            .child(self.render_ssh_servers(window, cx))
             .into_any_element()
     }
 

@@ -4,3 +4,6 @@ target/
 # Generated images and design drafts, kept locally
 output/
 assets/logo-concepts/
+
+# Worktrees of coding agents
+.claude/worktrees/

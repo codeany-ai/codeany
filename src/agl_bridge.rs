@@ -34,6 +34,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// How long a call waits for a dropped connection to come back.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+/// A server reached over SSH may be installing its agent service first.
+const SSH_CONNECT_WAIT: Duration = Duration::from_secs(240);
 /// Listing agents probes every CLI; listing models may start one.
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
@@ -535,6 +537,8 @@ struct Shared {
     subs: Mutex<HashMap<String, Sub>>,
     next: AtomicU64,
     state: watch::Sender<ConnState>,
+    /// Ends the connection for good (see [`forget`]).
+    stop: tokio_util::sync::CancellationToken,
 }
 
 /// One agl daemon, local or on another machine, over one WebSocket that is
@@ -561,6 +565,29 @@ pub fn is_connected(machine: &str) -> bool {
         .as_ref()
         .and_then(|all| all.get(&(Some(machine.to_string()), "agl")))
         .is_some_and(|b| b.state() == ConnState::Connected)
+}
+
+/// How the connection to `machine`'s agents is, if one was ever asked for.
+/// Only looks, like [`is_connected`].
+pub fn state_of(machine: &str) -> Option<ConnState> {
+    BACKENDS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|all| all.get(&(Some(machine.to_string()), "agl")))
+        .map(|b| b.state())
+}
+
+/// Drop every connection to `machine` and stop reconnecting: it was removed.
+pub fn forget(machine: &str) {
+    let Some(all) = &mut *BACKENDS.lock().unwrap() else { return };
+    all.retain(|(m, _), backend| {
+        let gone = m.as_deref() == Some(machine);
+        if gone {
+            backend.shared.stop.cancel();
+        }
+        !gone
+    });
 }
 
 /// A connection to `service` on `machine`, kept up like [`backend`]'s.
@@ -596,8 +623,24 @@ impl Backend {
             subs: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             state: watch::Sender::new(ConnState::Connecting),
+            stop: tokio_util::sync::CancellationToken::new(),
         });
-        runtime().spawn(Shared::run(shared.clone()));
+        let running = shared.clone();
+        runtime().spawn(async move {
+            // Dropping the run closes its connection.
+            tokio::select! {
+                _ = running.stop.cancelled() => {}
+                _ = running.clone().run() => {}
+            }
+            // Whoever still waits on it learns at once.
+            *running.out.lock().unwrap() = None;
+            for (_, tx) in running.pending.lock().unwrap().drain() {
+                let _ = tx.send(Err(anyhow!("{} was removed", running.label())));
+            }
+            if running.stop.is_cancelled() {
+                running.state.send_replace(ConnState::Failed("removed".into()));
+            }
+        });
         Backend { shared }
     }
 
@@ -808,11 +851,27 @@ impl Shared {
     fn label(&self) -> String {
         match &self.machine {
             None => "the agent service".into(),
+            Some(device) if crate::ssh::is_ssh(device) => crate::remote::name_of(device),
             Some(device) => format!("CodeAny on {}", crate::remote::name_of(device)),
         }
     }
 
+    /// Why this connection can never be: only agl runs on a server reached
+    /// over SSH, not what CodeAny itself serves on a device.
+    fn unavailable(&self) -> Option<&'static str> {
+        let machine = self.machine.as_deref().filter(|m| crate::ssh::is_ssh(m))?;
+        if self.service != "agl" {
+            return Some(crate::i18n::t("not available on a server reached over SSH"));
+        }
+        // A workspace can outlive its server: nothing to keep trying.
+        crate::ssh::server_of(machine).is_none().then(|| crate::i18n::t("this server was removed from Settings → Devices"))
+    }
+
     async fn run(self: Arc<Self>) {
+        if let Some(why) = self.unavailable() {
+            self.state.send_replace(ConnState::Failed(why.into()));
+            return;
+        }
         let mut backoff = Duration::from_secs(1);
         loop {
             match open(&self.machine, self.service).await {
@@ -934,8 +993,15 @@ impl Shared {
     }
 
     async fn connected(&self) -> Result<tokio::sync::mpsc::UnboundedSender<String>> {
+        if let Some(why) = self.unavailable() {
+            bail!(why);
+        }
         let mut state = self.state.subscribe();
-        let deadline = tokio::time::Instant::now() + CONNECT_WAIT;
+        // A server is given the time to set itself up, but an attempt that
+        // fails says why at once: waiting changes nothing about it.
+        let ssh = self.machine.as_deref().is_some_and(crate::ssh::is_ssh);
+        let deadline = tokio::time::Instant::now() + if ssh { SSH_CONNECT_WAIT } else { CONNECT_WAIT };
+        let mut waited = false;
         loop {
             if let Some(out) = self.out.lock().unwrap().clone() {
                 return Ok(out);
@@ -944,6 +1010,10 @@ impl Shared {
                 ConnState::Failed(message) => Some(message.clone()),
                 _ => None,
             };
+            if let Some(message) = failed.as_ref().filter(|_| ssh && waited) {
+                bail!("cannot reach {}: {message}", self.label());
+            }
+            waited = true;
             if tokio::time::timeout_at(deadline, state.changed()).await.is_err() {
                 return Err(match failed {
                     Some(message) => anyhow!("cannot reach {}: {message}", self.label()),

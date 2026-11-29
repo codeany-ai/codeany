@@ -6,7 +6,7 @@ use crate::style::AppButtonStyle as _;
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, menu::DropdownMenu as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, menu::DropdownMenu as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -23,11 +23,27 @@ use crate::style::{
 pub enum SurfaceHostEvent {
     /// Open a file of `machine` (`None`: this one) in the editor.
     OpenFile { machine: Option<String>, path: PathBuf },
+    /// Show or hide the workspace's sidebar (from the expanded panel).
+    ToggleSidebar,
+    /// Go to the previous (`false`) or next conversation.
+    Navigate(bool),
+}
+
+/// What the conversation's header offers at its left, which the expanded
+/// panel shows in its place.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Chrome {
+    pub sidebar_hidden: bool,
+    /// Whether there is a previous and a next conversation; `None` where
+    /// there are no conversations (the editor window).
+    pub navigation: Option<(bool, bool)>,
 }
 
 struct OpenSurface {
     extension: Rc<dyn Extension>,
     surface: Box<dyn Surface>,
+    /// The tab's name when not the extension's, e.g. the agent a terminal runs.
+    title: Option<SharedString>,
 }
 
 pub struct SurfaceHost {
@@ -39,6 +55,10 @@ pub struct SurfaceHost {
     launcher: bool,
     launcher_focus: FocusHandle,
     ctx: SurfaceContext,
+    /// The panel takes the conversation's room too.
+    expanded: bool,
+    /// The workspace's header controls, for the expanded panel.
+    chrome: Chrome,
 }
 
 impl EventEmitter<SurfaceHostEvent> for SurfaceHost {}
@@ -57,12 +77,26 @@ impl SurfaceHost {
             launcher: false,
             launcher_focus: cx.focus_handle(),
             ctx: SurfaceContext::default(),
+            expanded: false,
+            chrome: Chrome::default(),
         }
     }
 
     /// Whether the panel takes room in the window.
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn set_chrome(&mut self, chrome: Chrome, cx: &mut Context<Self>) {
+        if self.chrome != chrome {
+            self.chrome = chrome;
+            cx.notify();
+        }
+    }
+
+    /// Whether the panel is shown in the conversation's place.
+    pub fn is_expanded(&self) -> bool {
+        self.visible && self.expanded
     }
 
     fn showing_launcher(&self) -> bool {
@@ -143,10 +177,57 @@ impl SurfaceHost {
             weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
         });
         let surface = extension.build(&self.ctx, host, window, cx);
-        self.open.push(OpenSurface { extension, surface });
+        self.open.push(OpenSurface { extension, surface, title: None });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
         true
+    }
+
+    /// Open another of a surface that can be open more than once (a new
+    /// terminal), or show the one there is otherwise.
+    fn open_another(&mut self, id: &str, title: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        let extension = self.extensions.iter().find(|e| e.manifest().id == id).cloned()?;
+        if !extension.multiple() {
+            return self.open(id, window, cx).then(|| self.index_of(id)).flatten();
+        }
+        if extension.unavailable(&self.ctx).is_some() {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        let host = Host::new(move |request, window, cx| {
+            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+        });
+        let surface = extension.build(&self.ctx, host, window, cx);
+        self.open.push(OpenSurface { extension, surface, title });
+        self.visible = true;
+        let ix = self.open.len() - 1;
+        self.activate(ix, window, cx);
+        Some(ix)
+    }
+
+    /// A tab's name: its own, or the extension's, numbered from the second
+    /// of the same kind on ("Terminal 2").
+    fn tab_title(&self, ix: usize) -> SharedString {
+        let open = &self.open[ix];
+        if let Some(title) = &open.title {
+            return title.clone();
+        }
+        let id = open.extension.manifest().id;
+        let name = t(open.extension.manifest().name);
+        let same = self.open[..ix].iter().filter(|o| o.title.is_none() && o.extension.manifest().id == id).count();
+        if same == 0 { name.into() } else { format!("{name} {}", same + 1).into() }
+    }
+
+    /// Run `command` on this device in a new terminal, named after the
+    /// program it starts.
+    pub fn run_in_terminal(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let title = surfaces::command_title(command).into();
+        let Some(ix) = self.open_another("terminal", Some(title), window, cx) else { return false };
+        if self.open[ix].surface.run_command(command, window, cx) {
+            return true;
+        }
+        self.close(ix, window, cx);
+        false
     }
 
     /// For ⌘J and the like: show the surface, or hide the panel if it is
@@ -163,6 +244,9 @@ impl SurfaceHost {
     /// Show or hide the panel; shown with nothing open, it lists the surfaces.
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
+        if !visible {
+            self.expanded = false;
+        }
         let launcher = self.showing_launcher();
         if let Some(open) = self.active.and_then(|ix| self.open.get(ix)) {
             open.surface.set_active(visible && !launcher, window, cx);
@@ -248,7 +332,7 @@ impl SurfaceHost {
                         menu.item(
                             crate::style::menu_item_with_icon(t(manifest.name), manifest.icon.clone())
                                 .on_click(move |_, window, cx| {
-                                    let _ = host.update(cx, |this, cx| this.open(id, window, cx));
+                                    let _ = host.update(cx, |this, cx| this.open_another(id, None, window, cx));
                                 }),
                         )
                     })
@@ -292,7 +376,7 @@ impl SurfaceHost {
                 let (Some(ch), None) = (chars.next(), chars.next()) else { return };
                 if let Some((_, id)) = keys.iter().find(|(key, _)| key.eq_ignore_ascii_case(&ch)) {
                     cx.stop_propagation();
-                    this.open(id, window, cx);
+                    this.open_another(id, None, window, cx);
                 }
             }))
             .p_3()
@@ -322,7 +406,7 @@ impl SurfaceHost {
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.list_hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open(id, window, cx);
+                        this.open_another(id, None, window, cx);
                     }))
                     .child(Icon::new(m.icon.clone()).size(ICON))
                     .child(div().flex_1().child(t(m.name)))
@@ -345,8 +429,18 @@ impl SurfaceHost {
 }
 
 impl Render for SurfaceHost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        // Expanded, the panel's header starts with what the conversation's
+        // has at its left: the sidebar's toggle and the conversation
+        // arrows; past the window buttons when the sidebar is hidden.
+        let leading = self.expanded;
+        let chrome = self.chrome;
+        let window_buttons = if !cfg!(target_os = "macos") || !window.is_fullscreen() {
+            px(crate::workspace::TRAFFIC_LIGHTS_WIDTH)
+        } else {
+            layout::SPACE_2
+        };
         let launcher = self.showing_launcher();
         let content = if launcher {
             Some(self.render_launcher(cx))
@@ -376,7 +470,7 @@ impl Render for SurfaceHost {
                         .hover(|this| this.bg(theme.list_hover))
                 })
                 .child(Icon::new(m.icon.clone()).size(ICON))
-                .child(t(m.name))
+                .child(div().max_w(px(160.)).overflow_hidden().text_ellipsis().child(self.tab_title(ix)))
                 .child(
                     div()
                         .id(("close-surface", ix))
@@ -410,9 +504,44 @@ impl Render for SurfaceHost {
                     .pt(layout::HEADER_TOP_INSET)
                     .flex_none()
                     .px_2()
+                    .when(leading && chrome.sidebar_hidden, |this| this.pl(window_buttons))
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when(leading, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .mr_1()
+                                .child(
+                                    chrome_button("surfaces-toggle-sidebar")
+                                        .child(crate::icons::sidebar().size(ICON))
+                                        .text_color(theme.muted_foreground)
+                                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceHostEvent::ToggleSidebar)))
+                                        .app_tooltip(if chrome.sidebar_hidden { t("Show Sidebar (⌘B)") } else { t("Hide Sidebar (⌘B)") }),
+                                )
+                                .when_some(chrome.navigation, |this, (back, forward)| {
+                                    this.child(
+                                        chrome_button("surfaces-conversation-back")
+                                            .disabled(!back)
+                                            .child(Icon::new(IconName::ChevronLeft).size(ICON))
+                                            .text_color(theme.muted_foreground)
+                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceHostEvent::Navigate(false))))
+                                            .app_tooltip(t("Previous conversation")),
+                                    )
+                                    .child(
+                                        chrome_button("surfaces-conversation-forward")
+                                            .disabled(!forward)
+                                            .child(Icon::new(IconName::ChevronRight).size(ICON))
+                                            .text_color(theme.muted_foreground)
+                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceHostEvent::Navigate(true))))
+                                            .app_tooltip(t("Next conversation")),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -431,6 +560,16 @@ impl Render for SurfaceHost {
                                     .children(tabs),
                             )
                             .when(!self.open.is_empty(), |this| this.child(self.add_surface_menu(cx))),
+                    )
+                    .child(
+                        // The panel in the conversation's place, beside the sidebar.
+                        chrome_button("expand-surfaces")
+                            .app_icon(if self.expanded { IconName::Minimize } else { IconName::Maximize })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.expanded = !this.expanded;
+                                cx.notify();
+                            }))
+                            .app_tooltip(if self.expanded { t("Show the conversation") } else { t("Expand panel") }),
                     )
                     .child(
                         chrome_button("hide-surfaces")

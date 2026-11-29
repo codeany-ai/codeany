@@ -83,6 +83,13 @@ Manage connections in **Settings → Devices**.
   threads. Threads live on the machine their agent runs on; the others list them in the
   sidebar under that machine's name, and continuing one there writes it back, so both
   machines see the same conversation.
+- **SSH servers**: run agents on a server that has no CodeAny and no account. Add it by
+  name, host, port and how to sign in (the SSH agent and `~/.ssh/config`, a password, or an
+  identity file), and try it with **Test connection**. CodeAny runs the system `ssh`,
+  installs agl under `~/.codeany/remote` on the server, and reaches it through `ssh -W`;
+  the agents themselves must be installed and signed in there. A server's workspace and
+  threads are kept on this machine only. Servers and a saved password live in `ssh.json`
+  (mode 0600); a server's host key is trusted the first time it connects.
 
 Each device row shows how it is reached (LAN / Tailscale and cloud round trips, like a
 ping), and lets you rename it here, turn end-to-end encryption on or off, or remove it.
@@ -149,15 +156,19 @@ The `Linux & Windows` GitHub Actions workflow (`.github/workflows/linux-windows.
 builds, tests and packages CodeAny on each push to `main`, each `v*` tag and on
 demand. Its artifacts are a `.deb` and a `.tar.gz` for x86_64 Linux, and an
 Inno Setup installer (`*_setup.exe`) and a `.zip` for x64 Windows. These builds
-are not signed and do not update themselves yet. Linux needs WebKitGTK 4.1 and
+are not signed. Release builds check `releases/desktop/latest.json` on the CDN
+and install a newer version from Settings → About (Windows: the installer, run
+silently; Linux: the `.deb` through `pkexec`, or the tarball's executable
+replaced in place). Linux needs WebKitGTK 4.1 and
 Vulkan; packaging files live in `packaging/`.
 
 On a `v*` tag the packages are attached to the GitHub Release and also uploaded
 to `https://cdn.codeany.ai/releases/<version>/` (the job uses the Cloudflare
 secrets of the `macos-release` environment). It then writes
 `releases/desktop/latest.json`, e.g.
-`{"windows":{"version":"0.2.0"},"linux":{"version":"0.2.0"}}`, which the
-codeany.ai download page reads; macOS comes from `appcast.xml`.
+`{"windows":{"version":"0.2.0","files":[{"kind":"setup","url":…,"sha256":…}]},"linux":{…}}`,
+which the codeany.ai download page and the in-app updater read; macOS comes
+from `appcast.xml`.
 
 ## Layout
 

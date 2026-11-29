@@ -127,7 +127,39 @@ pub struct TerminalView {
     _events_task: Task<()>,
 }
 
-pub struct TerminalExited;
+/// A command line for this device's shell (PowerShell on Windows, `sh`
+/// elsewhere) that starts `program` with `args`, and `env` set for it alone.
+pub(crate) fn shell_command(program: &str, args: &[&str], env: &[(String, String)]) -> String {
+    let quote = |s: &str| {
+        if cfg!(windows) {
+            format!("'{}'", s.replace('\'', "''"))
+        } else {
+            format!("'{}'", s.replace('\'', r"'\''"))
+        }
+    };
+    let mut line = String::new();
+    for (name, value) in env {
+        if cfg!(windows) {
+            line.push_str(&format!("$env:{name}={}; ", quote(value)));
+        } else {
+            line.push_str(&format!("{name}={} ", quote(value)));
+        }
+    }
+    if cfg!(windows) {
+        line.push_str("& ");
+    }
+    line.push_str(&quote(program));
+    for arg in args {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    line
+}
+
+/// The shell or command ended; `success` is its exit status, when known.
+pub struct TerminalExited {
+    pub success: Option<bool>,
+}
 
 impl EventEmitter<TerminalExited> for TerminalView {}
 
@@ -139,7 +171,7 @@ impl Focusable for TerminalView {
 
 impl TerminalView {
     pub fn new(cwd: Option<PathBuf>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
-        Self::local(cwd, None, cx)
+        Self::local(cwd, None, Vec::new(), cx)
     }
 
     pub(crate) fn installer(command: String, cx: &mut App) -> anyhow::Result<Entity<Self>> {
@@ -147,10 +179,10 @@ impl TerminalView {
         let shell = tty::Shell::new("powershell.exe".into(), vec!["-NoProfile".into(), "-Command".into(), command]);
         #[cfg(not(windows))]
         let shell = tty::Shell::new("/bin/sh".into(), vec!["-c".into(), command]);
-        Self::local(Some(crate::paths::home()), Some(shell), cx)
+        Self::local(Some(crate::paths::home()), Some(shell), Vec::new(), cx)
     }
 
-    fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+    fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, extra_env: Vec<(String, String)>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -170,6 +202,7 @@ impl TerminalView {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "codeany".to_string());
+        env.extend(extra_env);
         let installing = shell.is_some();
         if installing {
             env.insert("PATH".to_string(), crate::surfaces::shell_path().to_string_lossy().into_owned());
@@ -194,6 +227,12 @@ impl TerminalView {
     /// A shell in `cwd` on another device. It opens at once and says so in
     /// the terminal when that device cannot be reached.
     pub fn remote(machine: String, cwd: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+        // A server reached over SSH: its shell is `ssh` itself, run here.
+        if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref()) {
+            if let Ok(view) = Self::local(None, Some(tty::Shell::new(program, args)), env, cx) {
+                return view;
+            }
+        }
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -277,9 +316,14 @@ impl TerminalView {
             TermEvent::TextAreaSizeRequest(format) => {
                 self.write(format(self.size.window_size()).into_bytes());
             }
-            TermEvent::Exit | TermEvent::ChildExit(_) if !self.exited => {
+            // The child's status comes before `Exit`.
+            TermEvent::ChildExit(status) if !self.exited => {
                 self.exited = true;
-                cx.emit(TerminalExited);
+                cx.emit(TerminalExited { success: Some(status.success()) });
+            }
+            TermEvent::Exit if !self.exited => {
+                self.exited = true;
+                cx.emit(TerminalExited { success: None });
             }
             _ => {}
         }
@@ -292,6 +336,11 @@ impl TerminalView {
                 let _ = remote.send(RemoteMsg::Input(bytes.into().into_owned()));
             }
         }
+    }
+
+    /// Type a command into the shell and run it, as if typed.
+    pub(crate) fn run_command(&mut self, command: &str) {
+        self.input(format!("{command}\r").into_bytes());
     }
 
     fn input(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -991,5 +1040,18 @@ mod remote_tests {
         let text = screen(&term);
         assert!(text.contains("mini") && text.contains("unknown service"), "{text}");
         assert!(text.contains("Update CodeAny"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod shell_command_tests {
+    use super::shell_command;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn quotes_the_program_and_sets_env() {
+        let env = vec![("API_KEY".to_string(), "it's".to_string())];
+        assert_eq!(shell_command("/opt/my agent/codex", &["login"], &env), r"API_KEY='it'\''s' '/opt/my agent/codex' login");
+        assert_eq!(shell_command("/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
     }
 }

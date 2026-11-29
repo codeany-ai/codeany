@@ -8,6 +8,7 @@ use agl::protocol::AgentInfo;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     spinner::Spinner,
 };
@@ -20,6 +21,7 @@ use crate::{
     threads::agent_name,
 };
 use crate::i18n::{t, tf};
+use crate::style::AppButtonStyle as _;
 use crate::style::size::{ICON, TEXT};
 
 /// Models shown before "More models"; the rest stay folded.
@@ -51,7 +53,20 @@ pub enum ModelPickerEvent {
     /// to pick, so there is nothing left to choose.
     Select { agent: String, model: Option<String>, effort: Option<Option<String>>, done: bool },
     ToggleFavorite { agent: String, model: String },
+    /// Run the agent's CLI in a terminal, to sign in there.
+    SignIn { command: String },
+    /// Open Settings → Agents.
+    OpenAgentSettings,
 }
+
+/// Whether listing models failed because the agent is not signed in.
+fn needs_sign_in(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["auth", "login", "log in", "logged in", "sign in", "signed in", "unauthorized", "401", "credential", "api key"]
+        .iter()
+        .any(|word| error.contains(word))
+}
+
 
 enum Models {
     Loading,
@@ -215,6 +230,27 @@ impl ModelPicker {
         .detach();
     }
 
+    /// List the agent's models again, e.g. after signing in.
+    fn reload_models(&mut self, agent: &str, cx: &mut Context<Self>) {
+        self.models.remove(agent);
+        self.ensure_models(agent, cx);
+        cx.notify();
+    }
+
+    /// How to sign in to a local agent from a terminal: its CLI, which asks
+    /// to sign in when it has no credentials.
+    fn sign_in_command(&self, agent: &str) -> Option<String> {
+        if self.machine.is_some() {
+            return None;
+        }
+        let path = self.agents.iter().find(|a| a.id == agent)?.path.clone()?;
+        let args: &[&str] = match agent {
+            "codex" => &["login"],
+            _ => &[],
+        };
+        Some(crate::terminal::shell_command(&path, args, &[]))
+    }
+
     fn agent_label(&self, id: &str) -> String {
         self.agents
             .iter()
@@ -367,12 +403,37 @@ impl ModelPicker {
                 })
         };
 
-        let mut rail = div()
+        let divider = || div().flex_none().w(px(32.)).h(px(1.)).bg(theme.border);
+        // Favorites stay on top and settings at the bottom; the agents
+        // between them scroll when they don't fit.
+        let mut agents = div()
+            .id("model-picker-agents")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.));
+        for agent in &self.agents {
+            let id = agent.id.clone();
+            agents = agents.child(
+                rail_button(
+                    format!("rail-{id}").into(),
+                    self.tab == Tab::Agent(id.clone()),
+                    agent_icon(&id, px(24.), cx),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_tab(Tab::Agent(id.clone()), cx)
+                })),
+            );
+        }
+        div()
             .id("model-picker-rail")
             .w(px(56.))
             .flex_none()
             .h_full()
-            .overflow_y_scroll()
             .py_2()
             .flex()
             .flex_col()
@@ -391,21 +452,20 @@ impl ModelPicker {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Favorites, cx))),
             )
-            .child(div().flex_none().w(px(32.)).h(px(1.)).bg(theme.border));
-        for agent in &self.agents {
-            let id = agent.id.clone();
-            rail = rail.child(
-                rail_button(
-                    format!("rail-{id}").into(),
-                    self.tab == Tab::Agent(id.clone()),
-                    agent_icon(&id, px(24.), cx),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_tab(Tab::Agent(id.clone()), cx)
-                })),
-            );
-        }
-        rail
+            .child(divider())
+            .child(agents)
+            .child(divider())
+            .child(
+                Button::new("rail-agent-settings")
+                    .ghost()
+                    .flex_none()
+                    .w(px(40.))
+                    .h(px(40.))
+                    .text_color(theme.muted_foreground)
+                    .app_icon(IconName::Settings)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelPickerEvent::OpenAgentSettings)))
+                    .app_tooltip(t("Agent settings")),
+            )
     }
 
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
@@ -613,6 +673,57 @@ pub fn effort_label(effort: Option<&str>) -> String {
     }
 }
 
+impl ModelPicker {
+    /// Models could not be listed: say why, and offer to sign in in a
+    /// terminal when that is what is missing, and to try again.
+    fn render_failure(&self, agent: &str, error: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let sign_in = needs_sign_in(error).then(|| self.sign_in_command(agent)).flatten();
+        let name = self.agent_label(agent);
+        div()
+            .py_6()
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .text_size(TEXT)
+            .child(div().text_color(theme.muted_foreground).text_center().child(error.to_string()))
+            .when(sign_in.is_some(), |this| {
+                this.child(div().text_center().child(tf("Sign in to {agent} in the terminal, then reload.", &[("agent", name)])))
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .when_some(sign_in, |this, command| {
+                        this.child(
+                            Button::new("model-sign-in")
+                                .primary()
+                                .small()
+                                .app_icon(IconName::SquareTerminal)
+                                .app_label(t("Sign in in terminal"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(ModelPickerEvent::SignIn { command: command.clone() });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("model-reload")
+                            .outline()
+                            .small()
+                            .app_icon(IconName::RefreshCw)
+                            .app_label(t("Reload"))
+                            .on_click(cx.listener({
+                                let agent = agent.to_string();
+                                move |this, _, _, cx| this.reload_models(&agent, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for ModelPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -656,6 +767,7 @@ impl Render for ModelPicker {
                     .justify_center()
                     .child(Spinner::new().small())
                     .into_any_element(),
+                (Some(Some(err)), false, Tab::Agent(agent)) => self.render_failure(agent, err, cx),
                 (Some(Some(err)), false, _) => empty(err.clone()).into_any_element(),
                 (_, true, _) => empty(t("No matching models").into()).into_any_element(),
                 (_, false, Tab::Favorites) => {
@@ -748,5 +860,17 @@ impl Render for ModelPicker {
                     .child(list),
             )
             .child(reasoning)
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::needs_sign_in;
+
+    #[test]
+    fn spots_a_missing_sign_in() {
+        assert!(needs_sign_in("acp session/new: Authentication required"));
+        assert!(needs_sign_in("Not logged in · Please run /login"));
+        assert!(!needs_sign_in("agent `x` is not installed"));
     }
 }

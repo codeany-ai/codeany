@@ -18,6 +18,7 @@ mod icons;
 mod keymap;
 mod model_picker;
 mod settings;
+mod ssh;
 mod panel_views;
 mod paths;
 mod peer;
@@ -38,13 +39,13 @@ mod themes;
 mod threads;
 #[cfg(target_os = "macos")]
 mod updater;
-/// Sparkle is macOS only; elsewhere nothing ever offers an update.
+/// Sparkle is macOS only; Windows and Linux read the CDN's release feed.
 #[cfg(not(target_os = "macos"))]
-mod updater {
-    pub struct AvailableUpdate(pub Option<String>);
-    impl gpui_kit::Global for AvailableUpdate {}
-    pub fn check() {}
-}
+#[path = "online_updater.rs"]
+mod updater;
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+mod online_updater;
 mod workspace;
 mod workspace_switcher;
 
@@ -144,6 +145,10 @@ pub fn set_app_menus(cx: &mut App) {
 }
 
 fn main() {
+    // `ssh` asking for a server's password (see `ssh::askpass`).
+    if let Some(code) = ssh::askpass() {
+        std::process::exit(code);
+    }
     // Agents and computer use run as CodeAny itself (see `agl_bridge::set_home`);
     // those launches come back here first.
     if let Some(code) = agl::app::hold_from_args() {
@@ -221,7 +226,6 @@ fn main() {
             if let Err(err) = autostart::migrate_legacy_entry() {
                 eprintln!("codeany: could not migrate the login item: {err:#}");
             }
-            #[cfg(target_os = "macos")]
             if updater::start(cx) {
                 cx.set_global(UpdaterRunning);
                 cx.on_action(|_: &CheckForUpdates, _| updater::check());

@@ -716,6 +716,19 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
     (title.to_string(), detail, path)
 }
 
+/// The order of the sidebar's projects when threads are grouped by project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSort {
+    /// As they were added, the newest first: a project stays where it is
+    /// whatever its threads do.
+    #[default]
+    Added,
+    Name,
+    /// The one with the most recent thread first; it moves as threads run.
+    Recent,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -761,6 +774,8 @@ pub struct Store {
     pub language: Option<String>,
     #[serde(default)]
     pub flat_project_threads: bool,
+    #[serde(default)]
+    pub project_sort: ProjectSort,
     /// Each project's row of open tabs.
     #[serde(default)]
     pub tabs: Vec<crate::chat_tabs::TabSet>,
@@ -884,10 +899,18 @@ impl Workspace {
         }
     }
 
-    /// Whether `id` may be deleted: every device keeps at least one workspace.
+    /// Whether `id` may be deleted: every device keeps at least one
+    /// workspace. A server reached over SSH need not: its workspaces are
+    /// kept here alone, and go with their conversations (it may be gone
+    /// from Settings, and they are all that is left of it).
     pub fn deletable(all: &[Workspace], id: &str) -> bool {
         let Some(ws) = all.iter().find(|w| w.id == id) else { return false };
-        all.iter().any(|w| w.id != ws.id && w.device == ws.device)
+        ws.on_ssh_server() || all.iter().any(|w| w.id != ws.id && w.device == ws.device)
+    }
+
+    /// Whether it lives on a server reached over SSH (see `crate::ssh`).
+    pub fn on_ssh_server(&self) -> bool {
+        self.device.as_deref().is_some_and(crate::ssh::is_ssh)
     }
 }
 
@@ -983,6 +1006,7 @@ impl Default for Store {
             tabs: Vec::new(),
             language: None,
             flat_project_threads: false,
+            project_sort: ProjectSort::default(),
             agent_args: HashMap::new(),
             enabled_agents: default_enabled_agents(),
             remote_dirs: Default::default(),
@@ -1104,6 +1128,7 @@ impl Store {
                 tabs: db.setting("tabs").unwrap_or_default(),
                 language: db.setting("language").flatten(),
                 flat_project_threads: db.setting("flat_project_threads").unwrap_or_default(),
+                project_sort: db.setting("project_sort").unwrap_or_default(),
                 agent_args: db.setting("agent_args").unwrap_or_default(),
                 enabled_agents: db.setting("enabled_agents").unwrap_or_else(default_enabled_agents),
                 remote_dirs: db.setting("remote_dirs").unwrap_or_default(),
@@ -1211,6 +1236,7 @@ impl Store {
         db.set_setting("tabs", &self.tabs);
         db.set_setting("language", &self.language);
         db.set_setting("flat_project_threads", &self.flat_project_threads);
+        db.set_setting("project_sort", &self.project_sort);
         db.set_setting("agent_args", &self.agent_args);
         db.set_setting("enabled_agents", &self.enabled_agents);
         db.set_setting("remote_dirs", &self.remote_dirs);
@@ -1471,6 +1497,10 @@ mod workspace_tests {
         assert!(!super::Workspace::deletable(&all, "m"));
         let left: Vec<_> = all.into_iter().filter(|w| w.id != "a").collect();
         assert!(!super::Workspace::deletable(&left, "b"));
+        // A server's only workspace can go: nothing else keeps it.
+        let mut s = super::Workspace::new("s".into(), None, Some("ssh:1".into()), None);
+        s.id = "s".into();
+        assert!(super::Workspace::deletable(&[left[0].clone(), s], "s"));
     }
 
     use super::*;

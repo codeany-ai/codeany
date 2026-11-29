@@ -130,6 +130,13 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 });
 static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether `machine` keeps its own threads and workspaces for this device
+/// to mirror. A server reached over SSH runs no CodeAny: what runs there is
+/// kept here alone.
+fn mirrors(machine: &str) -> bool {
+    !crate::ssh::is_ssh(machine)
+}
+
 /// Start syncing; the agent panel applies what arrives. Call once.
 pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     let (tx, rx) = mpsc::unbounded();
@@ -171,7 +178,7 @@ pub fn saved(threads: &[Thread]) {
     }
     // A thread nobody wrote in yet is not worth showing elsewhere.
     for thread in threads.iter().filter(|t| !t.items.is_empty()) {
-        let Some(machine) = &thread.machine else { continue };
+        let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) else { continue };
         let key = (machine.clone(), thread.id);
         let fp = Fingerprint::of(thread);
         if state.known.get(&key) != Some(&fp) {
@@ -188,6 +195,9 @@ pub fn saved_workspaces(workspaces: &[Workspace]) {
 
 /// Make a workspace on the device it lives on (it keeps the record).
 pub async fn put_workspace(machine: String, mut workspace: Workspace) -> anyhow::Result<()> {
+    if !mirrors(&machine) {
+        return Ok(());
+    }
     workspace.device = None;
     workspace.device_name = None;
     agl_bridge::backend_for(Some(&machine), SERVICE)
@@ -198,15 +208,33 @@ pub async fn put_workspace(machine: String, mut workspace: Workspace) -> anyhow:
 
 /// The workspaces that live on `machine`, to mount one here.
 pub async fn device_workspaces(machine: String) -> anyhow::Result<Vec<Workspace>> {
+    if !mirrors(&machine) {
+        return Ok(Vec::new());
+    }
     let list = agl_bridge::backend_for(Some(&machine), SERVICE).call("workspaces.list", json!({})).await?;
     Ok(serde_json::from_value(list)?)
+}
+
+/// A copy with fingerprint `ours` is behind the record `theirs`: the record
+/// has items the copy lacks. Every write goes through this, both ways.
+fn behind(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
+    theirs.items > ours.items
+}
+
+/// A write the agent panel did not take (a turn of its own was under way):
+/// serve its own copy again, so the writer sees the record moved on and
+/// fetches it, instead of taking its copy for written.
+pub fn refused(thread: &Thread) {
+    if thread.machine.is_none() {
+        STATE.lock().unwrap().local.insert(thread.id, thread.clone());
+    }
 }
 
 /// Queue threads kept here for writing back to their device.
 pub fn resend(threads: &[Thread]) {
     let mut state = STATE.lock().unwrap();
     for thread in threads {
-        if let Some(machine) = &thread.machine {
+        if let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) {
             state.dirty.insert((machine.clone(), thread.id), thread.clone());
         }
     }
@@ -214,6 +242,9 @@ pub fn resend(threads: &[Thread]) {
 
 /// Deleted here: delete it on its device too.
 pub fn deleted(machine: &str, id: u64, checkout: Option<WorktreeCheckout>) {
+    if !mirrors(machine) {
+        return;
+    }
     let mut state = STATE.lock().unwrap();
     let key = (machine.to_string(), id);
     state.known.remove(&key);
@@ -355,7 +386,18 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             // It runs here: from this device's side it is a local thread.
             thread.machine = None;
             thread.machine_name = None;
-            STATE.lock().unwrap().local.insert(thread.id, thread.clone());
+            let mut state = STATE.lock().unwrap();
+            // A copy older than the record here (made before turns it has
+            // not seen, kept while its device slept) would cut those turns
+            // off. Refused, so the writer fetches the record instead of
+            // taking its copy for written.
+            if let Some(here) = state.local.get(&thread.id)
+                && behind(&Fingerprint::of(&thread), &Fingerprint::of(here))
+            {
+                return Err(anyhow!("this copy of the thread is behind the one here"));
+            }
+            state.local.insert(thread.id, thread.clone());
+            drop(state);
             send(Incoming::Put(thread));
             Ok(json!({ "ok": true }))
         }
@@ -444,11 +486,31 @@ async fn poll() {
     if !failed_deletes.is_empty() {
         STATE.lock().unwrap().deletes.extend(failed_deletes);
     }
-    for ((machine, id), mut thread) in dirty {
-        if !reachable.contains_key(&machine) {
+    // Never written blind: each device's threads as it has them now.
+    let mut records: HashMap<String, HashMap<u64, Fingerprint>> = HashMap::new();
+    for (machine, _) in dirty.keys() {
+        if records.contains_key(machine) || !reachable.contains_key(machine) {
             continue;
         }
+        let Ok(list) = agl_bridge::backend_for(Some(machine), SERVICE).call("threads.list", json!({})).await else { continue };
+        let Ok(list) = serde_json::from_value::<Vec<Summary>>(list) else { continue };
+        records.insert(machine.clone(), list.into_iter().map(|s| (s.id, s.fp)).collect());
+    }
+    for ((machine, id), mut thread) in dirty {
+        let Some(record) = records.get(&machine) else { continue };
         let fp = Fingerprint::of(&thread);
+        if record.get(&id).is_some_and(|theirs| behind(&fp, theirs)) {
+            // The device continued it past this copy (another device, or its
+            // own window, while this one was away): its record wins, and the
+            // list below fetches it.
+            let mut state = STATE.lock().unwrap();
+            if state.dirty.get(&(machine.clone(), id)).is_some_and(|t| Fingerprint::of(t) == fp) {
+                state.dirty.remove(&(machine.clone(), id));
+            }
+            // Known as this copy, which the record is not: fetched even when settled.
+            state.known.insert((machine.clone(), id), fp);
+            continue;
+        }
         thread.machine = None;
         thread.machine_name = None;
         let call = agl_bridge::backend_for(Some(&machine), SERVICE)
@@ -526,5 +588,33 @@ async fn poll() {
             STATE.lock().unwrap().known.insert((machine.clone(), id), Fingerprint::of(&thread));
             send(Incoming::Mirror(thread));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threads::ChatItem;
+
+    #[test]
+    fn a_copy_behind_the_record_here_is_refused() {
+        let mut record = Thread::new(None, "claude".into(), "full".into());
+        record.items.push(ChatItem::User("hi".into()));
+        record.items.push(ChatItem::Assistant("hello".into()));
+        STATE.lock().unwrap().local.insert(record.id, record.clone());
+
+        // Made before the reply: writing it would cut the reply off.
+        let mut stale = record.clone();
+        stale.items.truncate(1);
+        let put = |thread: &Thread| handle("threads.put", json!({ "thread": thread }));
+        assert!(put(&stale).is_err());
+        assert_eq!(STATE.lock().unwrap().local[&record.id].items.len(), 2);
+
+        // One that goes on from it is taken.
+        let mut next = record.clone();
+        next.items.push(ChatItem::User("more".into()));
+        assert!(put(&next).is_ok());
+        assert_eq!(STATE.lock().unwrap().local[&record.id].items.len(), 3);
+        STATE.lock().unwrap().local.remove(&record.id);
     }
 }
