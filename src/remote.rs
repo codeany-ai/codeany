@@ -26,7 +26,7 @@ use anyhow::{Result, anyhow};
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use nex::{
     ExposedService, Host, NexClient, Target,
-    proto::{DeviceCredential, DeviceInfo, PairingCode},
+    proto::{DeviceCredential, DeviceInfo},
 };
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -41,9 +41,6 @@ pub const SERVICE: &str = "agl";
 /// devices in (and so exposes no plain `agl`).
 const HOST_MARKER: &str = "codeany.host";
 const APP: &str = "codeany";
-/// The relay codeany.ai signs devices in to, for joining with an account
-/// code (a browser sign-in is told its relay).
-pub const DEFAULT_RELAY: &str = "https://api.nex.surf";
 
 /// A WebSocket to a service, however it is carried.
 pub trait WsTransport:
@@ -325,11 +322,6 @@ pub async fn sign_out() -> Result<()> {
     DIRECT_CAPABLE.lock().unwrap().clear();
     DEVICES.lock().unwrap().retain(|d| !d.via_account || d.peer.is_some());
     Ok(())
-}
-
-pub async fn pairing_code() -> Result<PairingCode> {
-    let client = client().map_err(|e| anyhow!(e))?;
-    agl_bridge::spawn(async move { client.create_pairing_code().await }).await
 }
 
 /// Remove a device from the account.

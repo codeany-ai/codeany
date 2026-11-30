@@ -7,15 +7,16 @@
 //! ```text
 //!   device A (connects)                       device B (is connected to)
 //!   "Connect a device" → paste B's            shows its authorization code
-//!   authorization code → shows a
-//!   connection code, waits ..............→   "Verify access" → type that code
+//!   authorization code (or scan its           (or its QR code)
+//!   QR code) → asks to connect ..........→   "A asks to connect" → Accept
 //!   "Connected to B"                    ←.... B now trusts A's key
 //! ```
 //!
 //! The authorization code carries B's public key, its LAN / Tailscale
-//! addresses and a secret that only lets a device *ask* to connect. The
-//! connection code is derived from both public keys, so a request swapped on
-//! the way shows a different code than the one B computes.
+//! addresses and a secret that only lets a device *ask* to connect: nothing
+//! is trusted until someone at B accepts. Both sides show a security code
+//! derived from both public keys, so a request swapped on the way shows a
+//! different code on each screen, for whoever wants to compare them.
 //!
 //! Every link is a [Noise](https://noiseprotocol.org) session over TCP:
 //! `IK` between paired devices (both static keys authenticated, ephemeral
@@ -221,12 +222,19 @@ struct PeersFile {
     share: Option<bool>,
 }
 
-/// A device asking to connect; its connection code is only on its screen.
+/// A device asking to connect, until it is accepted or declined here.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub name: String,
     pub public_key: String,
     invite: Invite,
+}
+
+impl Request {
+    /// The security code both screens show for this link.
+    pub fn code(&self) -> String {
+        pairing_code(&public_key(), &self.public_key)
+    }
 }
 
 /// What an account device gave us to reach it directly.
@@ -270,11 +278,6 @@ struct State {
     /// The secret of the last authorization code copied, and when it stops
     /// working. Kept in memory only: a restart voids it too.
     offer: Option<(Vec<u8>, Instant)>,
-    /// Whether that code was shown as a QR code: then the first device to
-    /// ask with it is connected at once, and the code is used up.
-    offer_scanned: bool,
-    /// Devices a QR code connected, not yet announced.
-    scanned_in: Vec<String>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
@@ -288,8 +291,6 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         tickets: HashMap::new(),
         ticket_master: random_key(),
         offer: None,
-        offer_scanned: false,
-        scanned_in: Vec::new(),
     })
 });
 
@@ -411,21 +412,6 @@ pub fn pairing_code(a: &str, b: &str) -> String {
     let digest = Sha256::digest(format!("codeany-pairing/v1\n{}\n{}", keys[0], keys[1]).as_bytes());
     let code = code_chars(&digest, 8);
     format!("{}-{}", &code[..4], &code[4..])
-}
-
-/// A typed code in canonical form: case, spaces and dashes do not matter.
-pub fn normalize_code(code: &str) -> String {
-    let raw: String = code
-        .to_uppercase()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| match c {
-            '0' => 'O',
-            '1' => 'I',
-            c => c,
-        })
-        .collect();
-    if raw.len() == 8 { format!("{}-{}", &raw[..4], &raw[4..]) } else { raw }
 }
 
 /// The stable id a paired device has in device lists and threads.
@@ -561,33 +547,13 @@ struct InviteBody {
     ps: Option<String>,
 }
 
-/// The text another CodeAny pastes to connect to this one.
-/// A fresh authorization code, good for `INVITE_TTL`. It replaces the last
-/// one: only the newest code lets a device ask to connect.
+/// The text another CodeAny pastes (or scans as a QR code) to ask to
+/// connect to this one. A fresh authorization code, good for `INVITE_TTL`.
+/// It replaces the last one: only the newest code lets a device ask.
 pub fn new_invite() -> String {
-    offer_invite(false)
-}
-
-/// A fresh authorization code to show as a QR code. Only someone in front of
-/// this screen can read it, so the first device to ask with it is connected
-/// without typing a connection code; it then stops working.
-pub fn new_scan_invite() -> String {
-    offer_invite(true)
-}
-
-fn offer_invite(scanned: bool) -> String {
     let secret: Vec<u8> = uuid::Uuid::new_v4().as_bytes().to_vec();
-    {
-        let mut state = STATE.lock().unwrap();
-        state.offer = Some((secret.clone(), Instant::now() + INVITE_TTL));
-        state.offer_scanned = scanned;
-    }
+    STATE.lock().unwrap().offer = Some((secret.clone(), Instant::now() + INVITE_TTL));
     invite_with(Some(secret))
-}
-
-/// The names of devices a QR code connected since the last call.
-pub fn take_scanned_in() -> Vec<String> {
-    std::mem::take(&mut STATE.lock().unwrap().scanned_in)
 }
 
 /// This device as other devices should know it (name, key, addresses),
@@ -1118,24 +1084,24 @@ async fn serve(mut socket: TcpStream, from: SocketAddr) -> Result<()> {
     let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let mode = socket.read_u8().await?;
         let mut prologue = prologue(mode);
-        let (pattern, psk, secret) = match mode {
-            MODE_PAIRED => (PATTERN_PAIRED, None, None),
+        let (pattern, psk) = match mode {
+            MODE_PAIRED => (PATTERN_PAIRED, None),
             // Asking to connect needs the secret of a code still in force.
             MODE_REQUEST => match pair_secret() {
-                Some(secret) => (PATTERN_REQUEST, Some(pairing_psk(&secret)), Some(secret)),
+                Some(secret) => (PATTERN_REQUEST, Some(pairing_psk(&secret))),
                 None => bail!("no authorization code is in force"),
             },
             // The authorization code only goes to the relay's streams: those
             // reach this port from loopback; LAN neighbours do not.
-            MODE_INVITE if from.ip().is_loopback() => (PATTERN_INVITE, None, None),
+            MODE_INVITE if from.ip().is_loopback() => (PATTERN_INVITE, None),
             // So does a ticket: the relay only carries streams between
             // devices of one account.
-            MODE_TICKET if from.ip().is_loopback() => (PATTERN_INVITE, None, None),
+            MODE_TICKET if from.ip().is_loopback() => (PATTERN_INVITE, None),
             MODE_ACCOUNT => {
                 let ticket = read_frame(&mut socket).await?;
                 let key = redeem_ticket(&ticket)?;
                 prologue.extend_from_slice(&ticket);
-                (PATTERN_ACCOUNT, Some(key), None)
+                (PATTERN_ACCOUNT, Some(key))
             }
             _ => bail!("unexpected greeting"),
         };
@@ -1154,11 +1120,11 @@ async fn serve(mut socket: TcpStream, from: SocketAddr) -> Result<()> {
         let remote = hs.get_remote_static().map(key_text);
         let n = hs.write_message(&[], &mut buf)?;
         write_frame(&mut socket, &buf[..n]).await?;
-        anyhow::Ok((mode, remote, secret, hs.into_stateless_transport_mode()?))
+        anyhow::Ok((mode, remote, hs.into_stateless_transport_mode()?))
     })
     .await
     .map_err(|_| anyhow!("handshake timed out"))??;
-    let (mode, remote, secret, transport) = accepted;
+    let (mode, remote, transport) = accepted;
     let mut stream = spawn_transport(socket, transport);
     let line = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_line(&mut stream))
         .await
@@ -1173,14 +1139,9 @@ async fn serve(mut socket: TcpStream, from: SocketAddr) -> Result<()> {
         MODE_ACCOUNT => serve_request(stream, request).await,
         MODE_REQUEST => {
             let remote = remote.ok_or_else(|| anyhow!("no key"))?;
+            // Waits for someone here to accept it.
             let answer = match accept_request(&remote, &request["pair"]) {
-                Ok(()) => {
-                    // A QR code's secret: connected at once, and used up.
-                    if secret.is_some_and(|s| take_scanned_offer(&s)) {
-                        trust_request(&remote);
-                    }
-                    json!({ "ok": true })
-                }
+                Ok(()) => json!({ "ok": true }),
                 Err(err) => json!({ "error": format!("{err:#}") }),
             };
             reply(&mut stream, answer).await
@@ -1683,8 +1644,8 @@ fn learn(peer: &Peer, answer: &Value) {
 // Pairing
 // ---------------------------------------------------------------------------
 
-/// Step 1's answer on the connecting device: show `code` until the other
-/// side has typed it.
+/// The answer on the connecting device: whom it asked, and the security
+/// code both screens show, while it waits to be accepted there.
 #[derive(Clone, Debug)]
 pub struct Offer {
     pub name: String,
@@ -1789,7 +1750,7 @@ where
     exchange(&mut stream, request).await.map(|_| ())
 }
 
-/// Whether the device we asked has verified us; marks it connected if so.
+/// Whether the device we asked has accepted us; marks it connected if so.
 pub async fn check(public_key: &str) -> Result<bool> {
     let Some(peer) = peers().into_iter().find(|p| p.public_key == public_key) else {
         return Ok(false);
@@ -1816,40 +1777,10 @@ pub async fn check(public_key: &str) -> Result<bool> {
     }
 }
 
-/// Step 2, on the device being connected to: the code the other one shows.
-pub fn verify(code: &str) -> Result<String> {
-    let code = normalize_code(code);
-    let mine = public_key();
-    let request = {
-        let state = STATE.lock().unwrap();
-        if state.requests.is_empty() {
-            bail!(t("no device is asking to connect; click Connect a device on the other one first"));
-        }
-        state.requests.iter().find(|r| pairing_code(&mine, &r.public_key) == code).cloned()
-    };
-    let request = request.ok_or_else(|| anyhow!(t("that code does not match; check it on the device that is connecting")))?;
-    Ok(trust(request))
-}
-
-/// Whether `secret` is that of the QR code in force; it then stops working,
-/// so one QR code connects one device.
-fn take_scanned_offer(secret: &[u8]) -> bool {
-    let mut state = STATE.lock().unwrap();
-    let scanned = state.offer_scanned && state.offer.as_ref().is_some_and(|(s, _)| s == secret);
-    if scanned {
-        state.offer = None;
-        state.offer_scanned = false;
-    }
-    scanned
-}
-
-/// Connect the device whose request just came in with a QR code's secret.
-fn trust_request(public_key: &str) {
-    let request = STATE.lock().unwrap().requests.iter().find(|r| r.public_key == public_key).cloned();
-    if let Some(request) = request {
-        let name = trust(request);
-        STATE.lock().unwrap().scanned_in.push(name);
-    }
+/// Accept the device asking to connect with `public_key`; its name.
+pub fn accept(public_key: &str) -> Option<String> {
+    let request = STATE.lock().unwrap().requests.iter().find(|r| r.public_key == public_key).cloned()?;
+    Some(trust(request))
 }
 
 /// Trust a device that asked to connect; its name.
@@ -1900,24 +1831,9 @@ mod tests {
         let code = pairing_code(&a, &b);
         assert_eq!(code, pairing_code(&b, &a));
         assert_eq!(code.len(), 9);
-        assert_eq!(normalize_code(&code.to_lowercase().replace('-', " ")), code);
         assert_ne!(code, pairing_code(&a, &a));
         assert_eq!(fingerprint(&a).len(), 24);
         assert!(peer_id(&a).starts_with("peer:"));
-    }
-
-    #[test]
-    fn a_scanned_code_connects_one_device_only() {
-        let secret = |invite: &str| parse_invite(invite).unwrap().pair_secret.unwrap();
-        // A copied code still needs the connection code.
-        let copied = secret(&new_invite());
-        assert!(!take_scanned_offer(&copied));
-        // A QR code's secret works once, and only while it is the newest.
-        let scanned = secret(&new_scan_invite());
-        assert!(!take_scanned_offer(&copied));
-        assert!(take_scanned_offer(&scanned));
-        assert!(!take_scanned_offer(&scanned));
-        assert!(pair_secret().is_none());
     }
 
     #[test]
@@ -2171,11 +2087,12 @@ mod tests {
             exchange(&mut s, &json!({ "pair": { "name": "Laptop", "invite": my_invite } })).await.unwrap();
             assert_eq!(requests().len(), 1);
 
-            // Not trusted until the code is typed here.
+            // Not trusted until someone here accepts it.
             let mut s = initiate_as(dial().await.unwrap(), MODE_PAIRED, &me.private, Some(&host_key), None).await.unwrap();
             assert!(exchange(&mut s, &json!({ "check": true })).await.is_err());
-            assert!(verify("AAAA-AAAA").is_err());
-            assert_eq!(verify(&pairing_code(&host.public_key, &my_key).to_lowercase()).unwrap(), "Laptop");
+            assert_eq!(requests()[0].code(), pairing_code(&host.public_key, &my_key));
+            assert!(accept("nexpk1.someone-else").is_none());
+            assert_eq!(accept(&my_key).as_deref(), Some("Laptop"));
             assert!(requests().is_empty());
             assert!(find(&peer_id(&my_key)).is_some());
 

@@ -16,7 +16,6 @@ use gpui_kit::component::{
     switch::Switch,
     window_paddings,
 };
-use nex::proto::PairingCode;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -34,6 +33,8 @@ use crate::i18n::{t, tf};
 mod tasks_pane;
 #[path = "settings_ssh.rs"]
 mod ssh_pane;
+#[path = "settings_workspaces.rs"]
+mod workspaces_pane;
 
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;
@@ -59,19 +60,51 @@ enum Section {
     Agents,
     Tasks,
     Devices,
+    Workspaces,
     Shortcuts,
     About,
 }
 
+/// The tabs of Settings → Devices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceTab {
+    /// This machine: its name, account and sharing, and the ways another
+    /// one connects to it (authorization code, connecting, verifying).
+    ThisDevice,
+    /// The other devices connected, by account or authorization code.
+    Clients,
+    /// Servers reached over SSH.
+    Ssh,
+}
+
+impl DeviceTab {
+    const ALL: [DeviceTab; 3] = [DeviceTab::ThisDevice, DeviceTab::Clients, DeviceTab::Ssh];
+
+    fn label(self) -> &'static str {
+        match self {
+            DeviceTab::ThisDevice => "This device",
+            DeviceTab::Clients => "Shared devices",
+            DeviceTab::Ssh => "SSH servers",
+        }
+    }
+}
+
+/// Which section's device picker: each keeps the device it shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceFilter {
+    Agents,
+    Tasks,
+    Workspaces,
+}
+
 impl Section {
-    const ALL: [Section; 7] = [
-        Section::General,
-        Section::Appearance,
-        Section::Agents,
-        Section::Tasks,
-        Section::Devices,
-        Section::Shortcuts,
-        Section::About,
+    /// The sidebar's groups: the app itself, then what spans devices.
+    const GROUPS: [(Option<&'static str>, &'static [Section]); 2] = [
+        (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About]),
+        (
+            Some("Multi-device sync"),
+            &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks],
+        ),
     ];
 
     fn label(self) -> &'static str {
@@ -81,6 +114,7 @@ impl Section {
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
             Section::Devices => "Devices",
+            Section::Workspaces => "Workspaces",
             Section::Shortcuts => "Shortcuts",
             Section::About => "About",
         }
@@ -93,6 +127,7 @@ impl Section {
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
             Section::Devices => IconName::Monitor,
+            Section::Workspaces => IconName::Layers,
             Section::Shortcuts => IconName::Keyboard,
             Section::About => IconName::Info,
         }
@@ -179,6 +214,7 @@ struct AgentOperation {
     kind: AgentOperationKind,
     command: String,
     terminal: Result<Entity<crate::terminal::TerminalView>, String>,
+    tab: Option<WeakEntity<crate::surfaces::TerminalSurface>>,
     finished: bool,
     /// The command ended with an error (or its status is unknown).
     failed: bool,
@@ -206,16 +242,10 @@ pub struct Settings {
     busy: bool,
     /// The last device action's failure.
     device_error: Option<String>,
-    /// A device that just connected by scanning the QR code.
-    scanned_in: Option<String>,
-    /// A code that adds a device to the account.
-    pairing: Option<PairingCode>,
-    code_input: Option<Entity<InputState>>,
     name_input: Option<Entity<InputState>>,
     /// The authorization code pasted to connect a device.
     auth_input: Option<Entity<InputState>>,
     /// The connection code typed to verify one.
-    verify_input: Option<Entity<InputState>>,
     /// The SSH server being added or changed, with its inputs.
     ssh_form: Option<ssh_pane::SshForm>,
     /// Why a server could not be removed.
@@ -230,14 +260,25 @@ pub struct Settings {
     link: Option<Link>,
     /// The authorization code was just copied.
     copied: bool,
-    /// The connection code was just copied.
-    code_copied: bool,
     /// The agent whose settings are open, with its inputs.
     agent_editor: Option<AgentEditor>,
     /// Connection tests, by agent: running, or how the last one went.
     agent_tests: HashMap<String, AgentTest>,
     /// The install, update or uninstall under way or just finished.
     agent_operation: Option<AgentOperation>,
+    agent_device: Option<String>,
+    /// The device whose scheduled tasks show; None is this one.
+    task_device: Option<String>,
+    /// The device whose workspaces show; None is this one.
+    workspace_device: Option<String>,
+    /// The tab Settings → Devices shows.
+    device_tab: DeviceTab,
+    /// The workspace being made or changed.
+    workspace_editor: Option<workspaces_pane::WorkspaceEditor>,
+    /// The workspace waiting for its deletion to be confirmed.
+    workspace_delete: Option<String>,
+    /// Why a workspace could not be deleted.
+    workspace_error: Option<String>,
     /// Newer versions found for this machine's agents.
     agent_updates: AgentUpdates,
     /// The agent whose uninstall waits for a second click.
@@ -275,19 +316,18 @@ enum Confirm {
 
 enum Link {
     /// On the device that connects: paste the other's authorization code,
-    /// then show the connection code until it is verified there.
+    /// then wait until someone there accepts the request.
     Connect {
         contacting: bool,
         offer: Option<peer::Offer>,
         connected: bool,
         error: Option<String>,
     },
-    /// On the device being connected to: type the code the other shows.
-    Verify { done: Option<String>, error: Option<String> },
 }
 
 impl Settings {
-    pub fn new(agent_panel: &Entity<AgentPanel>) -> Self {
+    pub fn new(agent_panel: &Entity<AgentPanel>, cx: &mut Context<Self>) -> Self {
+        cx.observe(agent_panel, |_, _, cx| cx.notify()).detach();
         Self {
             section: Section::Appearance,
             agent_panel: agent_panel.downgrade(),
@@ -299,18 +339,21 @@ impl Settings {
             devices: None,
             busy: false,
             device_error: None,
-            scanned_in: None,
-            pairing: None,
-            code_input: None,
             name_input: None,
             auth_input: None,
-            verify_input: None,
             ssh_form: None,
             ssh_error: None,
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
             agent_operation: None,
+            agent_device: None,
+            task_device: None,
+            workspace_device: None,
+            device_tab: DeviceTab::ThisDevice,
+            workspace_editor: None,
+            workspace_delete: None,
+            workspace_error: None,
             agent_updates: AgentUpdates::Unchecked,
             agent_uninstall: None,
             task_editor: None,
@@ -320,7 +363,6 @@ impl Settings {
             confirm: None,
             link: None,
             copied: false,
-            code_copied: false,
             measuring: false,
             _devices_poll: None,
             _link_poll: None,
@@ -363,29 +405,45 @@ impl Settings {
                     .text_color(theme.muted_foreground)
                     .child(t("Settings")),
             )
-            .children(Section::ALL.into_iter().map(|section| {
-                let selected = self.section == section;
-                div()
-                    .id(section.label())
-                    .h(px(36.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded_lg()
-                    .text_size(TEXT)
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(theme.list_active))
-                    .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
-                    .child(
-                        Icon::new(section.icon())
-                            .size(ICON)
-                            .text_color(if selected { theme.primary } else { theme.muted_foreground }),
-                    )
-                    .child(t(section.label()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_section(section, cx);
-                    }))
+            .children(Section::GROUPS.into_iter().enumerate().flat_map(|(ix, (title, sections))| {
+                let heading = title.map(|title| {
+                    div()
+                        .px_2()
+                        .when(ix > 0, |this| this.pt_5())
+                        .pb_2()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(t(title))
+                        .into_any_element()
+                });
+                let items = sections.iter().map(|&section| self.render_nav_item(section, cx).into_any_element()).collect::<Vec<_>>();
+                heading.into_iter().chain(items)
+            }))
+    }
+
+    fn render_nav_item(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let selected = self.section == section;
+        div()
+            .id(section.label())
+            .h(px(36.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded_lg()
+            .text_size(TEXT)
+            .cursor_pointer()
+            .when(selected, |this| this.bg(theme.list_active))
+            .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
+            .child(
+                Icon::new(section.icon())
+                    .size(ICON)
+                    .text_color(if selected { theme.primary } else { theme.muted_foreground }),
+            )
+            .child(t(section.label()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_section(section, cx);
             }))
     }
 
@@ -397,6 +455,10 @@ impl Settings {
         self.select_section(Section::Agents, cx);
     }
 
+    pub(crate) fn show_workspaces(&mut self, cx: &mut Context<Self>) {
+        self.select_section(Section::Workspaces, cx);
+    }
+
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
@@ -404,6 +466,104 @@ impl Settings {
             self.watch_devices(cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn reset_device_filters(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        self.agent_device = machine.clone();
+        if self.workspace_editor.is_none() {
+            self.workspace_device = machine.clone();
+        }
+        if self.task_editor.is_none() {
+            self.task_device = machine;
+        }
+        cx.notify();
+    }
+
+    fn device_heading(&self, title: &'static str, filter: DeviceFilter, cx: &Context<Self>) -> Div {
+        let selected = match filter {
+            DeviceFilter::Agents => self.agent_device.clone(),
+            DeviceFilter::Tasks => self.task_device.clone(),
+            DeviceFilter::Workspaces => self.workspace_device.clone(),
+        };
+        // This device goes by its name, tagged as this one in the menu.
+        let mut choices = vec![(None, remote::this_name())];
+        if let Some(panel) = self.agent_panel.upgrade() {
+            let panel = panel.read(cx);
+            let mut devices = panel.settings_devices();
+            // A device with something of its own here is listed even offline.
+            let mut add = |id: String, name: String| {
+                if !devices.iter().any(|(device, _)| device == &id) {
+                    devices.push((id, name));
+                }
+            };
+            match filter {
+                DeviceFilter::Tasks => {
+                    for task in panel.tasks() {
+                        if let Some(id) = task.context.machine {
+                            let name = panel.machine_name(&id, task.context.machine_name.as_deref());
+                            add(id, name);
+                        }
+                    }
+                }
+                // Only the devices online now, as for agents: a workspace
+                // added through another route to one shows under it.
+                DeviceFilter::Workspaces | DeviceFilter::Agents => {}
+            }
+            if let Some(id) = &selected
+                && !devices.iter().any(|(device, _)| device == id)
+            {
+                devices.push((id.clone(), panel.machine_name(id, None)));
+            }
+            choices.extend(devices.into_iter().map(|(id, name)| (Some(id), name)));
+        }
+        let label = choices.iter().find(|(choice, _)| choice == &selected)
+            .map(|(_, label)| label.clone()).unwrap_or_else(|| t("Device").into());
+        let settings = cx.entity().downgrade();
+        // The picker goes under the title: on the right it would sit
+        // against the window's close button.
+        div().flex().flex_col().items_start().gap_3().mb_3()
+            .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground).child(t(title)))
+            .child(Button::new(match filter {
+                    DeviceFilter::Agents => "agent-device-filter",
+                    DeviceFilter::Tasks => "task-device-filter",
+                    DeviceFilter::Workspaces => "workspace-device-filter",
+                })
+                .outline().app_icon(IconName::Monitor).app_label(label).dropdown_caret(true)
+                .disabled(match filter {
+                    DeviceFilter::Tasks => self.task_editor.is_some(),
+                    DeviceFilter::Workspaces => self.workspace_editor.is_some(),
+                    DeviceFilter::Agents => false,
+                })
+                .dropdown_menu(move |menu, _, _| {
+                    choices.iter().fold(menu, |menu, (choice, name)| {
+                        let checked = choice == &selected;
+                        let choice = choice.clone();
+                        let settings = settings.clone();
+                        let item = if choice.is_none() {
+                            style::menu_item_with_badge(name.clone(), t("This device"))
+                        } else {
+                            style::menu_item(name.clone())
+                        };
+                        menu.item(item.checked(checked).on_click(move |_, _, cx| {
+                            settings.update(cx, |this, cx| {
+                                match filter {
+                                    DeviceFilter::Tasks => {
+                                        this.task_device = choice.clone();
+                                        this.task_delete = None;
+                                    }
+                                    DeviceFilter::Workspaces => {
+                                        this.workspace_device = choice.clone();
+                                        this.workspace_delete = None;
+                                        this.workspace_error = None;
+                                    }
+                                    DeviceFilter::Agents => this.agent_device = choice.clone(),
+                                }
+                                cx.notify();
+                            }).ok();
+                        }))
+                    })
+                }))
     }
 
     fn heading(title: &'static str, cx: &App) -> impl IntoElement {
@@ -1109,7 +1269,7 @@ impl Settings {
         if kind == AgentOperationKind::Uninstall && self.agent_editor.as_ref().is_some_and(|editor| editor.id == agent) {
             self.agent_editor = None;
         }
-        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, finished, failed: finished, _exit: exit });
+        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, tab: None, finished, failed: finished, _exit: exit });
         cx.notify();
     }
 
@@ -1138,8 +1298,84 @@ impl Settings {
         cx.notify();
     }
 
+    /// What the Agents section manages: the agents of the device picked above.
+    fn agents_description(&self, cx: &Context<Self>) -> Div {
+        let device = self.agent_device.clone();
+        self.device_description(device, "Manage the local agents on this device.", "Manage the local agents on {device}.", cx)
+    }
+
+    /// A section's description, naming the device picked above it.
+    pub(super) fn device_description(
+        &self,
+        device: Option<String>,
+        here: &'static str,
+        there: &'static str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let text = match device {
+            None => t(here).to_owned(),
+            Some(id) => {
+                let name = self.agent_panel.upgrade()
+                    .map_or_else(|| id.clone(), |panel| panel.read(cx).machine_name(&id, None));
+                tf(there, &[("device", name)])
+            }
+        };
+        div().text_size(TEXT).text_color(cx.theme().muted_foreground).child(text)
+    }
+
+    fn render_remote_agents(&self, machine: &str, cx: &mut Context<Self>) -> AnyElement {
+        let panel = self.agent_panel.clone();
+        let result = panel.upgrade().and_then(|panel| panel.read(cx).device_agents_result(machine));
+        if result.is_none() {
+            let machine = machine.to_owned();
+            let panel = panel.clone();
+            cx.defer(move |cx| {
+                panel.update(cx, |panel, cx| panel.load_device_agents(machine, false, cx)).ok();
+            });
+        }
+        let theme = cx.theme().clone();
+        let status = match &result {
+            Some(Ok(agents)) => tf("Detected {n} agents", &[("n", agents.iter().filter(|agent| agent.available).count().to_string())]),
+            Some(Err(err)) => crate::agent_panel::display_error(err).to_string(),
+            None => t("Detecting agents…").to_owned(),
+        };
+        let machine = machine.to_owned();
+        let mut section = div().child(self.device_heading("Agents", DeviceFilter::Agents, cx))
+            .child(self.agents_description(cx))
+            .child(div().flex().items_center().gap_2().py_3()
+                .child(div().flex_1().min_w_0().text_size(TEXT)
+                    .text_color(if matches!(result, Some(Err(_))) { theme.danger } else { theme.muted_foreground })
+                    .child(status))
+                .child(Button::new("remote-agents-retry").outline().app_icon(IconName::RefreshCw)
+                    .app_label(t("Detect again")).disabled(result.is_none())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        panel.update(cx, |panel, cx| panel.load_device_agents(machine.clone(), true, cx)).ok();
+                        cx.notify();
+                    }))));
+        if let Some(Ok(agents)) = result
+            && !agents.is_empty()
+        {
+            section = section.child(Self::card(div().children(agents.into_iter().map(|agent| {
+                let detail = if agent.available {
+                    agent.version.unwrap_or_else(|| t("Version unknown").into())
+                } else {
+                    t("Not installed").into()
+                };
+                div().flex().items_center().gap_3().py_3().border_b_1().border_color(theme.border)
+                    .child(agent_icon(&agent.id, px(24.), cx))
+                    .child(div().flex().flex_col().min_w_0().text_size(TEXT)
+                        .child(agent.name)
+                        .child(div().text_color(theme.muted_foreground).child(detail)))
+            })), cx));
+        }
+        section.into_any_element()
+    }
+
     fn render_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        if let Some(machine) = self.agent_device.clone() {
+            return self.render_remote_agents(&machine, cx);
+        }
         let result = self.agent_panel.upgrade().and_then(|panel| panel.read(cx).local_agents_result());
         if result.is_none() {
             // Nothing has looked on this machine yet when the open thread
@@ -1192,13 +1428,8 @@ impl Settings {
             .filter(|editor| editor.is_draft())
             .map(|editor| self.render_agent_editor(&editor.id, cx));
         let section = div()
-            .child(Self::heading("Agents", cx))
-            .child(
-                div()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(t("Configure your local agents here.")),
-            )
+            .child(self.device_heading("Agents", DeviceFilter::Agents, cx))
+            .child(self.agents_description(cx))
             .child(toolbar)
             .children(draft);
         let mut agents = match result {
@@ -1342,7 +1573,9 @@ impl Settings {
             if editing {
                 row = row.child(self.render_agent_editor(&id, cx));
             }
-            if let Some(operation) = operation {
+            if let Some(operation) = operation.filter(|operation| operation.tab.as_ref().and_then(WeakEntity::upgrade).is_none()) {
+                let terminal = operation.terminal.as_ref().ok().cloned();
+                let agent_name = agent.name.clone();
                 let output = match &operation.terminal {
                     Ok(terminal) => div().h(px(216.)).child(terminal.clone()).into_any_element(),
                     Err(error) => div().text_size(TEXT).text_color(theme.danger).child(error.clone()).into_any_element(),
@@ -1368,6 +1601,27 @@ impl Settings {
                                         .overflow_hidden().text_ellipsis().whitespace_nowrap()
                                         .child(operation.command.clone()),
                                 )
+                                .when_some(terminal, |this, terminal| {
+                                    this.child(
+                                        Button::new("open-agent-operation-terminal")
+                                            .small()
+                                            .ghost()
+                                            .app_label(t("Open in terminal"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(panel) = this.agent_panel.upgrade() else { return };
+                                                let Some(operation) = this.agent_operation.as_mut() else { return };
+                                                if operation.tab.as_ref().and_then(WeakEntity::upgrade).is_some() {
+                                                    return;
+                                                }
+                                                let tab = cx.new(|_| crate::surfaces::TerminalSurface::from_session(terminal.clone()));
+                                                operation.tab = Some(tab.downgrade());
+                                                panel.update(cx, |_, cx| {
+                                                    cx.emit(crate::agent_panel::AgentPanelEvent::ShowAgentOperation(agent_name.clone().into(), tab));
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("close-agent-operation")
                                         .small()
@@ -2087,12 +2341,6 @@ impl Render for Settings {
                 }
             })
         };
-        if self.code_input.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("XXXX-XXXX"));
-            let sub = on_enter(&input, window, cx, |this, window, cx| this.join_with_code(window, cx));
-            self._input_subscriptions.push(sub);
-            self.code_input = Some(input);
-        }
         if self.name_input.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Device name")));
             let sub = on_enter(&input, window, cx, |this, _, cx| this.save_rename(cx));
@@ -2105,18 +2353,13 @@ impl Render for Settings {
             self._input_subscriptions.push(sub);
             self.auth_input = Some(input);
         }
-        if self.verify_input.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("XXXX-XXXX"));
-            let sub = on_enter(&input, window, cx, |this, window, cx| this.submit_verify(window, cx));
-            self._input_subscriptions.push(sub);
-            self.verify_input = Some(input);
-        }
         let content = match self.section {
             Section::General => self.render_general(window, cx),
             Section::Appearance => self.render_appearance(window, cx),
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
             Section::Devices => self.render_devices(window, cx),
+            Section::Workspaces => self.render_workspaces(window, cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),
         };
@@ -2286,33 +2529,6 @@ impl Settings {
         cx.notify();
     }
 
-    fn join_with_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.code_input.clone() else { return };
-        let code = input.read(cx).value().trim().to_string();
-        if code.is_empty() {
-            self.device_error = Some(t("Enter the code shown on your other device.").into());
-            cx.notify();
-            return;
-        }
-        input.update(cx, |input, cx| input.set_value("", window, cx));
-        self.device_action(remote::join(remote::DEFAULT_RELAY.to_string(), code, true), cx);
-    }
-
-    fn create_pairing_code(&mut self, cx: &mut Context<Self>) {
-        self.device_error = None;
-        cx.spawn(async move |this, cx| {
-            let code = remote::pairing_code().await;
-            this.update(cx, |this, cx| {
-                match code {
-                    Ok(code) => this.pairing = Some(code),
-                    Err(err) => this.device_error = Some(remote::describe_error(&err)),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
 
     fn start_rename(&mut self, id: String, current: String, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming = Some(id);
@@ -2369,8 +2585,7 @@ impl Settings {
     /// A fresh authorization code as a QR code, in a dialog over Settings,
     /// for a phone to scan.
     fn show_invite_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.scanned_in = None;
-        let Some(image) = qr_image(&peer::new_scan_invite()) else {
+        let Some(image) = qr_image(&peer::new_invite()) else {
             self.device_error = Some(t("The authorization code is too long for a QR code.").into());
             cx.notify();
             return;
@@ -2402,19 +2617,19 @@ impl Settings {
                                 .text_size(TEXT)
                                 .text_color(theme.muted_foreground)
                                 .text_center()
-                                .child(t("Scan it with the device that should connect: it connects right away. The code works once, for 10 minutes, and replaces the code copied before.")),
+                                .child(t("Scan it with the device that should connect, then accept its request here. The code works for 10 minutes and replaces the code copied before.")),
                         ),
                 )
         });
-        // The phone that scans it is connected without a connection code:
-        // close the dialog and say so.
+        // A device that scanned it asks to connect: close the dialog, so its
+        // request shows with the button to accept it.
+        let asked = peer::requests().len();
         cx.spawn_in(window, async move |this, cx| {
             while peer::invite_expires_in().is_some() {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                if let Some(name) = peer::take_scanned_in().pop() {
-                    this.update_in(cx, |this, window, cx| {
+                if peer::requests().len() > asked {
+                    this.update_in(cx, |_, window, cx| {
                         window.close_dialog(cx);
-                        this.scanned_in = Some(name);
                         cx.notify();
                     })
                     .ok();
@@ -2453,20 +2668,8 @@ impl Settings {
         cx.notify();
     }
 
-    fn open_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_link(cx);
-        self.link = Some(Link::Verify { done: None, error: None });
-        if let Some(input) = self.verify_input.clone() {
-            input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    /// Close the connect / verify panel; giving up before the other side
-    /// verified stops trusting it.
+    /// Close the connect panel; giving up before the other side accepted
+    /// stops trusting it.
     fn close_link(&mut self, cx: &mut Context<Self>) {
         if let Some(Link::Connect { offer: Some(offer), connected: false, .. }) = &self.link {
             peer::remove(&offer.public_key);
@@ -2531,7 +2734,7 @@ impl Settings {
                     return;
                 }
             };
-            // Wait for the other device to verify the code.
+            // Wait for someone at the other device to accept.
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
                 let key = public_key.clone();
@@ -2556,51 +2759,14 @@ impl Settings {
         }));
     }
 
-    fn submit_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.verify_input.clone() else { return };
-        let code = input.read(cx).value().trim().to_string();
-        let result = if code.is_empty() {
-            Err(anyhow::anyhow!(t("Type the connection code the other device shows.")))
-        } else {
-            peer::verify(&code)
-        };
-        match result {
-            Ok(name) => {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
-                self.link = Some(Link::Verify { done: Some(name), error: None });
-                self.after_account_change(cx);
-            }
-            Err(err) => {
-                self.link = Some(Link::Verify { done: None, error: Some(format!("{err:#}")) });
-            }
-        }
-        cx.notify();
-    }
-
     // ---- Rendering
 
     fn render_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let intro = if ACCOUNTS {
-            t("Use your other machines from this one: run agents there, and see their \
-               threads here. Sign in to the same account on each, or connect them with an \
-               authorization code; CodeAny picks the fastest way, directly over the same \
-               Wi-Fi or Tailscale network when it can.")
-        } else {
-            t("Use your other machines from this one: run agents there, and see their \
-               threads here. Connect them with an authorization code; CodeAny connects \
-               directly over the same Wi-Fi or Tailscale network.")
-        };
         if self._devices_poll.is_none() {
             self.watch_devices(cx);
         }
-        let theme = cx.theme().clone();
-        let mut page = div().child(Self::heading("Devices", cx)).child(
-            div()
-                .mb_4()
-                .text_size(TEXT)
-                .text_color(theme.muted_foreground)
-                .child(intro),
-        );
+        let tab = self.device_tab;
+        let mut page = div().child(Self::heading("Devices", cx)).child(self.render_device_tabs(cx));
         let error = self.device_error.clone().or_else(|| match remote::login_status() {
             remote::Login::Failed(err) => Some(err),
             _ => None,
@@ -2608,22 +2774,113 @@ impl Settings {
         if let Some(error) = error {
             page = page.child(Self::error_banner(error, cx));
         }
-        if let Some(name) = &self.scanned_in {
-            page = page.child(
-                div()
-                    .my_2()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.success.opacity(0.1))
-                    .text_size(TEXT)
-                    .text_color(theme.success)
-                    .child(tf("{name} connected by scanning the QR code.", &[("name", name.clone())])),
-            );
+        // Devices asking to connect, on every tab: accepting is all it takes.
+        for (ix, request) in peer::requests().into_iter().enumerate() {
+            page = page.child(self.render_request(ix, request, cx));
         }
-        page.child(self.render_this_device(window, cx))
-            .child(self.render_other_devices(window, cx))
-            .child(self.render_ssh_servers(window, cx))
-            .into_any_element()
+        match tab {
+            DeviceTab::ThisDevice => page.child(self.render_this_device(window, cx)),
+            DeviceTab::Clients => page.child(self.render_other_devices(window, cx)),
+            DeviceTab::Ssh => page.child(self.render_ssh_servers(window, cx)),
+        }
+        .into_any_element()
+    }
+
+    /// A device asking to connect: its name and the security code its
+    /// screen shows too, to accept or decline.
+    fn render_request(&self, ix: usize, request: peer::Request, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (decline, accept) = (request.public_key.clone(), request.public_key.clone());
+        div()
+            .mt_4()
+            .p_3()
+            .rounded_lg()
+            .bg(theme.primary.opacity(0.08))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .text_size(TEXT)
+                    .child(div().font_weight(FontWeight::MEDIUM).child(tf("{name} asks to connect to this device", &[("name", request.name.clone())])))
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(tf("Security code: {code} (the same on both screens)", &[("code", request.code())])),
+                    ),
+            )
+            .child(
+                Button::new(("decline-request", ix))
+                    .ghost()
+                    .app_label(t("Decline"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        peer::decline(&decline);
+                        this.load_devices(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(("accept-request", ix))
+                    .primary()
+                    .app_label(t("Accept"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if peer::accept(&accept).is_some() {
+                            this.after_account_change(cx);
+                        }
+                        this.load_devices(cx);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// A tab's first line: what it is for, and its one action.
+    fn tab_toolbar(text: SharedString, action: impl Into<Option<Button>>, cx: &App) -> Div {
+        div()
+            .mt_2()
+            .py_3()
+            // As tall with a button as without, so the tabs line up.
+            .min_h(px(56.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().text_size(TEXT).text_color(cx.theme().muted_foreground).child(text))
+            .children(action.into())
+    }
+
+    /// The tab bar under the Devices heading.
+    fn render_device_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .flex()
+            .items_end()
+            .gap_5()
+            .border_b_1()
+            .border_color(theme.border)
+            .children(DeviceTab::ALL.into_iter().map(|tab| {
+                let selected = self.device_tab == tab;
+                div()
+                    .id(tab.label())
+                    .pb_2()
+                    // Over the bar's own rule, so the selected tab's line replaces it.
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(if selected { theme.primary } else { gpui_kit::transparent_black() })
+                    .text_size(TEXT)
+                    .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                    .cursor_pointer()
+                    .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
+                    .child(t(tab.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.device_tab = tab;
+                        cx.notify();
+                    }))
+            }))
     }
 
     fn error_banner(error: String, cx: &App) -> impl IntoElement {
@@ -2748,7 +3005,6 @@ impl Settings {
                         .app_label(t("Sign out"))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.pairing = None;
                             this.device_action(remote::sign_out(), cx)
                         })),
                 )
@@ -2813,31 +3069,6 @@ impl Settings {
         );
         if let Some(remote::Status { host: remote::HostStatus::Failed(err), .. }) = &status {
             notes = notes.child(Self::error_banner(tf("Not reachable through the account: {err}", &[("err", err.to_string())]), cx));
-        }
-
-        // Signed out: other ways into an account.
-        if ACCOUNTS && status.is_none() {
-            let code_input = self.code_input.clone();
-            card = card.child(Self::row(
-                "Join with an account code",
-                Some(t("From “Add a device to the account” on a machine already signed in.").into()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when_some(code_input, |this, input| {
-                        this.child(div().w(px(140.)).child(Input::new(&input).text_size(TEXT)))
-                    })
-                    .child(
-                        Button::new("join-code")
-                            .outline()
-                            .app_label(t("Join"))
-                            .disabled(busy || pending_login)
-                            .on_click(cx.listener(|this, _, window, cx| this.join_with_code(window, cx))),
-                    )
-                    .into_any_element(),
-                cx,
-            ));
         }
 
         // The authorization code another device pastes to connect.
@@ -2916,35 +3147,6 @@ impl Settings {
             ));
         }
 
-        if ACCOUNTS && status.is_some() {
-            let pairing: AnyElement = match &self.pairing {
-                Some(code) => div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().px_2().py_1().rounded_md().bg(theme.secondary).text_size(TEXT).child(code.code.clone()))
-                    .child({
-                        let text = code.code.clone();
-                        Button::new("copy-code")
-                            .ghost()
-                            .app_icon(IconName::Copy)
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
-                    })
-                    .into_any_element(),
-                None => Button::new("pairing-code")
-                    .outline()
-                    .app_label(t("Get a code"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.create_pairing_code(cx)))
-                    .into_any_element(),
-            };
-            card = card.child(Self::row(
-                "Add a device to the account",
-                Some(t("A one-time code for “Join with an account code” on a machine that is not signed in.").into()),
-                pairing,
-                cx,
-            ));
-        }
         access = access
             .child(Self::row(
                 "Connect a device",
@@ -2955,19 +3157,10 @@ impl Settings {
                     .on_click(cx.listener(|this, _, window, cx| this.open_connect(window, cx)))
                     .into_any_element(),
                 cx,
-            ))
-            .child(Self::row(
-                "Verify access",
-                Some(t("When another machine connects to this one, type the connection code it shows.").into()),
-                Button::new("verify-access")
-                    .outline()
-                    .app_label(t("Verify"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_verify(window, cx)))
-                    .into_any_element(),
-                cx,
             ));
+        // The machine, then the ways another one connects to it.
         div()
-            .child(Self::subheading("This device", cx))
+            .child(Self::tab_toolbar(t("This machine's name, account and sharing, and how other devices connect to it.").into(), None, cx))
             .child(Self::card(card, cx))
             .child(notes)
             .child(Self::subheading("Access", cx))
@@ -3004,55 +3197,18 @@ impl Settings {
     fn render_other_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let measuring = self.measuring;
-        let mut card = div().child(
-            Self::subheading("Other devices", cx)
-                .child(
-                    Button::new("refresh-devices")
-                        .ghost()
-                        .app_icon(IconName::RefreshCw)
-                        .app_label(if measuring { t("Measuring…") } else { t("Refresh") })
-                        .disabled(measuring)
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-                )
-        );
+        // The toolbar is a row of its own; the list goes under it.
+        let card = div().child(Self::tab_toolbar(
+            t("Other devices connected by scanning the QR code or entering the authorization code.").into(),
+            Button::new("refresh-devices")
+                .outline()
+                .app_icon(IconName::RefreshCw)
+                .app_label(if measuring { t("Measuring…") } else { t("Refresh") })
+                .disabled(measuring)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+            cx,
+        ));
         let _ = window;
-
-        // Devices asking to connect.
-        for (ix, request) in peer::requests().into_iter().enumerate() {
-            let key = request.public_key.clone();
-            card = card.child(
-                div()
-                    .my_2()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.primary.opacity(0.08))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(TEXT)
-                            .child(tf("{name} asks to connect to this device", &[("name", request.name.clone())])),
-                    )
-                    .child(
-                        Button::new(("decline-request", ix))
-                            .ghost()
-                            .app_label(t("Decline"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                peer::decline(&key);
-                                cx.notify();
-                                this.load_devices(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(("verify-request", ix))
-                            .primary()
-                            .app_label(t("Verify"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_verify(window, cx))),
-                    ),
-            );
-        }
 
         let list: AnyElement = match &self.devices {
             None => div().py_3().text_size(TEXT).text_color(theme.muted_foreground).child(t("Loading…")).into_any_element(),
@@ -3089,7 +3245,7 @@ impl Settings {
     fn render_link(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let close_label = match &self.link {
-            Some(Link::Connect { connected: true, .. }) | Some(Link::Verify { done: Some(_), .. }) => t("Done"),
+            Some(Link::Connect { connected: true, .. }) => t("Done"),
             _ => t("Cancel"),
         };
         let close = Button::new("close-link")
@@ -3124,48 +3280,19 @@ impl Settings {
                     }
                     (Some(offer), false) => {
                         panel = panel
-                            .child(muted(tf(
-                                "On {name}, open Settings → Devices, click Verify access and type this connection code:",
-                                &[("name", offer.name.clone())],
-                            )))
                             .child(
                                 div()
-                                    .py_2()
                                     .flex()
                                     .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_size(px(28.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family("Menlo")
-                                            .child(offer.code.clone()),
-                                    )
-                                    .child({
-                                        let code = offer.code.clone();
-                                        let copied = self.code_copied;
-                                        Button::new("copy-connection-code")
-                                            .outline()
-                                            .small()
-                                            .app_icon(if copied { IconName::Check } else { IconName::Copy })
-                                            .app_label(if copied { t("Copied") } else { t("Copy") })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                                                this.code_copied = true;
-                                                cx.notify();
-                                                cx.spawn(async move |this, cx| {
-                                                    cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-                                                    this.update(cx, |this, cx| {
-                                                        this.code_copied = false;
-                                                        cx.notify();
-                                                    })
-                                                    .ok();
-                                                })
-                                                .detach();
-                                            }))
-                                    }),
+                                    .gap_2()
+                                    .text_size(TEXT)
+                                    .child(Icon::new(IconName::LoaderCircle).size(ICON).text_color(theme.muted_foreground))
+                                    .child(tf(
+                                        "Asked {name} to connect. Waiting for someone there to accept in Settings → Devices…",
+                                        &[("name", offer.name.clone())],
+                                    )),
                             )
-                            .child(muted(tf("Waiting for {name} to verify…", &[("name", offer.name.clone())])));
+                            .child(muted(tf("Security code: {code} (the same on both screens)", &[("code", offer.code.clone())])));
                     }
                     (None, _) if *contacting => {
                         panel = panel.child(muted(t("Contacting the other device…").into()));
@@ -3189,45 +3316,6 @@ impl Settings {
                                             .primary()
                                             .app_label(t("Next"))
                                             .on_click(cx.listener(|this, _, _, cx| this.submit_connect(cx))),
-                                    ),
-                            );
-                    }
-                }
-                if let Some(error) = error {
-                    panel = panel.child(div().text_size(TEXT).text_color(theme.danger).child(error.clone()));
-                }
-            }
-            Some(Link::Verify { done, error }) => {
-                panel = panel.child(div().text_size(TEXT).font_weight(FontWeight::SEMIBOLD).child(t("Verify access")));
-                match done {
-                    Some(name) => {
-                        panel = panel.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(TEXT)
-                                .child(Icon::new(IconName::CircleCheck).size(ICON).text_color(theme.success))
-                                .child(tf("{name} is connected to this device.", &[("name", name.clone())])),
-                        );
-                    }
-                    None => {
-                        let input = self.verify_input.clone();
-                        panel = panel
-                            .child(muted(t("Type the connection code shown on the device that is connecting.").into()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when_some(input, |this, input| {
-                                        this.child(div().w(px(180.)).child(Input::new(&input).text_size(TEXT)))
-                                    })
-                                    .child(
-                                        Button::new("submit-verify")
-                                            .primary()
-                                            .app_label(t("Verify"))
-                                            .on_click(cx.listener(|this, _, window, cx| this.submit_verify(window, cx))),
                                     ),
                             );
                     }
@@ -3276,7 +3364,7 @@ impl Settings {
             Some(other) => detail.push(other.into()),
         }
         if pending {
-            detail.push(t("waiting for it to verify the connection code").into());
+            detail.push(t("waiting for it to accept").into());
         } else if device.requires_pairing {
             detail.push(t("only accepts end-to-end encrypted devices").into());
         } else if !device.online() {
@@ -3358,7 +3446,7 @@ impl Settings {
 
         let confirm = self.confirm.clone();
         let peer_key = device.peer.as_ref().map(|p| p.public_key.clone());
-        let actions: AnyElement = match (&confirm, &peer_key) {
+        let (actions, confirmation) = match (&confirm, &peer_key) {
             (Some(Confirm::Unpair(key)), Some(mine)) if key == mine => {
                 let key = key.clone();
                 let question = if device.via_account {
@@ -3366,20 +3454,27 @@ impl Settings {
                 } else {
                     tf("Remove {name}? It can no longer reach this device, nor this device it.", &[("name", device.name.clone())])
                 };
-                self.confirm_row(ix, question, cx.listener(move |this, _, _, cx| {
-                    peer::remove(&key);
-                    this.confirm = None;
-                    this.after_account_change(cx);
-                }), cx)
+                let confirmation = self.confirm_row(
+                    ix,
+                    question,
+                    cx.listener(move |this, _, _, cx| {
+                        peer::remove(&key);
+                        this.confirm = None;
+                        this.after_account_change(cx);
+                    }),
+                    cx,
+                );
+                (None, Some(confirmation))
             }
             (Some(Confirm::Revoke(id)), _) if *id == device.id => {
                 let id = id.clone();
-                self.confirm_row(
+                let confirmation = self.confirm_row(
                     ix,
                     tf("Remove {name} from the account? It has to sign in again to come back.", &[("name", device.name.clone())]),
                     cx.listener(move |this, _, _, cx| this.device_action(remote::revoke(id.clone()), cx)),
                     cx,
-                )
+                );
+                (None, Some(confirmation))
             }
             _ => {
                 let mut row = div().flex().items_center().gap_1();
@@ -3412,7 +3507,7 @@ impl Settings {
                             })),
                     );
                 }
-                row.into_any_element()
+                (Some(row), None)
             }
         };
 
@@ -3471,8 +3566,9 @@ impl Settings {
                             }),
                     )
                     .when_some(e2e, |this, e2e| this.child(e2e))
-                    .child(actions),
+                    .when_some(actions, |this, actions| this.child(actions)),
             )
+            .when_some(confirmation, |this, confirmation| this.child(confirmation))
             .into_any_element()
     }
 
@@ -3482,29 +3578,37 @@ impl Settings {
         question: String,
         on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Div {
         div()
+            .w_full()
+            .min_w_0()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_2()
-            .max_w(px(420.))
+            .pt_2()
             .child(div().text_size(TEXT).text_color(cx.theme().muted_foreground).child(question))
             .child(
-                Button::new(("confirm-cancel", ix))
-                    .ghost()
-                    .app_label(t("Cancel"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm = None;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new(("confirm-cancel", ix))
+                            .ghost()
+                            .app_label(t("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("confirm-ok", ix))
+                            .primary()
+                            .app_label(t("Confirm"))
+                            .on_click(on_confirm),
+                    ),
             )
-            .child(
-                Button::new(("confirm-ok", ix))
-                    .primary()
-                    .app_label(t("Confirm"))
-                    .on_click(on_confirm),
-            )
-            .into_any_element()
     }
 }
 

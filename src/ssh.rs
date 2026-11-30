@@ -764,6 +764,22 @@ pub async fn connect(machine: &str) -> Result<remote::Ws> {
 
 // ---- What CodeAny on a device would do --------------------------------------
 
+/// Read the project's branch on the existing SSH backend. A detached checkout
+/// reports HEAD; a directory outside a worktree reports no branch.
+pub async fn current_branch(machine: &str, project: &Path) -> Result<Option<String>> {
+    let backend = crate::agl_bridge::backend(Some(machine));
+    let script = r#"git -C "$1" symbolic-ref --quiet --short HEAD || git -C "$1" rev-parse --abbrev-ref HEAD"#;
+    let out = backend.call("exec", json!({
+        "argv": ["sh", "-c", script, "sh", project],
+        "timeout_ms": 5_000,
+    })).await?;
+    Ok(out["stdout"].as_str()
+        .filter(|_| out["exit_code"].as_i64() == Some(0))
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned))
+}
+
 /// The working folder on `machine` of thread `id`, which has no project.
 pub async fn thread_dir(machine: &str, id: u64) -> Result<PathBuf> {
     let script = format!("d=\"$HOME/{REMOTE_DIR}/threads/$0\"; mkdir -p \"$d\" && printf %s \"$d\"");

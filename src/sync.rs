@@ -11,6 +11,8 @@
 //! - `threads.put {thread}`: a thread another device started or continued
 //!   here, written back;
 //! - `threads.delete {id}`;
+//! - `workspaces.list`, `workspaces.put {workspace}`, `workspaces.delete {id}`:
+//!   the workspaces that live here, which every other device shows;
 //! - `projects.logo {path}`: a project's logo, as the sidebar shows it;
 //! - `git.project {path}`: the current branch and available local branches;
 //! - `git.prepare {id, path, branch, worktree}`: prepare a thread's checkout.
@@ -133,8 +135,11 @@ pub enum Incoming {
     Resend { machine: String, listed: HashSet<u64> },
     /// Another device made a workspace that lives here.
     PutWorkspace(Workspace),
-    /// The workspaces that live on `machine`, as it has them now.
-    Workspaces { machine: String, list: Vec<Workspace> },
+    /// Another device deleted a workspace that lives here.
+    DeleteWorkspace(String),
+    /// The workspaces that live on `machine` (called `name`), as it has
+    /// them now: every one of them shows here.
+    Workspaces { machine: String, name: String, list: Vec<Workspace> },
     /// A thread `machine` no longer has.
     Gone { machine: String, id: u64 },
 }
@@ -246,6 +251,17 @@ pub async fn put_workspace(machine: String, mut workspace: Workspace) -> anyhow:
     workspace.device_name = None;
     agl_bridge::backend_for(Some(&machine), SERVICE)
         .call("workspaces.put", json!({ "workspace": workspace }))
+        .await
+        .map(|_| ())
+}
+
+/// Delete a workspace on the device it lives on.
+pub async fn delete_workspace(machine: String, id: String) -> anyhow::Result<()> {
+    if !mirrors(&machine) {
+        return Ok(());
+    }
+    agl_bridge::backend_for(Some(&machine), SERVICE)
+        .call("workspaces.delete", json!({ "id": id }))
         .await
         .map(|_| ())
 }
@@ -470,6 +486,11 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         "workspaces.list" => Ok(serde_json::to_value(&STATE.lock().unwrap().workspaces)?),
+        "workspaces.delete" => {
+            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+            send(Incoming::DeleteWorkspace(id.to_string()));
+            Ok(json!({ "ok": true }))
+        }
         "workspaces.put" => {
             let mut workspace: Workspace = serde_json::from_value(params["workspace"].clone())?;
             workspace.device = None;
@@ -580,7 +601,7 @@ async fn poll() {
         // An older CodeAny there has no workspaces to list.
         if let Ok(list) = backend.call("workspaces.list", json!({})).await {
             if let Ok(list) = serde_json::from_value::<Vec<Workspace>>(list) {
-                send(Incoming::Workspaces { machine: machine.clone(), list });
+                send(Incoming::Workspaces { machine: machine.clone(), name: name.clone(), list });
             }
         }
         let Ok(list) = backend.call("threads.list", json!({})).await else { continue };
@@ -594,9 +615,12 @@ async fn poll() {
                     let key = (machine.clone(), s.id);
                     let here = state.known.get(&key);
                     // Ours not yet written back wins until it is.
+                    // A settled one is fetched too when a copy came here
+                    // through another route to the device (it replaces that).
+                    let elsewhere = || state.known.keys().any(|(m, id)| *id == s.id && m != &machine);
                     !state.dirty.contains_key(&key)
                         && here != Some(&s.fp)
-                        && (here.is_some() || !s.fp.settled)
+                        && (here.is_some() || !s.fp.settled || elsewhere())
                 })
                 .collect();
             fresh.sort_by_key(|s| std::cmp::Reverse(s.fp.updated_at));

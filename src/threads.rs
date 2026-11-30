@@ -332,9 +332,75 @@ pub struct Thread {
     /// The scheduled task that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// How large the agent's context was after its last turn, as it
+    /// reported: what the next message sends again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
     pub items: Vec<ChatItem>,
     pub updated_at: u64,
 }
+
+/// The tokens in an agent's context window, and the window's size when known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+}
+
+impl ContextUsage {
+    /// Read a turn's `usage` as agl passes it on. Claude Code sums the
+    /// turn's requests in `usage` but keeps its last one in
+    /// `usage.iterations`; Codex reports the last request in
+    /// `last`; ACP agents report `used` and `size`.
+    pub fn from_turn(usage: &serde_json::Value) -> Option<Self> {
+        let n = |v: &serde_json::Value, key: &str| v[key].as_u64().unwrap_or(0);
+        // Claude Code
+        if let Some(last) = usage["usage"]["iterations"].as_array().and_then(|i| i.last()) {
+            let tokens = n(last, "input_tokens")
+                + n(last, "cache_read_input_tokens")
+                + n(last, "cache_creation_input_tokens")
+                + n(last, "output_tokens");
+            let window = usage["model_usage"]
+                .as_object()
+                .and_then(|models| models.values().filter_map(|m| m["contextWindow"].as_u64()).max());
+            return (tokens > 0).then_some(Self { tokens, window });
+        }
+        // Codex: input already counts the cached part.
+        if let Some(last) = usage.get("last").filter(|l| l.is_object()) {
+            let tokens = last["totalTokens"]
+                .as_u64()
+                .unwrap_or_else(|| n(last, "inputTokens") + n(last, "outputTokens"));
+            let window = usage["modelContextWindow"].as_u64();
+            return (tokens > 0).then_some(Self { tokens, window });
+        }
+        // ACP `usage_update`
+        if let Some(used) = usage["used"].as_u64() {
+            return (used > 0).then_some(Self { tokens: used, window: usage["size"].as_u64() });
+        }
+        None
+    }
+}
+
+/// A token count in a few characters: 950, 12.5k, 222k, 1M.
+pub fn format_tokens(n: u64) -> String {
+    let short = |value: f64, unit: &str| {
+        let text = if value < 10.0 { format!("{value:.1}") } else { format!("{value:.0}") };
+        format!("{}{unit}", text.trim_end_matches(".0"))
+    };
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => short(n as f64 / 1_000.0, "k"),
+        _ => short(n as f64 / 1_000_000.0, "M"),
+    }
+}
+
+/// After this long without a turn an agent's prompt cache has expired (Claude
+/// Code keeps it for an hour), so the next message pays for the whole
+/// context again.
+pub const CACHE_TTL_SECS: u64 = 60 * 60;
+/// A context worth warning about before it is sent again uncached.
+pub const LARGE_CONTEXT_TOKENS: u64 = 100_000;
 
 /// Transcripts handed to another agent keep at most this many characters.
 const MAX_HANDOFF_CHARS: usize = 60_000;
@@ -358,9 +424,26 @@ impl Thread {
             start_branch: None,
             settled: false,
             task: None,
+            context: None,
             items: Vec::new(),
             updated_at: now_secs(),
         }
+    }
+
+    /// When the last turn ended, if one has.
+    pub fn last_turn_at(&self) -> Option<u64> {
+        self.items.iter().rev().find_map(|item| match item {
+            ChatItem::TurnEnd { at, .. } => Some(*at),
+            _ => None,
+        })?
+    }
+
+    /// The context the next message would send uncached, when it is large:
+    /// the agent last answered longer ago than its cache lasts.
+    pub fn stale_large_context(&self, now: u64) -> Option<u64> {
+        let context = self.context?;
+        let idle = now.saturating_sub(self.last_turn_at()?);
+        (context.tokens >= LARGE_CONTEXT_TOKENS && idle >= CACHE_TTL_SECS).then_some(context.tokens)
     }
 
     /// Where the agent works: its worktree, the project, or for a local thread without
@@ -407,6 +490,8 @@ impl Thread {
         if agent != self.agent {
             // Efforts are per model family; let the new agent use its default.
             self.effort = None;
+            // The new agent's context is its own, unknown until it answers.
+            self.context = None;
         }
         self.agent = agent;
         self.model = model;
@@ -599,9 +684,13 @@ impl Thread {
                 outcome,
                 error,
                 timing,
+                usage,
                 ..
             } => {
                 self.finish_running_tools();
+                if let Some(context) = usage.as_ref().and_then(ContextUsage::from_turn) {
+                    self.context = Some(context);
+                }
                 match outcome.as_str() {
                     "completed" => {
                         // Some agents (OMP over ACP) report a provider's
@@ -1628,5 +1717,81 @@ mod workspace_tests {
         store.drop_foreign_tabs();
         assert_eq!((store.tabs[0].tabs.clone(), store.tabs[0].active), (vec![Some(1), None], 1));
         assert_eq!(store.tabs[1].tabs, [Some(2), Some(3)]);
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ended(thread: &mut Thread, usage: Value) {
+        thread.apply(AgentEvent::TurnEnded {
+            turn_id: "t".into(),
+            outcome: "completed".into(),
+            error: None,
+            usage: Some(usage),
+            timing: None,
+            text: None,
+        });
+    }
+
+    #[test]
+    fn claude_context_is_its_last_request_not_the_turns_sum() {
+        // A two-request turn, as Claude Code reports it.
+        let usage = json!({
+            "usage": {
+                "input_tokens": 4, "cache_creation_input_tokens": 18987,
+                "cache_read_input_tokens": 40226, "output_tokens": 283,
+                "iterations": [{"input_tokens": 2, "cache_read_input_tokens": 27673,
+                                "cache_creation_input_tokens": 3867, "output_tokens": 218}],
+            },
+            "model_usage": {"claude-haiku-5-5": {"contextWindow": 1_000_000}},
+        });
+        assert_eq!(
+            ContextUsage::from_turn(&usage),
+            Some(ContextUsage { tokens: 2 + 27673 + 3867 + 218, window: Some(1_000_000) })
+        );
+    }
+
+    #[test]
+    fn token_counts_read_short() {
+        assert_eq!(format_tokens(950), "950");
+        assert_eq!(format_tokens(2_500), "2.5k");
+        assert_eq!(format_tokens(48_700), "49k");
+        assert_eq!(format_tokens(222_400), "222k");
+        assert_eq!(format_tokens(1_000_000), "1M");
+        assert_eq!(format_tokens(2_500_000), "2.5M");
+    }
+
+    #[test]
+    fn codex_and_acp_contexts() {
+        let codex = json!({"total": {"totalTokens": 900_000}, "last": {"totalTokens": 52_000}, "modelContextWindow": 272_000});
+        assert_eq!(ContextUsage::from_turn(&codex), Some(ContextUsage { tokens: 52_000, window: Some(272_000) }));
+        let acp = json!({"sessionUpdate": "usage_update", "used": 8000, "size": 200_000});
+        assert_eq!(ContextUsage::from_turn(&acp), Some(ContextUsage { tokens: 8000, window: Some(200_000) }));
+        assert_eq!(ContextUsage::from_turn(&json!({"usage": {"input_tokens": 5}})), None);
+    }
+
+    #[test]
+    fn a_large_context_is_stale_once_the_cache_has_expired() {
+        let mut thread = Thread::new(None, "claude".into(), "full".into());
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
+        let ended_at = thread.last_turn_at().unwrap();
+        assert_eq!(thread.stale_large_context(ended_at + 60), None);
+        assert_eq!(thread.stale_large_context(ended_at + CACHE_TTL_SECS), Some(150_000));
+
+        // A turn without usage keeps the last known size.
+        ended(&mut thread, json!({}));
+        assert_eq!(thread.context.map(|c| c.tokens), Some(150_000));
+
+        // Small contexts are not worth a warning.
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 20_000}]}}));
+        assert_eq!(thread.stale_large_context(ended_at + 10 * CACHE_TTL_SECS), None);
+
+        // Another agent's context is not this one's.
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
+        thread.switch("codex".into(), None, "Claude".into(), "Codex".into());
+        assert_eq!(thread.context, None);
     }
 }

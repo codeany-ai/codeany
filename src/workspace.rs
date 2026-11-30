@@ -383,7 +383,7 @@ impl Workspace {
             mode,
             editor_window: None,
             main_window,
-            settings: cx.new(|_| crate::settings::Settings::new(&agent_panel)),
+            settings: cx.new(|cx| crate::settings::Settings::new(&agent_panel, cx)),
             chat_view: cx.new(|cx| crate::panel_views::ChatView::new(agent_panel.clone(), cx)),
             sidebar_view: cx.new(|cx| crate::panel_views::SidebarView::new(agent_panel.clone(), cx)),
             agent_panel,
@@ -1082,13 +1082,22 @@ impl Workspace {
             AgentPanelEvent::OpenProjectInEditor { machine, project } => {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
             }
-            AgentPanelEvent::OpenSettings => self.open_settings(&OpenSettings, window, cx),
             AgentPanelEvent::OpenAgentSettings => {
                 self.settings.update(cx, |settings, cx| settings.show_agents(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
+            AgentPanelEvent::OpenWorkspaceSettings => {
+                self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
+                self.open_settings(&OpenSettings, window, cx);
+            }
             AgentPanelEvent::RunInTerminal(command) => {
                 self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
+            }
+            AgentPanelEvent::ShowAgentOperation(title, terminal) => {
+                window.close_dialog(cx);
+                self.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.show_terminal_session(title.clone(), terminal.clone(), window, cx);
+                });
             }
             AgentPanelEvent::TasksChanged => {
                 self.settings.update(cx, |_, cx| cx.notify());
@@ -1209,6 +1218,8 @@ impl Workspace {
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.settings.clone();
+        let machine = self.agent_panel.read(cx).workspace_machine();
+        settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
         window.open_dialog(cx, move |dialog, window, _| {
             // Centre it vertically; the dialog snaps up itself when it overflows.
             let top = ((window.viewport_size().height - px(crate::settings::HEIGHT)) / 2.).max(px(24.));
@@ -1289,7 +1300,7 @@ impl Workspace {
                 };
                 let project = thread.project.as_ref().map(|path| crate::threads::project_label(path));
                 let mode = project.as_ref().map(|_| {
-                    t(if thread.worktree.is_some() { "Worktree" } else { "Local" }).to_string()
+                    t(if thread.worktree.is_some() { "Worktree" } else { "Current folder" }).to_string()
                 });
                 let mut context = vec![device, project.unwrap_or_else(|| t("Chats only").into())];
                 context.extend(mode);
@@ -1986,7 +1997,7 @@ impl Workspace {
             .unwrap_or_else(|| t("No project").into());
         let checkout = match (&dir, &project) {
             (Some(dir), Some(project)) if dir != project => t("Worktree"),
-            (_, Some(_)) => t("Local"),
+            (_, Some(_)) => t("Current folder"),
             _ => t("No project"),
         };
         let git = snapshot.and_then(|(_, git)| git.as_ref());
@@ -2051,19 +2062,48 @@ impl Workspace {
                 row("overview-diff", IconName::FileDiff, diff, IconName::ChevronRight)
                     .on_click(open_surface("diff")),
             ))
-            .child(self.overview_tasks(workspace, cx))
+            .children(self.overview_context(cx))
+            .children(self.overview_tasks(workspace, cx))
             .into_any_element()
     }
 
+    /// How much context the open thread sends its agent with each message;
+    /// amber once the window is nearly full.
+    fn overview_context(&self, cx: &App) -> Option<AnyElement> {
+        use crate::threads::format_tokens;
+        let theme = cx.theme();
+        let context = self.agent_panel.read(cx).thread_context()?;
+        let used = format_tokens(context.tokens);
+        let (label, nearly_full) = match context.window.filter(|w| *w > 0) {
+            Some(window) => (
+                tf("Context {used} / {window}", &[("used", used), ("window", format_tokens(window))]),
+                context.tokens.saturating_mul(10) >= window.saturating_mul(8),
+            ),
+            None => (tf("Context {used}", &[("used", used)]), false),
+        };
+        Some(
+            div().h(layout::CONTROL).px(layout::SPACE_2)
+                .flex().items_center().gap(layout::SPACE_2).min_w_0()
+                .child(Icon::new(IconName::ChartPie).size(ICON).flex_none().text_color(theme.muted_foreground))
+                .child(
+                    div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+                        .when(nearly_full, |this| this.text_color(theme.warning))
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The open thread's scheduled tasks: the ones that continue it, and
-    /// the one that started it. With no thread open, a way to the rest.
-    fn overview_tasks(&self, workspace: WeakEntity<Self>, cx: &App) -> AnyElement {
+    /// the one that started it. Nothing when it has none.
+    fn overview_tasks(&self, workspace: WeakEntity<Self>, cx: &App) -> Option<AnyElement> {
         use crate::tasks::RunStatus;
         let theme = cx.theme();
-        let (thread, tasks) = match self.agent_panel.read(cx).thread_tasks() {
-            Some((thread, tasks)) => (Some(thread), tasks),
-            None => (None, Vec::new()),
-        };
+        let (thread, tasks) = self.agent_panel.read(cx).thread_tasks()?;
+        if tasks.is_empty() {
+            return None;
+        }
+        let thread = Some(thread);
         let now = chrono::Local::now().timestamp();
         // Open Settings on its tasks, then do `then` there.
         let in_settings = |then: std::rc::Rc<dyn Fn(&mut crate::settings::Settings, &mut Window, &mut Context<crate::settings::Settings>)>| {
@@ -2156,7 +2196,7 @@ impl Workspace {
                         .on_click(toggle),
                 )
         });
-        div().flex().flex_col().child(header).children(rows).into_any_element()
+        Some(div().flex().flex_col().child(header).children(rows).into_any_element())
     }
 
     fn render_header(&mut self, reserve_window_buttons: bool, cx: &mut Context<Self>) -> impl IntoElement {

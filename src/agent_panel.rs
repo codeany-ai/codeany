@@ -36,7 +36,7 @@ use crate::{
     i18n::{t, tf},
     model_picker::{ModelPicker, ModelPickerEvent, model_display_name},
     project_avatar::{ProjectAvatar, avatar_size},
-    project_dialog::{DialogDevice, ProjectDialog, ProjectDialogEvent},
+    project_dialog::{ProjectDialog, ProjectDialogEvent},
     project_filter::{ProjectFilter, ProjectFilterEvent, ProjectSelection},
     workspace_switcher::{MenuDevice, WorkspaceMenu, WorkspaceMenuEvent},
     remote,
@@ -45,7 +45,7 @@ use crate::{
     threads::{
         ACCESS_LEVELS, ChatItem, Thread, ToolStatus, access_name, agent_name,
         UserMessage, clock_time, display_title, is_image_path,
-        Worktree, project_label, save_pasted_image,
+        Worktree, format_tokens, now_secs, project_label, save_pasted_image,
     },
 };
 use crate::style::{
@@ -89,13 +89,16 @@ pub enum AgentPanelEvent {
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
     TurnFinished,
-    OpenSettings,
     /// A scheduled task was added, changed, removed, or ran.
     TasksChanged,
     /// Run a command in the terminal on this device.
     RunInTerminal(String),
+    /// Move an existing agent operation into a terminal tab.
+    ShowAgentOperation(SharedString, Entity<crate::surfaces::TerminalSurface>),
     /// Open Settings → Agents, to install or turn on an agent.
     OpenAgentSettings,
+    /// Open Settings → Workspaces.
+    OpenWorkspaceSettings,
 }
 
 pub struct AgentPanel {
@@ -138,6 +141,8 @@ pub struct AgentPanel {
     picker_open: bool,
     /// Threads of closed tabs, most recent last, for reopening.
     closed_tabs: Vec<u64>,
+    /// Threads whose expired-cache warning was set aside.
+    stale_dismissed: HashSet<u64>,
     projects_expanded: bool,
     ungrouped_expanded: bool,
     /// Archived threads are listed at the foot of the sidebar, folded.
@@ -161,6 +166,7 @@ pub struct AgentPanel {
     attachments: Vec<PathBuf>,
     git_project: Option<(Option<String>, PathBuf)>,
     project_git: Option<ProjectGit>,
+    ssh_branch: Option<String>,
     git_poll: Option<Task<()>>,
     start_branch: Option<String>,
     /// The transcript, virtualized: one row per turn (and one for the
@@ -175,6 +181,10 @@ pub struct AgentPanel {
     chat_sigs: Vec<u64>,
     /// Whether the transcript keeps to its end, as the list last reported.
     follow: bool,
+    /// The transcript row at the top of the view, for the question rail.
+    chat_top: usize,
+    /// The question rail's mark under the pointer: its row.
+    rail_hover: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -280,10 +290,12 @@ impl AgentPanel {
             let panel = cx.weak_entity();
             chat_list.set_scroll_handler(move |event, _, cx| {
                 let following = event.is_following_tail;
+                let top = event.visible_range.start;
                 panel
                     .update(cx, |this, cx| {
-                        if this.follow != following {
+                        if this.follow != following || this.chat_top != top {
                             this.follow = following;
+                            this.chat_top = top;
                             cx.notify();
                         }
                     })
@@ -330,6 +342,7 @@ impl AgentPanel {
             picker,
             picker_open: false,
             closed_tabs: Vec::new(),
+            stale_dismissed: HashSet::new(),
             projects_expanded: true,
             ungrouped_expanded: true,
             archived_expanded: false,
@@ -350,6 +363,7 @@ impl AgentPanel {
             attachments: Vec::new(),
             git_project: None,
             project_git: None,
+            ssh_branch: None,
             git_poll: None,
             start_branch: None,
             chat_list,
@@ -357,6 +371,8 @@ impl AgentPanel {
             chat_turns: Vec::new(),
             chat_sigs: Vec::new(),
             follow: true,
+            chat_top: 0,
+            rail_hover: None,
             _subscriptions: subscriptions,
         }
     }
@@ -858,9 +874,25 @@ impl AgentPanel {
         }
         self.git_project = target.clone();
         self.project_git = None;
+        self.ssh_branch = None;
         self.start_branch = None;
         self.git_poll = target.map(|(machine, path)| cx.spawn(async move |this, cx| {
             loop {
+                if let Some(machine) = machine.as_deref().filter(|machine| crate::ssh::is_ssh(machine)) {
+                    let branch = crate::ssh::current_branch(machine, &path).await;
+                    if this.update(cx, |this, cx| {
+                        if let Ok(branch) = branch
+                            && branch != this.ssh_branch
+                        {
+                            this.ssh_branch = branch;
+                            cx.notify();
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
                 let git = match machine.as_deref() {
                     Some(machine) => agl_bridge::backend_for(Some(machine), crate::sync::SERVICE)
                         .call("git.project", serde_json::json!({ "path": path }))
@@ -1020,7 +1052,7 @@ impl AgentPanel {
         }
     }
 
-    fn machine_online(&self, machine: &str) -> bool {
+    pub(crate) fn machine_online(&self, machine: &str) -> bool {
         self.s().machine_online(machine)
     }
 
@@ -1040,6 +1072,11 @@ impl AgentPanel {
         let thread = self.active_thread()?;
         let tasks = self.s().store.tasks.iter().filter(|task| task.concerns(&thread)).cloned().collect();
         Some((thread.id, tasks))
+    }
+
+    /// How large the open thread's context was after its last turn.
+    pub(crate) fn thread_context(&self) -> Option<crate::threads::ContextUsage> {
+        self.active_thread()?.context
     }
 
     pub(crate) fn thread_title(&self, id: u64) -> Option<String> {
@@ -1162,6 +1199,28 @@ impl AgentPanel {
         self.s().store.save();
         // Every window's picker offers what is on now.
         self.hub.update(cx, |hub, cx| hub.announce(HubEvent::AgentsChanged, cx));
+    }
+
+    pub(crate) fn workspace_machine(&self) -> Option<String> {
+        self.machine.clone()
+    }
+
+    pub(crate) fn settings_devices(&self) -> Vec<(String, String)> {
+        self.s().hosts.iter().filter(|host| !host.is_self && (host.shares || host.ssh))
+            .map(|host| (host.id.clone(), host.name.clone())).collect()
+    }
+
+    pub(crate) fn device_agents_result(&self, machine: &str) -> Option<Result<Vec<AgentInfo>, String>> {
+        self.s().agents_cache.get(&Some(machine.to_owned())).cloned()
+    }
+
+    pub(crate) fn load_device_agents(&mut self, machine: String, refresh: bool, cx: &mut Context<Self>) {
+        if refresh {
+            self.sm().agents_cache.remove(&Some(machine.clone()));
+        }
+        if self.device_agents_result(&machine).is_none() {
+            self.detect_agents(Some(machine), cx);
+        }
     }
 
     /// This machine's agents, once detected (Settings → Agents).
@@ -1740,15 +1799,16 @@ impl AgentPanel {
 
     /// Open the dialog that makes a project, or renames `renaming`.
     pub(crate) fn open_project_dialog(&mut self, renaming: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut devices = vec![DialogDevice { id: None, name: tf("This machine ({name})", &[("name", remote::this_name())]), online: true }];
-        devices.extend(self.menu_devices().into_iter().map(|d| DialogDevice { id: Some(d.id), name: d.name, online: d.online }));
-        let (device, creating) = (self.machine.clone(), renaming.is_none());
+        // A project is made on the workspace's device: another device is
+        // another workspace.
+        let device = self.machine.clone();
+        let creating = renaming.is_none();
         let renaming = renaming.map(|project| {
             let name = project_label(&project);
             let icon = self.project_icon(&project);
             (project, name, icon)
         });
-        let dialog = cx.new(|cx| ProjectDialog::new(devices, device, renaming, window, cx));
+        let dialog = cx.new(|cx| ProjectDialog::new(device, renaming, window, cx));
         let subscription = cx.subscribe_in(&dialog, window, Self::on_project_dialog);
         self.project_dialog = Some((dialog.clone(), subscription));
         let content = dialog.clone();
@@ -1887,22 +1947,20 @@ impl AgentPanel {
     }
 
     /// A project called `name` in `dir` on `device` (`None`: this one): it
-    /// joins that device's workspace, and a new thread starts in it.
+    /// joins the workspace shown, whose device it is on, and a new thread
+    /// starts in it.
     fn add_project(&mut self, device: Option<String>, dir: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.machine != device {
-            self.switch_device(device.clone(), window, cx);
+        // The dialog offers the workspace's device only; one that switched
+        // workspace while it was up has no business with the folder.
+        if device != self.machine {
+            return;
         }
-        // The workspace shown, unless another window shows that device's:
-        // then the project is there when that window is looked at.
-        let shown = self.s().store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()).filter(|w| w.device == device).map(|w| w.id.clone());
-        let id = shown.or_else(|| self.s().store.workspaces.iter().find(|w| w.device == device).map(|w| w.id.clone()));
+        let id = self.workspace.clone();
         self.name_project(id, &dir, &name, cx);
         self.s().store.save();
-        if self.machine == device {
-            self.projects_expanded = true;
-            self.expanded_projects.insert(dir.clone());
-            self.new_thread_in_project(Some(dir), window, cx);
-        }
+        self.projects_expanded = true;
+        self.expanded_projects.insert(dir.clone());
+        self.new_thread_in_project(Some(dir), window, cx);
         cx.refresh_windows();
         cx.notify();
     }
@@ -2245,34 +2303,6 @@ impl AgentPanel {
         devices
     }
 
-    /// Show workspace `id`: its projects and chats, its device for new threads.
-    /// Run new threads on `device`: show its workspace, made if it has none.
-    fn switch_device(&mut self, device: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.s().store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()).filter(|w| w.device == device).map(|w| w.id.clone());
-        let id = current.or_else(|| self.s().store.workspaces.iter().find(|w| w.device == device).map(|w| w.id.clone()));
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let Some(machine) = device.clone() else { return };
-                let name = self.machine_name(&machine, None);
-                let ws = crate::threads::Workspace::new(name.clone(), Some("💻".into()), Some(machine.clone()), Some(name));
-                let id = ws.id.clone();
-                // One on another device is that device's record.
-                let put = crate::sync::put_workspace(machine, ws.clone());
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Err(err) = put.await {
-                            eprintln!("codeany: creating the workspace on its device failed: {err:#}");
-                        }
-                    })
-                    .detach();
-                self.sm().store.workspaces.push(ws);
-                id
-            }
-        };
-        self.activate_workspace(id, window, cx);
-    }
-
     /// This window's workspace was deleted: show one no window shows, or
     /// close the window when every other is shown already.
     fn leave_gone_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2335,92 +2365,111 @@ impl AgentPanel {
                 cx.notify();
             }
             WorkspaceMenuEvent::Create { title, icon, device } => {
-                let (device, device_name) = match device {
-                    Some((id, name)) => (Some(id.clone()), Some(name.clone())),
-                    None => (None, None),
-                };
-                let ws = crate::threads::Workspace::new(title.clone(), icon.clone(), device.clone(), device_name);
-                // One on another device is that device's record.
-                if let Some(machine) = device {
-                    let put = crate::sync::put_workspace(machine, ws.clone());
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Err(err) = put.await {
-                                eprintln!("codeany: creating the workspace on its device failed: {err:#}");
-                            }
-                        })
-                        .detach();
-                }
-                let id = ws.id.clone();
-                self.sm().store.workspaces.push(ws);
+                let id = self.create_workspace(title.clone(), icon.clone(), device.clone(), cx);
                 self.workspace_menu_open = false;
                 self.activate_workspace(id, window, cx);
             }
-            WorkspaceMenuEvent::Edit { id, title, icon } => {
-                if let Some(ws) = self.sm().store.workspaces.iter_mut().find(|w| &w.id == id) {
-                    ws.title = title.clone();
-                    ws.icon = icon.clone();
-                    if let Some(machine) = ws.device.clone() {
-                        let put = crate::sync::put_workspace(machine, ws.clone());
-                        cx.background_executor().spawn(async move { put.await.ok() }).detach();
-                    }
-                }
-                self.s().store.save();
-                cx.notify();
-            }
-            WorkspaceMenuEvent::Delete(id) => {
-                if !crate::threads::Workspace::deletable(&self.s().store.workspaces, id) {
-                    return;
-                }
-                let Some(ws) = self.s().store.workspaces.iter().find(|w| &w.id == id).cloned() else { return };
-                if ws.device.is_none() {
-                    // Its threads and projects go to the first workspace left here.
-                    for thread in self.sm().store.threads.iter_mut().filter(|t| t.workspace.as_ref() == Some(id)) {
-                        thread.workspace = None;
-                    }
-                    let projects = ws.projects.clone();
-                    if let Some(first) = self.sm().store.workspaces.iter_mut().find(|w| w.device.is_none() && &w.id != id) {
-                        for p in projects {
-                            if !first.projects.contains(&p) {
-                                first.projects.push(p);
-                            }
-                        }
-                    }
-                }
-                // A server's workspace is kept here alone: its conversations
-                // go with it, or they would bring it right back.
-                if ws.on_ssh_server() {
-                    let threads: Vec<u64> = {
-                        let s = self.s();
-                        s.store.threads.iter().filter(|t| s.store.workspace_of(t).is_some_and(|w| &w.id == id)).map(|t| t.id).collect()
-                    };
-                    self.hub.update(cx, |hub, cx| {
-                        for thread in threads {
-                            hub.remove_thread(thread, false, cx);
-                        }
-                    });
-                }
-                self.sm().store.workspaces.retain(|w| &w.id != id);
-                self.sm().store.ensure_workspaces(&remote::this_name());
-                self.s().store.save();
-                // This window and any other showing it move on.
-                self.hub.update(cx, |hub, cx| hub.announce(HubEvent::WorkspacesChanged, cx));
-                cx.notify();
-            }
-            WorkspaceMenuEvent::Mount(ws) => {
-                let id = ws.id.clone();
-                if !self.s().store.workspaces.iter().any(|w| w.id == id) {
-                    self.sm().store.workspaces.push(ws.clone());
-                }
+            WorkspaceMenuEvent::ManageWorkspaces => {
                 self.workspace_menu_open = false;
-                self.activate_workspace(id, window, cx);
-            }
-            WorkspaceMenuEvent::OpenSettings => {
-                self.workspace_menu_open = false;
-                cx.emit(AgentPanelEvent::OpenSettings);
+                cx.emit(AgentPanelEvent::OpenWorkspaceSettings);
                 cx.notify();
             }
         }
+    }
+
+    /// Every workspace this machine knows, its own and the ones mounted
+    /// from other devices (Settings → Workspaces).
+    pub(crate) fn workspaces(&self) -> Vec<crate::threads::Workspace> {
+        self.s().store.workspaces.clone()
+    }
+
+    /// The workspace this window shows.
+    pub(crate) fn workspace_id(&self) -> Option<String> {
+        self.workspace.clone()
+    }
+
+    /// How many conversations are in workspace `id`.
+    pub(crate) fn workspace_thread_count(&self, id: &str) -> usize {
+        let s = self.s();
+        s.store.threads.iter().filter(|t| s.store.workspace_of(t).is_some_and(|w| w.id == id)).count()
+    }
+
+    /// Make a workspace, here or on another device (`device`: its id and
+    /// name), which keeps the record of it; its id.
+    pub(crate) fn create_workspace(
+        &mut self,
+        title: String,
+        icon: Option<String>,
+        device: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let (device, device_name) = device.map_or((None, None), |(id, name)| (Some(id), Some(name)));
+        let ws = crate::threads::Workspace::new(title, icon, device.clone(), device_name);
+        // One on another device is that device's record.
+        if let Some(machine) = device {
+            let put = crate::sync::put_workspace(machine, ws.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = put.await {
+                        eprintln!("codeany: creating the workspace on its device failed: {err:#}");
+                    }
+                })
+                .detach();
+        }
+        let id = ws.id.clone();
+        self.sm().store.workspaces.push(ws);
+        self.s().store.save();
+        cx.notify();
+        id
+    }
+
+    /// Rename workspace `id` or change its icon, on its device too.
+    pub(crate) fn edit_workspace(&mut self, id: &str, title: String, icon: Option<String>, cx: &mut Context<Self>) {
+        if let Some(ws) = self.sm().store.workspaces.iter_mut().find(|w| w.id == id) {
+            ws.title = title;
+            ws.icon = icon;
+            if let Some(machine) = ws.device.clone() {
+                let put = crate::sync::put_workspace(machine, ws.clone());
+                cx.background_executor().spawn(async move { put.await.ok() }).detach();
+            }
+        }
+        self.s().store.save();
+        cx.notify();
+    }
+
+
+    /// Delete workspace `id`, on the device it lives on too; the windows
+    /// showing it move on. Why not, when that device would not.
+    pub(crate) fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let Some(ws) = self.s().store.workspaces.iter().find(|w| w.id == id).cloned() else { return Task::ready(Ok(())) };
+        if !crate::threads::Workspace::deletable(&self.s().store.workspaces, id) {
+            return Task::ready(Ok(()));
+        }
+        // Another device keeps the record: it is deleted there first, or the
+        // next list of its workspaces would bring it right back.
+        let Some(machine) = ws.device.clone().filter(|_| !ws.on_ssh_server()) else {
+            self.hub.update(cx, |hub, cx| hub.delete_workspace(id, cx));
+            cx.notify();
+            return Task::ready(Ok(()));
+        };
+        let device = self.machine_name(&machine, ws.device_name.as_deref());
+        let delete = crate::sync::delete_workspace(machine, ws.id.clone());
+        let id = ws.id.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = delete.await {
+                let err = format!("{err:#}");
+                return Err(if err.contains("unknown method") {
+                    tf("CodeAny on {device} is too old to delete its workspaces from here: update it there first.", &[("device", device)])
+                } else {
+                    tf("Could not delete the workspace on {device}: {err}", &[("device", device), ("err", err)])
+                });
+            }
+            this.update(cx, |this, cx| {
+                this.hub.update(cx, |hub, cx| hub.delete_workspace(&id, cx));
+                cx.notify();
+            })
+            .map_err(|_| "the app is closing".to_string())
+        })
     }
 
     /// The workspace menu's button: the workspace shown, its device when it
@@ -2928,7 +2977,16 @@ impl AgentPanel {
             .flex()
             .flex_col()
             .bg(theme.background)
-            .child(div().id("messages").flex_1().min_h_0().min_w_0().child(rows))
+            .child(
+                div()
+                    .id("messages")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(rows)
+                    .children(self.render_question_rail(cx)),
+            )
             .when(!self.follow, |this| {
                 // Back to the newest message, and following it again.
                 this.child(
@@ -2969,6 +3027,145 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// The questions asked in the conversation shown, as (row, question on
+    /// one line, the first paragraph of its answer as Markdown).
+    fn rail_questions(&self) -> Vec<(usize, String, String)> {
+        let Some(thread) = self.active_thread() else { return Vec::new() };
+        let one_line = |text: &str, max: usize| {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            match flat.char_indices().nth(max) {
+                Some((cut, _)) => format!("{}…", &flat[..cut]),
+                None => flat,
+            }
+        };
+        self.chat_turns
+            .iter()
+            .enumerate()
+            .filter_map(|(row, turn)| {
+                let ChatItem::User(message) = thread.items.get(turn.user?)? else { return None };
+                let question = if message.text.trim().is_empty() && !message.images.is_empty() {
+                    "🖼".to_string()
+                } else {
+                    one_line(&message.text, 80)
+                };
+                let answer = turn
+                    .visible
+                    .iter()
+                    .chain(turn.work.iter().rev())
+                    .find_map(|&ix| match thread.items.get(ix) {
+                        Some(ChatItem::Assistant(text)) => first_paragraph(&without_control_lines(text)),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                Some((row, question, answer))
+            })
+            .collect()
+    }
+
+    /// A mark per question down the transcript's left edge, the one in view
+    /// drawn longer: pointing at one shows the question and the start of its
+    /// answer, clicking one scrolls to it.
+    fn render_question_rail(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let questions = self.rail_questions();
+        if questions.len() < 2 {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        // The question whose turn the view's top is in.
+        let current = questions.iter().rposition(|(row, _, _)| *row <= self.chat_top).unwrap_or(0);
+        // Many questions pack closer, so the rail stays short.
+        let slot = px((360. / questions.len() as f32).clamp(4., 12.));
+        let marks = questions.into_iter().enumerate().map(|(n, (row, question, answer))| {
+            let here = n == current;
+            let hovered = self.rail_hover == Some(row);
+            div()
+                .id(("question-mark", row))
+                .relative()
+                .w(px(24.))
+                .h(slot)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .h(px(2.))
+                        .w(px(if here || hovered { 16. } else { 8. }))
+                        .rounded_full()
+                        .bg(if here || hovered { theme.foreground } else { theme.muted_foreground.opacity(0.4) }),
+                )
+                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                    if *hovering {
+                        this.rail_hover = Some(row);
+                    } else if this.rail_hover == Some(row) {
+                        this.rail_hover = None;
+                    }
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.follow = false;
+                    this.chat_list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+                    cx.notify();
+                }))
+                .when(hovered, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(28.))
+                            .top(px(-12.))
+                            .w(px(320.))
+                            .p(layout::SPACE_3)
+                            .flex()
+                            .flex_col()
+                            .gap(layout::SPACE_1)
+                            .rounded(layout::RADIUS)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.popover)
+                            .shadow_md()
+                            .text_size(TEXT)
+                            .child(
+                                div()
+                                    .text_color(theme.foreground)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(question),
+                            )
+                            .when(!answer.is_empty(), |this| {
+                                // At most three lines: clamped with an ellipsis,
+                                // and cut at that height whatever block it is.
+                                this.child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .line_height(relative(1.6))
+                                        .line_clamp(3)
+                                        .max_h(rems(1.6 * 3.))
+                                        .overflow_hidden()
+                                        .child(crate::style::markdown(
+                                            ("rail-answer", row),
+                                            normalize_message_bold(&answer).into_owned(),
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    )
+                })
+        });
+        Some(
+            div()
+                .absolute()
+                .left(layout::SPACE_3)
+                .top_0()
+                .bottom_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(div().flex().flex_col().children(marks))
+                .into_any_element(),
+        )
+    }
+
     /// Bring the transcript's rows up to date with thread `id`: one per
     /// turn, then the "Working…" line while it runs, then a bottom margin.
     /// Rows whose signature changed are measured again; the others keep
@@ -2977,6 +3174,8 @@ impl AgentPanel {
         let Some((turns, sigs)) = self.chat_rows(id) else { return };
         if self.chat_thread != Some(id) {
             self.chat_thread = Some(id);
+            self.chat_top = 0;
+            self.rail_hover = None;
             self.chat_list.reset(sigs.len());
             if self.follow {
                 self.chat_list.set_follow_mode(FollowMode::Tail);
@@ -3161,6 +3360,7 @@ impl AgentPanel {
         let expanded = self.expanded.contains(&key);
         match item {
             ChatItem::User(message) => div()
+                .group("user-message")
                 .flex()
                 .flex_col()
                 .items_end()
@@ -3207,24 +3407,51 @@ impl AgentPanel {
                             .child(gpui_kit::base::SelectableText::new(("user-message", ix), message.text.clone())),
                     )
                 })
+                // Copy and resend, shown while the pointer is over the message.
                 .when(!message.text.is_empty() || !message.images.is_empty(), |this| {
+                    let copied = self.copied == Some((thread_id, ix));
+                    let text = message.text.clone();
                     let message = message.clone();
                     this.child(
-                        Button::new(("resend-user-message", ix))
-                            .ghost()
-                            .small()
-                            .text_color(theme.muted_foreground)
-                            .app_icon(IconName::RotateCcw)
-                            .accessibility_label(t("Resend"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.attachments.clone_from(&message.images);
-                                this.composer.update(cx, |composer, cx| {
-                                    composer.set_value(message.text.clone(), window, cx);
-                                    composer.focus(window, cx);
-                                });
-                                cx.notify();
-                            }))
-                            .app_tooltip(t("Resend")),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_1)
+                            .invisible()
+                            .group_hover("user-message", |this| this.visible())
+                            .when(!text.is_empty(), |this| {
+                                this.child(
+                                    Button::new(("copy-user-message", ix))
+                                        .ghost()
+                                        .small()
+                                        .text_color(theme.muted_foreground)
+                                        .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                                        .accessibility_label(t("Copy"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                            this.copied = Some((thread_id, ix));
+                                            cx.notify();
+                                        }))
+                                        .app_tooltip(t("Copy")),
+                                )
+                            })
+                            .child(
+                                Button::new(("resend-user-message", ix))
+                                    .ghost()
+                                    .small()
+                                    .text_color(theme.muted_foreground)
+                                    .app_icon(IconName::RotateCcw)
+                                    .accessibility_label(t("Resend"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.attachments.clone_from(&message.images);
+                                        this.composer.update(cx, |composer, cx| {
+                                            composer.set_value(message.text.clone(), window, cx);
+                                            composer.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .app_tooltip(t("Resend")),
+                            ),
                     )
                 })
                 .into_any_element(),
@@ -3717,124 +3944,26 @@ impl AgentPanel {
             .dropdown_caret(true)
     }
 
-    /// The machine the agent runs on: fixed for a thread, a choice for a new one.
-    fn render_machine_picker(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(thread) = thread {
-            let Some(machine) = thread.machine.as_deref() else {
-                return self.context_label("machine", IconName::Laptop, remote::this_name(), None, cx);
-            };
-            let name = self.machine_name(machine, thread.machine_name.as_deref());
-            let online = self.machine_online(machine);
-            let label = if online { name } else { tf("{name} · offline", &[("name", name.clone())]) };
-            return self.context_label("machine", IconName::Monitor, label, None, cx);
-        }
-        let current = self.machine.clone();
-        let (icon, label) = match &current {
-            Some(id) => (IconName::Monitor, self.machine_name(id, None)),
-            None => (IconName::Laptop, remote::this_name()),
+    /// Shown only while the device the agent runs on is offline: the
+    /// workspace already says which device it is (another device is another
+    /// workspace), so the bar names it just to say why nothing runs.
+    fn render_offline_device(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (machine, fallback) = match thread {
+            Some(thread) => (thread.machine.as_deref()?, thread.machine_name.as_deref()),
+            None => (self.machine.as_deref()?, None),
         };
-        // The workspace decides the device: pick another workspace to run
-        // somewhere else.
-        if !self.s().store.workspaces.is_empty() {
-            let label = match &current {
-                Some(id) if !self.machine_online(id) => tf("{name} · offline", &[("name", label.clone())]),
-                _ => label,
-            };
-            // Another device is another workspace: picking one switches to it.
-            let mut devices: Vec<(Option<String>, String, bool)> = vec![(None, remote::this_name(), true)];
-            for w in self.s().store.workspaces.iter().filter(|w| w.device.is_some()) {
-                let id = w.device.clone().unwrap();
-                if !devices.iter().any(|(d, _, _)| d.as_deref() == Some(id.as_str())) {
-                    devices.push((Some(id.clone()), self.machine_name(&id, w.device_name.as_deref()), self.machine_online(&id)));
-                }
-            }
-            for h in &self.s().hosts {
-                if !devices.iter().any(|(d, _, _)| d.as_deref() == Some(h.id.as_str())) {
-                    devices.push((Some(h.id.clone()), h.name.clone(), h.usable()));
-                }
-            }
-            if devices.len() < 2 {
-                let tip = t("Connect your other devices in Settings → Devices to run agents there").to_string();
-                return self.context_label("machine", icon, label, Some(tip), cx);
-            }
-            let entity = cx.entity().downgrade();
-            return Self::context_button("machine-picker", icon, label, cx)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (ix, (id, name, online)) in devices.iter().enumerate() {
-                        if ix == 1 {
-                            menu = menu.separator();
-                        }
-                        let entity = entity.clone();
-                        let pick = id.clone();
-                        let label = if id.is_none() {
-                            tf("This machine ({name})", &[("name", name.clone())])
-                        } else if *online {
-                            name.clone().into()
-                        } else {
-                            tf("{name} (offline)", &[("name", name.clone())])
-                        };
-                        menu = menu.item(
-                            crate::style::menu_item(label)
-                                .checked(current == *id)
-                                .on_click(move |_, window, cx| {
-                                    let pick = pick.clone();
-                                    entity.update(cx, |this, cx| this.switch_device(pick, window, cx)).ok();
-                                }),
-                        );
-                    }
-                    menu
-                })
-                .into_any_element();
+        if self.machine_online(machine) {
+            return None;
         }
-        if self.s().hosts.is_empty() && current.is_none() {
-            let tip = t("Connect your other devices in Settings → Devices to run agents there").to_string();
-            return self.context_label("machine", icon, label, Some(tip), cx);
-        }
-        let hosts: Vec<(String, String, bool)> =
-            self.s().hosts.iter().map(|h| (h.id.clone(), h.name.clone(), h.usable())).collect();
-        let entity = cx.entity().downgrade();
-        Self::context_button("machine-picker", icon, label, cx)
-            .dropdown_menu(move |mut menu, _, _| {
-                let local = entity.clone();
-                menu = menu.item(
-                    crate::style::menu_item(tf("This machine ({name})", &[("name", remote::this_name())]))
-                        .checked(current.is_none())
-                        .on_click(move |_, _, cx| {
-                            local.update(cx, |this, cx| this.set_machine(None, cx)).ok();
-                        }),
-                );
-                if !hosts.is_empty() {
-                    menu = menu.separator();
-                }
-                for (id, name, online) in &hosts {
-                    let entity = entity.clone();
-                    let pick = id.clone();
-                    let label = if *online { name.clone() } else { tf("{name} (offline)", &[("name", name.clone())]) };
-                    menu = menu.item(
-                        crate::style::menu_item(label)
-                            .checked(current.as_deref() == Some(id.as_str()))
-                            .disabled(!online)
-                            .on_click(move |_, _, cx| {
-                                let pick = pick.clone();
-                                entity.update(cx, |this, cx| this.set_machine(Some(pick), cx)).ok();
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        let label = tf("{name} · offline", &[("name", self.machine_name(machine, fallback))]);
+        Some(self.context_label("machine", IconName::Monitor, label, None, cx))
     }
 
-    /// The project the agent works in, on its device: fixed for a thread, a
-    /// choice for a new one.
-    fn render_project_picker(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.picked_project(thread);
+    /// The project a new conversation works in, on the workspace's device.
+    fn render_project_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.picked_project(None);
         let label = current.as_ref().map(|p| project_label(p)).unwrap_or_else(|| t("Chats only").into());
         let icon = if current.is_some() { IconName::Folder } else { IconName::MessageCircle };
-        if thread.is_some() {
-            let tip = current.as_ref().map(|p| p.display().to_string());
-            return self.context_label("project", icon, label, tip, cx);
-        }
         let picker = self.project_picker.clone();
         Popover::new("project-picker")
             .anchor(Anchor::BottomLeft)
@@ -3882,7 +4011,20 @@ impl AgentPanel {
         match event {
             ProjectPickerEvent::New => self.open_project_dialog(None, window, cx),
             ProjectPickerEvent::Pick(project) => match self.machine.clone() {
-                None => cx.emit(AgentPanelEvent::SwitchProject(project.clone())),
+                None => {
+                    // Picked for the conversation being written: it stays
+                    // that one, in the other project.
+                    if *project != self.project {
+                        // Switched here first, to a new conversation's tab;
+                        // the window then follows, and finds it done.
+                        self.project = project.clone();
+                        self.tab_set_mut().open_new();
+                        self.active = None;
+                        self.s().store.save();
+                        self.sync_machine(cx);
+                        cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
+                    }
+                }
                 // A folder on that device: the next thread works in it there.
                 Some(machine) => {
                     match project.clone() {
@@ -3898,29 +4040,17 @@ impl AgentPanel {
 
     /// Where the agent edits: the project folder itself, or a git worktree
     /// of it on a branch of the thread's own.
-    fn render_workspace_picker(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(thread) = thread {
-            return match &thread.worktree {
-                Some(worktree) => self.context_label(
-                    "workspace",
-                    IconName::FolderGit2,
-                    t("Worktree"),
-                    Some(worktree.path.display().to_string()),
-                    cx,
-                ),
-                None => self.context_label("workspace", IconName::FolderGit2, t("Local"), None, cx),
-            };
-        }
+    fn render_workspace_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         // Only a git repository can have worktrees.
         let git = self.project_git.is_some();
         let worktree = self.use_worktree && git;
-        let label = t(if worktree { "New worktree" } else { "Local" });
+        let label = t(if worktree { "New worktree" } else { "Current folder" });
         let entity = cx.entity().downgrade();
         Self::context_button("workspace-picker", IconName::FolderGit2, label, cx)
             .dropdown_menu(move |menu, _, _| {
                 let local = entity.clone();
                 let new = entity.clone();
-                menu.item(crate::style::menu_item(t("Local")).checked(!worktree).on_click(move |_, _, cx| {
+                menu.item(crate::style::menu_item(t("Current folder")).checked(!worktree).on_click(move |_, _, cx| {
                     local.update(cx, |this, cx| this.set_use_worktree(false, cx)).ok();
                 }))
                 .item(
@@ -3940,17 +4070,25 @@ impl AgentPanel {
             .or_else(|| thread.start_branch.clone())
             .or_else(|| {
                 let target = self.project_target(Some(thread))?;
-                let git = self.project_git.as_ref().filter(|_| self.git_project.as_ref() == Some(&target))?;
+                if self.git_project.as_ref() != Some(&target) {
+                    return None;
+                }
+                if let Some(branch) = &self.ssh_branch {
+                    return Some(Self::ssh_branch_label(branch));
+                }
+                let git = self.project_git.as_ref()?;
                 Some(git.branch.clone().unwrap_or_else(|| t("Detached HEAD").into()))
             })
     }
 
-    fn render_branch_picker(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if let Some(thread) = thread {
-            let branch = self.thread_branch(thread)?;
-            return Some(self.context_label("branch", IconName::GitBranch, branch, Some(t("Current branch").into()), cx));
-        }
+    fn ssh_branch_label(branch: &str) -> String {
+        if branch == "HEAD" { t("Detached HEAD").into() } else { branch.into() }
+    }
 
+    fn render_branch_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(branch) = &self.ssh_branch {
+            return Some(self.context_label("branch", IconName::GitBranch, Self::ssh_branch_label(branch), Some(t("Current branch").into()), cx));
+        }
         let git = self.project_git.as_ref()?;
         let picked = self.start_branch.clone();
         let current = git.branch.clone();
@@ -4164,12 +4302,16 @@ impl AgentPanel {
             }
         };
 
-        // The context bar under the box: where the agent runs, and how.
-        let machine_picker = self.render_machine_picker(thread, cx);
-        let project_picker = Some(self.render_project_picker(thread, cx));
-        let has_project = self.project_target(thread).is_some();
-        let workspace_picker = has_project.then(|| self.render_workspace_picker(thread, cx));
-        let branch = has_project.then(|| self.render_branch_picker(thread, cx)).flatten();
+        // The context bar under the box: where a new conversation runs, and
+        // how. A conversation's own is settled, and the project overview in
+        // the title bar shows it, so it only says when its device is offline.
+        let offline_device = self.render_offline_device(thread, cx);
+        let choosing = thread.is_none();
+        let project_picker = choosing.then(|| self.render_project_picker(cx));
+        let has_project = choosing && self.project_target(None).is_some();
+        let workspace_picker = has_project.then(|| self.render_workspace_picker(cx));
+        let branch = has_project.then(|| self.render_branch_picker(cx)).flatten();
+        let bar_empty = offline_device.is_none() && project_picker.is_none();
 
         let access = self.access.clone();
         let access_picker = Button::new("access-picker")
@@ -4225,6 +4367,74 @@ impl AgentPanel {
                     this.bg(theme.secondary)
                         .child(Icon::new(IconName::ArrowUp).size(ICON).text_color(theme.muted_foreground))
                 }
+            });
+
+        // Back at a large conversation after its cache expired: the next
+        // message pays for all of it again, which a new thread avoids.
+        let stale_notice = thread
+            .filter(|t| !running && !self.stale_dismissed.contains(&t.id))
+            .and_then(|t| Some((t.id, t.stale_large_context(now_secs())?)))
+            .map(|(id, tokens)| {
+                let button = |key: &'static str, label: &'static str, primary: bool| {
+                    div()
+                        .id(key)
+                        .h(layout::CONTROL)
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(layout::RADIUS)
+                        .text_size(TEXT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .map(|this| {
+                            if primary {
+                                this.bg(theme.primary)
+                                    .text_color(theme.primary_foreground)
+                                    .hover(|this| this.bg(theme.primary_hover))
+                            } else {
+                                this.bg(theme.secondary).hover(|this| this.bg(theme.secondary_hover))
+                            }
+                        })
+                        .child(t(label))
+                };
+                div()
+                    .mb(layout::SPACE_2)
+                    .p(layout::SPACE_3)
+                    .flex()
+                    .flex_col()
+                    .gap(layout::SPACE_2)
+                    .rounded(layout::RADIUS)
+                    .border_1()
+                    .border_color(theme.warning.opacity(0.35))
+                    .bg(theme.warning.opacity(0.06))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(layout::SPACE_2)
+                            .text_size(TEXT)
+                            .child(Icon::new(IconName::CircleAlert).size(ICON).text_color(theme.warning))
+                            .child(div().flex_1().min_w_0().child(tf(
+                                "Over an hour since the last reply, so the agent's cache has expired: your next message sends all {tokens} tokens of this conversation again, using much more of your quota. For a new task, a new thread is far cheaper.",
+                                &[("tokens", format_tokens(tokens))],
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(layout::SPACE_2)
+                            .child(
+                                button("stale-new-thread", "Start a new thread", true)
+                                    .on_click(cx.listener(|this, _, window, cx| this.new_thread(window, cx))),
+                            )
+                            .child(button("stale-continue", "Continue here", false).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.stale_dismissed.insert(id);
+                                    this.focus_composer(window, cx);
+                                    cx.notify();
+                                },
+                            ))),
+                    )
             });
 
         let input_box = div()
@@ -4336,9 +4546,14 @@ impl AgentPanel {
                     // The textarea pads its text on every side and offers no
                     // way to turn that off; step out by as much, so the text
                     // sits the box's own padding from its edges, like the
-                    // attachments and buttons do.
-                    .mx(-gpui_kit::component::Size::default().input_px())
-                    .mt(-gpui_kit::component::Size::default().input_py())
+                    // attachments and buttons do. On the left it stays in
+                    // line with the "+" glyph below, which its button and
+                    // icon inset by about 4px; the top keeps the same gap
+                    // to the box's edge as the left (the line's own leading
+                    // already makes up most of it).
+                    .ml(-gpui_kit::component::Size::default().input_px() + px(4.))
+                    .mr(-gpui_kit::component::Size::default().input_px())
+                    .mt(-gpui_kit::component::Size::default().input_py() + px(2.))
                     .child({
                         let panel = cx.entity().downgrade();
                         Textarea::new(&self.composer).text_size(TEXT)
@@ -4401,8 +4616,11 @@ impl AgentPanel {
             .items_center()
             .flex_wrap()
             .gap(layout::SPACE_1)
-            .child(machine_picker)
-            .when_some(project_picker, |this, picker| this.child(divider()).child(picker))
+            // The divider only parts the project from an offline device's notice.
+            .when_some(offline_device, |this, notice| {
+                this.child(notice).when(project_picker.is_some(), |this| this.child(divider()))
+            })
+            .children(project_picker)
             .when_some(workspace_picker, |this, picker| {
                 this.child(
                     div()
@@ -4421,8 +4639,9 @@ impl AgentPanel {
             .flex()
             .flex_col()
             .when_some(thread.and_then(|t| self.render_pending_prompts(t.id, cx)), |this, queue| this.child(queue))
+            .children(stale_notice)
             .child(input_box)
-            .child(context_bar)
+            .when(!bar_empty, |this| this.child(context_bar))
             .into_any_element()
     }
 
@@ -4958,6 +5177,19 @@ fn without_control_lines(text: &str) -> std::borrow::Cow<'_, str> {
         return text.into();
     }
     text.lines().filter(|line| !is_control(line)).collect::<Vec<_>>().join("\n").into()
+}
+
+/// The first paragraph of a Markdown answer, as written, up to a length a
+/// preview shows; `None` for an answer with no text.
+fn first_paragraph(text: &str) -> Option<String> {
+    let paragraph = text
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())?;
+    Some(match paragraph.char_indices().nth(400) {
+        Some((cut, _)) => format!("{}…", &paragraph[..cut]),
+        None => paragraph.to_string(),
+    })
 }
 
 /// Let the Markdown parser close bold after a colon when Chinese prose

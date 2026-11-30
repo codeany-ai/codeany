@@ -161,6 +161,28 @@ impl Shared {
         agl_bridge::is_connected(machine) || self.hosts.iter().any(|h| h.id == machine && h.usable())
     }
 
+    /// Whether `machine` is no longer one of the account's devices or
+    /// paired devices (an old route to one), so what came through it is
+    /// left over. A server reached over SSH is kept here alone, never gone.
+    pub fn machine_gone(&self, machine: &str) -> bool {
+        !crate::ssh::is_ssh(machine)
+            && !agl_bridge::is_connected(machine)
+            && !self.hosts.iter().any(|h| h.id == machine)
+            && !crate::remote::cached_devices().iter().any(|d| d.id == machine)
+    }
+
+    /// Once no thread is left on gone route `machine`, the workspaces made
+    /// here to show its threads go too.
+    /// Whether any went. The caller switches the migrating thread first.
+    fn drop_route(&mut self, machine: &str) -> bool {
+        if self.store.threads.iter().any(|t| t.machine.as_deref() == Some(machine)) {
+            return false;
+        }
+        let before = self.store.workspaces.len();
+        self.store.workspaces.retain(|w| w.device.as_deref() != Some(machine));
+        self.store.workspaces.len() != before
+    }
+
     /// A machine's name: as the relay lists it, else as it was when a
     /// thread started there.
     pub fn machine_name(&self, id: &str, fallback: Option<&str>) -> String {
@@ -406,7 +428,10 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             loop {
                 let hosts = other_machines().await;
-                let alive = this.update(cx, |this, cx| this.set_hosts(hosts, cx));
+                let alive = this.update(cx, |this, cx| {
+                    this.set_hosts(hosts, cx);
+                    this.sweep_unpaired_routes(cx);
+                });
                 if alive.is_err() {
                     break;
                 }
@@ -471,6 +496,44 @@ impl Hub {
             self.detect_agents(Some(machine), cx);
         }
         cx.notify();
+    }
+
+    /// What is left on a direct link to a device no longer paired: the
+    /// threads that came through it were taken over by the device's current
+    /// route (see `Incoming::Mirror`), except empty ones, which a device
+    /// never lists; those go, and then the workspaces made to show them.
+    /// Only unpaired links: a paired one may be the only way in while the
+    /// relay is down, and an account device may just be away.
+    fn sweep_unpaired_routes(&mut self, cx: &mut Context<Self>) {
+        let paired: HashSet<String> = crate::peer::peers().iter().map(|p| p.id()).collect();
+        let gone = |machine: &str| {
+            machine.starts_with("peer:") && !paired.contains(machine) && !agl_bridge::is_connected(machine)
+        };
+        let empty: Vec<u64> = {
+            let s = self.s();
+            s.store
+                .threads
+                .iter()
+                .filter(|t| t.items.is_empty() && t.machine.as_deref().is_some_and(&gone) && !s.is_busy(t.id))
+                .map(|t| t.id)
+                .collect()
+        };
+        for id in empty {
+            self.remove_thread(id, false, cx);
+        }
+        let mut s = self.sm();
+        let before = s.store.workspaces.len();
+        let threads: HashSet<String> = s.store.threads.iter().filter_map(|t| t.machine.clone()).collect();
+        s.store
+            .workspaces
+            .retain(|w| w.device.as_deref().is_none_or(|machine| !gone(machine) || threads.contains(machine)));
+        if s.store.workspaces.len() != before {
+            s.store.ensure_workspaces(&remote::this_name());
+            s.store.save();
+            drop(s);
+            self.announce(HubEvent::WorkspacesChanged, cx);
+            cx.notify();
+        }
     }
 
     /// Look the account's machines up now, e.g. right after signing in.
@@ -748,6 +811,47 @@ impl Hub {
         if let Some(session) = self.s().sessions.get(&id) {
             agl_bridge::backend(session.machine.as_deref()).approve(session.id.clone(), request_id, decision.to_string());
         }
+        cx.notify();
+    }
+
+    /// Delete workspace `id` here (one of another device's is only removed
+    /// from here); the windows showing it move on.
+    pub fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = &id.to_string();
+        if !crate::threads::Workspace::deletable(&self.s().store.workspaces, id) {
+            return;
+        }
+        let Some(ws) = self.s().store.workspaces.iter().find(|w| &w.id == id).cloned() else { return };
+        if ws.device.is_none() {
+            // Its threads and projects go to the first workspace left here.
+            for thread in self.sm().store.threads.iter_mut().filter(|t| t.workspace.as_ref() == Some(id)) {
+                thread.workspace = None;
+            }
+            let projects = ws.projects.clone();
+            if let Some(first) = self.sm().store.workspaces.iter_mut().find(|w| w.device.is_none() && &w.id != id) {
+                for p in projects {
+                    if !first.projects.contains(&p) {
+                        first.projects.push(p);
+                    }
+                }
+            }
+        }
+        // A server's workspace is kept here alone: its conversations
+        // go with it, or they would bring it right back.
+        if ws.on_ssh_server() {
+            let threads: Vec<u64> = {
+                let s = self.s();
+                s.store.threads.iter().filter(|t| s.store.workspace_of(t).is_some_and(|w| &w.id == id)).map(|t| t.id).collect()
+            };
+            for thread in threads {
+                self.remove_thread(thread, false, cx);
+            }
+        }
+        self.sm().store.workspaces.retain(|w| &w.id != id);
+        self.sm().store.ensure_workspaces(&remote::this_name());
+        self.s().store.save();
+        // This window and any other showing it move on.
+        self.announce(HubEvent::WorkspacesChanged, cx);
         cx.notify();
     }
 
@@ -1075,6 +1179,21 @@ impl Hub {
                     return;
                 }
                 let shown = s.is_shown(id);
+                // The same thread through a route to its device that is gone
+                // (a direct link since replaced by the relay gives the device
+                // another id): the copy from the device as it is reached now
+                // takes its place, or it would never be updated again.
+                let stale = s
+                    .thread(id)
+                    .and_then(|existing| existing.machine.clone())
+                    .filter(|old| thread.machine.is_some() && thread.machine.as_ref() != Some(old) && s.machine_gone(old));
+                let mut route_dropped = false;
+                if let Some(old) = &stale {
+                    if let Some(existing) = s.thread_mut(id) {
+                        existing.machine = thread.machine.clone();
+                    }
+                    route_dropped = s.drop_route(old);
+                }
                 match s.thread_mut(id) {
                     // Another thread that happens to share the id: leave it.
                     Some(existing) if existing.machine != thread.machine => return,
@@ -1091,6 +1210,10 @@ impl Hub {
                 s.store.ensure_workspaces(&remote::this_name());
                 s.store.save();
                 drop(s);
+                if route_dropped {
+                    // A window showing a workspace that went moves on.
+                    self.announce(HubEvent::WorkspacesChanged, cx);
+                }
                 cx.emit(HubEvent::ThreadChanged(id));
                 cx.notify();
             }
@@ -1104,7 +1227,7 @@ impl Hub {
                 drop(s);
                 cx.notify();
             }
-            Incoming::Workspaces { machine, list } => {
+            Incoming::Workspaces { machine, name, list } => {
                 let mut s = self.sm();
                 let mut changed = false;
                 for ws in s.store.workspaces.iter_mut().filter(|w| w.device.as_deref() == Some(machine.as_str())) {
@@ -1122,10 +1245,45 @@ impl Hub {
                         }
                     }
                 }
+                // Every workspace of the device shows here, as it has them.
+                for theirs in &list {
+                    if !s.store.workspaces.iter().any(|w| w.id == theirs.id) {
+                        let mut ws = theirs.clone();
+                        ws.device = Some(machine.clone());
+                        ws.device_name = Some(name.clone());
+                        s.store.workspaces.push(ws);
+                        changed = true;
+                    }
+                }
+                // And one it no longer has goes (a device always keeps one,
+                // so an empty list says nothing). The one an older CodeAny
+                // offered for all its conversations is not on any list.
+                let mut gone = false;
+                if !list.is_empty() {
+                    let before = s.store.workspaces.len();
+                    s.store.workspaces.retain(|w| {
+                        w.device.as_deref() != Some(machine.as_str())
+                            || w.id.starts_with(crate::workspace_switcher::LEGACY)
+                            || list.iter().any(|r| r.id == w.id)
+                    });
+                    gone = s.store.workspaces.len() != before;
+                    changed |= gone;
+                }
                 if changed {
+                    s.store.ensure_workspaces(&remote::this_name());
                     s.store.save();
                     drop(s);
+                    if gone {
+                        // The windows showing one that went move on.
+                        self.announce(HubEvent::WorkspacesChanged, cx);
+                    }
                     cx.notify();
+                }
+            }
+            Incoming::DeleteWorkspace(id) => {
+                let here = self.s().store.workspaces.iter().any(|w| w.id == id && w.device.is_none());
+                if here {
+                    self.delete_workspace(&id, cx);
                 }
             }
             Incoming::Delete(id) => {

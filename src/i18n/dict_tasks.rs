@@ -3,6 +3,9 @@
 //! Scheduled tasks: their schedules, run results and editor.
 
 pub const ZH_CN: &[(&str, &str)] = &[
+    ("{n} scheduled tasks set up", "已设置 {n} 个定时任务"),
+    ("Manage the scheduled tasks on this device.", "管理本机上的定时任务。"),
+    ("Manage the scheduled tasks on {device}.", "管理 {device} 上的定时任务。"),
     ("Cron expression", "Cron 表达式"),
     ("That is not a cron expression like 0 9 * * 1-5.", "这不是有效的 cron 表达式，例如 0 9 * * 1-5。"),
     ("The task's time zone is not known on this device.", "这台设备不认识该任务使用的时区。"),
@@ -54,7 +57,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Enter a date like 2026-12-01 and a time like 09:30.", "请输入日期（例如 2026-12-01）和时间（例如 09:30）。"),
     ("Pick a time that has not passed.", "请选择一个还没过去的时间。"),
     ("Write what the agent should do.", "请填写要让 Agent 做的事。"),
-    ("A task sends a prompt to an agent on a schedule, while CodeAny is open on this device.", "定时任务会按计划把提示词发给 Agent，需要这台设备上的 CodeAny 保持运行。"),
     ("New task", "新建任务"),
     ("Scheduled tasks", "定时任务"),
     ("All scheduled tasks", "全部定时任务"),
@@ -76,6 +78,9 @@ pub const ZH_CN: &[(&str, &str)] = &[
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
+    ("{n} scheduled tasks set up", "已設定 {n} 個排程工作"),
+    ("Manage the scheduled tasks on this device.", "管理這部裝置上的排程工作。"),
+    ("Manage the scheduled tasks on {device}.", "管理 {device} 上的排程工作。"),
     ("Cron expression", "Cron 運算式"),
     ("That is not a cron expression like 0 9 * * 1-5.", "這不是有效的 cron 運算式，例如 0 9 * * 1-5。"),
     ("The task's time zone is not known on this device.", "這部裝置不認得該工作使用的時區。"),
@@ -127,7 +132,6 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("Enter a date like 2026-12-01 and a time like 09:30.", "請輸入日期（例如 2026-12-01）和時間（例如 09:30）。"),
     ("Pick a time that has not passed.", "請選擇一個還沒過去的時間。"),
     ("Write what the agent should do.", "請填寫要讓 Agent 做的事。"),
-    ("A task sends a prompt to an agent on a schedule, while CodeAny is open on this device.", "排程工作會按計畫把提示詞傳給 Agent，需要這部裝置上的 CodeAny 保持執行。"),
     ("New task", "新增工作"),
     ("Scheduled tasks", "排程工作"),
     ("All scheduled tasks", "全部排程工作"),
@@ -149,6 +153,9 @@ pub const ZH_TW: &[(&str, &str)] = &[
 ];
 
 pub const JA: &[(&str, &str)] = &[
+    ("{n} scheduled tasks set up", "{n} 件のスケジュールタスクを設定済み"),
+    ("Manage the scheduled tasks on this device.", "このデバイスのスケジュールタスクを管理します。"),
+    ("Manage the scheduled tasks on {device}.", "{device} のスケジュールタスクを管理します。"),
     ("Cron expression", "cron 式"),
     ("That is not a cron expression like 0 9 * * 1-5.", "0 9 * * 1-5 のような cron 式ではありません。"),
     ("The task's time zone is not known on this device.", "このタスクのタイムゾーンはこのデバイスで認識できません。"),
@@ -200,7 +207,6 @@ pub const JA: &[(&str, &str)] = &[
     ("Enter a date like 2026-12-01 and a time like 09:30.", "2026-12-01 のような日付と 09:30 のような時刻を入力してください。"),
     ("Pick a time that has not passed.", "まだ過ぎていない時刻を選んでください。"),
     ("Write what the agent should do.", "エージェントに行わせることを入力してください。"),
-    ("A task sends a prompt to an agent on a schedule, while CodeAny is open on this device.", "タスクはスケジュールに従ってエージェントにプロンプトを送ります。このデバイスで CodeAny が起動している間に実行されます。"),
     ("New task", "新しいタスク"),
     ("Scheduled tasks", "スケジュールタスク"),
     ("All scheduled tasks", "すべてのスケジュールタスク"),
@@ -222,6 +228,9 @@ pub const JA: &[(&str, &str)] = &[
 ];
 
 pub const KO: &[(&str, &str)] = &[
+    ("{n} scheduled tasks set up", "예약 작업 {n}개 설정됨"),
+    ("Manage the scheduled tasks on this device.", "이 기기의 예약 작업을 관리합니다."),
+    ("Manage the scheduled tasks on {device}.", "{device}의 예약 작업을 관리합니다."),
     ("Cron expression", "cron 표현식"),
     ("That is not a cron expression like 0 9 * * 1-5.", "0 9 * * 1-5 같은 cron 표현식이 아닙니다."),
     ("The task's time zone is not known on this device.", "이 기기에서 작업의 시간대를 알 수 없습니다."),
@@ -273,7 +282,6 @@ pub const KO: &[(&str, &str)] = &[
     ("Enter a date like 2026-12-01 and a time like 09:30.", "2026-12-01 같은 날짜와 09:30 같은 시각을 입력하세요."),
     ("Pick a time that has not passed.", "아직 지나지 않은 시각을 선택하세요."),
     ("Write what the agent should do.", "에이전트가 할 일을 입력하세요."),
-    ("A task sends a prompt to an agent on a schedule, while CodeAny is open on this device.", "작업은 일정에 따라 에이전트에 프롬프트를 보냅니다. 이 기기에서 CodeAny가 열려 있는 동안 실행됩니다."),
     ("New task", "새 작업"),
     ("Scheduled tasks", "예약 작업"),
     ("All scheduled tasks", "모든 예약 작업"),
