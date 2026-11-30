@@ -85,6 +85,9 @@ impl Settings {
         self.select_section(Section::Tasks, cx);
         let task = self.agent_panel.upgrade().and_then(|panel| panel.read(cx).tasks().into_iter().find(|task| task.id == id));
         if let Some(task) = task {
+            if self.task_device != task.context.machine {
+                self.task_device = task.context.machine.clone();
+            }
             self.open_task_editor(task, false, window, cx);
         }
     }
@@ -231,6 +234,9 @@ impl Settings {
         task.schedule = schedule;
         task.target = editor.target.clone();
         task.context = editor.context.clone();
+        if self.task_device != task.context.machine {
+            self.task_device = task.context.machine.clone();
+        }
         if let Some(panel) = self.agent_panel.upgrade() {
             panel.update(cx, |panel, cx| panel.save_task(task, cx));
         }
@@ -240,7 +246,9 @@ impl Settings {
 
     pub(super) fn render_tasks(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let tasks = self.agent_panel.upgrade().map(|panel| panel.read(cx).tasks()).unwrap_or_default();
+        let panel = self.agent_panel.upgrade();
+        let mut tasks = panel.as_ref().map(|panel| panel.read(cx).tasks()).unwrap_or_default();
+        tasks.retain(|task| task.context.machine == self.task_device);
         let now = chrono::Local::now().timestamp();
         let editing = self.task_editor.as_ref().map(|editor| (editor.task.id.clone(), editor.is_new));
         let toolbar = div()
@@ -254,7 +262,7 @@ impl Settings {
                     .min_w_0()
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
-                    .child(t("A task sends a prompt to an agent on a schedule, while CodeAny is open on this device.")),
+                    .child(tf("{n} scheduled tasks set up", &[("n", tasks.len().to_string())])),
             )
             .child(
                 Button::new("task-add")
@@ -264,7 +272,13 @@ impl Settings {
                     .disabled(editing.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.new_task(None, window, cx))),
             );
-        let mut section = div().child(Self::heading("Scheduled tasks", cx)).child(toolbar);
+        let description = self.device_description(
+            self.task_device.clone(),
+            "Manage the scheduled tasks on this device.",
+            "Manage the scheduled tasks on {device}.",
+            cx,
+        );
+        let mut section = div().child(self.device_heading("Scheduled tasks", DeviceFilter::Tasks, cx)).child(description).child(toolbar);
         if let Some(error) = self.task_error.clone() {
             section = section.child(Self::error_banner(error, cx));
         }
@@ -361,6 +375,14 @@ impl Settings {
                         })))
                     }
                 });
+            let device_name = task.context.machine.as_deref().map_or_else(
+                || t("This device").to_owned(),
+                |id| panel.as_ref().map_or_else(
+                    || task.context.machine_name.as_deref().unwrap_or(id).to_owned(),
+                    |panel| panel.read(cx).machine_name(id, task.context.machine_name.as_deref()),
+                ),
+            );
+            let summary = format!("{} · {device_name}", task.summary(now));
             let mut row = div()
                 .py_3()
                 .flex()
@@ -408,8 +430,8 @@ impl Settings {
                                                 .text_ellipsis()
                                                 .whitespace_nowrap()
                                                 .child(match destination {
-                                                    Some(destination) => format!("{} · {destination}", task.summary(now)),
-                                                    None => task.summary(now),
+                                                    Some(destination) => format!("{summary} · {destination}"),
+                                                    None => summary,
                                                 }),
                                         )
                                         .children(status),

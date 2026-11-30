@@ -51,6 +51,10 @@ pub struct TerminalSurface {
 }
 
 impl TerminalSurface {
+    pub(crate) fn from_session(terminal: Entity<TerminalView>) -> Self {
+        Self { machine: None, cwd: None, terminal: Ok(terminal), pinned: true }
+    }
+
     fn new(machine: Option<String>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal = Self::shell(machine.clone(), cwd.clone(), cx);
         let this = Self { machine, cwd, terminal, pinned: false };

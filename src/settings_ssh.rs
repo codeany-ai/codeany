@@ -184,22 +184,16 @@ impl Settings {
     pub(super) fn render_ssh_servers(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let adding = self.ssh_form.as_ref().is_some_and(|form| form.id.is_none());
-        let mut section = div()
-            .child(
-                Self::subheading("SSH servers", cx).child(
-                    Button::new("add-ssh-server")
-                        .ghost()
-                        .app_icon(IconName::Plus)
-                        .app_label(t("Add"))
-                        .disabled(self.ssh_form.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_ssh_form(None, window, cx))),
-                ),
-            )
-            .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(t(
-                "Run agents on a server you reach with ssh: no CodeAny or account is needed there. \
-                 CodeAny installs its agent service in ~/.codeany/remote on the server; the agents themselves \
-                 (Claude Code, Codex, …) must be installed and signed in there.",
-            )));
+        let mut section = div().child(Self::tab_toolbar(
+            t("Run agents on a server over SSH; it needs no CodeAny, only the agents.").into(),
+            Button::new("add-ssh-server")
+                .outline()
+                .app_icon(IconName::Plus)
+                .app_label(t("Add"))
+                .disabled(self.ssh_form.is_some())
+                .on_click(cx.listener(|this, _, window, cx| this.open_ssh_form(None, window, cx))),
+            cx,
+        ));
         if let Some(error) = self.ssh_error.clone() {
             section = section.child(Self::error_banner(error, cx));
         }
@@ -232,8 +226,8 @@ impl Settings {
                     None => (theme.muted_foreground, None, None),
                 };
             let (edit, ask, remove) = (server.clone(), server.id.clone(), server.id.clone());
-            let actions: AnyElement = if self.confirm == Some(Confirm::RemoveSsh(server.id.clone())) {
-                self.confirm_row(
+            let (actions, confirmation) = if self.confirm == Some(Confirm::RemoveSsh(server.id.clone())) {
+                let confirmation = self.confirm_row(
                     ix,
                     tf("Delete {name}? Its workspace and conversations stay on this machine, read-only, until you delete the workspace. What CodeAny installed on the server stays there.", &[("name", server.name.clone())]),
                     cx.listener(move |this, _, _, cx| {
@@ -241,9 +235,10 @@ impl Settings {
                         this.remove_ssh_server(&remove, cx);
                     }),
                     cx,
-                )
+                );
+                (None, Some(confirmation))
             } else {
-                div()
+                let actions = div()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -263,41 +258,48 @@ impl Settings {
                                 cx.notify();
                             }))
                             .app_tooltip(t("Delete connection")),
-                    )
-                    .into_any_element()
+                    );
+                (Some(actions), None)
             };
             list = list.child(
                 div()
                     .py_3()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap_1()
                     .border_b_1()
                     .border_color(theme.border.opacity(0.6))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .items_center()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(server.name.clone()))
-                                    .when_some(status, |this, status| {
-                                        this.child(Self::status_dot(color))
-                                            .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(status))
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(server.name.clone()))
+                                            .when_some(status, |this, status| {
+                                                this.child(Self::status_dot(color))
+                                                    .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(status))
+                                            }),
+                                    )
+                                    .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(server.address()))
+                                    .when_some(error, |this, error| {
+                                        this.child(div().text_size(TEXT).text_color(theme.danger).child(error))
                                     }),
                             )
-                            .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(server.address()))
-                            .when_some(error, |this, error| {
-                                this.child(div().text_size(TEXT).text_color(theme.danger).child(error))
-                            }),
+                            .when_some(actions, |this, actions| this.child(actions)),
                     )
-                    .child(actions),
+                    .when_some(confirmation, |this, confirmation| this.child(confirmation)),
             );
         }
         section.child(Self::card(list, cx)).into_any_element()

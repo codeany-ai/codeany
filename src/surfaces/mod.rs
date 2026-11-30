@@ -15,7 +15,7 @@ mod files;
 mod pull_request;
 mod terminal;
 
-pub(crate) use terminal::command_title;
+pub(crate) use terminal::{TerminalSurface, command_title};
 
 use std::{path::PathBuf, rc::Rc};
 

@@ -64,9 +64,6 @@ pub fn chrome_button(id: &'static str) -> Button {
         .p_0()
 }
 
-/// The fixed-width font for code and the terminal.
-pub const MONO_FONT: &str = "Menlo";
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Typography {
@@ -88,8 +85,7 @@ impl Typography {
     fn apply(&self, theme: &mut Theme) {
         let family = self.family.as_deref().unwrap_or(".SystemUIFont");
         theme.font_family = family.to_owned().into();
-        // Code and the terminal need fixed-width glyphs, whatever the UI font.
-        theme.mono_font_family = MONO_FONT.into();
+        // Keep the theme's platform-resolved monospace family for code and terminals.
         theme.font_size = px(self.size.clamp(*Self::SIZES.start(), *Self::SIZES.end()) as f32);
         theme.mono_font_size = theme.font_size;
     }
@@ -279,6 +275,34 @@ pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
             .flex_1()
             .text_size(size::TEXT)
             .child(label.clone())
+    })
+}
+
+/// A menu item with a small tag after its label, like "This device".
+pub fn menu_item_with_badge(label: impl Into<SharedString>, badge: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    let badge = badge.into();
+    PopupMenuItem::element(move |_, cx| {
+        use gpui_kit::component::ActiveTheme as _;
+        let theme = cx.theme();
+        div()
+            .id("menu-item-label")
+            .role(accesskit::Role::Label)
+            .aria_label(label.clone())
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(layout::SPACE_2)
+            .text_size(size::TEXT)
+            .child(label.clone())
+            .child(
+                div()
+                    .px(px(6.))
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .text_color(theme.muted_foreground)
+                    .child(badge.clone()),
+            )
     })
 }
 

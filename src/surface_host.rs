@@ -230,6 +230,19 @@ impl SurfaceHost {
         false
     }
 
+    pub(crate) fn show_terminal_session(
+        &mut self,
+        title: SharedString,
+        terminal: Entity<surfaces::TerminalSurface>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "terminal").cloned() else { return };
+        self.open.push(OpenSurface { extension, surface: Box::new(terminal), title: Some(title) });
+        self.visible = true;
+        self.activate(self.open.len() - 1, window, cx);
+    }
+
     /// For ⌘J and the like: show the surface, or hide the panel if it is
     /// already what the panel shows.
     pub fn toggle(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -322,9 +335,13 @@ impl SurfaceHost {
                 move |menu, _, cx| {
                     let Some(entity) = host.upgrade() else { return menu };
                     let this = entity.read(cx);
+                    let ssh = this.ctx.machine.as_deref().is_some_and(crate::ssh::is_ssh);
                     this.extensions.iter().fold(menu, |menu, extension| {
                         let manifest = extension.manifest();
                         let id = manifest.id;
+                        if ssh && id != "terminal" {
+                            return menu;
+                        }
                         if this.index_of(id).is_none() && extension.unavailable(&this.ctx).is_some() {
                             return menu;
                         }

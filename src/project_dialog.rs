@@ -25,15 +25,6 @@ use crate::project_avatar::ProjectAvatar;
 
 pub const WIDTH: f32 = 480.;
 
-/// A device a project can be made on.
-#[derive(Clone)]
-pub struct DialogDevice {
-    /// `None` is this one.
-    pub id: Option<String>,
-    pub name: String,
-    pub online: bool,
-}
-
 pub enum ProjectDialogEvent {
     /// Make a project called `name` of `folder` on `device` (`None`: this one).
     Create { name: String, device: Option<String>, folder: PathBuf },
@@ -48,7 +39,8 @@ pub struct ProjectDialog {
     icon: Option<ProjectIcon>,
     importing_icon: bool,
     icon_error: bool,
-    devices: Vec<DialogDevice>,
+    /// The workspace's device, which the folder is on (`None`: this one);
+    /// another device is another workspace.
     device: Option<String>,
     folder: Option<PathBuf>,
     /// The dialog that picks a folder of another device, while it is up.
@@ -62,7 +54,6 @@ impl ProjectDialog {
     /// A dialog for a new project on `device`, or one renaming `renaming`
     /// (its folder, and what it is called now).
     pub fn new(
-        devices: Vec<DialogDevice>,
         device: Option<String>,
         renaming: Option<(PathBuf, String, Option<ProjectIcon>)>,
         window: &mut Window,
@@ -87,7 +78,6 @@ impl ProjectDialog {
             importing_icon: false,
             icon_error: false,
             renaming: renaming.map(|(project, _, _)| project),
-            devices,
             device,
             folder: None,
             picker: None,
@@ -129,15 +119,6 @@ impl ProjectDialog {
         }
     }
 
-    fn set_device(&mut self, device: Option<String>, cx: &mut Context<Self>) {
-        if self.device != device {
-            // A folder is a folder of one device.
-            self.device = device;
-            self.folder = None;
-            cx.notify();
-        }
-    }
-
     /// Pick the project's folder in a dialog of its own: the system's here,
     /// one that lists the device's folders elsewhere.
     fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -174,24 +155,15 @@ impl ProjectDialog {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             this.update(cx, |this, cx| {
-                // The device changed while the dialog was up.
-                if this.device.is_none() {
-                    this.folder = Some(path);
-                    cx.notify();
-                }
+                this.folder = Some(path);
+                cx.notify();
             })
             .ok();
         })
         .detach();
     }
 
-    fn device_name(&self) -> String {
-        self.devices
-            .iter()
-            .find(|d| d.id == self.device)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(crate::remote::this_name)
-    }
+
 
     fn choose_icon_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.importing_icon = true;
@@ -292,37 +264,6 @@ impl ProjectDialog {
                 )
                 .into_any_element();
         }
-        // Where the folder is: this device, or another that is online.
-        let devices = self.devices.clone();
-        let (current, dialog) = (self.device.clone(), cx.entity().downgrade());
-        let device = Button::new("project-device")
-            .ghost()
-            .small()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_1)
-                    .text_size(TEXT)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(self.device_name())
-                    .child(Icon::new(IconName::ChevronDown).size(ICON).text_color(theme.muted_foreground)),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for device in &devices {
-                    let label = if device.online { device.name.clone() } else { format!("{} ({})", device.name, t("offline")) };
-                    let (pick, dialog) = (device.id.clone(), dialog.clone());
-                    menu = menu.item(
-                        crate::style::menu_item(label)
-                            .checked(device.id == current)
-                            .disabled(!device.online)
-                            .on_click(move |_, _, cx| {
-                                dialog.update(cx, |this, cx| this.set_device(pick.clone(), cx)).ok();
-                            }),
-                    );
-                }
-                menu
-            });
         frame
             .py_5()
             .px(layout::SPACE_2)
@@ -330,16 +271,6 @@ impl ProjectDialog {
             .flex_col()
             .items_center()
             .gap(layout::SPACE_2)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_1)
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(t("Add a folder on"))
-                    .child(device),
-            )
             .child(
                 Button::new("project-folder-add")
                     .outline()
