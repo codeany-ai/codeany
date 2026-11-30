@@ -112,6 +112,10 @@ pub(crate) struct Shared {
     task_runs: HashMap<String, (String, u64)>,
     /// The record of each task's run under way, by task id.
     task_rows: HashMap<String, i64>,
+    /// Messages another device (or the phone) sent into a thread's session,
+    /// by thread and turn id: added to the transcript when their turn starts,
+    /// so every copy of the thread has them, not only the sender's.
+    foreign_prompts: HashMap<u64, HashMap<String, UserMessage>>,
 }
 
 impl Shared {
@@ -231,6 +235,21 @@ impl Shared {
         if let Some(task) = self.store.tasks.iter().find(|task| task.id == id) {
             self.store.finish_task_run(row, task.last_status, task.last_error.as_deref(), task.last_thread);
         }
+    }
+
+    /// Whether turn `turn_id` of thread `id` is a message sent from here.
+    fn is_own_turn(&self, id: u64, turn_id: &str) -> bool {
+        self.pending_prompts.get(&id).is_some_and(|prompts| prompts.iter().any(|p| p.turn_id == turn_id))
+    }
+
+    /// The message of a turn another device started, once it starts.
+    fn take_foreign_prompt(&mut self, id: u64, turn_id: &str) -> Option<UserMessage> {
+        let prompts = self.foreign_prompts.get_mut(&id)?;
+        let message = prompts.remove(turn_id);
+        if prompts.is_empty() {
+            self.foreign_prompts.remove(&id);
+        }
+        message
     }
 
     pub fn pending_prompt_mut(&mut self, id: u64, turn_id: &str) -> Option<&mut PendingPrompt> {
@@ -410,6 +429,7 @@ impl Hub {
                 views: HashMap::new(),
                 task_runs: HashMap::new(),
                 task_rows: HashMap::new(),
+                foreign_prompts: HashMap::new(),
             })),
         }
     }
@@ -1137,6 +1157,7 @@ impl Hub {
     fn apply_event(&mut self, id: u64, event: AgentEvent, cx: &mut Context<Self>) {
         let mut s = self.sm();
         let mut sent = None;
+        let mut foreign = None;
         let mut idle = false;
         let mut task_done = None;
         match &event {
@@ -1149,10 +1170,15 @@ impl Hub {
                     }
                     if status == "closed" {
                         s.sessions.remove(&id);
+                        s.foreign_prompts.remove(&id);
                     }
                 } else {
                     s.running.insert(id);
                 }
+            }
+            AgentEvent::UserMessage { turn_id, text } if !s.is_own_turn(id, turn_id) => {
+                // Another device's (or the phone's) message in this session.
+                s.foreign_prompts.entry(id).or_default().insert(turn_id.clone(), UserMessage::from_prompt(text));
             }
             AgentEvent::UserMessage { turn_id, .. } | AgentEvent::Queued { turn_id, .. } => {
                 let queued = matches!(event, AgentEvent::Queued { .. });
@@ -1163,11 +1189,19 @@ impl Hub {
             AgentEvent::TurnStarted { turn_id } => {
                 s.running.insert(id);
                 sent = s.take_pending_prompt(id, turn_id);
+                if sent.is_none() {
+                    foreign = s.take_foreign_prompt(id, turn_id);
+                }
             }
             AgentEvent::Steered { turn_id, .. } => {
                 sent = s.take_pending_prompt(id, turn_id);
+                if sent.is_none() {
+                    foreign = s.take_foreign_prompt(id, turn_id);
+                }
             }
             AgentEvent::TurnEnded { turn_id, error, .. } => {
+                // A message that never got a turn of its own (dropped from the queue).
+                s.take_foreign_prompt(id, turn_id);
                 if let Some(pending) = s.pending_prompt_mut(id, turn_id) {
                     // The agent could not launch this turn. Keep the message
                     // and its attachments available for retry.
@@ -1196,12 +1230,15 @@ impl Hub {
         let Some(thread) = s.thread_mut(id) else {
             return;
         };
-        let sent_message = sent.is_some();
+        let sent_message = sent.is_some() || foreign.is_some();
         if let Some(pending) = sent {
             if thread.worktree.is_none() {
                 thread.start_branch = None;
             }
             thread.items.push(ChatItem::User(pending.message));
+        }
+        if let Some(message) = foreign {
+            thread.items.push(ChatItem::User(message));
         }
         thread.apply(event);
         if sent_message || turn_ended {

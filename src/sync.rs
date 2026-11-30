@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{agl_bridge, git, threads::{Thread, Workspace, Worktree}};
+use crate::{agl_bridge, git, threads::{ChatItem, Thread, Workspace, Worktree}};
 
 type WorktreeCheckout = (std::path::PathBuf, Worktree);
 
@@ -55,6 +55,11 @@ pub struct Fingerprint {
     /// How big the last item is: it grows in place while a turn streams.
     #[serde(default)]
     pub last: usize,
+    /// What the items say, in short: two copies with as many items can
+    /// still differ (each missed a message the other has). 0 from a device
+    /// too old to send it.
+    #[serde(default)]
+    pub content: u64,
 }
 
 impl Fingerprint {
@@ -66,8 +71,47 @@ impl Fingerprint {
             settled: thread.settled,
             agent: thread.agent.clone(),
             last: thread.items.last().map(crate::threads::item_weight).unwrap_or(0),
+            content: content_hash(&thread.items),
         }
     }
+}
+
+/// A hash of a transcript, the same on every device and version (FNV-1a
+/// over each item's kind, weight, and a message's text and attachments).
+/// The time a turn ended is left out: each device folds the same turn in
+/// at its own moment.
+fn content_hash(items: &[ChatItem]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    for item in items {
+        let (kind, weight): (u8, usize) = match item {
+            ChatItem::User(message) => {
+                eat(message.text.as_bytes());
+                for path in &message.images {
+                    eat(path.to_string_lossy().as_bytes());
+                }
+                (0, 0)
+            }
+            ChatItem::TurnEnd { .. } => (1, 0),
+            ChatItem::Assistant(_) => (2, crate::threads::item_weight(item)),
+            ChatItem::Thinking(_) => (3, crate::threads::item_weight(item)),
+            ChatItem::Error(_) => (4, crate::threads::item_weight(item)),
+            ChatItem::Tool { .. } => (5, crate::threads::item_weight(item)),
+            ChatItem::Approval { .. } => (6, crate::threads::item_weight(item)),
+            ChatItem::Plan(_) => (7, crate::threads::item_weight(item)),
+            ChatItem::Handoff { .. } => (8, crate::threads::item_weight(item)),
+        };
+        eat(&[kind]);
+        eat(&(weight as u64).to_le_bytes());
+    }
+    // 0 stands for "not sent".
+    hash.max(1)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,6 +263,14 @@ pub async fn device_workspaces(machine: String) -> anyhow::Result<Vec<Workspace>
 /// has items the copy lacks. Every write goes through this, both ways.
 fn behind(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
     theirs.items > ours.items
+}
+
+/// A copy with fingerprint `ours` went another way than the record
+/// `theirs`: as many items, saying something else (each device saw a turn
+/// the other did not write down). The record wins, so every device ends up
+/// with one conversation instead of keeping its own.
+fn diverged(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
+    theirs.items == ours.items && ours.content != 0 && theirs.content != 0 && ours.content != theirs.content
 }
 
 /// A write the agent panel did not take (a turn of its own was under way):
@@ -499,10 +551,10 @@ async fn poll() {
     for ((machine, id), mut thread) in dirty {
         let Some(record) = records.get(&machine) else { continue };
         let fp = Fingerprint::of(&thread);
-        if record.get(&id).is_some_and(|theirs| behind(&fp, theirs)) {
+        if record.get(&id).is_some_and(|theirs| behind(&fp, theirs) || diverged(&fp, theirs)) {
             // The device continued it past this copy (another device, or its
-            // own window, while this one was away): its record wins, and the
-            // list below fetches it.
+            // own window, while this one was away), or wrote the same turns
+            // down otherwise: its record wins, and the list below fetches it.
             let mut state = STATE.lock().unwrap();
             if state.dirty.get(&(machine.clone(), id)).is_some_and(|t| Fingerprint::of(t) == fp) {
                 state.dirty.remove(&(machine.clone(), id));
@@ -595,6 +647,40 @@ async fn poll() {
 mod tests {
     use super::*;
     use crate::threads::ChatItem;
+
+    #[test]
+    fn copies_that_each_missed_a_message_are_told_apart() {
+        let mut base = Thread::new(None, "claude".into(), "full".into());
+        base.items.push(ChatItem::User("hello".into()));
+        base.items.push(ChatItem::Error("limit".into()));
+        base.items.push(ChatItem::TurnEnd { ms: Some(5), at: Some(1) });
+
+        // Each device has its own message, and the other's reply only.
+        let mut here = base.clone();
+        here.items.push(ChatItem::User("hi".into()));
+        here.items.push(ChatItem::Assistant("hello there".into()));
+        here.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(100) });
+        let mut there = base.clone();
+        there.items.push(ChatItem::Assistant("hello there".into()));
+        there.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(100) });
+        there.items.push(ChatItem::User("hello".into()));
+        there.updated_at = here.updated_at;
+
+        let (ours, theirs) = (Fingerprint::of(&there), Fingerprint::of(&here));
+        assert_eq!(ours.items, theirs.items);
+        assert!(!behind(&ours, &theirs));
+        assert!(diverged(&ours, &theirs));
+
+        // The same turns folded in at different moments are the same conversation.
+        let mut later = here.clone();
+        later.items.pop();
+        later.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(101) });
+        assert!(!diverged(&Fingerprint::of(&later), &theirs));
+
+        // A device too old to send a hash is judged as before.
+        let old = Fingerprint { content: 0, ..theirs };
+        assert!(!diverged(&ours, &old));
+    }
 
     #[test]
     fn a_copy_behind_the_record_here_is_refused() {

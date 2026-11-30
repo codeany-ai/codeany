@@ -113,6 +113,43 @@ impl UserMessage {
         }
         prompt
     }
+
+    /// The message behind a prompt another device (or window) sent into a
+    /// shared session: without the device briefing and handoff transcript
+    /// CodeAny prepends, and with the attachment list it appends taken back
+    /// out into `images`.
+    pub fn from_prompt(prompt: &str) -> Self {
+        let mut text = prompt;
+        for (start, end) in [("<codeany-devices>", "</codeany-devices>\n\n"), ("Context handoff:", "</transcript>\n\n")] {
+            if text.starts_with(start)
+                && let Some(at) = text.find(end)
+            {
+                text = &text[at + end.len()..];
+            }
+        }
+        const LEADS: [&str; 4] = [
+            "The user attached an image. Open it with your image-viewing or file-reading tool:",
+            "The user attached images. Open them with your image-viewing or file-reading tool:",
+            "The user attached a file. Open it with your file-reading tool:",
+            "The user attached files. Open them with your file-reading tool:",
+        ];
+        for lead in LEADS {
+            let at = if text.starts_with(lead) {
+                Some(0)
+            } else {
+                text.rfind(&format!("\n\n{lead}")).map(|at| at + 2)
+            };
+            let Some(at) = at else { continue };
+            let list = &text[at + lead.len()..];
+            let images: Option<Vec<PathBuf>> = list
+                .strip_prefix("\n- ")
+                .map(|rest| rest.split("\n- ").map(PathBuf::from).collect());
+            if let Some(images) = images.filter(|paths| paths.iter().all(|p| !p.as_os_str().is_empty())) {
+                return Self { text: text[..at.saturating_sub(2)].to_string(), images };
+            }
+        }
+        text.into()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1333,6 +1370,24 @@ pub fn relative_time(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_reads_back_as_the_message_sent() {
+        let plain = UserMessage::from("hi");
+        assert_eq!(UserMessage::from_prompt(&plain.prompt()), plain);
+
+        let attached = UserMessage { text: "look\n\nat this".into(), images: vec!["/tmp/a.png".into(), "/tmp/b.png".into()] };
+        assert_eq!(UserMessage::from_prompt(&attached.prompt()), attached);
+
+        let only = UserMessage { text: String::new(), images: vec!["/tmp/report.pdf".into()] };
+        assert_eq!(UserMessage::from_prompt(&only.prompt()), only);
+
+        let prefixed = format!(
+            "<codeany-devices>\nyou may reach mbp\n</codeany-devices>\n\nContext handoff: …\n<transcript>\nUser: x\n</transcript>\n\n{}",
+            attached.prompt()
+        );
+        assert_eq!(UserMessage::from_prompt(&prefixed), attached);
+    }
 
     #[test]
     fn plan_updates_in_place_within_a_turn() {
