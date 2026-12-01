@@ -1111,6 +1111,7 @@ impl Workspace {
                 self.settings.update(cx, |_, cx| cx.notify());
                 cx.notify();
             }
+            #[cfg(feature = "artifacts")]
             AgentPanelEvent::OpenArtifacts => {
                 self.surfaces.update(cx, |surfaces, cx| surfaces.open("artifacts", window, cx));
             }

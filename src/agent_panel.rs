@@ -103,6 +103,7 @@ pub enum AgentPanelEvent {
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.
     OpenTask(String),
+    #[cfg(feature = "artifacts")]
     OpenArtifacts,
 }
 
@@ -1006,9 +1007,14 @@ impl AgentPanel {
     }
 
 
+    fn is_artifacts_command(&self, text: &str) -> bool {
+        cfg!(feature = "artifacts") && self.attachments.is_empty() && text.trim() == "/artifacts"
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
-        if text == "/artifacts" && self.attachments.is_empty() {
+        #[cfg(feature = "artifacts")]
+        if self.is_artifacts_command(&text) {
             self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
             cx.emit(AgentPanelEvent::OpenArtifacts);
             cx.notify();
@@ -4505,7 +4511,7 @@ impl AgentPanel {
         let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
         let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
         let composer = self.composer.read(cx).value();
-        let is_artifacts = composer.trim() == "/artifacts" && self.attachments.is_empty();
+        let is_artifacts = self.is_artifacts_command(&composer);
         let has_text = !composer.trim().is_empty() || !self.attachments.is_empty();
         let can_send = is_artifacts || has_text && (thread.is_some() || self.agent.is_some());
         let will_queue = !is_artifacts && group.is_none()

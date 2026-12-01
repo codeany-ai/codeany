@@ -8,6 +8,7 @@
 //! the host for anything beyond its own view through [`Host`] — so other
 //! kinds of extension (out of process, scripted) can implement it later.
 
+#[cfg(feature = "artifacts")]
 mod artifacts;
 mod browser;
 mod device;
@@ -149,6 +150,7 @@ pub fn builtin() -> Vec<Rc<dyn Extension>> {
         Rc::new(browser::Browser::default()),
         Rc::new(terminal::TerminalExt::default()),
         Rc::new(files::Files::default()),
+        #[cfg(feature = "artifacts")]
         Rc::new(artifacts::Artifacts),
         Rc::new(diff::Diff::default()),
         Rc::new(pull_request::PullRequest::default()),
