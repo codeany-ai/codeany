@@ -43,7 +43,7 @@ use crate::{
     tasks::{RunContext, ScheduledTask},
     project_picker::{ProjectPicker, ProjectPickerEvent},
     threads::{
-        ACCESS_LEVELS, ChatItem, Thread, ToolStatus, access_name, agent_name,
+        ACCESS_LEVELS, CacheMiss, ChatItem, Thread, ToolStatus, TurnUsage, access_name, agent_name,
         UserMessage, clock_time, display_title, is_image_path,
         Worktree, format_tokens, now_secs, project_label, save_pasted_image,
     },
@@ -1518,6 +1518,10 @@ impl AgentPanel {
             ChatItem::TurnEnd { at, .. } => at,
             _ => None,
         });
+        let usage = turn.work.iter().chain(&turn.visible).find_map(|&ix| match items[ix] {
+            ChatItem::TurnEnd { usage: Some(usage), .. } => Some((ix, usage)),
+            _ => None,
+        });
         let Some((ix, text)) = answer else {
             return div().into_any_element();
         };
@@ -1547,6 +1551,9 @@ impl AgentPanel {
                     })),
             )
             .when_some(at, |this, at| this.child(clock_time(at)))
+            .when_some(usage, |this, (end, usage)| {
+                this.child(render_turn_usage(end, usage, crate::threads::cache_miss(items, end), cx))
+            })
             .into_any_element()
     }
 
@@ -4969,6 +4976,99 @@ fn generated_images(item: &ChatItem) -> Vec<PathBuf> {
     }
 }
 
+/// A while in a few words: 45 s, 12 min, 1 h 12 min.
+fn idle_text(secs: u64) -> String {
+    match secs {
+        0..60 => tf("{s}s idle", &[("s", secs.to_string())]),
+        60..3600 => tf("{m}m idle", &[("m", (secs / 60).to_string())]),
+        _ => tf("{h}h {m}m idle", &[("h", (secs / 3600).to_string()), ("m", (secs % 3600 / 60).to_string())]),
+    }
+}
+
+/// What a missed cache cost, in a sentence.
+fn cache_miss_text(sent: u64, why: CacheMiss) -> String {
+    let tokens = format_tokens(sent);
+    match why {
+        CacheMiss::Expired { idle } => tf(
+            "The cache had expired when this turn started ({idle} after the last one): {tokens} tokens were sent again in full.",
+            &[("idle", idle_text(idle)), ("tokens", tokens)],
+        ),
+        CacheMiss::Switched => tf(
+            "The agent or model changed, so the cache was not used: {tokens} tokens were sent again in full.",
+            &[("tokens", tokens)],
+        ),
+        CacheMiss::Missed { idle: Some(idle) } => tf(
+            "This turn missed the cache ({idle} after the last one): {tokens} tokens were sent again in full.",
+            &[("idle", idle_text(idle)), ("tokens", tokens)],
+        ),
+        CacheMiss::Missed { idle: None } => tf(
+            "This turn missed the cache: {tokens} tokens were sent again in full.",
+            &[("tokens", tokens)],
+        ),
+    }
+}
+
+/// An info mark under a finished turn: pointing at it shows the tokens the
+/// turn took. Amber when the turn sent the conversation again instead of
+/// reading it from the cache, which the tooltip explains.
+fn render_turn_usage(end: usize, usage: TurnUsage, miss: Option<(u64, CacheMiss)>, cx: &App) -> AnyElement {
+    let theme = cx.theme().clone();
+    let warn = miss.is_some();
+    div()
+        .id(("turn-usage", end))
+        .size(layout::CONTROL)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .when(warn, |this| this.text_color(theme.warning))
+        .hover(|this| this.bg(theme.list_hover))
+        .child(Icon::new(if warn { IconName::CircleAlert } else { IconName::Info }).size(ICON))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::element(move |_, cx: &mut App| {
+                let theme = cx.theme().clone();
+                let row = |label: String, value: String| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(layout::SPACE_4)
+                        .child(div().text_color(theme.muted_foreground).child(label))
+                        .child(value)
+                };
+                div()
+                    .max_w(px(300.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .text_size(TEXT)
+                    .child(row(t("Input").into(), format_tokens(usage.input)))
+                    .child(row(t("Cache read").into(), format_tokens(usage.cache_read)))
+                    .when_some(usage.cache_write, |this, written| {
+                        this.child(row(t("Cache write").into(), format_tokens(written)))
+                    })
+                    .child(row(t("Output").into(), format_tokens(usage.output)))
+                    .when_some(usage.hit_rate(), |this, rate| {
+                        this.child(row(t("Cache hit rate").into(), format!("{:.0}%", rate * 100.)))
+                    })
+                    .when_some(usage.requests, |this, n| this.child(row(t("Requests").into(), n.to_string())))
+                    .when_some(usage.context, |this, tokens| this.child(row(t("Context").into(), format_tokens(tokens))))
+                    .when_some(miss, |this, (sent, why)| {
+                        this.child(
+                            div()
+                                .mt(layout::SPACE_1)
+                                .pt(layout::SPACE_1)
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .text_color(theme.warning)
+                                .child(cache_miss_text(sent, why)),
+                        )
+                    })
+            })
+            .build(window, cx)
+        })
+        .into_any_element()
+}
+
 /// Split a transcript into turns at each user message.
 fn split_turns(items: &[ChatItem]) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
@@ -5233,7 +5333,7 @@ mod group_tests {
             tool("Read", ToolStatus::Done),
             tool("Run", ToolStatus::Done),
             ChatItem::Assistant("Answer".into()),
-            ChatItem::TurnEnd { ms: Some(381_000), at: None },
+            ChatItem::TurnEnd { ms: Some(381_000), at: None, usage: None },
             ChatItem::User("next".into()),
             ChatItem::Assistant("Working on it".into()),
         ];

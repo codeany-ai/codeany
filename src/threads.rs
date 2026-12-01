@@ -185,6 +185,9 @@ pub enum ChatItem {
         ms: Option<u64>,
         #[serde(default)]
         at: Option<u64>,
+        /// The tokens the turn took, when its agent says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TurnUsage>,
     },
     /// The thread moved to another agent or model.
     Handoff {
@@ -380,6 +383,130 @@ impl ContextUsage {
         }
         None
     }
+}
+
+/// The tokens one turn took, as its agent reported them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    /// Input sent past the cache: paid in full.
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    /// Input read from the cache.
+    #[serde(default)]
+    pub cache_read: u64,
+    /// Input written to the cache; `None` when the agent does not say (Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    /// The model requests the turn made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u64>,
+    /// The context after the turn: what the next one sends again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    /// Codex counts a whole session: its totals after this turn (input,
+    /// cached, output), to tell the next turn's share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<[u64; 3]>,
+}
+
+impl TurnUsage {
+    /// Read a turn's `usage` as agl passes it on; `previous` is the last
+    /// turn's, for agents that count the whole session (Codex).
+    pub fn from_turn(usage: &serde_json::Value, previous: Option<&TurnUsage>) -> Option<Self> {
+        let n = |v: &serde_json::Value, key: &str| v[key].as_u64().unwrap_or(0);
+        let context = ContextUsage::from_turn(usage).map(|c| c.tokens);
+        // Claude Code: the turn's requests summed.
+        let claude = &usage["usage"];
+        if claude.is_object() {
+            let turn = Self {
+                input: n(claude, "input_tokens"),
+                output: n(claude, "output_tokens"),
+                cache_read: n(claude, "cache_read_input_tokens"),
+                cache_write: Some(n(claude, "cache_creation_input_tokens")),
+                requests: usage["num_turns"].as_u64(),
+                context,
+                session: None,
+            };
+            return (turn.total_input() + turn.output > 0).then_some(turn);
+        }
+        // Codex: the session so far; this turn is what it added.
+        let total = &usage["total"];
+        if total.is_object() {
+            let now = [n(total, "inputTokens"), n(total, "cachedInputTokens"), n(total, "outputTokens")];
+            let before = previous.and_then(|p| p.session).filter(|b| b.iter().zip(&now).all(|(b, n)| b <= n));
+            let [input, cached, output] = match before {
+                Some(b) => [now[0] - b[0], now[1] - b[1], now[2] - b[2]],
+                // A new session (or the first turn) starts from nothing.
+                None => now,
+            };
+            let turn = Self {
+                input: input.saturating_sub(cached),
+                output,
+                cache_read: cached.min(input),
+                cache_write: None,
+                requests: None,
+                context,
+                session: Some(now),
+            };
+            return (input + output > 0).then_some(turn);
+        }
+        None
+    }
+
+    /// All the input the turn sent, cached or not.
+    pub fn total_input(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write.unwrap_or(0)
+    }
+
+    /// The share of the input read from the cache.
+    pub fn hit_rate(&self) -> Option<f64> {
+        let total = self.total_input();
+        (total > 0).then(|| self.cache_read as f64 / total as f64)
+    }
+}
+
+/// Why a turn's agent could not use the cache the turn before left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheMiss {
+    /// It expired: the turn started this long after the last one ended.
+    Expired { idle: u64 },
+    /// The thread moved to another agent or model.
+    Switched,
+    /// Some other reason (an eviction, a shorter cache, a compaction);
+    /// `idle` as for `Expired`, when known.
+    Missed { idle: Option<u64> },
+}
+
+/// A context smaller than this is cheap to send again: no warning.
+const MISS_MIN_CONTEXT: u64 = 20_000;
+
+/// Whether the turn ending at item `end` sent the conversation again
+/// instead of reading it from the cache; how much it sent, and why.
+pub fn cache_miss(items: &[ChatItem], end: usize) -> Option<(u64, CacheMiss)> {
+    let ChatItem::TurnEnd { ms, at, usage: Some(usage) } = items.get(end)? else { return None };
+    // The turn before, and what it left in the context.
+    let (before, prev_at, prev_context) = items[..end].iter().enumerate().rev().find_map(|(ix, item)| match item {
+        ChatItem::TurnEnd { at, usage, .. } => Some((ix, *at, usage.and_then(|u| u.context))),
+        _ => None,
+    })?;
+    let prev_context = prev_context.filter(|c| *c >= MISS_MIN_CONTEXT)?;
+    let sent = match usage.cache_write {
+        // Claude: the context written to the cache again.
+        Some(written) => (written * 10 >= prev_context * 6).then_some(written)?,
+        // Codex: little of it read from the cache.
+        None => (usage.cache_read * 10 < prev_context * 3).then_some(usage.input)?,
+    };
+    let switched = items[before..end].iter().any(|item| matches!(item, ChatItem::Handoff { .. }));
+    let started = at.map(|at| at.saturating_sub(ms.unwrap_or(0) / 1000));
+    let idle = prev_at.zip(started).map(|(prev, start)| start.saturating_sub(prev));
+    let why = match idle {
+        Some(idle) if idle >= CACHE_TTL_SECS => CacheMiss::Expired { idle },
+        _ if switched => CacheMiss::Switched,
+        idle => CacheMiss::Missed { idle },
+    };
+    Some((sent, why))
 }
 
 /// A token count in a few characters: 950, 12.5k, 222k, 1M.
@@ -733,9 +860,15 @@ impl Thread {
                     )),
                 }
                 let ms = timing.as_ref().and_then(|t| t["total_ms"].as_u64());
+                let previous = self.items.iter().rev().find_map(|item| match item {
+                    ChatItem::TurnEnd { usage: Some(u), .. } if u.session.is_some() => Some(*u),
+                    _ => None,
+                });
+                let usage = usage.as_ref().and_then(|u| TurnUsage::from_turn(u, previous.as_ref()));
                 self.items.push(ChatItem::TurnEnd {
                     ms,
                     at: Some(now_secs()),
+                    usage,
                 });
                 self.seen.insert(self.agent.clone(), self.items.len());
             }
@@ -1445,7 +1578,7 @@ pub fn item_weight(item: &ChatItem) -> usize {
             title.len() + text(detail) + options.len() + text(decision) * 7 + usize::from(decision.is_some())
         }
         ChatItem::Plan(entries) => entries.len() + format!("{entries:?}").len(),
-        ChatItem::TurnEnd { ms, at } => ms.unwrap_or(0) as usize ^ at.unwrap_or(0) as usize,
+        ChatItem::TurnEnd { ms, at, .. } => ms.unwrap_or(0) as usize ^ at.unwrap_or(0) as usize,
         ChatItem::Handoff { from_label, to_label, .. } => from_label.len() + to_label.len(),
     }
 }
@@ -1779,6 +1912,85 @@ mod context_tests {
             timing: None,
             text: None,
         });
+    }
+
+    #[test]
+    fn a_claude_turn_keeps_what_it_took() {
+        let mut thread = Thread::new(None, "claude".into(), "full".into());
+        ended(&mut thread, json!({
+            "usage": {"input_tokens": 4, "cache_creation_input_tokens": 18987,
+                      "cache_read_input_tokens": 40226, "output_tokens": 283,
+                      "iterations": [{"input_tokens": 2, "cache_read_input_tokens": 27673,
+                                      "cache_creation_input_tokens": 3867, "output_tokens": 218}]},
+            "num_turns": 2,
+        }));
+        let Some(ChatItem::TurnEnd { usage: Some(usage), .. }) = thread.items.last() else { panic!("no usage") };
+        assert_eq!((usage.input, usage.cache_read, usage.cache_write, usage.output), (4, 40226, Some(18987), 283));
+        assert_eq!(usage.requests, Some(2));
+        assert_eq!(usage.context, Some(2 + 27673 + 3867 + 218));
+        let rate = usage.hit_rate().unwrap();
+        assert!((rate - 40226.0 / (4.0 + 40226.0 + 18987.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_codex_turn_is_what_it_added_to_the_session() {
+        let mut thread = Thread::new(None, "codex".into(), "full".into());
+        let codex = |input: u64, cached: u64, output: u64| json!({
+            "total": {"inputTokens": input, "cachedInputTokens": cached, "outputTokens": output},
+            "last": {"totalTokens": 30_000},
+        });
+        ended(&mut thread, codex(10_000, 2_000, 500));
+        ended(&mut thread, codex(40_000, 26_000, 800));
+        let usages: Vec<TurnUsage> = thread.items.iter().filter_map(|i| match i {
+            ChatItem::TurnEnd { usage, .. } => *usage,
+            _ => None,
+        }).collect();
+        assert_eq!((usages[0].input, usages[0].cache_read, usages[0].output), (8_000, 2_000, 500));
+        // The second turn: 30k more input, 24k of it cached.
+        assert_eq!((usages[1].input, usages[1].cache_read, usages[1].output), (6_000, 24_000, 300));
+        assert_eq!(usages[1].cache_write, None);
+        // A new session counts from nothing again.
+        ended(&mut thread, codex(5_000, 0, 100));
+        let Some(ChatItem::TurnEnd { usage: Some(last), .. }) = thread.items.last() else { panic!() };
+        assert_eq!((last.input, last.output), (5_000, 100));
+    }
+
+    #[test]
+    fn the_turn_that_sent_everything_again_is_found() {
+        let turn = |at: u64, write: u64, context: u64| ChatItem::TurnEnd {
+            ms: Some(10_000),
+            at: Some(at),
+            usage: Some(TurnUsage {
+                input: 10,
+                output: 100,
+                cache_read: 5_000,
+                cache_write: Some(write),
+                context: Some(context),
+                ..Default::default()
+            }),
+        };
+        let user = || ChatItem::User("go".into());
+        let items = vec![
+            user(), turn(1_000, 150_000, 150_000),
+            user(), turn(1_100, 2_000, 152_000),
+            // Two hours later: all of it written again.
+            user(), turn(1_100 + 2 * 3600 + 10, 152_000, 153_000),
+        ];
+        assert_eq!(cache_miss(&items, 1), None);
+        assert_eq!(cache_miss(&items, 3), None);
+        assert_eq!(cache_miss(&items, 5), Some((152_000, CacheMiss::Expired { idle: 2 * 3600 })));
+
+        // Right after a switch of model: the new one has no cache yet.
+        let switched = vec![
+            user(), turn(1_000, 150_000, 150_000),
+            ChatItem::Handoff { from_agent: "claude".into(), from_label: "Opus".into(), to_agent: "claude".into(), to_label: "Sonnet".into() },
+            user(), turn(1_200, 150_500, 151_000),
+        ];
+        assert_eq!(cache_miss(&switched, 4), Some((150_500, CacheMiss::Switched)));
+
+        // A small conversation is not worth a warning.
+        let small = vec![user(), turn(1_000, 5_000, 5_000), user(), turn(9_000, 5_100, 5_200)];
+        assert_eq!(cache_miss(&small, 3), None);
     }
 
     #[test]

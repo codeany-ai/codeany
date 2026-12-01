@@ -574,16 +574,16 @@ mod tests {
         let mut base = Thread::new(None, "claude".into(), "full".into());
         base.items.push(ChatItem::User("hello".into()));
         base.items.push(ChatItem::Error("limit".into()));
-        base.items.push(ChatItem::TurnEnd { ms: Some(5), at: Some(1) });
+        base.items.push(ChatItem::TurnEnd { ms: Some(5), at: Some(1), usage: None });
 
         // Each device has its own message, and the other's reply only.
         let mut here = base.clone();
         here.items.push(ChatItem::User("hi".into()));
         here.items.push(ChatItem::Assistant("hello there".into()));
-        here.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(100) });
+        here.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(100), usage: None });
         let mut there = base.clone();
         there.items.push(ChatItem::Assistant("hello there".into()));
-        there.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(100) });
+        there.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(100), usage: None });
         there.items.push(ChatItem::User("hello".into()));
         there.updated_at = here.updated_at;
 
@@ -595,7 +595,7 @@ mod tests {
         // The same turns folded in at different moments are the same conversation.
         let mut later = here.clone();
         later.items.pop();
-        later.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(101) });
+        later.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(101), usage: None });
         assert_eq!(Fingerprint::of(&later).content, theirs.content);
     }
 
