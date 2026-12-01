@@ -81,9 +81,34 @@ pub struct ChatTab {
     /// The thread it shows; `None` for a new thread.
     pub id: Option<u64>,
     pub title: String,
-    /// The thread's agent, for its icon; `None` for a new thread.
-    pub agent: Option<String>,
+    pub icon: ChatTabIcon,
     pub running: bool,
+}
+
+pub enum ChatTabIcon {
+    New,
+    Agent(String),
+    Bot { id: String, avatar: String },
+}
+
+impl ChatTab {
+    fn from_thread(id: Option<u64>, state: &Shared) -> Self {
+        let Some(thread) = id.and_then(|id| state.thread(id)) else {
+            return Self { id, title: t("New thread").into(), icon: ChatTabIcon::New, running: false };
+        };
+        let running = state.is_busy(thread.id);
+        if thread.is_bot_chat()
+            && let Some(bot) = thread.bot.as_deref().and_then(|id| state.store.bot(id))
+        {
+            return Self {
+                id,
+                title: bot.name.clone(),
+                icon: ChatTabIcon::Bot { id: bot.id.clone(), avatar: bot.avatar.clone() },
+                running: running || !state.group_busy(thread.id).is_empty(),
+            };
+        }
+        Self { id, title: display_title(&thread.title), icon: ChatTabIcon::Agent(thread.agent.clone()), running }
+    }
 }
 
 pub enum AgentPanelEvent {
@@ -517,18 +542,7 @@ impl AgentPanel {
             None => (vec![self.active], 0),
         };
         let s = self.s();
-        let items = tabs
-            .into_iter()
-            .map(|id| {
-                let thread = id.and_then(|id| s.thread(id));
-                ChatTab {
-                    id,
-                    title: thread.map(|t| display_title(&t.title)).unwrap_or_else(|| t("New thread").into()),
-                    agent: thread.map(|t| t.agent.clone()),
-                    running: id.is_some_and(|id| s.is_busy(id)),
-                }
-            })
-            .collect();
+        let items = tabs.into_iter().map(|id| ChatTab::from_thread(id, &s)).collect();
         (items, active)
     }
 
@@ -5613,6 +5627,46 @@ fn summarize_group(items: &[ChatItem], ixs: &[usize]) -> (String, usize, IconNam
 mod group_tests {
     use super::{Block, group_items, split_turns, summarize_group, tool_line, worked_for};
     use crate::threads::{ChatItem, ToolStatus};
+
+    #[test]
+    fn private_chat_tab_keeps_the_bot_identity_while_its_topic_runs() {
+        use super::{ChatTab, ChatTabIcon, Shared};
+        use crate::bots::{Bot, Chat};
+        use crate::threads::{Store, Thread};
+
+        let bot = Bot::new("Reviewer".into(), "🦉".into(), "claude".into(), "ask".into());
+        let mut chat = Thread::new(None, "claude".into(), "ask".into());
+        let mut topic = Thread::new(None, "codex".into(), "ask".into());
+        let (chat_id, topic_id) = (chat.id, topic.id);
+        chat.bot = Some(bot.id.clone());
+        chat.title = "Old bot name".into();
+        chat.group = Some(Chat {
+            bots: vec![bot.id.clone()],
+            members: [(bot.id.clone(), topic_id)].into(),
+            ..Default::default()
+        });
+        topic.bot = Some(bot.id.clone());
+        topic.member_of = Some(chat_id);
+        topic.title = "Investigate the timeout".into();
+        let bot_id = bot.id.clone();
+        let mut state = Shared::new(Store::default());
+        state.store.bots.push(bot);
+        state.store.threads.extend([chat, topic]);
+
+        for running in [false, true] {
+            if running {
+                state.running.insert(topic_id);
+            }
+            let tab = ChatTab::from_thread(Some(chat_id), &state);
+            assert_eq!(tab.title, "Reviewer");
+            assert_eq!(tab.running, running);
+            assert!(matches!(tab.icon, ChatTabIcon::Bot { id, avatar } if id == bot_id && avatar == "🦉"));
+        }
+
+        let tab = ChatTab::from_thread(Some(topic_id), &state);
+        assert_eq!(tab.title, "Investigate the timeout");
+        assert!(matches!(tab.icon, ChatTabIcon::Agent(agent) if agent == "codex"));
+    }
 
     #[test]
     fn message_bold_before_chinese_prose() {

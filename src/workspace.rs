@@ -26,7 +26,7 @@ use crate::{
     CloseTab, NewTab, NewThread, NextTab, OpenFolder, PrevTab, ReopenTab, SelectLastTab,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, OpenSettings, OpenSurface, RefreshProject, Save, Search,
     OpenEditor, ToggleGitPanel, ToggleSidebar, ToggleTerminal,
-    agent_panel::{AgentPanel, AgentPanelEvent},
+    agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon},
     search_palette::{self, SearchPalette, SearchPaletteEvent, Target},
     file_tree::{FileTree, FileTreeEvent},
     git::{self, RepoSnapshot},
@@ -1770,8 +1770,30 @@ impl Workspace {
                 let selected = ix == active;
                 // Rules split two inactive tabs; none touches the active one.
                 let rule = ix + 1 < count && !selected && ix + 1 != active;
-                let icon = if tab.running {
-                    Icon::new(IconName::LoaderCircle)
+                let edit_label = if matches!(tab.icon, ChatTabIcon::Bot { .. }) { t("Edit bot…") } else { t("Rename") };
+                let edit_tab = {
+                    let id = tab.id;
+                    let title = tab.title.clone();
+                    let bot_id = match &tab.icon {
+                        ChatTabIcon::Bot { id, .. } => Some(id.clone()),
+                        _ => None,
+                    };
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        if let Some(bot_id) = &bot_id {
+                            this.agent_panel.update(cx, |panel, cx| panel.open_bot_dialog(Some(bot_id.clone()), window, cx));
+                        } else if let Some(id) = id {
+                            this.start_tab_rename(id, title.clone(), window, cx);
+                        }
+                    }
+                };
+                let icon = match &tab.icon {
+                    ChatTabIcon::Bot { id, avatar } => crate::bots::avatar(avatar, id, px(22.), cx)
+                        .relative()
+                        .when(tab.running, |face| face.child(
+                            div().absolute().bottom_0().right_0().size(px(7.)).rounded_full().bg(theme.primary)
+                        ))
+                        .into_any_element(),
+                    ChatTabIcon::Agent(_) if tab.running => Icon::new(IconName::LoaderCircle)
                         .size(ICON)
                         .text_color(theme.primary)
                         .with_animation(
@@ -1779,13 +1801,9 @@ impl Workspace {
                             Animation::new(std::time::Duration::from_secs(1)).repeat(),
                             |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
                         )
-                        .into_any_element()
-                } else {
-                    match &tab.agent {
-                        Some(agent) => crate::agent_icons::agent_icon(agent, icon_size, cx),
-                        // Its glyph fills the box, so a size down matches the other icons.
-                        None => Icon::new(IconName::MessageCirclePlus).size(crate::style::size::TAB_ACTION_ICON).into_any_element(),
-                    }
+                        .into_any_element(),
+                    ChatTabIcon::Agent(agent) => crate::agent_icons::agent_icon(agent, icon_size, cx),
+                    ChatTabIcon::New => Icon::new(IconName::MessageCirclePlus).size(TAB_ACTION_ICON).into_any_element(),
                 };
                 div()
                     .id(("chat-tab", ix))
@@ -1878,26 +1896,24 @@ impl Workspace {
                         this.agent_panel.update(cx, |panel, cx| panel.close_tab(Some(ix), window, cx));
                     }))
                     .on_click(cx.listener({
-                        let (id, title) = (tab.id, tab.title.clone());
+                        let edit_tab = edit_tab.clone();
                         move |this, event: &ClickEvent, window, cx| {
                             this.agent_panel.update(cx, |panel, cx| panel.select_tab(ix, window, cx));
-                            // A double click renames a thread's tab.
-                            if event.click_count() == 2 && let Some(id) = id {
-                                this.start_tab_rename(id, title.clone(), window, cx);
+                            if event.click_count() == 2 {
+                                edit_tab(this, window, cx);
                             }
                         }
                     }))
                     .context_menu({
                         let workspace = cx.entity().downgrade();
-                        let (id, title) = (tab.id, tab.title.clone());
+                        let editable = tab.id.is_some();
                         move |menu, _, _| {
                             let (rename, close, others, right, reopen) =
                                 (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
-                            let title = title.clone();
-                            menu.when_some(id, |menu, id| {
-                                menu.item(crate::style::menu_item(t("Rename")).on_click(move |_, window, cx| {
-                                    let title = title.clone();
-                                    rename.update(cx, |this, cx| this.start_tab_rename(id, title, window, cx)).ok();
+                            let edit_tab = edit_tab.clone();
+                            menu.when(editable, |menu| {
+                                menu.item(crate::style::menu_item(edit_label).on_click(move |_, window, cx| {
+                                    rename.update(cx, |this, cx| edit_tab(this, window, cx)).ok();
                                 }))
                                 .separator()
                             })

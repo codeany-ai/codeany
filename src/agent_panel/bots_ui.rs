@@ -580,67 +580,42 @@ impl AgentPanel {
             }
         }
 
-        // A bot's private chat: the bot, not a group.
-        let solo = thread.bot.clone().and_then(|id| members.iter().find(|b| b.id == id).cloned());
-        let header = div()
-            .flex_none()
-            .w_full()
-            .h(px(44.))
-            .px(layout::SPACE_6)
-            .flex()
-            .items_center()
-            .gap(layout::SPACE_2)
-            .border_b_1()
-            .border_color(theme.border);
-        let header = match &solo {
-            Some(bot) => {
-                let edit = bot.id.clone();
-                header
-                    .child(bots::avatar(&bot.avatar, &bot.id, px(24.), cx))
-                    .child(div().flex_none().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(bot.name.clone()))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(bot.description.clone()),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        crate::style::chrome_button("edit-bot")
-                            .child(Icon::new(IconName::Pencil).size(ICON))
-                            .text_color(theme.muted_foreground)
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_bot_dialog(Some(edit.clone()), window, cx)))
-                            .app_tooltip(t("Edit bot…")),
-                    )
-            }
-            None => header
-            .child(stacked_avatars(&members, px(24.), cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(TEXT)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(display_title(&thread.title)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(tf("{n} bots", &[("n", members.len().to_string())])),
-            )
-            .child(div().flex_1())
-            .child(
-                crate::style::chrome_button("edit-group")
-                    .child(Icon::new(IconName::UserPlus).size(ICON))
-                    .text_color(theme.muted_foreground)
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_group_dialog(Some(id), window, cx)))
-                    .app_tooltip(t("Edit group chat")),
-            ),
-        };
+        let group_header = thread.is_group_chat().then(|| {
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(44.))
+                .px(layout::SPACE_6)
+                .flex()
+                .items_center()
+                .gap(layout::SPACE_2)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(stacked_avatars(&members, px(24.), cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(TEXT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(display_title(&thread.title)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(tf("{n} bots", &[("n", members.len().to_string())])),
+                )
+                .child(div().flex_1())
+                .child(
+                    crate::style::chrome_button("edit-group")
+                        .child(Icon::new(IconName::UserPlus).size(ICON))
+                        .text_color(theme.muted_foreground)
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_group_dialog(Some(id), window, cx)))
+                        .app_tooltip(t("Edit group chat")),
+                )
+        });
 
         let mut messages = div()
             .w_full()
@@ -650,7 +625,7 @@ impl AgentPanel {
             .py(layout::SPACE_6)
             .flex()
             .flex_col();
-        if group.messages.is_empty() && solo.is_none() {
+        if group.messages.is_empty() && thread.is_group_chat() {
             let description = self.s().store.group_of(&thread).map(|g| g.description.clone()).unwrap_or_default();
             messages = messages.child(self.render_group_intro(&thread.title, &description, &members, cx));
         }
@@ -708,7 +683,7 @@ impl AgentPanel {
             .flex()
             .flex_col()
             .bg(theme.background)
-            .child(header)
+            .children(group_header)
             .child(
                 div()
                     .id("group-messages")
