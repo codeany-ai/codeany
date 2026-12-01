@@ -72,6 +72,10 @@ pub fn run() -> i32 {
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break 0,
+                _ = device_cli::yielded() => {
+                    println!("codeany: the app runs here now; stopping");
+                    break 0;
+                }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
                     if shared && let remote::HostStatus::Failed(message) = remote::host_status() {
                         eprintln!("codeany: {message}");

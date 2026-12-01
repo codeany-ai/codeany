@@ -716,6 +716,19 @@ impl Settings {
                 .into_any_element(),
             cx,
         );
+        let background = Self::row(
+            "Keep running after closing",
+            Some(t("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.").into()),
+            Switch::new("run-in-background")
+                .checked(crate::background::enabled())
+                .on_click(cx.listener(|_, enabled: &bool, _, cx| {
+                    crate::background::set_enabled(*enabled);
+                    crate::set_app_menus(cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            cx,
+        );
         let content = div()
             .child(Self::row("Device connection port", Some(hint), port_control, cx))
             .when(port_override.is_some(), |this| this.child(
@@ -730,6 +743,7 @@ impl Settings {
                 cx,
             )))
             .child(login)
+            .child(background)
             .when_some(
                 self.autostart_error.clone().or_else(|| self.autostart.as_ref()?.as_ref().err().cloned()),
                 |this, err| this.child(Self::error_banner(err, cx)),

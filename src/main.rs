@@ -5,6 +5,7 @@ mod agent_icons;
 mod agent_panel;
 mod agl_bridge;
 mod autostart;
+mod background;
 mod chat_tabs;
 mod db;
 mod device_cli;
@@ -79,6 +80,7 @@ actions!(
     codeany,
     [
         Quit,
+        QuitCompletely,
         NewWindow,
         Minimize,
         OpenFolder,
@@ -122,7 +124,14 @@ pub fn set_app_menus(cx: &mut App) {
     if cx.has_global::<UpdaterRunning>() {
         app_menu.push(MenuItem::action(t("Check for Updates…"), CheckForUpdates));
     }
-    app_menu.extend([MenuItem::separator(), MenuItem::action(t("Quit CodeAny"), Quit)]);
+    app_menu.push(MenuItem::separator());
+    if background::enabled() {
+        // ⌘Q leaves it running; this one stops it.
+        app_menu.push(MenuItem::action(t("Close CodeAny Windows"), Quit));
+        app_menu.push(MenuItem::action(t("Quit CodeAny Completely"), QuitCompletely));
+    } else {
+        app_menu.push(MenuItem::action(t("Quit CodeAny"), Quit));
+    }
     cx.set_menus([
         Menu::new("CodeAny").items(app_menu),
         Menu::new(t("File")).items([
@@ -192,13 +201,30 @@ fn main() {
         agl_bridge::set_home();
         std::process::exit(remote::serve_cli(&args));
     }
-    // The app runs the engine: no `codeany serve` may run beside it.
+    // The app runs the engine: one already running here shows its window
+    // instead, and `codeany serve` steps aside for it.
     let _engine_lock = match serve::lock() {
         Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("codeany: {err}");
-            std::process::exit(1);
-        }
+        Err(err) => match device_cli::open_running() {
+            device_cli::Running::ShowedWindow => std::process::exit(0),
+            device_cli::Running::Yielded => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    match serve::lock() {
+                        Ok(lock) => break lock,
+                        Err(err) if std::time::Instant::now() > deadline => {
+                            eprintln!("codeany: {err}");
+                            std::process::exit(1);
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                    }
+                }
+            }
+            device_cli::Running::NoAnswer(why) => {
+                eprintln!("codeany: {err} ({why})");
+                std::process::exit(1);
+            }
+        },
     };
 
     let initial_root = std::env::args_os()
@@ -220,7 +246,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
-            workspace::open_new_window(cx);
+            background::show(cx);
         }
     });
 
@@ -235,9 +261,10 @@ fn main() {
             // Last: it keeps the bindings above and adds the rebindable ones.
             keymap::init(cx);
 
-            device_cli::start(cx);
+            device_cli::start(cx, background::show);
 
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| background::quit(cx));
+            cx.on_action(|_: &QuitCompletely, cx| cx.quit());
             cx.on_app_quit(|_| {
                 // The windows closing now are the ones to open next time.
                 hub::quitting();
@@ -259,10 +286,11 @@ fn main() {
             set_app_menus(cx);
 
             // Linux has no dock to keep an app with no window within reach:
-            // closing the last one quits.
+            // closing the last one quits, unless CodeAny keeps running in the
+            // background (starting it again shows the window).
             #[cfg(target_os = "linux")]
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+                if cx.windows().is_empty() && !background::enabled() {
                     cx.quit();
                 }
             })

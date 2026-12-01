@@ -55,6 +55,10 @@ struct Request {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
     Devices,
+    /// Another start of the app: show a window (see [`open_running`]).
+    Window,
+    /// The app starts: `codeany serve` stops for it to run the engine.
+    Yield,
     /// A request to a device's `codeany` service (`None`: this one's),
     /// answered with its JSON result. What `codeany threads|run|…` use.
     Call {
@@ -172,6 +176,43 @@ fn request(thread: Option<u64>, command: Command) -> Result<String> {
     if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
 }
 
+/// What the CodeAny already running here does for one starting: the app
+/// shows a window; `codeany serve` steps aside.
+pub enum Running {
+    /// The running app opened a window: this start is done.
+    ShowedWindow,
+    /// `codeany serve` is stopping: the engine is free shortly.
+    Yielded,
+    /// Nothing answers (a CodeAny that is starting or stopping, or older).
+    NoAnswer(String),
+}
+
+/// A second start of CodeAny, while another runs the engine here.
+pub fn open_running() -> Running {
+    match request(None, Command::Window) {
+        Ok(_) => Running::ShowedWindow,
+        Err(err) if err.to_string().contains(NO_WINDOW) => match request(None, Command::Yield) {
+            Ok(_) => Running::Yielded,
+            Err(err) => Running::NoAnswer(format!("{err:#}")),
+        },
+        Err(err) => Running::NoAnswer(format!("{err:#}")),
+    }
+}
+
+/// What `codeany serve` says when asked for a window.
+const NO_WINDOW: &str = "runs without a window";
+
+/// What a window-less CodeAny does when asked to step aside for the app.
+static YIELD: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+/// Resolves once the app asked `codeany serve` to step aside.
+pub async fn yielded() {
+    YIELD.get_or_init(tokio::sync::Notify::new).notified().await;
+}
+
+/// Asks from a second start of the app, for the window.
+static WINDOWS: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
+
 /// The devices, as `codeany devices` lists them.
 pub(crate) fn devices() -> Result<String> {
     request(None, Command::Devices)
@@ -231,12 +272,21 @@ static ASKS: OnceLock<mpsc::UnboundedSender<Ask>> = OnceLock::new();
 /// Threads where "Always allow in this thread" was picked, until quit.
 static ALWAYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
-/// Listen for the command; call once the app runs.
-pub fn start(cx: &mut App) {
+/// Listen for the command; call once the app runs. `open_window` shows a
+/// window when CodeAny is started again.
+pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
     let Some(mut asks) = listen() else { return };
     cx.spawn(async move |cx| {
         while let Some(ask) = asks.next().await {
             cx.update(|cx| authorize(ask, cx));
+        }
+    })
+    .detach();
+    let (tx, mut windows) = mpsc::unbounded::<()>();
+    let _ = WINDOWS.set(tx);
+    cx.spawn(async move |cx| {
+        while windows.next().await.is_some() {
+            cx.update(|cx| open_window(cx));
         }
     })
     .detach();
@@ -323,10 +373,34 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
-    let devices: Vec<remote::Device> =
-        remote::devices().await.unwrap_or_else(|_| remote::cached_devices()).into_iter().filter(|d| !d.is_self).collect();
+    // What this CodeAny answers itself, without the devices.
+    match &command {
+        Command::Call { device: None, method, params } => {
+            return Ok(serde_json::to_string(&crate::sync::answer(method.clone(), params.clone()).await?)?);
+        }
+        Command::Window | Command::Yield => {}
+        _ => {}
+    }
+    let local = matches!(command, Command::Window | Command::Yield);
+    let devices: Vec<remote::Device> = if local {
+        Vec::new()
+    } else {
+        remote::devices().await.unwrap_or_else(|_| remote::cached_devices()).into_iter().filter(|d| !d.is_self).collect()
+    };
     let (device, device_id) = match &command {
         Command::Devices => return Ok(list(&devices).await),
+        Command::Window => {
+            let windows = WINDOWS.get().ok_or_else(|| anyhow!("CodeAny {NO_WINDOW} here (`codeany serve`)"))?;
+            windows.unbounded_send(()).map_err(|_| anyhow!("CodeAny is closing"))?;
+            return Ok(String::new());
+        }
+        Command::Yield => {
+            if WINDOWS.get().is_some() {
+                bail!("the app runs here");
+            }
+            YIELD.get_or_init(tokio::sync::Notify::new).notify_one();
+            return Ok(String::new());
+        }
         // The service, here or on another device: what it answers.
         Command::Call { device, method, params } => {
             let reply = match device {
@@ -383,7 +457,7 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
             tokio::fs::write(&local, &bytes).await.with_context(|| format!("cannot write {}", local.display()))?;
             Ok(format!("Fetched {remote} from {device} ({}) to {}", human_size(bytes.len()), local.display()))
         }
-        Command::Devices | Command::Call { .. } => unreachable!(),
+        Command::Devices | Command::Call { .. } | Command::Window | Command::Yield => unreachable!(),
     }
 }
 
@@ -496,7 +570,7 @@ fn authorize(ask: Ask, cx: &mut App) {
                 ("device", ask.device.clone()),
             ]),
         ),
-        Command::Devices | Command::Call { .. } => unreachable!(),
+        Command::Devices | Command::Call { .. } | Command::Window | Command::Yield => unreachable!(),
     };
     let detail = match &thread {
         Some((_, _, title)) => format!("{detail}\n{}", tf("Thread: {title}", &[("title", crate::threads::display_title(title))])),

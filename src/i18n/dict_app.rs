@@ -401,6 +401,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("connection failed", "连接失败"),
     ("Delete {name}? Its workspace and conversations stay on this machine, read-only, until you delete the workspace. What CodeAny installed on the server stays there.", "删除 {name}？它的工作区和对话会保留在本机（只读），删除工作区才会彻底清除。CodeAny 在服务器上安装的内容也会保留。"),
     ("Delete {name}? Its conversations are deleted from this machine. Nothing on the server is touched.", "删除 {name}？它的对话会从本机删除，服务器上的内容不受影响。"),
+    ("Close CodeAny Windows", "关闭 CodeAny 窗口"),
+    ("Quit CodeAny Completely", "完全退出 CodeAny"),
+    ("Keep running after closing", "关闭后继续在后台运行"),
+    ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "没有窗口时，对话、定时任务和其他设备的请求照常进行。选择“完全退出 CodeAny”才会停止。"),
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
@@ -802,6 +806,10 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("connection failed", "連線失敗"),
     ("Delete {name}? Its workspace and conversations stay on this machine, read-only, until you delete the workspace. What CodeAny installed on the server stays there.", "刪除 {name}？它的工作區和對話會保留在本機（唯讀），刪除工作區才會徹底清除。CodeAny 在伺服器上安裝的內容也會保留。"),
     ("Delete {name}? Its conversations are deleted from this machine. Nothing on the server is touched.", "刪除 {name}？它的對話會從本機刪除，伺服器上的內容不受影響。"),
+    ("Close CodeAny Windows", "關閉 CodeAny 視窗"),
+    ("Quit CodeAny Completely", "完全結束 CodeAny"),
+    ("Keep running after closing", "關閉後繼續在背景執行"),
+    ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "沒有視窗時，對話、排程任務和其他裝置的請求照常進行。選擇「完全結束 CodeAny」才會停止。"),
 ];
 
 pub const JA: &[(&str, &str)] = &[
@@ -1203,6 +1211,10 @@ pub const JA: &[(&str, &str)] = &[
     ("connection failed", "接続に失敗"),
     ("Delete {name}? Its workspace and conversations stay on this machine, read-only, until you delete the workspace. What CodeAny installed on the server stays there.", "{name} を削除しますか？ワークスペースと会話は、ワークスペースを削除するまでこのマシンに読み取り専用で残ります。CodeAny がサーバーにインストールしたものも残ります。"),
     ("Delete {name}? Its conversations are deleted from this machine. Nothing on the server is touched.", "{name} を削除しますか？会話はこのマシンから削除されます。サーバー上のものには触れません。"),
+    ("Close CodeAny Windows", "CodeAny のウインドウを閉じる"),
+    ("Quit CodeAny Completely", "CodeAny を完全に終了"),
+    ("Keep running after closing", "閉じた後もバックグラウンドで実行"),
+    ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "ウインドウがなくても、スレッド、スケジュールタスク、他のデバイスからのリクエストは続きます。「CodeAny を完全に終了」で停止します。"),
 ];
 
 pub const KO: &[(&str, &str)] = &[
@@ -1604,4 +1616,8 @@ pub const KO: &[(&str, &str)] = &[
     ("connection failed", "연결 실패"),
     ("Delete {name}? Its workspace and conversations stay on this machine, read-only, until you delete the workspace. What CodeAny installed on the server stays there.", "{name}을(를) 삭제할까요? 워크스페이스와 대화는 워크스페이스를 삭제할 때까지 이 컴퓨터에 읽기 전용으로 남습니다. CodeAny가 서버에 설치한 것도 그대로 남습니다."),
     ("Delete {name}? Its conversations are deleted from this machine. Nothing on the server is touched.", "{name}을(를) 삭제할까요? 대화가 이 컴퓨터에서 삭제됩니다. 서버에 있는 것은 건드리지 않습니다."),
+    ("Close CodeAny Windows", "CodeAny 창 닫기"),
+    ("Quit CodeAny Completely", "CodeAny 완전히 종료"),
+    ("Keep running after closing", "닫은 후에도 백그라운드에서 실행"),
+    ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "창이 없어도 스레드, 예약 작업, 다른 기기의 요청이 계속됩니다. 'CodeAny 완전히 종료'를 선택하면 멈춥니다."),
 ];

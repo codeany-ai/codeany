@@ -126,6 +126,12 @@ pub fn quitting() {
     QUITTING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The windows show again (CodeAny ran without them): they are remembered
+/// as they open and close from now on.
+pub fn showing() {
+    QUITTING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) struct Shared {
     pub store: Store,
     pub sessions: HashMap<u64, Session>,
