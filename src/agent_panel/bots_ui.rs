@@ -33,16 +33,15 @@ enum BotEntry {
 impl AgentPanel {
     // ---- Actions ------------------------------------------------------------
 
-    fn bot_agents(&self) -> Vec<(String, String)> {
+    /// The agents a bot can run on: this device's, turned on and installed
+    /// (bots run here).
+    fn bot_agents(&self) -> Vec<agl::protocol::AgentInfo> {
         let enabled = self.s().store.enabled_agents.clone();
-        match self.local_agents() {
-            Some(agents) => agents
-                .into_iter()
-                .filter(|a| a.available && enabled.contains(&a.id))
-                .map(|a| (a.id.clone(), a.name.clone()))
-                .collect(),
-            None => enabled.iter().map(|a| (a.clone(), crate::threads::agent_name(a))).collect(),
-        }
+        self.local_agents()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.available && enabled.contains(&a.id))
+            .collect()
     }
 
     /// Make a bot, or edit bot `id`.
@@ -50,10 +49,12 @@ impl AgentPanel {
         let bot = id.and_then(|id| self.s().store.bot(&id).cloned());
         let editing = bot.is_some();
         let agents = self.bot_agents();
-        let default_agent = self.agent.clone();
+        let favorites = self.s().store.favorites.clone();
+        // A new bot starts on what the composer runs on.
+        let default = (self.agent.clone(), self.model.clone(), self.effort.clone());
         let access = self.access.clone();
         let memory = bot.as_ref().map(|b| bots::read_memory(&b.id));
-        let dialog = cx.new(|cx| BotDialog::new(bot, agents, default_agent, access, memory, window, cx));
+        let dialog = cx.new(|cx| BotDialog::new(bot, agents, favorites, default, access, memory, window, cx));
         let subscription = cx.subscribe_in(&dialog, window, Self::on_bot_dialog);
         self.bot_dialog = Some((dialog.clone(), subscription));
         let content = dialog.clone();
@@ -68,9 +69,32 @@ impl AgentPanel {
         window.defer(cx, move |window, cx| dialog.update(cx, |dialog, cx| dialog.focus(window, cx)));
     }
 
-    fn on_bot_dialog(&mut self, _: &Entity<BotDialog>, event: &BotDialogEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_bot_dialog(&mut self, dialog: &Entity<BotDialog>, event: &BotDialogEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A model starred in its picker is starred for every picker; the dialog stays.
+        if let BotDialogEvent::ToggleFavorite { agent, model } = event {
+            let key = (agent.clone(), model.clone());
+            {
+                let mut s = self.sm();
+                match s.store.favorites.iter().position(|f| *f == key) {
+                    Some(ix) => {
+                        s.store.favorites.remove(ix);
+                    }
+                    None => s.store.favorites.push(key),
+                }
+                s.store.save();
+            }
+            let favorites = self.s().store.favorites.clone();
+            self.picker.update(cx, |picker, cx| picker.set_favorites(favorites.clone(), cx));
+            dialog.update(cx, |dialog, cx| dialog.set_favorites(favorites, cx));
+            return;
+        }
         window.close_dialog(cx);
         self.bot_dialog = None;
+        match event {
+            BotDialogEvent::OpenAgentSettings => cx.emit(super::AgentPanelEvent::OpenAgentSettings),
+            BotDialogEvent::SignIn(command) => cx.emit(super::AgentPanelEvent::RunInTerminal(command.clone())),
+            _ => {}
+        }
         if let BotDialogEvent::Save(bot, memory) = event {
             // The memory as edited, if it was.
             if let Some(memory) = memory

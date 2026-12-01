@@ -66,6 +66,70 @@ pub struct SessionOptions {
     pub extra_args: Vec<String>,
 }
 
+/// The agent each copy made in Settings → Agents is a copy of, by the
+/// copy's id: kept beside agl's configuration, as a copy's id (`agt_…`)
+/// says nothing of it. Loaded on first use.
+static AGENT_COPIES: std::sync::RwLock<Option<HashMap<String, String>>> = std::sync::RwLock::new(None);
+
+fn agent_copies_file() -> std::path::PathBuf {
+    crate::paths::home().join("agent-copies.json")
+}
+
+fn with_agent_copies<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
+    let mut copies = AGENT_COPIES.write().unwrap();
+    let copies = copies.get_or_insert_with(|| {
+        std::fs::read(agent_copies_file()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    });
+    f(copies)
+}
+
+/// Note that agent `copy` is a copy of `source` (or of what that is a copy of).
+fn record_agent_copy(copy: &str, source: &str) {
+    let base = agent_base(source);
+    with_agent_copies(|copies| {
+        copies.insert(copy.to_string(), base);
+        save_agent_copies(copies);
+    });
+}
+
+fn forget_agent_copy(agent: &str) {
+    with_agent_copies(|copies| {
+        if copies.remove(agent).is_some() {
+            save_agent_copies(copies);
+        }
+    });
+}
+
+fn save_agent_copies(copies: &HashMap<String, String>) {
+    let path = agent_copies_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::to_string_pretty(copies).unwrap_or_default();
+    if let Err(err) = std::fs::write(&path, text) {
+        eprintln!("codeany: cannot write {}: {err}", path.display());
+    }
+}
+
+/// The agent `agent` is, or is a copy of: its logo and built-in settings
+/// are that one's.
+pub fn agent_base(agent: &str) -> String {
+    // Asked at each icon drawn: a read once loaded.
+    if let Some(copies) = AGENT_COPIES.read().unwrap().as_ref() {
+        return base_among(copies, agent);
+    }
+    with_agent_copies(|copies| base_among(copies, agent))
+}
+
+/// [`agent_base`] with `copies` noted: a copy noted there, or one named as
+/// copies were before (`<agent>-profile-<uuid>`), else the agent itself.
+fn base_among(copies: &HashMap<String, String>, agent: &str) -> String {
+    if let Some((base, _)) = agent.split_once("-profile-") {
+        return base.to_string();
+    }
+    copies.get(agent).cloned().unwrap_or_else(|| agent.to_string())
+}
+
 /// The executable chosen for an agent on this machine, if any. It is kept
 /// as agl's `custom_agents` entry of the same id: the built-in definition
 /// (arguments, environment, protocol) with only its command replaced. An
@@ -81,8 +145,7 @@ pub fn agent_command(agent: &str) -> Option<String> {
 pub fn agent_env(agent: &str) -> Vec<(String, String)> {
     let Ok(cfg) = agl::config::Config::load() else { return Vec::new() };
     let Some(entry) = cfg.custom_agents.iter().find(|c| c.id == agent) else { return Vec::new() };
-    let base = agent.split_once("-profile-").map_or(agent, |(base, _)| base);
-    let builtin = builtin_agent(base).map(|d| d.env).unwrap_or_default();
+    let builtin = builtin_agent(&agent_base(agent)).map(|d| d.env).unwrap_or_default();
     let mut env: Vec<(String, String)> = entry
         .env
         .iter()
@@ -168,6 +231,10 @@ pub fn set_agent_launch(
         {
             let _write = CONFIG_WRITE.lock().unwrap();
             let mut cfg = agl::config::Config::load()?;
+            // A copy is noted with what it copies, which its id does not say.
+            if let Some(source) = &source {
+                record_agent_copy(&agent, source);
+            }
             if let Some(protocol) = new_protocol {
                 let command = command.ok_or_else(|| anyhow!("an executable is required"))?;
                 store_agent_entry(&mut cfg, agl::config::CustomAgent {
@@ -200,6 +267,7 @@ pub fn delete_agent(agent: String) -> impl Future<Output = Result<()>> + Send + 
             cfg.custom_agents.retain(|entry| entry.id != agent);
             cfg.save()?;
         }
+        forget_agent_copy(&agent);
         backend(None).call("env.reload", json!({})).await?;
         Ok(())
     })
@@ -223,8 +291,7 @@ fn update_agent_launch(
     let builtin = builtin_agent(base_id);
     let def = agl::agents::find_def(cfg, base_id).ok_or_else(|| anyhow!("unknown agent {base_id}"))?;
     let default_def = builtin.as_ref().unwrap_or(&def);
-    let base = base_id.split_once("-profile-").map_or(base_id, |(base, _)| base);
-    let default_env = builtin_agent(base).map(|def| def.env).unwrap_or_default();
+    let default_env = builtin_agent(&agent_base(base_id)).map(|def| def.env).unwrap_or_default();
     let icon = cfg.custom_agents.iter().find(|c| c.id == base_id).and_then(|c| c.icon.clone());
     let command_override = command.is_some();
     let needs_entry = source.is_some() || builtin.is_none() || command_override
@@ -261,6 +328,18 @@ fn store_agent_entry(cfg: &mut agl::config::Config, entry: agl::config::CustomAg
     } else {
         cfg.custom_agents.insert(0, entry);
     }
+}
+
+#[test]
+fn a_copy_is_of_the_agent_noted_or_named() {
+    let copies: HashMap<String, String> = [("agt_1".to_string(), "claude".to_string())].into();
+    // Noted when it was saved.
+    assert_eq!(base_among(&copies, "agt_1"), "claude");
+    // Named so, as copies were before.
+    assert_eq!(base_among(&copies, "codex-profile-3f2a"), "codex");
+    // An agent of its own, added or built in.
+    assert_eq!(base_among(&copies, "agt_2"), "agt_2");
+    assert_eq!(base_among(&copies, "gemini"), "gemini");
 }
 
 #[test]

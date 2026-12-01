@@ -117,7 +117,9 @@ pub fn agent_icon(agent: &str, size: Pixels, cx: &App) -> AnyElement {
 
 /// An agent's own logo, ignoring any picked in Settings.
 pub fn builtin_icon(agent: &str, size: Pixels, cx: &App) -> AnyElement {
-    let agent = agent.split_once("-profile-").map_or(agent, |(base, _)| base);
+    // A copy shows the mark of the agent it copies.
+    let base = crate::agl_bridge::agent_base(agent);
+    let agent = base.as_str();
     let Some(image) = logo(agent) else {
         return Icon::new(IconName::Bot)
             .size(size)
