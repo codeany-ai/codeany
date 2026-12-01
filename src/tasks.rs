@@ -314,15 +314,22 @@ impl Owner {
     }
 }
 
-/// Where a run's prompt goes.
+/// Where a run's prompt goes, and so where its work shows: in the thread,
+/// or the chat, that it is sent to, as a message the task wrote.
+/// (`thread` holds the id of where it goes, whatever kind.)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "thread", rename_all = "snake_case")]
 pub enum Target {
-    /// A thread of its own for every run.
+    /// A thread of its own for every run, as [`RunContext`] says.
     #[default]
     NewThread,
-    /// The same thread every time, continuing its conversation.
+    /// The same thread every time, continuing its conversation (or, with
+    /// [`ScheduledTask::fresh`], in a new session each run).
     Thread(u64),
+    /// A bot's chat, by the bot's id: it answers there as it is now set up.
+    Bot(String),
+    /// A group's chat, by the group's id: its bots answer as its rules say.
+    Group(String),
 }
 
 /// What a new thread of a task starts with: the choices under the composer.
@@ -346,6 +353,10 @@ pub struct RunContext {
     /// Work in a new worktree of the project, not in the project itself.
     #[serde(default)]
     pub worktree: bool,
+    /// Work in this worktree every run, going on with what is there,
+    /// instead of the project or a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_worktree: Option<crate::threads::Worktree>,
     /// The branch the worktree starts from, or the project is switched to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_branch: Option<String>,
@@ -364,6 +375,7 @@ impl RunContext {
             model: thread.model.clone(),
             effort: thread.effort.clone(),
             worktree: false,
+            reuse_worktree: None,
             start_branch: None,
         }
     }
@@ -417,6 +429,10 @@ pub struct ScheduledTask {
     pub owner: Owner,
     #[serde(default)]
     pub target: Target,
+    /// Each run starts afresh where it goes: a new session of the thread
+    /// (shown in it, but not remembering it), a new topic of the bot's chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
     pub context: RunContext,
     pub created_at: i64,
     /// The next run, while enabled and one is due some time.
@@ -438,7 +454,7 @@ pub struct ScheduledTask {
 impl ScheduledTask {
     pub fn new(title: String, prompt: String, schedule: Schedule, target: Target, context: RunContext) -> Self {
         let mut task = Self {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: crate::ids::new(crate::ids::TASK),
             title,
             prompt,
             enabled: true,
@@ -446,6 +462,7 @@ impl ScheduledTask {
             schedule,
             owner: Owner::User,
             target,
+            fresh: false,
             context,
             created_at: Local::now().timestamp(),
             next_run_at: None,
@@ -465,10 +482,16 @@ impl ScheduledTask {
         self.next_run_at = if self.enabled { self.schedule.next_after(now) } else { None };
     }
 
-    /// Whether it shows among a thread's tasks: bound to it, or the thread
-    /// is one of its runs.
+    /// Whether it shows among a thread's tasks: bound to it (or to its bot,
+    /// or its group, when it is their chat), or the thread is one of its runs.
     pub fn concerns(&self, thread: &Thread) -> bool {
-        self.target == Target::Thread(thread.id) || thread.task.as_deref() == Some(self.id.as_str())
+        let goes_there = match &self.target {
+            Target::NewThread => false,
+            Target::Thread(id) => *id == thread.id,
+            Target::Bot(bot) => thread.is_bot_chat() && thread.bot.as_deref() == Some(bot.as_str()),
+            Target::Group(group) => thread.is_group_chat() && thread.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.as_str()),
+        };
+        goes_there || thread.task.as_deref() == Some(self.id.as_str())
     }
 
     /// "Daily at 02:30 · Next run in 12h".
@@ -524,6 +547,32 @@ pub fn due(task: &ScheduledTask, now: i64) -> Due {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targets_read_as_they_were_written_and_from_before() {
+        for target in [Target::NewThread, Target::Thread(5), Target::Bot("bot_1".into()), Target::Group("grp_1".into())] {
+            let json = serde_json::to_string(&target).unwrap();
+            assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), target);
+        }
+        // As tasks were saved before bots and groups.
+        assert_eq!(serde_json::from_str::<Target>(r#"{"kind":"thread","thread":5}"#).unwrap(), Target::Thread(5));
+        assert_eq!(serde_json::from_str::<Target>(r#"{"kind":"new_thread"}"#).unwrap(), Target::NewThread);
+    }
+
+    #[test]
+    fn a_task_shows_in_the_chat_it_talks_to() {
+        let context = RunContext { agent: "claude".into(), access: "edit".into(), ..Default::default() };
+        let schedule = Schedule::daily(9, 0, &[]);
+        let mut bot_chat = Thread::new(None, "claude".into(), "edit".into());
+        bot_chat.bot = Some("bot_1".into());
+        bot_chat.group = Some(crate::bots::Chat { bots: vec!["bot_1".into()], ..Default::default() });
+        let mut group_chat = Thread::new(None, String::new(), "edit".into());
+        group_chat.group = Some(crate::bots::Chat { group: Some("grp_1".into()), ..Default::default() });
+        let to_bot = ScheduledTask::new("a".into(), "p".into(), schedule.clone(), Target::Bot("bot_1".into()), context.clone());
+        let to_group = ScheduledTask::new("b".into(), "p".into(), schedule, Target::Group("grp_1".into()), context);
+        assert!(to_bot.concerns(&bot_chat) && !to_bot.concerns(&group_chat));
+        assert!(to_group.concerns(&group_chat) && !to_group.concerns(&bot_chat));
+    }
 
     fn at(text: &str) -> i64 {
         DateTime::parse_from_rfc3339(text).unwrap().timestamp()

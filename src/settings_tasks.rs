@@ -48,6 +48,9 @@ pub(super) struct TaskEditor {
     /// Five cron fields, read in the task's time zone.
     cron: Entity<InputState>,
     target: Target,
+    /// Each run starts afresh there: a new session of the thread, a new
+    /// topic of the bot's chat.
+    fresh: bool,
     /// The thread offered to continue: the one the task is bound to, or the
     /// one open when the editor was.
     thread: Option<(u64, String)>,
@@ -70,7 +73,8 @@ impl Settings {
             cx.notify();
             return;
         };
-        let target = thread.map_or(Target::NewThread, Target::Thread);
+        // Made in a bot's or a group's chat, it talks to the bot or the group.
+        let target = thread.map_or(Target::NewThread, |id| panel.read(cx).task_target_for(id));
         let task = ScheduledTask::new(
             String::new(),
             String::new(),
@@ -98,7 +102,13 @@ impl Settings {
             let panel = panel.read(cx);
             let id = match task.target {
                 Target::Thread(id) => Some(id),
-                Target::NewThread => panel.thread_tasks().map(|(id, _)| id),
+                // The thread open, unless it is a bot's or a group's chat:
+                // a task goes to those as to the bot or the group.
+                Target::NewThread => panel
+                    .thread_tasks()
+                    .map(|(id, _)| id)
+                    .filter(|id| matches!(panel.task_target_for(*id), Target::Thread(_))),
+                Target::Bot(_) | Target::Group(_) => None,
             };
             id.and_then(|id| panel.thread_title(id).map(|title| (id, title)))
         };
@@ -144,6 +154,7 @@ impl Settings {
         self.task_delete = None;
         self.task_editor = Some(TaskEditor {
             target: task.target.clone(),
+            fresh: task.fresh,
             context: task.context.clone(),
             task,
             is_new,
@@ -233,6 +244,8 @@ impl Settings {
         task.prompt = prompt;
         task.schedule = schedule;
         task.target = editor.target.clone();
+        // Only a thread or a bot's chat starts afresh.
+        task.fresh = editor.fresh && matches!(task.target, Target::Thread(_) | Target::Bot(_));
         task.context = editor.context.clone();
         if self.task_device != task.context.machine {
             self.task_device = task.context.machine.clone();
@@ -322,14 +335,8 @@ impl Settings {
                 .last_error
                 .clone()
                 .filter(|_| matches!(task.last_status, RunStatus::Failed | RunStatus::Missed));
-            let destination = match &task.target {
-                Target::NewThread => None,
-                Target::Thread(thread) => self
-                    .agent_panel
-                    .upgrade()
-                    .and_then(|panel| panel.read(cx).thread_title(*thread))
-                    .map(|title| tf("Continues “{title}”", &[("title", title)])),
-            };
+            let name = self.agent_panel.upgrade().and_then(|panel| panel.read(cx).task_target_name(&task.target));
+            let destination = name.map(|name| target_label(&task.target, task.fresh, &name));
             let settings = cx.entity().downgrade();
             let last_thread = task.last_thread;
             let menu = Button::new(("task-menu", ix))
@@ -594,19 +601,56 @@ impl Settings {
                 .into_any_element(),
         };
 
-        let continues = matches!(editor.target, Target::Thread(_));
-        let target_label = match (&editor.target, &editor.thread) {
-            (Target::Thread(_), Some((_, title))) => tf("Continue “{title}”", &[("title", title.clone())]),
-            (Target::Thread(_), None) => t("Continue a thread").to_string(),
-            (Target::NewThread, _) => t("New thread each run").to_string(),
+        // Where runs can go from where the task was made: a bot's chat or a
+        // group's, or a new thread each time, or the thread it was made in.
+        let name_of = |target: &Target| match (target, &editor.thread) {
+            (Target::Thread(id), Some((open, title))) if id == open => Some(title.clone()),
+            _ => self.agent_panel.upgrade().and_then(|panel| panel.read(cx).task_target_name(target)),
         };
-        let thread = editor.thread.clone();
-        let target_menu = Button::new("task-target").outline().app_label(target_label).dropdown_caret(true).dropdown_menu({
+        let choices: Vec<(Target, bool, String)> = match &editor.target {
+            Target::Bot(_) | Target::Group(_) => {
+                let name = name_of(&editor.target).unwrap_or_default();
+                let mut choices = vec![(editor.target.clone(), false, target_label(&editor.target, false, &name))];
+                if matches!(editor.target, Target::Bot(_)) {
+                    choices.push((editor.target.clone(), true, target_label(&editor.target, true, &name)));
+                }
+                choices
+            }
+            Target::NewThread | Target::Thread(_) => {
+                let mut choices = vec![(Target::NewThread, false, t("New thread each run").to_string())];
+                let thread = match &editor.target {
+                    Target::Thread(id) => Some((*id, name_of(&editor.target).unwrap_or_default())),
+                    _ => editor.thread.clone(),
+                };
+                if let Some((id, title)) = thread {
+                    let target = Target::Thread(id);
+                    choices.push((target.clone(), false, target_label(&target, false, &title)));
+                    choices.push((target.clone(), true, target_label(&target, true, &title)));
+                }
+                choices
+            }
+        };
+        let fresh = editor.fresh && matches!(editor.target, Target::Thread(_) | Target::Bot(_));
+        let picked = choices
+            .iter()
+            .find(|(target, choice_fresh, _)| *target == editor.target && *choice_fresh == fresh)
+            .map_or_else(|| t("Continue a thread").to_string(), |(_, _, label)| label.clone());
+        // A bot's or a group's chat answers as they are set up, not as the composer is.
+        let own_setup = match &editor.target {
+            Target::Bot(_) => Some(t("The bot answers as it is set up when the task runs.")),
+            Target::Group(_) => Some(t("The group's bots answer as they are set up when the task runs.")),
+            _ => None,
+        };
+        let continues = !matches!(editor.target, Target::NewThread);
+        let current = (editor.target.clone(), fresh);
+        let target_menu = Button::new("task-target").outline().app_label(picked).dropdown_caret(true).dropdown_menu({
             let settings = settings.clone();
-            move |menu, _, _| {
-                let pick = |target: Target| {
+            move |mut menu, _, _| {
+                for (target, choice_fresh, label) in &choices {
                     let settings = settings.clone();
-                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let checked = *target == current.0 && *choice_fresh == current.1;
+                    let (target, choice_fresh) = (target.clone(), *choice_fresh);
+                    menu = menu.item(style::menu_item(label.clone()).checked(checked).on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         settings
                             .update(cx, |this, cx| {
                                 let panel = this.agent_panel.upgrade();
@@ -618,21 +662,14 @@ impl Settings {
                                         editor.context = context;
                                     }
                                     editor.target = target.clone();
+                                    editor.fresh = choice_fresh;
                                 }
                                 cx.notify();
                             })
                             .ok();
-                    }
-                };
-                let menu = menu.item(style::menu_item(t("New thread each run")).checked(!continues).on_click(pick(Target::NewThread)));
-                match &thread {
-                    Some((id, title)) => menu.item(
-                        style::menu_item(tf("Continue “{title}”", &[("title", title.clone())]))
-                            .checked(continues)
-                            .on_click(pick(Target::Thread(*id))),
-                    ),
-                    None => menu,
+                    }));
                 }
+                menu
             }
         });
         let context_label = self
@@ -682,7 +719,10 @@ impl Settings {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(hint(context_label)))
+                            .child(div().flex_1().min_w_0().child(hint(match own_setup {
+                                Some(text) => text.to_string(),
+                                None => context_label,
+                            })))
                             .when(!continues, |this| {
                                 this.child(
                                     Button::new("task-context")
@@ -731,5 +771,19 @@ impl Settings {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Where a task's runs go, as its editor and list say it: `name` is the
+/// thread's, the bot's or the group's.
+fn target_label(target: &Target, fresh: bool, name: &str) -> String {
+    let name = || vec![("name", name.to_string())];
+    match (target, fresh) {
+        (Target::NewThread, _) => t("New thread each run").to_string(),
+        (Target::Thread(_), false) => tf("Continue “{name}”", &name()),
+        (Target::Thread(_), true) => tf("Continue “{name}”, a new session each run", &name()),
+        (Target::Bot(_), false) => tf("In {name}'s chat", &name()),
+        (Target::Bot(_), true) => tf("In {name}'s chat, a new topic each run", &name()),
+        (Target::Group(_), _) => tf("In the group {name}", &name()),
     }
 }

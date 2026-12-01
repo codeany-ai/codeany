@@ -2,6 +2,8 @@
 
 use crate::style::AppButtonStyle as _;
 
+mod bots_ui;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -99,6 +101,8 @@ pub enum AgentPanelEvent {
     OpenAgentSettings,
     /// Open Settings → Workspaces.
     OpenWorkspaceSettings,
+    /// Open Settings → Scheduled tasks on the task with this id.
+    OpenTask(String),
 }
 
 pub struct AgentPanel {
@@ -137,6 +141,9 @@ pub struct AgentPanel {
     access: String,
     /// Whether a new thread on a git project gets a worktree of its own.
     use_worktree: bool,
+    /// The worktree of the project a new thread goes on in, with the
+    /// threads already there, instead.
+    reuse_worktree: Option<Worktree>,
     picker: Entity<ModelPicker>,
     picker_open: bool,
     /// Threads of closed tabs, most recent last, for reopening.
@@ -192,6 +199,17 @@ pub struct AgentPanel {
     /// Whether the transcript is wide enough for the question rail beside
     /// its text (as last laid out).
     rail_fits: bool,
+    /// The Bots section of the sidebar is open.
+    bots_expanded: bool,
+    /// The dialog making or editing a bot, while it is up.
+    bot_dialog: Option<(Entity<crate::bot_dialog::BotDialog>, Subscription)>,
+    /// The dialog starting or editing a group chat, while it is up.
+    group_dialog: Option<(Entity<crate::bot_dialog::GroupDialog>, Subscription)>,
+    /// The group chat shown: its scroll, the (group, messages, bots at
+    /// work) it last showed, and whether it keeps to the newest message.
+    group_scroll: ScrollHandle,
+    group_shown: Option<(u64, usize, usize)>,
+    group_follow: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -346,6 +364,7 @@ impl AgentPanel {
             effort,
             access,
             use_worktree: false,
+            reuse_worktree: None,
             picker,
             picker_open: false,
             closed_tabs: Vec::new(),
@@ -383,6 +402,12 @@ impl AgentPanel {
             chat_top: 0,
             rail_hover: None,
             rail_fits: false,
+            bots_expanded: true,
+            bot_dialog: None,
+            group_dialog: None,
+            group_scroll: ScrollHandle::new(),
+            group_shown: None,
+            group_follow: true,
             _subscriptions: subscriptions,
         }
     }
@@ -818,12 +843,24 @@ impl AgentPanel {
 
     /// Delete after asking: unlike archiving, it cannot be undone.
     fn confirm_delete(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(title) = self.s().thread(id).map(|t| t.title.clone()) else { return };
+        let Some((title, own_folder)) = self
+            .s()
+            .thread(id)
+            .map(|t| (t.title.clone(), t.project.is_none() && t.machine.is_none() && !t.is_bot_space()))
+        else {
+            return;
+        };
         let message = tf("Delete “{title}”?", &[("title", title)]);
+        // One with no project takes its own folder with it.
+        let detail = if own_folder {
+            t("The conversation is removed for good, with its folder and the files made in it. To hide it but keep them, archive it instead.")
+        } else {
+            t("The conversation is removed for good. To hide it but keep it, archive it instead.")
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             &message,
-            Some(t("The conversation is removed for good. To hide it but keep it, archive it instead.")),
+            Some(detail),
             &[PromptButton::ok(t("Delete")), PromptButton::cancel(t("Cancel"))],
             cx,
         );
@@ -891,6 +928,7 @@ impl AgentPanel {
         self.project_git = None;
         self.ssh_branch = None;
         self.start_branch = None;
+        self.reuse_worktree = None;
         self.git_poll = target.map(|(machine, path)| cx.spawn(async move |this, cx| {
             loop {
                 if let Some(machine) = machine.as_deref().filter(|machine| crate::ssh::is_ssh(machine) && !crate::ssh::keeps_own(machine)) {
@@ -1003,10 +1041,15 @@ impl AgentPanel {
                 if self.git_project == self.project_target(None)
                     && let Some(git) = &self.project_git
                 {
-                    if self.use_worktree {
-                        thread.worktree = Some(Worktree::from_project(git, thread.id, &thread.title));
+                    if let Some(worktree) = self.reuse_worktree.clone() {
+                        // On its branch, as the threads already there are.
+                        thread.worktree = Some(worktree);
+                    } else {
+                        if self.use_worktree {
+                            thread.worktree = Some(Worktree::from_project(git, thread.id, &thread.title));
+                        }
+                        thread.start_branch = self.start_branch.take();
                     }
-                    thread.start_branch = self.start_branch.take();
                 }
                 let id = thread.id;
                 self.sm().store.threads.insert(0, thread);
@@ -1016,8 +1059,14 @@ impl AgentPanel {
             }
         };
 
-        let message = UserMessage { text, images: self.attachments.clone() };
-        if !self.hub.update(cx, |hub, cx| hub.enqueue(id, message, cx)) { return; }
+        let message = UserMessage { text, images: self.attachments.clone(), ..Default::default() };
+        let group = self.s().thread(id).is_some_and(|t| t.group.is_some());
+        let sent = if group {
+            self.send_to_group(id, message, cx)
+        } else {
+            self.hub.update(cx, |hub, cx| hub.enqueue(id, message, cx))
+        };
+        if !sent { return; }
         self.attachments.clear();
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
@@ -1050,6 +1099,10 @@ impl AgentPanel {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.active else { return };
+        if self.s().thread(id).is_some_and(|t| t.group.is_some()) {
+            self.hub.update(cx, |hub, cx| hub.stop_group(id, cx));
+            return;
+        }
         self.hub.update(cx, |hub, cx| hub.stop(id, cx));
     }
 
@@ -1099,6 +1152,32 @@ impl AgentPanel {
         self.s().thread(id).map(|thread| thread.title.clone())
     }
 
+    /// Where a task made in thread `id` sends its runs: a bot's chat to the
+    /// bot, a group's to the group (their chats run no agent of their own),
+    /// any other thread to itself.
+    pub(crate) fn task_target_for(&self, id: u64) -> crate::tasks::Target {
+        use crate::tasks::Target;
+        let s = self.s();
+        let Some(thread) = s.thread(id) else { return Target::Thread(id) };
+        match (&thread.bot, s.store.group_of(thread)) {
+            (Some(bot), _) if thread.is_bot_chat() => Target::Bot(bot.clone()),
+            (None, Some(group)) if thread.is_group_chat() => Target::Group(group.id.clone()),
+            _ => Target::Thread(id),
+        }
+    }
+
+    /// What a task's runs go to is called: the thread, the bot, the group.
+    pub(crate) fn task_target_name(&self, target: &crate::tasks::Target) -> Option<String> {
+        use crate::tasks::Target;
+        let s = self.s();
+        match target {
+            Target::NewThread => None,
+            Target::Thread(id) => s.thread(*id).map(|t| t.title.clone()),
+            Target::Bot(id) => s.store.bot(id).map(|b| b.name.clone()),
+            Target::Group(id) => s.store.group(id).map(|g| g.name.clone()),
+        }
+    }
+
     /// What a task made now starts its threads with: thread `thread`'s own
     /// choices, or the ones under the composer for the next new thread.
     pub(crate) fn task_context(&self, thread: Option<u64>) -> Option<RunContext> {
@@ -1116,8 +1195,10 @@ impl AgentPanel {
             access: self.access.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
-            worktree: git && self.use_worktree,
-            start_branch: self.start_branch.clone().filter(|_| git),
+            // Going on in a worktree picked, or making one each run.
+            worktree: git && self.use_worktree && self.reuse_worktree.is_none(),
+            reuse_worktree: self.reuse_worktree.clone().filter(|_| git),
+            start_branch: self.start_branch.clone().filter(|_| git && self.reuse_worktree.is_none()),
         })
     }
 
@@ -2269,7 +2350,7 @@ impl AgentPanel {
         let mut latest: HashMap<PathBuf, u64> = HashMap::new();
         let shared = self.shared.clone();
         let shared = shared.borrow();
-        for thread in shared.store.threads.iter().filter(|t| !t.settled && self.in_active_workspace(t)) {
+        for thread in shared.store.threads.iter().filter(|t| !t.settled && !t.is_bot_space() && self.in_active_workspace(t)) {
             if let Some(project) = &thread.project {
                 let at = latest.entry(project.clone()).or_default();
                 *at = (*at).max(thread.updated_at);
@@ -2562,7 +2643,7 @@ impl AgentPanel {
         let shared = self.shared.clone();
         let shared = shared.borrow();
         let active_threads = || {
-            shared.store.threads.iter().filter(|t| !t.settled && self.in_active_workspace(t))
+            shared.store.threads.iter().filter(|t| !t.settled && !t.is_bot_space() && self.in_active_workspace(t))
         };
         let icon_button = |id: &'static str, icon: IconName| {
             crate::style::chrome_button(id)
@@ -2905,13 +2986,16 @@ impl AgentPanel {
             }
         }
 
+        // ---- Bots: their private chats and group chats.
+        list = self.render_bots_section(list, cx);
+
         // ---- Archived threads: out of the lists above, kept until deleted.
         let mut archived: Vec<Entry> =
             shared.store
                 .threads
                 .iter()
-                .filter(|t| t.settled && self.in_active_workspace(t))
-                .filter(|t| selection.includes(t.project.as_deref()))
+                .filter(|t| t.settled && t.member_of.is_none() && t.group.is_none() && self.in_active_workspace(t))
+                .filter(|t| t.is_bot_chat() || selection.includes(t.project.as_deref()))
                 .map(Entry::Thread)
                 .collect();
         if !archived.is_empty() {
@@ -2958,6 +3042,22 @@ impl AgentPanel {
 
     pub fn render_chat(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.report();
+        // A group chat has a view of its own; a bot's chat, before anything
+        // is said, shows the bot.
+        let bot_view = self.active_thread().map(|t| {
+            let quiet = t.group.as_ref().is_some_and(|g| g.messages.is_empty());
+            (t.id, t.group.is_some(), t.is_bot_chat() && quiet)
+        });
+        match bot_view {
+            Some((id, true, true)) if self.hub.read(cx).group_busy(id).is_empty() => {
+                if let Some(intro) = self.render_bot_intro(id, cx) {
+                    return intro;
+                }
+                return self.render_group_chat(id, cx);
+            }
+            Some((id, true, _)) => return self.render_group_chat(id, cx),
+            _ => {}
+        }
         let (id, target) = {
             let thread = self.active_thread()
                 .filter(|t| !t.items.is_empty() || self.s().pending_prompts.contains_key(&t.id));
@@ -3499,6 +3599,43 @@ impl AgentPanel {
                 .flex_col()
                 .items_end()
                 .gap(layout::SPACE_2)
+                // Where a new session starts: the agent remembers none of what is above.
+                .when(message.fresh, |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .mb(layout::SPACE_2)
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_3)
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(div().flex_1().h(px(1.)).bg(theme.border))
+                            .child(t("New session"))
+                            .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                    )
+                })
+                // Sent by a scheduled task, which a click opens.
+                .when_some(message.task.clone(), |this, task| {
+                    let title = self.s().store.tasks.iter().find(|t| t.id == task).map(|t| t.title.clone());
+                    this.child(
+                        div()
+                            .id(("user-task", ix))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|this| this.text_color(theme.foreground))
+                            .child(Icon::new(IconName::CalendarClock).size(ICON))
+                            .child(match title {
+                                Some(title) => tf("Scheduled task · {title}", &[("title", title)]),
+                                None => t("Scheduled task (deleted)").to_string(),
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(AgentPanelEvent::OpenTask(task.clone())))),
+                    )
+                })
                 .when(!message.images.is_empty(), |this| {
                     this.child(
                         div()
@@ -4177,26 +4314,71 @@ impl AgentPanel {
     fn render_workspace_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         // Only a git repository can have worktrees.
         let git = self.project_git.is_some();
-        let worktree = self.use_worktree && git;
-        let label = t(if worktree { "New worktree" } else { "Current folder" });
+        let reuse = self.reuse_worktree.clone().filter(|_| git);
+        let worktree = self.use_worktree && git && reuse.is_none();
+        let existing = if git { self.project_worktrees() } else { Vec::new() };
+        let label: SharedString = match &reuse {
+            Some(w) => worktree_label(w).into(),
+            None => t(if worktree { "New worktree" } else { "Current folder" }).into(),
+        };
         let entity = cx.entity().downgrade();
         Self::context_button("workspace-picker", IconName::FolderGit2, label, cx)
             .dropdown_menu(move |menu, _, _| {
                 let local = entity.clone();
                 let new = entity.clone();
-                menu.item(crate::style::menu_item(t("Current folder")).checked(!worktree).on_click(move |_, _, cx| {
-                    local.update(cx, |this, cx| this.set_use_worktree(false, cx)).ok();
-                }))
-                .item(
-                    crate::style::menu_item(t(if git { "New worktree" } else { "New worktree (needs git)" }))
-                        .checked(worktree)
-                        .disabled(!git)
-                        .on_click(move |_, _, cx| {
-                            new.update(cx, |this, cx| this.set_use_worktree(true, cx)).ok();
-                        }),
-                )
+                let mut menu = menu
+                    .item(crate::style::menu_item(t("Current folder")).checked(!worktree && reuse.is_none()).on_click(move |_, _, cx| {
+                        local.update(cx, |this, cx| this.set_use_worktree(false, cx)).ok();
+                    }))
+                    .item(
+                        crate::style::menu_item(t(if git { "New worktree" } else { "New worktree (needs git)" }))
+                            .checked(worktree)
+                            .disabled(!git)
+                            .on_click(move |_, _, cx| {
+                                new.update(cx, |this, cx| this.set_use_worktree(true, cx)).ok();
+                            }),
+                    );
+                // Or go on in one the project's threads already work in.
+                if !existing.is_empty() {
+                    menu = menu.separator();
+                }
+                for w in &existing {
+                    let panel = entity.clone();
+                    let pick = w.clone();
+                    menu = menu.item(
+                        crate::style::menu_item(worktree_label(w))
+                            .checked(reuse.as_ref().is_some_and(|r| r.same(w)))
+                            .on_click(move |_, _, cx| {
+                                panel.update(cx, |this, cx| this.set_reuse_worktree(Some(pick.clone()), cx)).ok();
+                            }),
+                    );
+                }
+                menu
             })
             .into_any_element()
+    }
+
+    /// The worktrees of the repository of the project a new thread goes in,
+    /// on the same device, that threads work in (of any project in the
+    /// repository): the latest first, each once.
+    fn project_worktrees(&self) -> Vec<Worktree> {
+        let Some((machine, _)) = self.project_target(None) else { return Vec::new() };
+        let Some(repo) = self.project_git.as_ref().map(|g| g.repo.clone()) else { return Vec::new() };
+        let s = self.s();
+        let mut threads: Vec<&Thread> = s
+            .store
+            .threads
+            .iter()
+            .filter(|t| t.machine == machine && t.worktree.as_ref().is_some_and(|w| w.repo == repo))
+            .collect();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let mut found: Vec<Worktree> = Vec::new();
+        for worktree in threads.into_iter().filter_map(|t| t.worktree.clone()) {
+            if !found.iter().any(|w| w.same(&worktree)) {
+                found.push(worktree);
+            }
+        }
+        found
     }
 
     pub(crate) fn thread_branch(&self, thread: &Thread) -> Option<String> {
@@ -4220,6 +4402,10 @@ impl AgentPanel {
     }
 
     fn render_branch_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // A worktree gone on in keeps its branch.
+        if let Some(worktree) = self.reuse_worktree.as_ref().filter(|_| self.project_git.is_some()) {
+            return Some(self.context_label("branch", IconName::GitBranch, worktree.branch.clone(), Some(t("The worktree's branch").into()), cx));
+        }
         if let Some(branch) = &self.ssh_branch {
             return Some(self.context_label("branch", IconName::GitBranch, Self::ssh_branch_label(branch), Some(t("Current branch").into()), cx));
         }
@@ -4262,6 +4448,12 @@ impl AgentPanel {
 
     fn set_use_worktree(&mut self, on: bool, cx: &mut Context<Self>) {
         self.use_worktree = on;
+        self.reuse_worktree = None;
+        cx.notify();
+    }
+
+    fn set_reuse_worktree(&mut self, worktree: Option<Worktree>, cx: &mut Context<Self>) {
+        self.reuse_worktree = worktree;
         cx.notify();
     }
 
@@ -4296,8 +4488,12 @@ impl AgentPanel {
 
     fn render_composer(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let running = thread.is_some_and(|t| self.s().running.contains(&t.id));
-        let will_queue = thread.is_some_and(|t| self.is_busy(t.id) || self.s().pending_prompts.contains_key(&t.id));
+        // A group chat runs no agent of its own: its bots work, each in its
+        // own thread, and anything written goes to all of them.
+        let group = thread.filter(|t| t.group.is_some());
+        let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
+        let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
+        let will_queue = group.is_none() && thread.is_some_and(|t| self.is_busy(t.id) || self.s().pending_prompts.contains_key(&t.id));
         let has_text = !self.composer.read(cx).value().trim().is_empty()
             || !self.attachments.is_empty();
         let can_send = has_text && (thread.is_some() || self.agent.is_some());
@@ -4309,6 +4505,7 @@ impl AgentPanel {
             None => (self.agent.clone(), self.model.clone(), self.effort.clone()),
         };
         let agent_picker = match (&self.agents, agent) {
+            _ if group.is_some() => div().into_any_element(),
             (None, _) => div()
                 .px_2()
                 .text_size(TEXT)
@@ -4726,7 +4923,7 @@ impl AgentPanel {
                                 )
                             })
                     })
-                    .child(access_picker)
+                    .when(group.is_none(), |this| this.child(access_picker))
                     .child(div().flex_1())
                     .when(will_queue && can_send, |this| {
                         this.child(
@@ -4774,6 +4971,7 @@ impl AgentPanel {
             .flex_col()
             .when_some(thread.and_then(|t| self.render_background_tasks(t.id, cx)), |this, tasks| this.child(tasks))
             .when_some(thread.and_then(|t| self.render_pending_prompts(t.id, cx)), |this, queue| this.child(queue))
+            .when_some(group.and_then(|t| self.render_mention_bar(t, cx)), |this, bar| this.child(div().mb(layout::SPACE_2).child(bar)))
             .children(stale_notice)
             .child(input_box)
             .when(!bar_empty, |this| this.child(context_bar))
@@ -5445,9 +5643,25 @@ fn render_status_dot(status: ThreadStatus, id: u64, cx: &App) -> AnyElement {
     }
 }
 
+/// A worktree as a picker shows it: its branch, without CodeAny's prefix.
+fn worktree_label(worktree: &Worktree) -> String {
+    worktree.branch.strip_prefix("codeany/").unwrap_or(&worktree.branch).to_string()
+}
+
 /// An answer without the control lines some agents print as text, such as
 /// `[MODE_UPDATE] yolo` when their approval mode changes.
 fn without_control_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    // What a bot asks to remember is for its memory, not the reader; it
+    // leaves the answer when the turn ends, and stays hidden till then.
+    if text.contains("<remember") {
+        let shown = crate::bots::take_memories(text).0;
+        return without_control_lines(&shown).into_owned().into();
+    }
+    // Nor is a topic's ask for the next to start fresh.
+    if text.contains(crate::bots::NEW_TOPIC) {
+        let shown = crate::bots::take_new_topic(text).0;
+        return without_control_lines(&shown).into_owned().into();
+    }
     const MARKERS: [&str; 1] = ["[MODE_UPDATE]"];
     let is_control = |line: &str| MARKERS.iter().any(|m| line.trim_start().starts_with(m));
     if !text.lines().any(is_control) {

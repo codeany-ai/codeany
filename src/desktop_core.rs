@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{
+    bots::{self, Bot, Group},
     hub::{Engine, HubEvent, PendingPrompt, Shared},
     live::{Patch, Reach},
     rt::{self, Cx, Signal},
@@ -108,9 +109,64 @@ pub enum Action {
     EnableTask(String, bool),
     RunTask(String),
     Read(u64),
+    SaveBot {
+        bot: Bot,
+        memory: Option<(String, String)>,
+    },
+    DeleteBot(String),
+    BotChat(String),
+    SaveGroup {
+        group: Group,
+        workspace: Option<String>,
+    },
+    SendToGroup(u64, UserMessage),
+    StopGroup(u64),
+}
+
+/// These ids name profile directories, including ids imported from older
+/// installations. Only a single portable file name may reach the filesystem.
+fn check_profile_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)),
+        "invalid bot or group ID"
+    );
+    Ok(())
+}
+
+fn edit_memory(id: &str, before: &str, after: &str) -> Result<()> {
+    let path = bots::memory_path(id);
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    if current == after {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        current == before,
+        "This bot's memory changed. Reopen its settings to edit the latest memory."
+    );
+    std::fs::create_dir_all(crate::paths::bot_profile_dir(id))?;
+    agl::config::write_private(&path, after.as_bytes())
+}
+
+fn check_chat(s: &Shared, id: u64) -> Result<()> {
+    anyhow::ensure!(
+        s.thread(id)
+            .is_some_and(|t| t.machine.is_none() && t.group.is_some()),
+        "this chat is no longer available on this device"
+    );
+    Ok(())
 }
 
 fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
+    let mut result = Value::Null;
     match action {
         Action::Save(edits) => apply_edits(e, cx, edits)?,
         Action::Announce(event) => e.announce(event, cx),
@@ -132,12 +188,48 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::DeleteTask(id) => e.delete_task(&id, cx),
         Action::EnableTask(id, enabled) => e.set_task_enabled(&id, enabled, cx),
         Action::RunTask(id) => e.run_task_now(&id, cx),
+        Action::SaveBot { bot, memory } => {
+            check_profile_id(&bot.id)?;
+            if let Some((before, after)) = memory {
+                edit_memory(&bot.id, &before, &after)?;
+            }
+            e.save_bot(bot, cx);
+        }
+        Action::DeleteBot(id) => {
+            check_profile_id(&id)?;
+            anyhow::ensure!(e.shared().borrow().store.bot(&id).is_some(), "bot is gone");
+            e.delete_bot(&id, cx);
+        }
+        Action::BotChat(id) => {
+            check_profile_id(&id)?;
+            result = json!(e.bot_chat(&id, cx).context("bot is gone")?);
+        }
+        Action::SaveGroup { group, workspace } => {
+            check_profile_id(&group.id)?;
+            {
+                let shared = e.shared();
+                let s = shared.borrow();
+                anyhow::ensure!(
+                    group.bots.iter().all(|id| s.store.bot(id).is_some()),
+                    "a bot in this group was removed"
+                );
+            }
+            result = json!(e.save_group(group, workspace, cx));
+        }
+        Action::SendToGroup(id, message) => {
+            check_chat(&e.shared().borrow(), id)?;
+            result = json!(e.send_to_group(id, message, cx));
+        }
+        Action::StopGroup(id) => {
+            check_chat(&e.shared().borrow(), id)?;
+            e.stop_group(id, cx);
+        }
         Action::Read(id) => {
             e.shared().borrow_mut().unread.remove(&id);
         }
     }
     cx.notify();
-    Ok(json!({"revision":*CLOCK.borrow(),"instance":*INSTANCE}))
+    Ok(json!({"revision":*CLOCK.borrow(),"instance":*INSTANCE,"result":result}))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +246,10 @@ pub struct Snapshot {
     pub prefs: Value,
     pub workspaces: Vec<Workspace>,
     pub tasks: Vec<ScheduledTask>,
+    #[serde(default)]
+    pub bots: Vec<Bot>,
+    #[serde(default)]
+    pub groups: Vec<Group>,
     pub running: HashSet<u64>,
     pub pending: HashMap<u64, VecDeque<PendingPrompt>>,
     pub notes: HashMap<u64, String>,
@@ -268,6 +364,8 @@ fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory) -> Result<
         prefs: preferences(&s.store),
         workspaces: s.store.workspaces.clone(),
         tasks: s.store.tasks.clone(),
+        bots: s.store.bots.clone(),
+        groups: s.store.groups.clone(),
         running: s.running.clone(),
         pending: s.pending_prompts.clone(),
         notes: s.notes.clone(),
@@ -358,6 +456,13 @@ fn apply_edits(e: &mut Engine, cx: &mut Cx<Engine>, edits: Edits) -> Result<()> 
                 t.creation_key.is_some() && existing.creation_key == t.creation_key,
                 "thread ID {} is in use",
                 t.id
+            );
+        } else {
+            // Bot chats and topics are created by the engine. A delayed
+            // desktop edit cannot recreate a deleted one or supply its history.
+            anyhow::ensure!(
+                t.group.is_none() && t.bot.is_none() && t.member_of.is_none(),
+                "the service owns bot and group chats"
             );
         }
     }
@@ -517,6 +622,9 @@ pub(crate) mod client {
         Ok(())
     }
     pub fn action(act: Action) -> Result<()> {
+        action_result(act).map(drop)
+    }
+    pub fn action_result(act: Action) -> Result<Value> {
         let ack = crate::device_cli::desktop_call("act", serde_json::to_value(act)?)?;
         ACK.replace((
             ack["instance"]
@@ -525,7 +633,7 @@ pub(crate) mod client {
                 .into(),
             ack["revision"].as_u64().context("missing core revision")?,
         ));
-        Ok(())
+        Ok(ack.get("result").cloned().unwrap_or(Value::Null))
     }
     pub fn current(s: &Snapshot) -> bool {
         ACK.with_borrow(|(instance, rev)| instance != &s.instance || *rev <= s.revision)
@@ -657,5 +765,24 @@ mod tests {
         let fields = preferences(&store);
         assert!(fields.get("threads").is_none());
         assert!(fields.get("tasks").is_none());
+        assert!(fields.get("bots").is_none());
+        assert!(fields.get("groups").is_none());
+    }
+
+    #[test]
+    fn chat_metadata_survives_an_unchanged_transcript_delta() {
+        let mut thread = Thread::new(None, String::new(), "ask".into());
+        thread.group = Some(bots::Chat::default());
+        let mut history = DesktopHistory::default();
+        history.thread(&thread, false);
+        thread
+            .group
+            .as_mut()
+            .unwrap()
+            .messages
+            .push(bots::GroupMessage::user("hello".into(), Vec::new()));
+        let (record, _) = history.thread(&thread, true);
+        assert!(record.items.is_empty());
+        assert_eq!(record.group.unwrap().messages[0].text, "hello");
     }
 }

@@ -19,6 +19,7 @@ use std::{
 
 mod dict_agent;
 mod dict_app;
+mod dict_bots;
 mod dict_misc;
 mod dict_tasks;
 
@@ -91,12 +92,12 @@ impl Language {
             Language::ALL
                 .iter()
                 .map(|language| {
-                    let parts: [&[(&str, &str)]; 4] = match language {
-                        Language::En => [&[], &[], &[], &[]],
-                        Language::ZhCn => [dict_app::ZH_CN, dict_agent::ZH_CN, dict_misc::ZH_CN, dict_tasks::ZH_CN],
-                        Language::ZhTw => [dict_app::ZH_TW, dict_agent::ZH_TW, dict_misc::ZH_TW, dict_tasks::ZH_TW],
-                        Language::Ja => [dict_app::JA, dict_agent::JA, dict_misc::JA, dict_tasks::JA],
-                        Language::Ko => [dict_app::KO, dict_agent::KO, dict_misc::KO, dict_tasks::KO],
+                    let parts: [&[(&str, &str)]; 5] = match language {
+                        Language::En => [&[], &[], &[], &[], &[]],
+                        Language::ZhCn => [dict_app::ZH_CN, dict_agent::ZH_CN, dict_misc::ZH_CN, dict_tasks::ZH_CN, dict_bots::ZH_CN],
+                        Language::ZhTw => [dict_app::ZH_TW, dict_agent::ZH_TW, dict_misc::ZH_TW, dict_tasks::ZH_TW, dict_bots::ZH_TW],
+                        Language::Ja => [dict_app::JA, dict_agent::JA, dict_misc::JA, dict_tasks::JA, dict_bots::JA],
+                        Language::Ko => [dict_app::KO, dict_agent::KO, dict_misc::KO, dict_tasks::KO, dict_bots::KO],
                     };
                     parts.into_iter().flatten().copied().collect()
                 })

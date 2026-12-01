@@ -71,7 +71,10 @@ pub fn toplevel(machine: Option<&str>, root: &Path) -> Option<PathBuf> {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectGit {
     pub repo: PathBuf,
+    /// Location used by clients which name each checkout after its thread.
     pub worktrees: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_worktrees: Option<PathBuf>,
     pub path_separator: char,
     pub branch: Option<String>,
     pub branches: Vec<String>,
@@ -80,6 +83,7 @@ pub struct ProjectGit {
 impl ProjectGit {
     pub fn read(project: &Path) -> Option<Self> {
         let repo = toplevel(None, project)?;
+        // Of the device that has the repository.
         let worktrees = crate::paths::worktree_dir(&repo, 0).parent()?.to_path_buf();
         let branch = git_checked(project, &["symbolic-ref", "--quiet", "--short", "HEAD"])
             .ok()
@@ -92,6 +96,7 @@ impl ProjectGit {
         Some(Self {
             repo,
             worktrees,
+            shared_worktrees: Some(crate::paths::worktrees()),
             path_separator: std::path::MAIN_SEPARATOR,
             branch,
             branches,

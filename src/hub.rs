@@ -15,6 +15,7 @@ use futures::StreamExt as _;
 use crate::rt::{self, Cx, Task};
 use crate::{
     agl_bridge::{self, SessionOptions},
+    bots::{self, Bot, GroupMessage},
     git,
     i18n::{t, tf},
     live, remote,
@@ -175,6 +176,9 @@ pub(crate) struct Shared {
     /// This device's threads: the turns that ended last, for the devices
     /// that sent them.
     recent_ends: HashMap<u64, VecDeque<live::Ended>>,
+    /// How many more replies the bots of each group chat may set off in one
+    /// another before the user writes again, by group thread.
+    group_hops: HashMap<u64, u32>,
 }
 
 impl Shared {
@@ -199,6 +203,7 @@ impl Shared {
             tasks: HashMap::new(),
             tasks_seen_at: HashMap::new(),
             recent_ends: HashMap::new(),
+            group_hops: HashMap::new(),
         }
     }
 
@@ -287,6 +292,20 @@ impl Shared {
     pub fn is_busy(&self, id: u64) -> bool {
         self.running.contains(&id)
             || self.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(PendingPrompt::is_submitted)
+    }
+
+    /// The bots of group chat `id` at work on an answer, by bot id.
+    pub fn group_busy(&self, id: u64) -> Vec<String> {
+        self.thread(id)
+            .and_then(|t| t.group.as_ref())
+            .map(|g| {
+                g.bots
+                    .iter()
+                    .filter(|b| g.members.get(*b).is_some_and(|m| at_work(self, *m)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Whether some window shows thread `id`.
@@ -546,6 +565,12 @@ impl Engine {
         // And tabs that strayed into another workspace's row go too.
         store.drop_foreign_tabs();
 
+        let migrated =
+            migrate_bot_chats(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
+        if tidy_bot_folders(&mut store) || migrated {
+            store.save();
+        }
+
         // Threads written here by other devices, and theirs to mirror.
         let mut inbox = crate::sync::start(&store.threads);
         cx.spawn(async move |this, cx| {
@@ -754,7 +779,7 @@ impl Engine {
         });
         let mut opts = SessionOptions {
             agent: thread.agent.clone(),
-            cwd: thread.cwd(),
+            cwd: thread.cwd(thread.member_of.and_then(|chat| s.thread(chat))),
             model: thread.model.clone(),
             effort: thread.effort.clone(),
             access: thread.access.clone(),
@@ -795,9 +820,13 @@ impl Engine {
                     })
                     .await?;
                 }
-                let exists = this.update(cx, |this, cx| {
+                let (exists, shared) = this.update(cx, |this, cx| {
                     let mut state = this.sm();
-                    let Some(thread) = state.thread_mut(id) else { return false };
+                    let Some(thread) = state.thread_mut(id) else {
+                        let shared = worktree.as_ref().is_some_and(|w| state.store.threads.iter()
+                            .any(|t| t.worktree.as_ref().is_some_and(|other| other.same(w))));
+                        return (false, shared);
+                    };
                     if machine.is_some()
                         && let Some(worktree) = &mut thread.worktree
                         && worktree.checkout_dir != opts.cwd
@@ -806,11 +835,12 @@ impl Engine {
                         state.store.save();
                     }
                     cx.notify();
-                    true
+                    (true, false)
                 }).map_err(|_| "the app is closing".to_string())?;
                 if !exists {
-                    // Deletion can arrive while checkout is still in flight.
-                    if let Some(worktree) = worktree {
+                    // Deletion can arrive while checkout is still in flight;
+                    // a worktree another thread works in stays.
+                    if let Some(worktree) = worktree.filter(|_| !shared) {
                         if let Some(machine) = machine.as_deref() {
                             crate::sync::deleted(machine, id, Some((project, worktree)));
                         } else {
@@ -866,6 +896,26 @@ impl Engine {
         if running && !(steer && s.can_steer(id)) {
             return;
         }
+        // A message that starts a new session (a scheduled run's, so set):
+        // the agent leaves the thread so far behind, which stays shown.
+        let fresh = !running
+            && s.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(|p| matches!(p.state, PromptState::Waiting) && p.message.fresh);
+        if fresh {
+            // A fresh session closes the old one. Its background work can
+            // still be running after the turn that started it returned.
+            if s.has_running_task(id) { return; }
+            if let Some(session) = s.sessions.remove(&id) {
+                agl_bridge::backend(session.machine.as_deref()).close(session.id);
+            }
+            if let Some(thread) = s.thread_mut(id) {
+                thread.native_ids.clear();
+                let seen = thread.items.len();
+                let agent = thread.agent.clone();
+                thread.seen.values_mut().for_each(|n| *n = seen);
+                thread.seen.insert(agent, seen);
+                thread.context = None;
+            }
+        }
         let context = match s.thread(id) {
             Some(thread) if !running => thread.handoff_context().unwrap_or_default(),
             Some(_) => String::new(),
@@ -882,6 +932,20 @@ impl Engine {
         } else {
             String::new()
         };
+        // A bot's session starts with who it is.
+        let persona = match s.thread(id).and_then(|t| Some((t.bot.as_deref()?, t.member_of))) {
+            Some((bot, member_of)) if session.is_none() && !running => {
+                // In a group's chat, the group's rules and what it remembers too.
+                let group = member_of.and_then(|m| s.thread(m)).filter(|t| t.is_group_chat()).and_then(|t| s.store.group_of(t));
+                let group = group.map(|g| (g.rules.clone(), bots::read_memory_at(&bots::group_memory_path(&g.id))));
+                let setting = match &group {
+                    Some((rules, memory)) => bots::Setting::Group { rules, memory },
+                    None => bots::Setting::Private,
+                };
+                s.store.bot(bot).map(|b| bots::persona(b, &bots::read_memory(&b.id), setting)).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
         let Some(pending) = s.pending_prompts.get_mut(&id).and_then(VecDeque::front_mut) else {
             return;
         };
@@ -890,7 +954,7 @@ impl Engine {
         }
         let turn_id = pending.turn_id.clone();
         let mut message = pending.message.clone();
-        let prefix = briefing + &context;
+        let prefix = briefing + &persona + &context;
         pending.state = PromptState::Sending;
         drop(s);
         let open = session.map_or_else(|| self.open_session(id, cx), |session| Task::ready(Ok(session)));
@@ -918,7 +982,8 @@ impl Engine {
                     {
                         pending.state = PromptState::Failed(err.clone());
                     }
-                    this.finish_task_run(&turn_id, Some(err), cx);
+                    this.finish_task_run(&turn_id, Some(err.clone()), cx);
+                    this.member_failed(id, &turn_id, err, cx);
                     cx.notify();
                 })
                 .ok();
@@ -1022,7 +1087,7 @@ impl Engine {
                 this.publishing = false;
                 let s = this.s();
                 live::publish(
-                    s.store.threads.iter().filter(|t| t.machine.is_none()).map(|t| (t, Some(s.live_of(t.id)))),
+                    s.store.threads.iter().filter(|t| t.machine.is_none() && !t.is_bot_space()).map(|t| (t, Some(s.live_of(t.id)))),
                 );
             })
             .ok();
@@ -1050,23 +1115,33 @@ impl Engine {
         if method == "ssh.import" {
             let source = params["source"].as_str().filter(|s| !s.is_empty()).ok_or("source is required")?;
             let record: crate::ssh::migration::Record = serde_json::from_value(params["record"].clone()).map_err(|e| e.to_string())?;
-            if let crate::ssh::migration::Record::Thread(t) = &record
-                && (self.s().is_busy(t.id) || self.s().has_running_task(t.id))
-            {
-                return Err("a turn is still running in the destination thread".into());
+            if let crate::ssh::migration::Record::Thread(t) = &record {
+                let s = self.s();
+                if t.is_bot_space() || s.thread(t.id).is_some_and(Thread::is_bot_space) {
+                    return Err("bot chats belong to this device".into());
+                }
+                if s.is_busy(t.id) || s.has_running_task(t.id) {
+                    return Err("a turn is still running in the destination thread".into());
+                }
             }
             record.apply(source, &mut self.sm().store).map_err(|err| format!("{err:#}"))?;
             self.announce(HubEvent::WorkspacesChanged, cx);
             return Ok(serde_json::json!(true));
         }
         let id = params["id"].as_u64().or_else(|| params["thread"]["id"].as_u64()).ok_or("id is required")?;
-        let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none());
+        if params["thread"]["id"].as_u64().is_some_and(|sent| sent != id) {
+            return Err("thread ID mismatch".into());
+        }
+        let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none() && !t.is_bot_space());
         let ok = serde_json::json!({ "ok": true });
         if method == "threads.prompt" {
             let message: UserMessage = serde_json::from_value(params["message"].clone()).map_err(|e| e.to_string())?;
             let turn_id = params["turn_id"].as_str().map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             if self.s().thread(id).is_none() {
                 let mut thread: Thread = serde_json::from_value(params["thread"].clone()).map_err(|e| e.to_string())?;
+                if thread.is_bot_space() {
+                    return Err("invalid remote thread".into());
+                }
                 thread.machine = None;
                 thread.machine_name = None;
                 thread.items.clear();
@@ -1127,6 +1202,15 @@ impl Engine {
             .is_none_or(|w| s.store.workspaces.iter().any(|ws| &ws.id == w && Some(&ws.device) == s.thread(id).map(|t| &t.machine)));
         let session = s.live_agl_session(id).map(|session| (session.id.clone(), session.machine.clone()));
         let Some(thread) = s.thread_mut(id) else { return Err("thread is gone".into()) };
+        // The private chat's composer changes the bot's settings for
+        // future topics. Carry only fields this edit actually changed.
+        let bot_edits = thread.bot.as_ref().filter(|_| thread.is_bot_chat()).map(|id| (
+            id.clone(),
+            (thread.agent != patch.agent).then(|| patch.agent.clone()),
+            (thread.model != patch.model).then(|| patch.model.clone()),
+            (thread.effort != patch.effort).then(|| patch.effort.clone()),
+            (thread.access != patch.access).then(|| patch.access.clone()),
+        ));
         let mut configure = (None, None, None);
         if patch.agent != thread.agent || patch.model != thread.model {
             let from_label = params["from_label"].as_str().map(str::to_string).unwrap_or_else(|| {
@@ -1154,6 +1238,14 @@ impl Engine {
         if workspace_here {
             thread.workspace = patch.workspace;
         }
+        if let Some((id, agent, model, effort, access)) = bot_edits
+            && let Some(bot) = s.store.bots.iter_mut().find(|bot| bot.id == id)
+        {
+            if let Some(value) = agent { bot.agent = value; }
+            if let Some(value) = model { bot.model = value; }
+            if let Some(value) = effort { bot.effort = value; }
+            if let Some(value) = access { bot.access = value; }
+        }
         s.store.save();
         drop(s);
         if let Some((session, machine)) = session
@@ -1169,6 +1261,7 @@ impl Engine {
     /// What `machine` says about one of its threads shown here.
     fn apply_update(&mut self, machine: String, update: live::Update, cx: &mut Cx<Self>) {
         let id = update.id;
+        if update.meta.as_ref().is_some_and(|t| t.id != id || t.is_bot_space()) { return; }
         if update.deleted {
             let theirs = self.s().thread(id).is_some_and(|t| t.machine.as_deref() == Some(machine.as_str()));
             live::forget(&machine, id);
@@ -1417,6 +1510,9 @@ impl Engine {
             for thread in self.sm().store.threads.iter_mut().filter(|t| t.workspace.as_ref() == Some(id)) {
                 thread.workspace = None;
             }
+            for bot in self.sm().store.bots.iter_mut().filter(|b| b.workspace.as_ref() == Some(id)) {
+                bot.workspace = None;
+            }
             let projects = ws.projects.clone();
             if let Some(first) = self.sm().store.workspaces.iter_mut().find(|w| w.device.is_none() && &w.id != id) {
                 for p in projects {
@@ -1531,6 +1627,31 @@ impl Engine {
 
     /// Drop a thread; `propagate` also deletes it on the device it runs on.
     pub fn remove_thread(&mut self, id: u64, propagate: bool, cx: &mut Cx<Self>) {
+        // A group chat takes its bots' work with it; a bot's work leaves its group.
+        let (members, group, entity) = {
+            let s = self.s();
+            (
+                // Its bots' threads, a private chat's earlier topics too.
+                s.store.threads.iter().filter(|t| t.member_of == Some(id)).map(|t| t.id).collect::<Vec<_>>(),
+                s.thread(id).and_then(|t| t.member_of),
+                // A group goes with its chat.
+                s.thread(id).filter(|t| t.is_group_chat()).and_then(|t| t.group.as_ref()?.group.clone()),
+            )
+        };
+        if let Some(entity) = &entity {
+            self.sm().store.groups.retain(|g| &g.id != entity);
+        }
+        for member in members {
+            self.remove_thread(member, false, cx);
+        }
+        if let Some(group) = group
+            && let Some(g) = self.sm().thread_mut(group).and_then(|t| t.group.as_mut())
+        {
+            g.members.retain(|_, m| *m != id);
+            g.topics.retain(|t| t.thread != id);
+            cx.emit(HubEvent::ThreadChanged(group));
+        }
+        self.sm().group_hops.remove(&id);
         let mut s = self.sm();
         if let Some(session) = s.sessions.remove(&id) {
             agl_bridge::backend(session.machine.as_deref()).close(session.id);
@@ -1552,8 +1673,10 @@ impl Engine {
                 crate::sync::deleted(machine, id, thread.project.clone().zip(thread.worktree.clone()));
             }
             delete_thread_files(thread);
-            // Another machine's worktree is that machine's to remove.
-            if let Some(worktree) = thread.worktree.clone().filter(|_| thread.machine.is_none()) {
+            // Another machine's worktree is that machine's to remove, and
+            // one another thread still works in stays.
+            let shared = |w: &Worktree| s.store.threads.iter().any(|t| t.id != id && t.worktree.as_ref().is_some_and(|o| o.same(w)));
+            if let Some(worktree) = thread.worktree.clone().filter(|w| thread.machine.is_none() && !shared(w)) {
                 drop(rt::blocking(move || worktree.cleanup()));
             }
         }
@@ -1565,7 +1688,12 @@ impl Engine {
         // A task that continued this thread has nowhere to run; one that was
         // running in it will never hear how the turn ended.
         let tasks = s.store.tasks.len();
-        s.store.tasks.retain(|task| task.target != Target::Thread(id));
+        s.store.tasks.retain(|task| match &task.target {
+            Target::Thread(thread) => *thread != id,
+            // A group goes with its chat, and its tasks with it.
+            Target::Group(group) => entity.as_ref() != Some(group),
+            Target::NewThread | Target::Bot(_) => true,
+        });
         let mut tasks_changed = s.store.tasks.len() != tasks;
         let stranded: Vec<String> = s.task_runs.iter().filter(|(_, run)| run.1 == id).map(|(turn, _)| turn.clone()).collect();
         for turn in stranded {
@@ -1585,6 +1713,431 @@ impl Engine {
             cx.emit(HubEvent::TasksChanged);
         }
         cx.notify();
+    }
+
+    // ---- Bots ---------------------------------------------------------------
+
+    /// Add a bot, or replace the one with its id. Its chats follow: the
+    /// agent, model and access of the next turn, and the name.
+    pub fn save_bot(&mut self, bot: Bot, cx: &mut Cx<Self>) {
+        let mut s = self.sm();
+        bots::write_profile(&bot);
+        let (persona_changed, folder_changed) = match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
+            Some(old) => {
+                let changed = bots::persona(old, "", bots::Setting::Private) != bots::persona(&bot, "", bots::Setting::Private);
+                let moved = old.folder != bot.folder;
+                *old = bot.clone();
+                (changed, moved)
+            }
+            None => {
+                s.store.bots.insert(0, bot.clone());
+                (false, false)
+            }
+        };
+        let ids: Vec<u64> = s.store.threads.iter().filter(|t| t.bot.as_deref() == Some(&bot.id)).map(|t| t.id).collect();
+        for id in ids {
+            cx.emit(HubEvent::ThreadChanged(id));
+            let busy = at_work(&s, id);
+            let Some(thread) = s.thread_mut(id) else { continue };
+            // Its chat is named after it, and its topics work in its folder.
+            if thread.is_bot_chat() {
+                thread.title = bot.name.clone();
+                if let Some(group) = &mut thread.group {
+                    group.folder = bot.folder.clone();
+                }
+            }
+            let private = thread.member_of;
+            if busy {
+                continue;
+            }
+            // New instructions take a new session, which starts with them,
+            // and a new folder one there; the agent resumes its conversation.
+            let moved = folder_changed && private.and_then(|c| s.thread(c)).is_some_and(|t| t.is_bot_chat());
+            if (persona_changed || moved) && let Some(session) = s.sessions.remove(&id) {
+                agl_bridge::backend(session.machine.as_deref()).close(session.id);
+            }
+            let Some(thread) = s.thread_mut(id) else { continue };
+            let from = crate::threads::agent_name(&thread.agent);
+            let to = crate::threads::agent_name(&bot.agent);
+            let (from, to) = (
+                thread.model.clone().map_or(from.clone(), |m| format!("{from} · {m}")),
+                bot.model.clone().map_or(to.clone(), |m| format!("{to} · {m}")),
+            );
+            thread.switch(bot.agent.clone(), bot.model.clone(), from, to);
+            thread.effort = bot.effort.clone();
+            thread.access = bot.access.clone();
+        }
+        // Its groups name it.
+        let bots = s.store.bots.clone();
+        for group in s.store.groups.iter().filter(|g| g.bots.contains(&bot.id)) {
+            bots::write_group_profile(group, &bots);
+        }
+        s.store.save();
+        drop(s);
+        cx.notify();
+    }
+
+    /// Delete bot `id`, its private chats, and its place in group chats.
+    pub fn delete_bot(&mut self, id: &str, cx: &mut Cx<Self>) {
+        let threads: Vec<u64> = self
+            .s()
+            .store
+            .threads
+            .iter()
+            .filter(|t| t.bot.as_deref() == Some(id))
+            .map(|t| t.id)
+            .collect();
+        for thread in threads {
+            self.remove_thread(thread, false, cx);
+        }
+        let mut s = self.sm();
+        s.store.bots.retain(|b| b.id != id);
+        // Its memory, its chats' folders and their transcripts.
+        let _ = std::fs::remove_dir_all(crate::paths::bot_dir(id));
+        for thread in s.store.threads.iter_mut() {
+            if let Some(group) = &mut thread.group {
+                if group.bots.iter().any(|bot| bot == id) { cx.emit(HubEvent::ThreadChanged(thread.id)); }
+                group.bots.retain(|b| b != id);
+                group.members.remove(id);
+                group.seen.remove(id);
+            }
+        }
+        let bots = s.store.bots.clone();
+        for group in s.store.groups.iter_mut().filter(|g| g.bots.iter().any(|b| b == id)) {
+            group.bots.retain(|b| b != id);
+            bots::write_group_profile(group, &bots);
+        }
+        // Its own routines, and the tasks that talk to it, go with it.
+        s.store.tasks.retain(|task| task.target != Target::Bot(id.to_string()) && task.owner != tasks::Owner::Bot(id.to_string()));
+        s.store.save();
+        drop(s);
+        self.announce(HubEvent::TasksChanged, cx);
+        cx.notify();
+    }
+
+    /// The private chat with `bot`: a bot has one, made the first time.
+    pub fn bot_chat(&mut self, bot: &str, cx: &mut Cx<Self>) -> Option<u64> {
+        let existing = self
+            .s()
+            .store
+            .threads
+            .iter()
+            .filter(|t| t.is_bot_chat() && t.group.is_some() && t.bot.as_deref() == Some(bot))
+            .max_by_key(|t| (!t.settled, t.updated_at, t.id))
+            .map(|t| t.id);
+        if let Some(id) = existing {
+            return Some(id);
+        }
+        let mut s = self.sm();
+        let bot = s.store.bot(bot)?.clone();
+        let mut thread = bot_chat_thread(&bot);
+        // In the bot's workspace, as its chats belong there.
+        thread.workspace = s.store.bot_workspace(&bot).map(|w| w.id.clone());
+        let id = thread.id;
+        s.store.threads.insert(0, thread);
+        s.store.save();
+        drop(s);
+        cx.emit(HubEvent::ThreadChanged(id));
+        cx.notify();
+        Some(id)
+    }
+
+    /// Add a group, or change the one with its id, and keep its chat in
+    /// step: named after it, with its bots, working in its folder. A bot
+    /// taken out leaves its work behind; one still in starts a new session
+    /// (resuming its conversation) when the rules or folder changed. The id
+    /// of its chat, made for a new group in `workspace`.
+    pub fn save_group(&mut self, group: bots::Group, workspace: Option<String>, cx: &mut Cx<Self>) -> u64 {
+        let (chat, gone) = {
+            let mut s = self.sm();
+            let old = s.store.group(&group.id).cloned();
+            match s.store.groups.iter_mut().find(|g| g.id == group.id) {
+                Some(slot) => *slot = group.clone(),
+                None => s.store.groups.insert(0, group.clone()),
+            }
+            let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+            bots::write_group_profile(&group, &members);
+            let existing = s
+                .store
+                .threads
+                .iter()
+                .find(|t| t.is_group_chat() && t.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.id.as_str()))
+                .map(|t| t.id);
+            match existing {
+                None => {
+                    let mut thread = Thread::new(None, String::new(), s.store.access.clone());
+                    thread.title = group.name.clone();
+                    thread.workspace = workspace;
+                    thread.group = Some(bots::Chat {
+                        group: Some(group.id.clone()),
+                        bots: group.bots.clone(),
+                        folder: group.folder.clone(),
+                        ..Default::default()
+                    });
+                    let id = thread.id;
+                    s.store.threads.insert(0, thread);
+                    (id, Vec::new())
+                }
+                Some(id) => {
+                    let thread = s.thread_mut(id).expect("the chat is there");
+                    thread.title = group.name.clone();
+                    let chat = thread.group.as_mut().expect("a chat");
+                    let gone: Vec<u64> = chat.members.iter().filter(|(bot, _)| !group.bots.contains(bot)).map(|(_, m)| *m).collect();
+                    chat.members.retain(|bot, _| group.bots.contains(bot));
+                    chat.seen.retain(|bot, _| group.bots.contains(bot));
+                    chat.bots = group.bots.clone();
+                    chat.folder = group.folder.clone();
+                    let renewed = old.is_some_and(|old| old.folder != group.folder || old.rules != group.rules);
+                    if renewed {
+                        let idle: Vec<u64> =
+                            s.store.threads.iter().filter(|t| t.member_of == Some(id)).map(|t| t.id).filter(|m| !at_work(&s, *m)).collect();
+                        for member in idle {
+                            if let Some(session) = s.sessions.remove(&member) {
+                                agl_bridge::backend(session.machine.as_deref()).close(session.id);
+                            }
+                        }
+                    }
+                    (id, gone)
+                }
+            }
+        };
+        for member in gone {
+            self.remove_thread(member, false, cx);
+        }
+        self.s().store.save();
+        cx.emit(HubEvent::ThreadChanged(chat));
+        cx.notify();
+        chat
+    }
+
+    /// The user (or a scheduled task, for them) writes in chat `id`: a bot's
+    /// chat has its bot answer; a group's, the bots it mentions, or with
+    /// none mentioned, each bot that has something to say. The turns asked
+    /// of them, by id.
+    pub fn send_to_group(&mut self, id: u64, message: UserMessage, cx: &mut Cx<Self>) -> Vec<String> {
+        let targets = {
+            let mut s = self.sm();
+            let Some(thread) = s.thread(id) else { return Vec::new() };
+            let Some(group) = &thread.group else { return Vec::new() };
+            let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+            let mentioned = bots::mentions(&message.text, &members);
+            let targets: Vec<(String, bool)> = if thread.bot.is_some() {
+                // A private chat: the bot answers whatever is said.
+                group.bots.iter().map(|b| (b.clone(), true)).collect()
+            } else if mentioned.is_empty() {
+                members.iter().map(|b| (b.id.clone(), false)).collect()
+            } else {
+                mentioned.into_iter().map(|b| (b, true)).collect()
+            };
+            let thread = s.thread_mut(id).expect("the thread is there");
+            let mut said = GroupMessage::user(message.text, message.images);
+            said.task = message.task;
+            thread.group.as_mut().expect("a group").messages.push(said);
+            thread.updated_at = crate::threads::now_secs();
+            s.group_hops.insert(id, bots::MAX_BOT_HOPS);
+            targets
+        };
+        let turns = targets.into_iter().filter_map(|(bot, mentioned)| self.wake_member(id, &bot, mentioned, cx)).collect();
+        self.s().store.save();
+        cx.emit(HubEvent::ThreadChanged(id));
+        cx.notify();
+        turns
+    }
+
+    /// Give `bot` the messages of group `id` it has not seen, in its member
+    /// thread (made on first use), for it to answer; the turn asked of it.
+    fn wake_member(&mut self, id: u64, bot: &str, mentioned: bool, cx: &mut Cx<Self>) -> Option<String> {
+        let (member, message) = {
+            let mut s = self.sm();
+            let Some(me) = s.store.bot(bot).cloned() else { return None };
+            let Some(thread) = s.thread(id) else { return None };
+            let Some(group) = thread.group.clone() else { return None };
+            let title = thread.title.clone();
+            let workspace = thread.workspace.clone();
+            let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+            let refs: Vec<&Bot> = members.iter().collect();
+            let from = group.seen.get(bot).copied().unwrap_or(0).min(group.messages.len());
+            let new = &group.messages[from..];
+            // Its own words it knows; nothing new, nothing to answer.
+            if !new.iter().any(|m| m.from.as_deref() != Some(bot)) {
+                return None;
+            }
+            let images: Vec<std::path::PathBuf> = new.iter().flat_map(|m| m.images.clone()).collect();
+            if thread.bot.is_some() {
+                let (member, text) = next_topic(&mut s, id, &me, from);
+                (member, UserMessage { text, images, ..Default::default() })
+            } else {
+                let shared = thread.chat_workspace().unwrap_or_else(|| crate::paths::thread_dir(id));
+                // Its thread here, unless that has grown large or gone cold:
+                // then a fresh one, which goes on from the group's last messages.
+                let current = group.members.get(bot).copied().filter(|m| s.thread(*m).is_some());
+                let current = current.filter(|m| at_work(&s, *m) || !worn(&s, *m));
+                let earlier = if current.is_none() { &group.messages[..from] } else { &[][..] };
+                let text = bots::group_prompt(&title, &me, &refs, earlier, new, mentioned, &shared);
+                let member = match current {
+                    Some(member) => member,
+                    None => {
+                        let mut thread = bot_thread(&me, format!("{} · {}", me.name, title));
+                        // In a group, the group's folder, not the bot's own.
+                        thread.project = None;
+                        thread.member_of = Some(id);
+                        thread.workspace = workspace;
+                        let member = thread.id;
+                        s.store.threads.push(thread);
+                        member
+                    }
+                };
+                let thread = s.thread_mut(id).expect("the group is there");
+                let group = thread.group.as_mut().expect("a group");
+                group.members.insert(bot.to_string(), member);
+                group.seen.insert(bot.to_string(), group.messages.len());
+                (member, UserMessage { text, images, ..Default::default() })
+            }
+        };
+        Some(self.enqueue(member, message, cx))
+    }
+
+    /// A bot's thread `id` finished a turn: what it asked to remember goes
+    /// to its memory, or in a group chat to the group's (and out of the
+    /// answer either way), and a topic that asked for the next to start
+    /// fresh is marked so.
+    fn bot_turn_ended(&mut self, id: u64) {
+        let mut s = self.sm();
+        let Some(thread) = s.thread(id) else { return };
+        let Some(bot) = thread.bot.clone() else { return };
+        let chat = thread.member_of;
+        let group_chat = chat.and_then(|c| s.thread(c)).filter(|t| t.is_group_chat());
+        let in_group = group_chat.is_some();
+        let group = group_chat.and_then(|t| t.group.as_ref()?.group.clone());
+        let Some(thread) = s.thread_mut(id) else { return };
+        let start = thread.items.iter().rposition(|i| matches!(i, ChatItem::User(_))).map_or(0, |ix| ix + 1);
+        let (mut shared, mut mine) = (Vec::new(), Vec::new());
+        let mut new_topic = false;
+        for item in &mut thread.items[start..] {
+            if let ChatItem::Assistant(text) = item {
+                let (shown, notes, personal) = bots::take_scoped_memories(text);
+                if !notes.is_empty() || !personal.is_empty() {
+                    *text = shown;
+                    shared.extend(notes);
+                    mine.extend(personal);
+                }
+                let (shown, asked) = bots::take_new_topic(text);
+                if asked {
+                    *text = shown;
+                    new_topic = true;
+                }
+            }
+        }
+        match group {
+            Some(group) => bots::remember_at(&bots::group_memory_path(&group), &shared),
+            None => mine.append(&mut shared),
+        }
+        bots::remember(&bot, &mine);
+        // Only a private chat's topic may start the next one.
+        if new_topic
+            && !in_group
+            && let Some(group) = chat.and_then(|c| s.thread_mut(c)).and_then(|t| t.group.as_mut())
+        {
+            group.new_topic = true;
+        }
+        s.store.save();
+    }
+
+    /// Member thread `id` finished a turn: post its answer to its group,
+    /// and wake the bots it mentions.
+    fn member_turn_ended(&mut self, id: u64, cx: &mut Cx<Self>) {
+        let (group_id, bot, reply, error) = {
+            let s = self.s();
+            let Some(thread) = s.thread(id) else { return };
+            let (Some(group_id), Some(bot)) = (thread.member_of, thread.bot.clone()) else { return };
+            let (reply, error) = turn_answer(&thread.items);
+            (group_id, bot, reply, error)
+        };
+        let mut message = match (reply, error) {
+            (Some(text), _) if !bots::is_pass(&text) => GroupMessage::bot(&bot, text, false),
+            (Some(_), _) | (None, None) => return,
+            (None, Some(error)) => GroupMessage::bot(&bot, error, true),
+        };
+        message.thread = Some(id);
+        self.post_to_group(group_id, &bot, message, cx);
+    }
+
+    /// A member's prompt could not be sent: say so in the group, and drop
+    /// it so the bot's next turn is not held up behind it.
+    fn member_failed(&mut self, id: u64, turn_id: &str, error: String, cx: &mut Cx<Self>) {
+        let Some((group_id, bot)) = self.s().thread(id).and_then(|t| Some((t.member_of?, t.bot.clone()?))) else { return };
+        {
+            let mut s = self.sm();
+            if let Some(prompts) = s.pending_prompts.get_mut(&id) {
+                prompts.retain(|p| p.turn_id != turn_id);
+                if prompts.is_empty() {
+                    s.pending_prompts.remove(&id);
+                }
+            }
+        }
+        self.post_to_group(group_id, &bot.clone(), GroupMessage::bot(&bot, error, true), cx);
+        self.dispatch_prompt(id, false, cx);
+    }
+
+    fn post_to_group(&mut self, group_id: u64, bot: &str, message: GroupMessage, cx: &mut Cx<Self>) {
+        let wake: Vec<String> = {
+            let mut s = self.sm();
+            let members: Vec<Bot> = match s.thread(group_id).and_then(|t| t.group.as_ref()) {
+                Some(group) => group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect(),
+                None => return,
+            };
+            let mentioned: Vec<String> = if message.error {
+                Vec::new()
+            } else {
+                bots::mentions(&message.text, &members).into_iter().filter(|b| b != bot).collect()
+            };
+            let thread = s.thread_mut(group_id).expect("the group is there");
+            thread.updated_at = crate::threads::now_secs();
+            let group = thread.group.as_mut().expect("a group");
+            group.messages.push(message);
+            // It has seen what it wrote.
+            if group.seen.get(bot).copied() == Some(group.messages.len() - 1) {
+                group.seen.insert(bot.to_string(), group.messages.len());
+            }
+            if !s.is_shown(group_id) {
+                s.unread.insert(group_id);
+            }
+            save_group_transcript(&s, group_id);
+            let hops = s.group_hops.entry(group_id).or_insert(0);
+            let take = (*hops as usize).min(mentioned.len());
+            *hops -= take as u32;
+            mentioned.into_iter().take(take).collect()
+        };
+        for other in wake {
+            let _ = self.wake_member(group_id, &other, true, cx);
+        }
+        self.s().store.save();
+        cx.emit(HubEvent::ThreadChanged(group_id));
+        cx.emit(HubEvent::TurnFinished);
+        cx.notify();
+    }
+
+    /// Stop every bot working in group chat `id`, and what is queued for them.
+    pub fn stop_group(&mut self, id: u64, cx: &mut Cx<Self>) {
+        let members: Vec<u64> = self
+            .s()
+            .thread(id)
+            .and_then(|t| t.group.as_ref())
+            .map(|g| g.members.values().copied().collect())
+            .unwrap_or_default();
+        self.sm().group_hops.insert(id, 0);
+        for member in members {
+            let waiting: Vec<String> = self
+                .s()
+                .pending_prompts
+                .get(&member)
+                .map(|p| p.iter().filter(|p| !p.is_submitted()).map(|p| p.turn_id.clone()).collect())
+                .unwrap_or_default();
+            for turn in waiting {
+                self.remove_pending_prompt(member, &turn, cx);
+            }
+            self.stop(member, cx);
+        }
     }
 
     // ---- Scheduled tasks ----------------------------------------------------
@@ -1729,7 +2282,7 @@ impl Engine {
             task
         };
         self.announce(HubEvent::TasksChanged, cx);
-        match task.target {
+        match task.target.clone() {
             Target::Thread(id) => {
                 let problem = match self.s().thread(id) {
                     None => Some(t("The thread it continues was deleted.")),
@@ -1741,9 +2294,38 @@ impl Engine {
                     None => self.send_task_prompt(&task, id, cx),
                 }
             }
+            Target::Bot(bot) => {
+                // Its one chat, made if it has none yet.
+                let chat = if self.s().store.bot(&bot).is_some() { self.bot_chat(&bot, cx) } else { None };
+                match chat {
+                    None => self.fail_task(&task.id, t("The bot it talks to was deleted.").into(), cx),
+                    Some(chat) => {
+                        if task.fresh
+                            && let Some(group) = self.sm().thread_mut(chat).and_then(|t| t.group.as_mut())
+                        {
+                            group.new_topic = true;
+                        }
+                        self.send_task_to_chat(&task, chat, cx);
+                    }
+                }
+            }
+            Target::Group(group) => {
+                let chat = self
+                    .s()
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.is_group_chat() && t.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.as_str()))
+                    .map(|t| t.id);
+                match chat {
+                    None => self.fail_task(&task.id, t("The group it talks to was deleted.").into(), cx),
+                    Some(chat) => self.send_task_to_chat(&task, chat, cx),
+                }
+            }
             Target::NewThread => {
                 let context = &task.context;
-                let Some(project) = context.project.clone().filter(|_| context.worktree) else {
+                // Going on in a worktree picked needs nothing made.
+                let Some(project) = context.project.clone().filter(|_| context.worktree && context.reuse_worktree.is_none()) else {
                     self.start_task_thread(&task, None, cx);
                     return;
                 };
@@ -1787,10 +2369,14 @@ impl Engine {
             thread.effort = context.effort.clone();
             thread.title = task.title.chars().take(60).collect();
             thread.task = Some(task.id.clone());
-            if let Some(git) = &git {
-                thread.worktree = Some(Worktree::from_project(git, thread.id, &thread.title));
+            if let Some(worktree) = &context.reuse_worktree {
+                thread.worktree = Some(worktree.clone());
+            } else {
+                if let Some(git) = &git {
+                    thread.worktree = Some(Worktree::from_project(git, thread.id, &thread.title));
+                }
+                thread.start_branch = context.start_branch.clone();
             }
-            thread.start_branch = context.start_branch.clone();
             let id = thread.id;
             s.store.threads.insert(0, thread);
             id
@@ -1799,7 +2385,11 @@ impl Engine {
     }
 
     fn send_task_prompt(&mut self, task: &ScheduledTask, thread: u64, cx: &mut Cx<Self>) {
-        let turn_id = self.enqueue(thread, task.prompt.clone().into(), cx);
+        // Marked as the task's; a run of a task that starts afresh, in the
+        // thread it continues, starts a new session there.
+        let fresh = task.fresh && task.target == Target::Thread(thread);
+        let message = UserMessage { text: task.prompt.clone(), task: Some(task.id.clone()), fresh, ..Default::default() };
+        let turn_id = self.enqueue(thread, message, cx);
         {
             let mut s = self.sm();
             s.task_runs.insert(turn_id, (task.id.clone(), thread));
@@ -1810,6 +2400,28 @@ impl Engine {
         }
         self.announce(HubEvent::TasksChanged, cx);
         cx.emit(HubEvent::ThreadChanged(thread));
+    }
+
+    /// Send a task's prompt into chat `chat`, a bot's or a group's, as the
+    /// user would: the run ends when the first bot asked has answered.
+    fn send_task_to_chat(&mut self, task: &ScheduledTask, chat: u64, cx: &mut Cx<Self>) {
+        let message = UserMessage { text: task.prompt.clone(), task: Some(task.id.clone()), ..Default::default() };
+        let turns = self.send_to_group(chat, message, cx);
+        if turns.is_empty() {
+            self.fail_task(&task.id, t("No bot in the chat could answer.").into(), cx);
+            return;
+        }
+        {
+            let mut s = self.sm();
+            for turn in turns {
+                s.task_runs.insert(turn, (task.id.clone(), chat));
+            }
+            if let Some(task) = s.store.tasks.iter_mut().find(|t| t.id == task.id) {
+                task.last_thread = Some(chat);
+            }
+            s.store.save();
+        }
+        self.announce(HubEvent::TasksChanged, cx);
     }
 
     /// A run that never reached an agent.
@@ -1830,6 +2442,8 @@ impl Engine {
         {
             let mut s = self.sm();
             let Some((task_id, _)) = s.task_runs.remove(turn_id) else { return };
+            // One answer ends a run sent to several bots.
+            s.task_runs.retain(|_, run| run.0 != task_id);
             let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == task_id) else { return };
             task.last_status = if error.is_some() { RunStatus::Failed } else { RunStatus::Succeeded };
             task.last_error = error;
@@ -1851,6 +2465,7 @@ impl Engine {
                 let mut s = self.sm();
                 // A turn under way here owns the thread until it ends. The
                 // writer is shown the record again, not left believing it wrote.
+                if thread.is_bot_space() || s.thread(id).is_some_and(Thread::is_bot_space) { return; }
                 if s.is_busy(id) {
                     if let Some(here) = s.thread_mut(id) {
                         crate::sync::refused(here);
@@ -1957,7 +2572,7 @@ impl Engine {
                 }
             }
             Incoming::Delete(id) => {
-                let here = self.s().store.threads.iter().any(|t| t.id == id && t.machine.is_none());
+                let here = self.s().store.threads.iter().any(|t| t.id == id && t.machine.is_none() && !t.is_bot_space());
                 if here {
                     self.remove_thread(id, false, cx);
                 }
@@ -2028,7 +2643,8 @@ impl Engine {
                     let error = error.clone().unwrap_or_else(|| t("The turn did not start").into());
                     pending.state = PromptState::Failed(error.clone());
                     drop(s);
-                    self.finish_task_run(turn_id, Some(error), cx);
+                    self.finish_task_run(turn_id, Some(error.clone()), cx);
+                    self.member_failed(id, turn_id, error, cx);
                     cx.notify();
                     return;
                 }
@@ -2051,6 +2667,9 @@ impl Engine {
                     s.unread.insert(id);
                 }
                 s.tasks.insert(id, tasks.clone());
+                if before > 0 && after == 0 && !s.running.contains(&id) {
+                    idle = true;
+                }
             }
             _ => {}
         }
@@ -2081,6 +2700,8 @@ impl Engine {
             self.finish_task_run(&turn_id, error, cx);
         }
         if turn_ended {
+            self.bot_turn_ended(id);
+            self.member_turn_ended(id, cx);
             cx.emit(HubEvent::TurnFinished);
         }
         if idle {
@@ -2088,5 +2709,469 @@ impl Engine {
         }
         cx.emit(HubEvent::ThreadChanged(id));
         cx.notify();
+    }
+}
+
+/// Keep the transcript of group chat `id` among each of its bots', so each
+/// can look back through it from any of its conversations.
+fn save_group_transcript(s: &Shared, id: u64) {
+    let Some(thread) = s.thread(id) else { return };
+    let Some(group) = &thread.group else { return };
+    // A private chat keeps a transcript of each topic, the latest changing.
+    if let Some(bot) = &thread.bot {
+        if !group.topics.is_empty() {
+            save_topic_transcript(&s.store, bot, group, group.topics.len() - 1);
+        }
+        return;
+    }
+    let name_of = |from: &Option<String>| match from {
+        None => "User".to_string(),
+        Some(bot) => s.store.bot(bot).map_or_else(|| "(removed bot)".into(), |b| b.handle()),
+    };
+    let lines: Vec<(String, String)> =
+        group.messages.iter().filter(|m| !m.error).map(|m| (name_of(&m.from), m.text.clone())).collect();
+    let started = if thread.creation_key.is_some() {
+        s.store.group_of(thread).map(|g| g.created_at).or_else(|| group.messages.first().map(|m| m.at)).unwrap_or(thread.updated_at)
+    } else {
+        thread.id / 1000 // Preserve transcript filenames from timestamp-based ids.
+    };
+    let text = bots::transcript(&format!("Group chat: {}", thread.title), started, &lines);
+    for bot in &group.bots {
+        bots::save_transcript(bot, &bots::transcript_name("group-", id, started), &text);
+    }
+}
+
+/// Put what bots worked on where it is kept now, once: a private chat's
+/// files from before topics (under `threads`, then under the bot's
+/// `threads`) into the bot's workspace, and a group chat's from `threads`
+/// into the group's, and a bot's memory into its profile, which is written
+/// from its settings. A bot's thread works out its folder from its chat as
+/// it starts, so any folder stored with one, from before, is dropped.
+/// Whether anything stored changed.
+fn tidy_bot_folders(store: &mut Store) -> bool {
+    let mut changed = false;
+    let private: HashSet<u64> = store.threads.iter().filter(|t| t.is_bot_chat() && t.group.is_some()).map(|t| t.id).collect();
+    let folders: HashMap<String, Option<std::path::PathBuf>> = store.bots.iter().map(|b| (b.id.clone(), b.folder.clone())).collect();
+    for thread in &mut store.threads {
+        if thread.member_of.is_some() && thread.machine.is_none() && thread.project.take().is_some() {
+            changed = true;
+        }
+        // A private chat's folder is its bot's.
+        if private.contains(&thread.id)
+            && let (Some(bot), Some(group)) = (&thread.bot, &mut thread.group)
+            && let Some(folder) = folders.get(bot)
+            && group.folder != *folder
+        {
+            group.folder = folder.clone();
+            changed = true;
+        }
+    }
+    for thread in &store.threads {
+        match (&thread.bot, thread.member_of) {
+            (Some(bot), chat) if chat.is_none_or(|c| private.contains(&c)) => {
+                let workspace = crate::paths::bot_dir(bot).join("workspace");
+                merge_folder(&crate::paths::thread_dir(thread.id), &workspace, thread.id);
+                merge_folder(&crate::paths::bot_dir(bot).join("threads").join(thread.id.to_string()), &workspace, thread.id);
+            }
+            (None, None) if thread.is_group_chat() => {
+                if let Some(group) = thread.group.as_ref().and_then(|c| c.group.as_deref()) {
+                    let dir = crate::paths::group_dir(group);
+                    merge_folder(&crate::paths::thread_dir(thread.id), &dir.join("workspace"), thread.id);
+                    move_into_profile(&dir.join("MEMORY.md"), &bots::group_memory_path(group));
+                }
+            }
+            _ => {}
+        }
+    }
+    for bot in &store.bots {
+        // Gone once empty.
+        let _ = std::fs::remove_dir(crate::paths::bot_dir(&bot.id).join("threads"));
+        // Its memory, from beside its profile into it.
+        move_into_profile(&crate::paths::bot_dir(&bot.id).join("MEMORY.md"), &bots::memory_path(&bot.id));
+        bots::write_profile(bot);
+    }
+    for group in &store.groups {
+        bots::write_group_profile(group, &store.bots);
+    }
+    changed
+}
+
+/// Send the tasks that continue a bot's chat or a group's, as threads, to
+/// the bot or the group: those chats run no agent of their own. Whether
+/// there were any.
+fn retarget_chat_tasks(store: &mut Store) -> bool {
+    let mut changed = false;
+    for task in &mut store.tasks {
+        let Target::Thread(id) = task.target else { continue };
+        let Some(thread) = store.threads.iter().find(|t| t.id == id) else { continue };
+        let target = match (&thread.bot, thread.group.as_ref().and_then(|c| c.group.clone())) {
+            (Some(bot), _) if thread.is_bot_chat() => Target::Bot(bot.clone()),
+            (None, Some(group)) if thread.is_group_chat() => Target::Group(group),
+            _ => continue,
+        };
+        task.target = target;
+        changed = true;
+    }
+    changed
+}
+
+/// Give each worktree of this device's made before worktrees had ids one,
+/// the threads in the same folder the same; it stays where it is. Whether
+/// there were any.
+fn name_worktrees(store: &mut Store) -> bool {
+    let mut named: HashMap<std::path::PathBuf, String> = HashMap::new();
+    let mut changed = false;
+    for thread in store.threads.iter_mut().filter(|t| t.machine.is_none()) {
+        let Some(worktree) = thread.worktree.as_mut().filter(|w| w.id.is_empty()) else { continue };
+        worktree.id = named.entry(worktree.path.clone()).or_insert_with(|| crate::ids::new(crate::ids::WORKTREE)).clone();
+        changed = true;
+    }
+    changed
+}
+
+/// Move file `old` to `new` in a profile, unless `new` is there already.
+fn move_into_profile(old: &std::path::Path, new: &std::path::Path) {
+    if !old.is_file() || new.exists() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(err) = std::fs::rename(old, new) {
+        eprintln!("codeany: cannot move {} to {}: {err}", old.display(), new.display());
+    }
+}
+
+/// Make a group of each group chat from before groups were kept apart
+/// from their chats, the chat naming it; its folder, kept under the chat's
+/// id, goes under the group's. Whether there were any.
+fn migrate_groups(store: &mut Store) -> bool {
+    let mut made = Vec::new();
+    for thread in store.threads.iter_mut().filter(|t| t.is_group_chat()) {
+        let Some(chat) = thread.group.as_mut().filter(|c| c.group.is_none()) else { continue };
+        let mut group = bots::Group::new(thread.title.clone(), chat.bots.clone(), chat.folder.clone());
+        group.created_at = if thread.creation_key.is_none() { thread.id / 1000 } else {
+            chat.messages.first().map_or(thread.updated_at, |m| m.at)
+        };
+        chat.group = Some(group.id.clone());
+        let (old, new) = (crate::paths::home().join("groups").join(thread.id.to_string()), crate::paths::group_dir(&group.id));
+        if old.is_dir() && !new.exists() {
+            if let Err(err) = std::fs::rename(&old, &new) {
+                eprintln!("codeany: cannot move {} to {}: {err}", old.display(), new.display());
+            }
+        }
+        made.push(group);
+    }
+    let changed = !made.is_empty();
+    store.groups.extend(made);
+    changed
+}
+
+/// Move what is in folder `from` into `to`; a name `to` has already goes
+/// into a folder for `id` there.
+fn merge_folder(from: &std::path::Path, to: &std::path::Path, id: u64) {
+    let Ok(entries) = std::fs::read_dir(from) else { return };
+    let _ = std::fs::create_dir_all(to);
+    for entry in entries.flatten() {
+        let mut target = to.join(entry.file_name());
+        if target.exists() {
+            let apart = to.join(format!("from-{id}"));
+            let _ = std::fs::create_dir_all(&apart);
+            target = apart.join(entry.file_name());
+        }
+        if let Err(err) = std::fs::rename(entry.path(), &target) {
+            eprintln!("codeany: cannot move {} to {}: {err}", entry.path().display(), target.display());
+        }
+    }
+    let _ = std::fs::remove_dir(from);
+}
+
+/// Whether bot thread `m` is at work, or has work waiting.
+fn at_work(s: &Shared, m: u64) -> bool {
+    s.is_busy(m) || s.has_running_task(m) || s.pending_prompts.contains_key(&m)
+}
+
+/// Whether bot thread `m` is due a fresh session: its context has grown
+/// large, or gone cold (its prompt cache expired), so the next message
+/// would pay for all of it again.
+fn worn(s: &Shared, m: u64) -> bool {
+    s.thread(m).is_some_and(|t| {
+        let large = t.context.is_some_and(|c| c.tokens >= crate::threads::LARGE_CONTEXT_TOKENS);
+        let cold = t.last_turn_at().is_some_and(|at| crate::threads::now_secs().saturating_sub(at) >= crate::threads::CACHE_TTL_SECS);
+        large || cold
+    })
+}
+
+/// Write the transcript of topic `ix` of private chat `group` with `bot`.
+fn save_topic_transcript(store: &Store, bot: &str, group: &bots::Chat, ix: usize) {
+    let Some(topic) = group.topics.get(ix) else { return };
+    let end = group.topics.get(ix + 1).map_or(group.messages.len(), |next| next.from).min(group.messages.len());
+    let messages = &group.messages[topic.from.min(end)..end];
+    let lines: Vec<(String, String)> = messages
+        .iter()
+        .filter(|m| !m.error)
+        .map(|m| ((if m.from.is_some() { "You" } else { "User" }).to_string(), m.text.clone()))
+        .collect();
+    let title = messages.iter().find(|m| m.from.is_none()).map_or_else(String::new, |m| topic_title(&m.text));
+    let Some(member) = store.threads.iter().find(|t| t.id == topic.thread) else { return };
+    let started = if member.creation_key.is_some() {
+        messages.first().map_or(member.updated_at, |m| m.at)
+    } else {
+        topic.thread / 1000
+    };
+    bots::save_transcript(bot, &bots::transcript_name("", topic.thread, started), &bots::transcript(&title, started, &lines));
+}
+
+/// A topic named by the message that opened it.
+fn topic_title(text: &str) -> String {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(60).collect()
+}
+
+/// The topic of private chat `chat` that its messages from `from` on go
+/// to, and the prompt that gives them. The current topic, unless the bot
+/// asked for a new one or it is worn ([`worn`]), and it is not at work:
+/// then a new one, which starts fresh with the chat's last messages.
+fn next_topic(s: &mut Shared, chat: u64, me: &Bot, from: usize) -> (u64, String) {
+    let Some(thread) = s.thread(chat) else { return (chat, String::new()) };
+    let group = thread.group.clone().unwrap_or_default();
+    let workspace = thread.workspace.clone();
+    let current = group.topics.last().map(|t| t.thread).filter(|m| s.thread(*m).is_some());
+    let keep = current.filter(|m| at_work(s, *m) || !(group.new_topic || worn(s, *m)));
+    let (member, fresh) = match keep {
+        Some(member) => (member, false),
+        None => {
+            let title = group.messages.get(from).map(|m| topic_title(&m.text)).unwrap_or_default();
+            let mut topic = bot_thread(me, format!("{} · {title}", me.name));
+            // It works in its chat's workspace.
+            topic.project = None;
+            topic.member_of = Some(chat);
+            topic.workspace = workspace;
+            let member = topic.id;
+            s.store.threads.push(topic);
+            (member, true)
+        }
+    };
+    let from = from.min(group.messages.len());
+    let text = bots::chat_prompt(me, &group.messages[..from], &group.messages[from..], fresh);
+    if let Some(group) = s.thread_mut(chat).and_then(|t| t.group.as_mut()) {
+        if fresh {
+            group.topics.push(bots::Topic { thread: member, from });
+            group.new_topic = false;
+        }
+        group.members.insert(me.id.clone(), member);
+        group.seen.insert(me.id.clone(), group.messages.len());
+    }
+    (member, text)
+}
+
+/// A bot's private chat, as the user sees it: a group of one, whose
+/// topics work in the bot's folder, else its workspace.
+fn bot_chat_thread(bot: &Bot) -> Thread {
+    let mut thread = bot_thread(bot, bot.name.clone());
+    thread.project = None;
+    thread.group = Some(bots::Chat { bots: vec![bot.id.clone()], folder: bot.folder.clone(), ..Default::default() });
+    thread
+}
+
+/// Turn bots' private chats from before topics, each a thread of its own,
+/// into topics of one chat per bot, oldest first. Whether any were.
+fn migrate_bot_chats(store: &mut Store) -> bool {
+    let mut changed = false;
+    for bot in store.bots.clone() {
+        let mut legacy: Vec<u64> = store
+            .threads
+            .iter()
+            .filter(|t| t.bot.as_deref() == Some(&bot.id) && t.member_of.is_none() && t.group.is_none())
+            .map(|t| t.id)
+            .collect();
+        if legacy.is_empty() {
+            continue;
+        }
+        changed = true;
+        legacy.sort();
+        let existing = store.threads.iter().find(|t| t.is_bot_chat() && t.group.is_some() && t.bot.as_deref() == Some(&bot.id));
+        let chat = match existing {
+            Some(chat) => chat.id,
+            None => {
+                let mut chat = bot_chat_thread(&bot);
+                let newest = legacy.last().and_then(|id| store.threads.iter().find(|t| t.id == *id));
+                chat.workspace = newest.and_then(|t| t.workspace.clone()).or_else(|| store.bot_workspace(&bot).map(|w| w.id.clone()));
+                chat.updated_at = 0;
+                let id = chat.id;
+                store.threads.insert(0, chat);
+                id
+            }
+        };
+        for id in legacy {
+            let Some(ix) = store.threads.iter().position(|t| t.id == id) else { continue };
+            if store.threads[ix].items.is_empty() {
+                let thread = store.threads.remove(ix);
+                delete_thread_files(&thread);
+                let _ = std::fs::remove_dir_all(crate::paths::bot_dir(&bot.id).join("threads").join(id.to_string()));
+                continue;
+            }
+            let thread = &mut store.threads[ix];
+            let messages = chat_messages(&thread.items, &bot.id, id, thread.updated_at);
+            thread.member_of = Some(chat);
+            thread.title = format!("{} · {}", bot.name, thread.title);
+            let updated = thread.updated_at;
+            let Some(chat) = store.threads.iter_mut().find(|t| t.id == chat) else { continue };
+            chat.updated_at = chat.updated_at.max(updated);
+            let Some(group) = chat.group.as_mut() else { continue };
+            group.topics.push(bots::Topic { thread: id, from: group.messages.len() });
+            group.messages.extend(messages);
+            group.members.insert(bot.id.clone(), id);
+            group.seen.insert(bot.id.clone(), group.messages.len());
+        }
+        if let Some(group) = store.threads.iter().find(|t| t.id == chat).and_then(|t| t.group.as_ref()) {
+            for ix in 0..group.topics.len() {
+                save_topic_transcript(store, &bot.id, group, ix);
+            }
+        }
+    }
+    changed
+}
+
+/// The messages of a thread with `bot` written in `thread`: each of the
+/// user's, and what the bot answered it.
+fn chat_messages(items: &[ChatItem], bot: &str, thread: u64, updated: u64) -> Vec<GroupMessage> {
+    let starts: Vec<usize> = items.iter().enumerate().filter(|(_, i)| matches!(i, ChatItem::User(_))).map(|(ix, _)| ix).collect();
+    let mut messages = Vec::new();
+    for (n, &start) in starts.iter().enumerate() {
+        let turn = &items[start..starts.get(n + 1).copied().unwrap_or(items.len())];
+        let ChatItem::User(said) = &turn[0] else { continue };
+        let at = turn
+            .iter()
+            .find_map(|i| match i {
+                ChatItem::TurnEnd { at, .. } => *at,
+                _ => None,
+            })
+            .unwrap_or(updated);
+        let mut user = GroupMessage::user(said.text.clone(), said.images.clone());
+        user.at = at;
+        messages.push(user);
+        let mut reply = match turn_answer(turn) {
+            (Some(text), _) => GroupMessage::bot(bot, text, false),
+            (None, Some(error)) => GroupMessage::bot(bot, error, true),
+            (None, None) => continue,
+        };
+        reply.at = at;
+        reply.thread = Some(thread);
+        messages.push(reply);
+    }
+    messages
+}
+
+/// A new thread for `bot` to work in.
+fn bot_thread(bot: &Bot, title: String) -> Thread {
+    let mut thread = Thread::new(bot.folder.clone(), bot.agent.clone(), bot.access.clone());
+    thread.title = title;
+    thread.model = bot.model.clone();
+    thread.effort = bot.effort.clone();
+    thread.bot = Some(bot.id.clone());
+    thread
+}
+
+/// What the last turn of `items` answered: the text after its last step of
+/// work (or its last text, when it ended on a step), and its error, if any.
+fn turn_answer(items: &[ChatItem]) -> (Option<String>, Option<String>) {
+    let start = items.iter().rposition(|i| matches!(i, ChatItem::User(_))).map_or(0, |ix| ix + 1);
+    let turn = &items[start..];
+    let error = turn.iter().rev().find_map(|i| match i {
+        ChatItem::Error(e) => Some(e.clone()),
+        _ => None,
+    });
+    let last_work = turn.iter().rposition(|i| matches!(i, ChatItem::Tool { .. } | ChatItem::Approval { .. }));
+    let after: Vec<&str> = turn
+        .iter()
+        .skip(last_work.map_or(0, |ix| ix + 1))
+        .filter_map(|i| match i {
+            ChatItem::Assistant(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let text = if after.is_empty() {
+        turn.iter().rev().find_map(|i| match i {
+            ChatItem::Assistant(text) => Some(text.clone()),
+            _ => None,
+        })
+    } else {
+        Some(after.join("\n\n"))
+    };
+    (text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()), error)
+}
+
+#[cfg(test)]
+mod bot_tests {
+    // Not `super::*`: gpui's `test` attribute would shadow the standard one.
+    use super::{ChatItem, chat_messages, merge_folder, turn_answer};
+
+    #[test]
+    fn a_folder_merges_into_another_keeping_both_of_a_name() {
+        let root = std::env::temp_dir().join(format!("codeany-merge-{}", std::process::id()));
+        let (from, to) = (root.join("from"), root.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.md"), "new").unwrap();
+        std::fs::write(from.join("b.md"), "b").unwrap();
+        std::fs::write(to.join("a.md"), "old").unwrap();
+        merge_folder(&from, &to, 7);
+        assert!(!from.exists());
+        assert_eq!(std::fs::read_to_string(to.join("a.md")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(to.join("from-7").join("a.md")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(to.join("b.md")).unwrap(), "b");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_thread_of_its_own_becomes_the_chats_messages() {
+        let items = vec![
+            ChatItem::User("hi".into()),
+            ChatItem::Assistant("hello".into()),
+            ChatItem::TurnEnd { ms: None, at: Some(5) },
+            ChatItem::User("and?".into()),
+            ChatItem::Error("no credit".into()),
+        ];
+        let messages = chat_messages(&items, "b", 7, 9);
+        let shape: Vec<(bool, &str, bool, u64, Option<u64>)> =
+            messages.iter().map(|m| (m.from.is_some(), m.text.as_str(), m.error, m.at, m.thread)).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (false, "hi", false, 5, None),
+                (true, "hello", false, 5, Some(7)),
+                (false, "and?", false, 9, None),
+                (true, "no credit", true, 9, Some(7)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_answers_with_the_text_after_its_work() {
+        let tool = ChatItem::Tool {
+            id: "1".into(),
+            title: "Read".into(),
+            detail: None,
+            path: None,
+            output: None,
+            status: crate::threads::ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let items = vec![
+            ChatItem::User("old".into()),
+            ChatItem::Assistant("old answer".into()),
+            ChatItem::User("new".into()),
+            ChatItem::Assistant("Let me look.".into()),
+            tool.clone(),
+            ChatItem::Assistant("Found it".into()),
+            ChatItem::Assistant("twice".into()),
+            ChatItem::TurnEnd { ms: None, at: None },
+        ];
+        assert_eq!(turn_answer(&items), (Some("Found it\n\ntwice".into()), None));
+        let items = vec![ChatItem::User("q".into()), ChatItem::Assistant("thinking aloud".into()), tool];
+        assert_eq!(turn_answer(&items).0.as_deref(), Some("thinking aloud"));
+        let items = vec![ChatItem::User("q".into()), ChatItem::Error("no credit".into())];
+        assert_eq!(turn_answer(&items), (None, Some("no credit".into())));
     }
 }

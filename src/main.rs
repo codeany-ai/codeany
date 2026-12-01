@@ -12,6 +12,9 @@ mod agl_bridge;
 mod autostart;
 #[cfg(feature = "app")]
 mod background;
+mod bots;
+#[cfg(feature = "app")]
+mod bot_dialog;
 mod chat_tabs;
 mod db;
 mod device_cli;
@@ -29,6 +32,7 @@ mod hub_view;
 mod i18n;
 #[cfg(feature = "app")]
 mod icons;
+mod ids;
 #[cfg(feature = "app")]
 mod keymap;
 mod mcp;

@@ -78,6 +78,12 @@ impl Record {
     }
 
     pub(crate) fn apply(self, source: &str, store: &mut Store) -> Result<()> {
+        if let Self::Thread(thread) = &self {
+            anyhow::ensure!(
+                !thread.is_bot_space() && !store.threads.iter().any(|t| t.id == thread.id && t.is_bot_space()),
+                "bot chats stay on their owning device"
+            );
+        }
         let db = store
             .db
             .as_ref()
@@ -169,7 +175,7 @@ pub(crate) fn records(store: &Store, machine: &str) -> Vec<Record> {
     let threads = store
         .threads
         .iter()
-        .filter(|t| t.machine.as_deref() == Some(machine))
+        .filter(|t| t.machine.as_deref() == Some(machine) && !t.is_bot_space())
         .cloned()
         .map(|mut t| {
             t.machine = None;
@@ -275,6 +281,7 @@ mod tests {
 
     #[test]
     fn import_commits_content_and_replays_without_overwriting_server_edits() {
+        let _turn = crate::live::lock_test_feed();
         let temp = std::env::temp_dir().join(format!("codeany-import-{}", uuid::Uuid::new_v4()));
         let mut store = Store::default();
         store.db = Some(Db::open(&temp).unwrap());

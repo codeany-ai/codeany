@@ -1,6 +1,7 @@
 //! The desktop's view of the independent CodeAny service. Window handles
 //! stay on the GPUI thread. Only the service writes conversation records.
 use crate::{
+    bots::{Bot, Group},
     desktop_core::{Action, Snapshot, client},
     hub::{HubEvent, Shared},
     tasks::ScheduledTask,
@@ -34,12 +35,10 @@ impl Hub {
     fn new(initial: Snapshot, cx: &mut Context<Self>) -> Self {
         let updates = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(params) = this.update(
-                    cx,
-                    |h, _| json!({"instance":h.instance,"since":h.revision,"wait":true,"deltas":true}),
-                ) else {
+                let Ok((base_instance, base_revision)) = this.update(cx, |h, _| (h.instance.clone(), h.revision)) else {
                     break;
                 };
+                let params = json!({"instance":base_instance,"since":base_revision,"wait":true,"deltas":true});
                 let reply = crate::rt::blocking(move || -> anyhow::Result<Option<Snapshot>> {
                     let value = crate::device_cli::desktop_call("snapshot", params)?;
                     Ok(serde_json::from_value(value)?)
@@ -47,7 +46,13 @@ impl Hub {
                 .await;
                 match reply {
                     Ok(Some(update)) => {
-                        if this.update(cx, |h, cx| h.apply(update, cx)).is_err() {
+                        if this.update(cx, |h, cx| {
+                            // Opening a newly created bot or group may already
+                            // have advanced the view while this poll was in flight.
+                            if h.instance == base_instance && h.revision == base_revision {
+                                h.apply(update, cx);
+                            }
+                        }).is_err() {
                             break;
                         }
                     }
@@ -136,6 +141,8 @@ impl Hub {
         }
         s.store.workspaces = update.workspaces;
         s.store.tasks = update.tasks;
+        s.store.bots = update.bots;
+        s.store.groups = update.groups;
         s.store.publish_project_names();
         client::reset(&s.store);
         s.running = update.running;
@@ -164,9 +171,9 @@ impl Hub {
         cx.notify();
     }
 
-    fn ask(&mut self, act: Action, cx: &mut Context<Self>) -> bool {
-        match client::save(&self.shared.borrow().store).and_then(|()| client::action(act)) {
-            Ok(()) => true,
+    fn report<T>(result: anyhow::Result<T>, cx: &mut Context<Self>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
             Err(err) => {
                 let detail = format!("{err:#}");
                 eprintln!("codeany: {detail}");
@@ -181,9 +188,71 @@ impl Hub {
                         )
                     });
                 }
-                false
+                None
             }
         }
+    }
+
+    fn request(&self, act: Action) -> anyhow::Result<serde_json::Value> {
+        client::save(&self.shared.borrow().store)?;
+        client::action_result(act)
+    }
+
+    fn ask(&mut self, act: Action, cx: &mut Context<Self>) -> bool {
+        Self::report(self.request(act), cx).is_some()
+    }
+
+    /// Selection consults the view immediately. Read back a newly created
+    /// thread before the caller tries to navigate to it.
+    fn ask_chat(&mut self, act: Action, cx: &mut Context<Self>) -> Option<u64> {
+        let result = self.request(act).and_then(|value| {
+            let id = value
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("CodeAny returned no chat ID"))?;
+            if self.shared.borrow().thread(id).is_none() {
+                let params = json!({"instance":self.instance,"since":self.revision,"deltas":true});
+                let snapshot = crate::device_cli::desktop_call("snapshot", params)?;
+                self.apply(serde_json::from_value(snapshot)?, cx);
+                anyhow::ensure!(
+                    self.shared.borrow().thread(id).is_some(),
+                    "the chat is no longer available"
+                );
+            }
+            Ok(id)
+        });
+        Self::report(result, cx)
+    }
+
+    pub fn save_bot(
+        &mut self,
+        bot: Bot,
+        memory: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ask(Action::SaveBot { bot, memory }, cx)
+    }
+    pub fn delete_bot(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ask(Action::DeleteBot(id.into()), cx);
+    }
+    pub fn bot_chat(&mut self, id: &str, cx: &mut Context<Self>) -> Option<u64> {
+        self.ask_chat(Action::BotChat(id.into()), cx)
+    }
+    pub fn save_group(
+        &mut self,
+        group: Group,
+        workspace: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.ask_chat(Action::SaveGroup { group, workspace }, cx)
+    }
+    pub fn send_to_group(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> bool {
+        self.ask(Action::SendToGroup(id, message), cx)
+    }
+    pub fn stop_group(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.ask(Action::StopGroup(id), cx);
+    }
+    pub fn group_busy(&self, id: u64) -> Vec<String> {
+        self.shared.borrow().group_busy(id)
     }
 
     pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> bool {

@@ -148,6 +148,8 @@ pub enum Incoming {
 struct State {
     /// Threads that run here, as last saved.
     local: HashMap<u64, Thread>,
+    /// Local-only bot chats and member threads, including those without transcripts.
+    private: HashSet<u64>,
     /// Workspaces that live here, as last saved.
     workspaces: Vec<Workspace>,
     /// Ids deleted here that their device should drop.
@@ -159,6 +161,7 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
         local: HashMap::new(),
+        private: HashSet::new(),
         workspaces: Vec::new(),
         deletes: Vec::new(),
         inbox: None,
@@ -179,7 +182,8 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     {
         let mut state = STATE.lock().unwrap();
         state.inbox = Some(tx);
-        for thread in threads.iter().filter(|t| t.machine.is_none()) {
+        state.private = threads.iter().filter(|t| t.is_bot_space()).map(|t| t.id).collect();
+        for thread in threads.iter().filter(|t| t.machine.is_none() && !t.is_bot_space()) {
             state.local.insert(thread.id, thread.clone());
         }
     }
@@ -198,9 +202,11 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
 pub fn saved(threads: &[Thread]) {
     let mut state = STATE.lock().unwrap();
     // Copy only the local threads that changed since the last save.
-    let ids: HashSet<u64> = threads.iter().filter(|t| t.machine.is_none()).map(|t| t.id).collect();
+    state.private = threads.iter().filter(|t| t.is_bot_space()).map(|t| t.id).collect();
+    let local = |t: &&Thread| t.machine.is_none() && !t.is_bot_space();
+    let ids: HashSet<u64> = threads.iter().filter(local).map(|t| t.id).collect();
     state.local.retain(|id, _| ids.contains(id));
-    for thread in threads.iter().filter(|t| t.machine.is_none()) {
+    for thread in threads.iter().filter(local) {
         let fp = Fingerprint::of(thread);
         if state.local.get(&thread.id).map(Fingerprint::of) != Some(fp) {
             state.local.insert(thread.id, thread.clone());
@@ -209,7 +215,7 @@ pub fn saved(threads: &[Thread]) {
     drop(state);
     crate::live::publish_saved(threads);
     for thread in threads {
-        if let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) {
+        if let Some(machine) = thread.machine.as_ref().filter(|m| !thread.is_bot_space() && mirrors(m)) {
             crate::live::saved(machine, thread);
         }
     }
@@ -264,7 +270,7 @@ fn behind(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
 /// serve its own copy again, so the writer sees the record moved on and
 /// fetches it, instead of taking its copy for written.
 pub fn refused(thread: &Thread) {
-    if thread.machine.is_none() {
+    if thread.machine.is_none() && !thread.is_bot_space() {
         STATE.lock().unwrap().local.insert(thread.id, thread.clone());
     }
 }
@@ -485,6 +491,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             thread.machine = None;
             thread.machine_name = None;
             let mut state = STATE.lock().unwrap();
+            anyhow::ensure!(!thread.is_bot_space() && !state.private.contains(&thread.id), "thread is private to this device");
             // A copy older than the record here (made before turns it has
             // not seen, kept while its device slept) would cut those turns
             // off. Refused, so the writer fetches the record instead of
@@ -501,14 +508,21 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         }
         "threads.delete" => {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
-            let stored = STATE.lock().unwrap().local.remove(&id);
+            let stored = {
+                let mut state = STATE.lock().unwrap();
+                anyhow::ensure!(!state.private.contains(&id), "thread is private to this device");
+                state.local.remove(&id)
+            };
             // A worktree can exist before the first turn is mirrored.
             if stored.as_ref().is_none_or(|thread| thread.worktree.is_none())
                 && let Some((project, worktree)) =
                     serde_json::from_value::<Option<WorktreeCheckout>>(params["checkout"].clone())?
             {
-                match worktree.validate_on_host(&project, id) {
-                    Ok(()) => worktree.cleanup(),
+                // Another thread here still works in it.
+                let shared = STATE.lock().unwrap().local.values().any(|t| t.worktree.as_ref().is_some_and(|w| w.same(&worktree)));
+                match worktree.validate_on_host(&project) {
+                    Ok(()) if !shared => worktree.cleanup(),
+                    Ok(()) => {}
                     Err(err) => eprintln!("codeany: kept worktree {}: {err}", worktree.path.display()),
                 }
             }
@@ -533,13 +547,12 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             Ok(serde_json::to_value(git::ProjectGit::read(std::path::Path::new(path)))?)
         }
         "git.prepare" => {
-            let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
             let path = params["path"].as_str().ok_or_else(|| anyhow!("path is required"))?;
             let project = std::path::Path::new(path);
             let worktree: Option<Worktree> = serde_json::from_value(params["worktree"].clone())?;
             let branch = params["branch"].as_str();
             let cwd = if let Some(worktree) = worktree {
-                worktree.validate_on_host(project, id).map_err(|err| anyhow!(err))?;
+                worktree.validate_on_host(project).map_err(|err| anyhow!(err))?;
                 worktree.prepare(branch).map_err(|err| anyhow!(err))?;
                 worktree.dir_for(project)
             } else {

@@ -225,7 +225,7 @@ pub fn publish<'a>(threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
     let start = feed.seq;
     let mut present = HashSet::new();
     for (thread, live) in threads {
-        if thread.machine.is_some() {
+        if thread.machine.is_some() || thread.is_bot_space() {
             continue;
         }
         let live = live.or_else(|| feed.entries.get(&thread.id).map(|e| e.live.clone())).unwrap_or_default();
@@ -609,6 +609,14 @@ pub async fn ask(machine: String, method: &'static str, params: Value) -> Result
         .map_err(|err| format!("{err:#}"))
 }
 
+/// Store saves also publish to this process-wide feed. Keep tests with
+/// independent stores from invalidating another test's live cursor.
+#[cfg(test)]
+pub(crate) fn lock_test_feed() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,9 +628,6 @@ mod tests {
         t
     }
 
-    /// The feed is one per process: tests take turns.
-    static TURN: Mutex<()> = Mutex::new(());
-
     fn take(cursor: u64) -> Changes {
         let epoch = FEED.lock().unwrap().epoch.clone();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -631,8 +636,24 @@ mod tests {
     }
 
     #[test]
+    fn bot_chats_and_their_members_stay_off_the_remote_feed() {
+        let _turn = lock_test_feed();
+        let ordinary = thread(9_000_041, &["shared"]);
+        let mut group = thread(9_000_042, &["local group"]);
+        group.group = Some(crate::bots::Chat::default());
+        let mut member = thread(9_000_043, &["local member"]);
+        member.member_of = Some(group.id);
+        let mut bot = thread(9_000_044, &["local bot"]);
+        bot.bot = Some("bot-test".into());
+        publish_saved(&[ordinary.clone(), group, member, bot]);
+        let feed = FEED.lock().unwrap();
+        assert_eq!(feed.entries.len(), 1);
+        assert!(feed.entries.contains_key(&ordinary.id));
+    }
+
+    #[test]
     fn only_what_changed_travels() {
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = lock_test_feed();
         let id = 9_000_001;
         let mut t = thread(id, &["a", "b"]);
         publish(std::iter::once((&t, Some(Live::default()))));
@@ -667,7 +688,7 @@ mod tests {
     #[test]
     fn the_service_answers_while_a_device_waits() {
         use futures::{SinkExt as _, StreamExt as _};
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = lock_test_feed();
         let mut inbox = crate::sync::start(&[]);
         let rt = agl_bridge::runtime();
         rt.block_on(async {
@@ -729,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_new_device_gets_everything_listed() {
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = lock_test_feed();
         let id = 9_000_002;
         let t = thread(id, &["x"]);
         publish(std::iter::once((&t, None)));
