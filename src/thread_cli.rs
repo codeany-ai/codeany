@@ -36,6 +36,10 @@ pub const USAGE: &str = "usage:
   codeany workspaces [--json]                      list the workspaces
 every command takes --device <name>: run it on that device instead of this one
   codeany serve                                    run CodeAny here without a window
+  codeany service install|uninstall|status         run it at boot (systemd, launchd)
+  codeany pair <authorization code>                connect this machine to a device
+  codeany link <relay url> <pairing code>          link this machine to your account
+  codeany devices | send | fetch                   the other devices, and files to and from them
   codeany mcp                                      these commands as MCP tools, on stdio";
 
 /// Run one of the commands; the exit code.

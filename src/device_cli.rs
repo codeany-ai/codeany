@@ -60,6 +60,15 @@ enum Command {
     Window,
     /// The app starts: `codeany serve` stops for it to run the engine.
     Yield,
+    /// Ask the device whose authorization code this is to connect.
+    Pair { code: String },
+    /// Whether the device asked accepted; this one shares itself once it has.
+    PairCheck { public_key: String },
+    /// An authorization code for another device to connect with.
+    Invite,
+    /// The devices asking to connect, and accepting one.
+    Requests,
+    Accept { query: String },
     /// A request to a device's `codeany` service (`None`: this one's),
     /// answered with its JSON result. What `codeany threads|run|…` use.
     Call {
@@ -94,13 +103,16 @@ fn socket_file() -> PathBuf {
 
 /// The subcommands this binary takes before it is an app.
 pub fn is_command(arg: &str) -> bool {
-    matches!(arg, "devices" | "send" | "fetch")
+    matches!(arg, "devices" | "send" | "fetch" | "pair" | "invite" | "requests" | "accept")
 }
 
 const USAGE: &str = "usage:
   codeany devices
   codeany send <device> <file> [destination, default ~/Downloads/]
   codeany fetch <device> <path on the device> [local destination, default .]
+  codeany pair <authorization code>   connect this machine to a device (the code is in its Settings → Devices)
+  codeany invite                      an authorization code for another machine to connect here
+  codeany requests                    the devices asking to connect; codeany accept <name or code>
 options: --thread <id> (or CODEANY_THREAD), the thread asking";
 
 /// Run `codeany devices|send|fetch …`; the exit code.
@@ -135,6 +147,10 @@ fn cli(args: &[String]) -> Result<String> {
     let cwd = std::env::current_dir().context("no current folder")?;
     let command = match rest.as_slice() {
         ["devices"] => Command::Devices,
+        ["pair", code] => return pair(code),
+        ["invite"] => Command::Invite,
+        ["requests"] => Command::Requests,
+        ["accept", query] => Command::Accept { query: query.to_string() },
         ["send", device, file, dest @ ..] if dest.len() <= 1 => {
             let local = absolute(&cwd, file);
             let meta = std::fs::metadata(&local).with_context(|| format!("cannot read {}", local.display()))?;
@@ -224,6 +240,26 @@ pub(crate) fn devices() -> Result<String> {
 pub(crate) fn call(device: Option<&str>, method: &str, params: Value) -> Result<Value> {
     let text = request(None, Command::Call { device: device.map(str::to_string), method: method.into(), params })?;
     Ok(serde_json::from_str(&text)?)
+}
+
+/// `codeany pair <code>`: connect this machine to the device the
+/// authorization code is from (its Settings → Devices), as the app does.
+fn pair(code: &str) -> Result<String> {
+    let offer: Value = serde_json::from_str(&request(None, Command::Pair { code: code.to_string() })?)?;
+    let name = offer["name"].as_str().unwrap_or("the other device").to_string();
+    println!("Asked {name} to connect. Accept it there; it shows the code {}", offer["code"].as_str().unwrap_or(""));
+    let public_key = offer["public_key"].as_str().unwrap_or_default().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10 * 60);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let done = request(None, Command::PairCheck { public_key: public_key.clone() })?;
+        if done == "true" {
+            return Ok(format!("Connected to {name}: it can reach this machine now"));
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("{name} did not accept within 10 minutes");
+        }
+    }
 }
 
 fn absolute(cwd: &Path, path: &str) -> PathBuf {
@@ -380,7 +416,45 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
         Command::Call { device: None, method, params } => {
             return Ok(serde_json::to_string(&crate::sync::answer(method.clone(), params.clone()).await?)?);
         }
-        Command::Window | Command::Yield => {}
+        Command::Pair { code } => {
+            let offer = crate::peer::pair_with_code(code.clone()).await?;
+            return Ok(json!({ "name": offer.name, "code": offer.code, "public_key": offer.public_key }).to_string());
+        }
+        Command::Invite => {
+            // Another device connects through this one's sharing.
+            if crate::peer::share() != Some(true) {
+                crate::remote::set_hosting(true)?;
+            }
+            let code = crate::peer::new_invite();
+            return Ok(format!("{code}\n\nOn the other machine: codeany pair <this code> (or paste it in its Settings → Devices). It works for 10 minutes."));
+        }
+        Command::Requests => {
+            let requests = crate::peer::requests();
+            if requests.is_empty() {
+                return Ok("No device is asking to connect".into());
+            }
+            return Ok(requests.iter().map(|r| format!("{}  code {}", r.name, r.code())).collect::<Vec<_>>().join("\n"));
+        }
+        Command::Accept { query } => {
+            let q = query.to_lowercase();
+            let requests = crate::peer::requests();
+            let found: Vec<_> = requests.iter().filter(|r| r.name.to_lowercase() == q || r.public_key == *query || r.code() == *query).collect();
+            let request = match found.as_slice() {
+                [one] => *one,
+                [] => bail!("no device named {query} is asking to connect (see `codeany requests`)"),
+                _ => bail!("several devices are called {query}; accept by code"),
+            };
+            let name = crate::peer::accept(&request.public_key).ok_or_else(|| anyhow!("that request is gone"))?;
+            return Ok(format!("Connected to {name}"));
+        }
+        Command::PairCheck { public_key } => {
+            let done = crate::peer::check(public_key).await?;
+            // Connected: this machine serves itself to it from now on.
+            if done && crate::peer::share() != Some(true) {
+                crate::remote::set_hosting(true)?;
+            }
+            return Ok(done.to_string());
+        }
         _ => {}
     }
     let local = matches!(command, Command::Window | Command::Yield);
@@ -391,6 +465,9 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
     };
     let (device, device_id) = match &command {
         Command::Devices => return Ok(list(&devices).await),
+        Command::Pair { .. } | Command::PairCheck { .. } | Command::Invite | Command::Requests | Command::Accept { .. } => {
+            unreachable!("answered above")
+        }
         Command::Window => {
             let windows = WINDOWS.get().ok_or_else(|| anyhow!("CodeAny {NO_WINDOW} here (`codeany serve`)"))?;
             windows.unbounded_send(()).map_err(|_| anyhow!("CodeAny is closing"))?;
@@ -459,7 +536,7 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
             tokio::fs::write(&local, &bytes).await.with_context(|| format!("cannot write {}", local.display()))?;
             Ok(format!("Fetched {remote} from {device} ({}) to {}", human_size(bytes.len()), local.display()))
         }
-        Command::Devices | Command::Call { .. } | Command::Window | Command::Yield => unreachable!(),
+        _ => unreachable!(),
     }
 }
 
@@ -573,7 +650,7 @@ fn authorize(ask: Ask, cx: &mut App) {
                 ("device", ask.device.clone()),
             ]),
         ),
-        Command::Devices | Command::Call { .. } | Command::Window | Command::Yield => unreachable!(),
+        _ => unreachable!(),
     };
     let detail = match &thread {
         Some((_, _, title)) => format!("{detail}\n{}", tf("Thread: {title}", &[("title", crate::threads::display_title(title))])),

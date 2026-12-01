@@ -52,6 +52,7 @@ mod pty_host;
 mod remote;
 mod rt;
 mod serve;
+mod service;
 #[cfg(feature = "app")]
 mod search_palette;
 #[cfg(feature = "app")]
@@ -213,6 +214,10 @@ fn main() {
         libc::setsid();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("help" | "--help" | "-h")) {
+        println!("codeany {}\n\n{}", env!("CARGO_PKG_VERSION"), thread_cli::USAGE);
+        std::process::exit(0);
+    }
     // `codeany devices|send|fetch`: an agent reaching the other devices.
     if args.first().is_some_and(|a| device_cli::is_command(a)) {
         std::process::exit(device_cli::run_cli(&args));
@@ -224,6 +229,10 @@ fn main() {
     // `codeany mcp`: those commands as tools, for another agent.
     if args.first().map(String::as_str) == Some("mcp") {
         std::process::exit(mcp::run());
+    }
+    // `codeany service install|…`: `codeany serve` at boot.
+    if args.first().map(String::as_str) == Some("service") {
+        std::process::exit(service::run(&args));
     }
     // `codeany serve`: the engine without a window.
     if args.first().map(String::as_str) == Some("serve") {
