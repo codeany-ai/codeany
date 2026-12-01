@@ -52,7 +52,7 @@ pub(crate) struct Session {
     _events: Task<()>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PromptState {
     Waiting,
     Sending,
@@ -60,7 +60,7 @@ pub(crate) enum PromptState {
     Failed(String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingPrompt {
     pub turn_id: String,
     pub message: UserMessage,
@@ -166,18 +166,42 @@ pub(crate) struct Shared {
     /// yet (on their way, or failed to get there).
     outbox: HashMap<u64, Vec<PendingPrompt>>,
     /// Another device's threads whose running turn takes more messages.
-    remote_steer: HashSet<u64>,
+    pub(crate) remote_steer: HashSet<u64>,
     /// Each thread's background tasks, as its agent last reported them
     /// (here, or through its owner).
     pub tasks: HashMap<u64, Vec<BackgroundTask>>,
     /// Ended tasks are shown until the next message: when it was sent.
-    tasks_seen_at: HashMap<u64, u64>,
+    pub(crate) tasks_seen_at: HashMap<u64, u64>,
     /// This device's threads: the turns that ended last, for the devices
     /// that sent them.
     recent_ends: HashMap<u64, VecDeque<live::Ended>>,
 }
 
 impl Shared {
+    pub(crate) fn new(store: Store) -> Self {
+        Self {
+            store,
+            sessions: HashMap::new(),
+            running: HashSet::new(),
+            pending_prompts: HashMap::new(),
+            unread: HashSet::new(),
+            notes: HashMap::new(),
+            hosts: Vec::new(),
+            agents_cache: HashMap::new(),
+            detecting: HashSet::new(),
+            views: HashMap::new(),
+            task_runs: HashMap::new(),
+            task_rows: HashMap::new(),
+            foreign_prompts: HashMap::new(),
+            remote_pending: HashMap::new(),
+            outbox: HashMap::new(),
+            remote_steer: HashSet::new(),
+            tasks: HashMap::new(),
+            tasks_seen_at: HashMap::new(),
+            recent_ends: HashMap::new(),
+        }
+    }
+
     pub fn thread(&self, id: u64) -> Option<&Thread> {
         self.store.threads.iter().find(|t| t.id == id)
     }
@@ -200,10 +224,9 @@ impl Shared {
 
     /// The device that keeps thread `id`'s record when it is another one
     /// (that device acts on it; this one only asks, and while it is out of
-    /// reach the asking fails). A server reached over SSH keeps nothing:
-    /// this device drives the agent there.
+    /// reach the request fails). Legacy SSH records remain local until imported.
     pub fn remote_owner(&self, id: u64) -> Option<String> {
-        self.thread(id)?.machine.clone().filter(|m| !crate::ssh::is_ssh(m))
+        self.thread(id)?.machine.clone().filter(|m| !crate::ssh::is_ssh(m) || crate::ssh::keeps_own(m))
     }
 
     /// The queue shown for another device's thread: what it has, then what
@@ -251,8 +274,11 @@ impl Shared {
     }
 
     fn record_end(&mut self, id: u64, turn_id: &str, error: Option<String>) {
+        // TurnEnded may append an error and delimiter after this event.
+        // The preceding items include the agent reply for this turn.
+        let items_end = self.thread(id).map(|t|t.items.len());
         let ends = self.recent_ends.entry(id).or_default();
-        ends.push_back(live::Ended { turn_id: turn_id.to_string(), error });
+        ends.push_back(live::Ended { turn_id: turn_id.to_string(), error, items_end });
         while ends.len() > live::KEPT_ENDS {
             ends.pop_front();
         }
@@ -399,6 +425,7 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum HubEvent {
     /// A turn ended.
     TurnFinished,
@@ -430,6 +457,7 @@ pub struct Engine {
     shared: Rc<RefCell<Shared>>,
     /// A publish to the other devices is due shortly.
     publishing: bool,
+    migrating_servers: HashSet<String>,
 }
 
 impl rt::Entity for Engine {
@@ -466,8 +494,8 @@ async fn upload_attachments(machine: &str, paths: &[std::path::PathBuf]) -> Resu
         if too_big {
             return Err(tf("{name} is too large to send to another device (25 MB at most)", &[("name", name)]));
         }
-        // A server has no CodeAny to take the file: it goes over SSH.
-        if crate::ssh::is_ssh(machine) {
+        // A server with no CodeAny to take the file: it goes over SSH.
+        if crate::ssh::is_ssh(machine) && !crate::ssh::keeps_own(machine) {
             let remote = crate::ssh::upload(machine, path)
                 .await
                 .map_err(|err| format!("{}: {err:#}", t("Could not send the attachment to the other device")))?;
@@ -571,28 +599,9 @@ impl Engine {
         .detach();
 
         Self {
-            shared: Rc::new(RefCell::new(Shared {
-                store,
-                sessions: HashMap::new(),
-                running: HashSet::new(),
-                pending_prompts: HashMap::new(),
-                unread: HashSet::new(),
-                notes: HashMap::new(),
-                hosts: Vec::new(),
-                agents_cache: HashMap::new(),
-                detecting: HashSet::new(),
-                views: HashMap::new(),
-                task_runs: HashMap::new(),
-                task_rows: HashMap::new(),
-                foreign_prompts: HashMap::new(),
-                remote_pending: HashMap::new(),
-                outbox: HashMap::new(),
-                remote_steer: HashSet::new(),
-                tasks: HashMap::new(),
-                tasks_seen_at: HashMap::new(),
-                recent_ends: HashMap::new(),
-            })),
+            shared: Rc::new(RefCell::new(Shared::new(store))),
             publishing: false,
+            migrating_servers: HashSet::new(),
         }
     }
 
@@ -1023,6 +1032,33 @@ impl Engine {
 
     /// Another device asks to act on a thread that runs here.
     fn command(&mut self, method: &str, params: serde_json::Value, cx: &mut Cx<Self>) -> Result<serde_json::Value, String> {
+        if method == "workspaces.add_project" {
+            let path = std::path::Path::new(params["path"].as_str().ok_or("path is required")?);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(format!("{} is not a project directory on this device", path.display()));
+            }
+            let mut state = self.sm();
+            let workspace = state.store.workspaces.iter_mut().find(|w| w.device.is_none()
+                && params["workspace"].as_str().is_none_or(|id| id == w.id)).ok_or("workspace is gone")?;
+            workspace.add_project(path);
+            let result = serde_json::json!(workspace);
+            state.store.save();
+            drop(state);
+            self.announce(HubEvent::WorkspacesChanged, cx);
+            return Ok(result);
+        }
+        if method == "ssh.import" {
+            let source = params["source"].as_str().filter(|s| !s.is_empty()).ok_or("source is required")?;
+            let record: crate::ssh::migration::Record = serde_json::from_value(params["record"].clone()).map_err(|e| e.to_string())?;
+            if let crate::ssh::migration::Record::Thread(t) = &record
+                && (self.s().is_busy(t.id) || self.s().has_running_task(t.id))
+            {
+                return Err("a turn is still running in the destination thread".into());
+            }
+            record.apply(source, &mut self.sm().store).map_err(|err| format!("{err:#}"))?;
+            self.announce(HubEvent::WorkspacesChanged, cx);
+            return Ok(serde_json::json!(true));
+        }
         let id = params["id"].as_u64().or_else(|| params["thread"]["id"].as_u64()).ok_or("id is required")?;
         let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none());
         let ok = serde_json::json!({ "ok": true });
@@ -1042,6 +1078,9 @@ impl Engine {
                     thread.workspace = None;
                 }
                 s.store.threads.insert(0, thread);
+            } else if let Some(key) = params["thread"]["creation_key"].as_str()
+                && self.s().thread(id).and_then(|t|t.creation_key.as_deref()) != Some(key) {
+                return Err("thread ID is already in use".into());
             } else if !ours(self) {
                 return Err("that thread does not run on this device".into());
             }
@@ -1079,14 +1118,14 @@ impl Engine {
     }
 
     /// What another device changed on thread `id`, which runs here.
-    fn patch(&mut self, id: u64, params: &serde_json::Value, cx: &mut Cx<Self>) -> Result<(), String> {
+    pub(crate) fn patch(&mut self, id: u64, params: &serde_json::Value, cx: &mut Cx<Self>) -> Result<(), String> {
         let patch: live::Patch = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
         let mut s = self.sm();
         let workspace_here = patch
             .workspace
             .as_ref()
-            .is_none_or(|w| s.store.workspaces.iter().any(|ws| &ws.id == w && ws.device.is_none()));
-        let session = s.live_agl_session(id).map(|session| session.id.clone());
+            .is_none_or(|w| s.store.workspaces.iter().any(|ws| &ws.id == w && Some(&ws.device) == s.thread(id).map(|t| &t.machine)));
+        let session = s.live_agl_session(id).map(|session| (session.id.clone(), session.machine.clone()));
         let Some(thread) = s.thread_mut(id) else { return Err("thread is gone".into()) };
         let mut configure = (None, None, None);
         if patch.agent != thread.agent || patch.model != thread.model {
@@ -1117,10 +1156,10 @@ impl Engine {
         }
         s.store.save();
         drop(s);
-        if let Some(session) = session
+        if let Some((session, machine)) = session
             && (configure.0.is_some() || configure.1.is_some() || configure.2.is_some())
         {
-            agl_bridge::backend(None).configure(&session, configure.0, configure.1, configure.2);
+            agl_bridge::backend(machine.as_deref()).configure(&session, configure.0, configure.1, configure.2);
         }
         cx.emit(HubEvent::ThreadChanged(id));
         cx.notify();
@@ -1404,6 +1443,59 @@ impl Engine {
         // This window and any other showing it move on.
         self.announce(HubEvent::WorkspacesChanged, cx);
         cx.notify();
+    }
+
+    /// CodeAny runs on server `machine` now: what this machine kept for it
+    /// (its threads and workspaces) moves there, and from then on the server
+    /// keeps them. Waits while one of its turns runs from here.
+    fn move_to_server(&mut self, machine: String, cx: &mut Cx<Self>) {
+        use crate::ssh::migration::records;
+        let Some(server) = crate::ssh::server_of(&machine) else { return };
+        if server.core || self.migrating_servers.contains(&machine) || self.server_has_pending_work(&machine) {
+            return;
+        }
+        self.migrating_servers.insert(machine.clone());
+        let batch = records(&self.s().store, &machine);
+        let snapshot = serde_json::to_value(&batch);
+        cx.spawn(async move |this, cx| {
+            let service = agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE);
+            let transfer = async {
+                for mut record in batch {
+                    record.transfer_assets(&machine).await?;
+                    service.call("ssh.import", serde_json::json!({ "source": server.id, "record": record })).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }.await;
+            this.update(cx, |this, cx| {
+                this.migrating_servers.remove(&machine);
+                if let Err(err) = transfer {
+                    eprintln!("codeany: importing legacy data on {machine}: {err:#}");
+                    return;
+                }
+                // The network yielded: edits, a new thread or a pending turn
+                // mean the source still owns its data. A retry sends the delta.
+                let current = records(&this.s().store, &machine);
+                if snapshot.is_err() || snapshot.ok() != serde_json::to_value(&current).ok() || this.server_has_pending_work(&machine) {
+                    return;
+                }
+                if let Err(err) = crate::ssh::set_keeps_own(&server) {
+                    eprintln!("codeany: committing SSH migration: {err:#}");
+                    return;
+                }
+                this.unload_machine(&machine, cx);
+                // Keep the mounted workspace selected. save() now drops
+                // the legacy rows; the first listing refreshes the view.
+                this.s().store.save();
+                this.announce(HubEvent::WorkspacesChanged, cx);
+            }).ok();
+        }).detach();
+    }
+
+    fn server_has_pending_work(&self, machine: &str) -> bool {
+        let s = self.s();
+        s.store.threads.iter().filter(|t| t.machine.as_deref() == Some(machine)).any(|t| {
+            s.is_busy(t.id) || s.has_running_task(t.id) || s.pending_prompts.get(&t.id).is_some_and(|q| !q.is_empty())
+        })
     }
 
     /// `machine` went out of reach: its threads are its own, so nothing of
@@ -1877,6 +1969,7 @@ impl Engine {
             Incoming::Live(live::Arrived::Update { machine, update }) => self.apply_update(machine, *update, cx),
             Incoming::Live(live::Arrived::Listed { machine, listed }) => self.apply_listed(machine, listed, cx),
             Incoming::Live(live::Arrived::Away { machine }) => self.unload_machine(&machine, cx),
+            Incoming::MoveToServer { machine } => self.move_to_server(machine, cx),
         }
     }
 

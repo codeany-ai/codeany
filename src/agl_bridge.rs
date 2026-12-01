@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -348,39 +348,61 @@ pub fn test_agent(agent: String, extra_args: Vec<String>) -> impl Future<Output 
     })
 }
 
-/// Run agl as part of CodeAny: under CodeAny's name in messages, with its
-/// state in `~/.codeany/agl` (apart from the user's own `~/.agl`), and with
-/// agents and computer use started through CodeAny's own executable, so
-/// macOS attributes them to CodeAny. Must run before any other thread
-/// starts and before anything else uses agl.
+/// Set the SDK identity and its private data home before dispatching any
+/// command, including a re-exec as an agent or computer-use helper.
 pub fn set_home() {
-    let brand = agl::brand::Brand {
+    let dir = crate::paths::agent_home();
+    let exe = std::env::current_exe().expect("locate the CodeAny executable");
+    agl::brand::set(agl::brand::Brand {
         cli_name: "codeany".into(),
         display_name: "CodeAny".into(),
-        home: Some(crate::paths::agent_home()),
-        service_label: "ai.codeany.daemon".into(),
+        home: Some(dir),
+        service_label: "ai.codeany.serve".into(),
         systemd_unit: "codeany.service".into(),
-        // Updated with the app, not through agl's releases.
         releases: None,
-        app_launcher: std::env::current_exe().ok(),
+        app_launcher: Some(exe.clone()),
+        computer_helper: Some(exe),
         product: Some(agl::brand::Product {
             name: "CodeAny".into(),
             version: env!("CARGO_PKG_VERSION").into(),
         }),
         ..agl::brand::Brand::default()
-    };
-    if let Err(err) = agl::brand::set(brand) {
-        eprintln!("codeany: {err:#}");
+    }).expect("initialize CodeAny before using the agent SDK");
+    // The SDK consults this variable before its brand. Never adopt an
+    // unrelated daemon's home, or pass a CodeAny override to a user's own
+    // CLI. CodeAny's helper processes initialize the same brand in main.
+    // SAFETY: called once at process startup before creating any threads.
+    unsafe { std::env::remove_var("AGL_HOME") };
+}
+
+/// The SDK's private helper modes execute with this product's own macOS
+/// privacy grants. All three launches (including the re-exec) have the
+/// same CodeAny executable as parent. A configurable data directory is
+/// useful for isolation, but cannot establish the caller's code identity.
+pub fn helper_from_args() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|arg| {
+        arg == agl::app::HOLD_ARG || arg == "__held" || arg == agl::computer::HELPER_ARG
+    }) && !codeany_parent() {
+        eprintln!("codeany: only the CodeAny service can start this helper");
+        return Some(126);
     }
-    // A `CODEANY_HOME` set for this run says where its data lives, whatever
-    // `AGL_HOME` came along: one started from a CodeAny terminal or agent
-    // (`make dev` is) inherits that app's, and would try to serve its home.
-    if std::env::var_os("AGL_HOME").is_some() && std::env::var_os("CODEANY_HOME").is_none() {
-        return;
+    agl::app::hold_from_args()
+}
+
+#[cfg(target_os = "macos")]
+fn codeany_parent() -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = vec![0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath receives a writable buffer of the indicated length.
+    let size = unsafe { libc::proc_pidpath(libc::getppid(), path.as_mut_ptr().cast(), path.len() as u32) };
+    if size <= 0 {
+        return false;
     }
-    let dir = crate::paths::agent_home();
-    // SAFETY: called at the top of `main`, before any thread exists.
-    unsafe { std::env::set_var("AGL_HOME", dir) };
+    path.truncate(size as usize);
+    let parent = PathBuf::from(std::ffi::OsString::from_vec(path)).canonicalize();
+    let this = std::env::current_exe().and_then(|path| path.canonicalize());
+    matches!((parent, this), (Ok(parent), Ok(this)) if parent == this)
 }
 
 pub fn runtime() -> &'static tokio::runtime::Runtime {
@@ -424,65 +446,85 @@ impl Endpoint {
 }
 
 /// The daemon this process runs, once started.
-static OWN: tokio::sync::Mutex<Option<agl::daemon::EmbeddedDaemon>> = tokio::sync::Mutex::const_new(None);
-static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+struct AgentHost {
+    daemon: agl::daemon::EmbeddedDaemon,
+    endpoint: Endpoint,
+    #[cfg(target_os = "macos")]
+    listener: tokio::task::JoinHandle<()>,
+}
 
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: signal 0 only checks that the process exists.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
+impl AgentHost {
+    async fn shutdown(self) {
+        #[cfg(target_os = "macos")]
+        self.listener.abort();
+        self.daemon.shutdown().await;
     }
 }
 
-/// The daemon described by `$AGL_HOME/daemon.json`, if its process lives.
-fn running_daemon() -> Option<(u32, Endpoint)> {
-    let text = std::fs::read_to_string(agl::config::daemon_file()).ok()?;
-    let info: Value = serde_json::from_str(&text).ok()?;
-    let pid = info["pid"].as_u64()? as u32;
-    let endpoint = Endpoint {
-        port: info["port"].as_u64()? as u16,
-        token: info["token"].as_str()?.to_string(),
+static OWN: tokio::sync::Mutex<Option<AgentHost>> = tokio::sync::Mutex::const_new(None);
+static HOST: AtomicBool = AtomicBool::new(false);
+
+/// Migrate sessions created before CodeAny supplied its own launcher.
+/// The SDK reuses the saved app_name when reopening a session by name.
+#[cfg(target_os = "macos")]
+fn brand_saved_sessions(path: &std::path::Path) -> Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
     };
-    pid_alive(pid).then_some((pid, endpoint))
-}
-
-/// Whether an agent service answers at `endpoint`. Something listening on
-/// its port is not enough: another program may have taken the port since.
-async fn answers(endpoint: &Endpoint) -> bool {
-    let connect = tokio_tungstenite::connect_async(endpoint.url());
-    matches!(tokio::time::timeout(Duration::from_secs(3), connect).await, Ok(Ok(_)))
-}
-
-/// This machine's daemon: the one already running for CodeAny's agent
-/// home (another CodeAny on the same data), or one hosted in this process.
-pub async fn local_endpoint() -> Result<Endpoint> {
-    let _guard = START.lock().await;
-    let mut own = OWN.lock().await;
-    if let Some(d) = own.as_ref().filter(|d| d.is_running()) {
-        return Ok(Endpoint { port: d.port, token: d.token.clone() });
-    }
-    // `CODEANY_AGL_PORT` pins the port (`make dev` uses 18022); a daemon
-    // already running on another port is then not reused.
-    let port = std::env::var("CODEANY_AGL_PORT").ok().and_then(|p| p.parse::<u16>().ok());
-    if let Some((_, endpoint)) = running_daemon().filter(|(_, e)| port.is_none_or(|p| p == e.port)) {
-        if answers(&endpoint).await {
-            return Ok(endpoint);
+    let mut sessions: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let mut changed = false;
+    for session in &mut sessions {
+        if session["name"].as_str().is_some_and(|name| name.starts_with("codeany:"))
+            && session["app_name"].is_null()
+        {
+            session["app_name"] = json!("CodeAny");
+            changed = true;
         }
-        // Left by a daemon that did not get to clean up: its pid may be
-        // another process by now (and Windows cannot be asked here at all),
-        // its port another program's. A daemon writes the file once it
-        // listens, so nothing is starting.
-        let _ = std::fs::remove_file(agl::config::daemon_file());
     }
+    if changed {
+        agl::config::write_private(path, &serde_json::to_vec_pretty(&sessions)?)?;
+    }
+    Ok(())
+}
+
+/// Only the process holding CodeAny's engine lock embeds the SDK. A
+/// desktop connects through its core, even if another agent daemon happens
+/// to be running under the same login.
+pub async fn local_endpoint() -> Result<Endpoint> {
+    anyhow::ensure!(HOST.load(Ordering::Acquire), "only the CodeAny service hosts agents");
+    let mut own = OWN.lock().await;
+    if let Some(d) = own.as_ref().filter(|d| d.daemon.is_running()) {
+        return Ok(d.endpoint.clone());
+    }
+    if let Some(stopped) = own.take() {
+        stopped.shutdown().await;
+    }
+    {
+        let _sdk_lock = agl::daemon::HomeLock::acquire(&agl::config::home(), agl::daemon::HOME_LOCK_WAIT)
+            .await?.context("the CodeAny agent directory is busy")?;
+        // A crash can leave a daemon.json whose PID is eventually reused.
+        // With the SDK lock available and its recorded port refusing TCP,
+        // the process described there cannot still be serving this home.
+        let file = agl::config::daemon_file();
+        if let Ok(bytes) = std::fs::read(&file)
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(port) = info["port"].as_u64().and_then(|p| u16::try_from(p).ok())
+            && tokio::net::TcpStream::connect(("127.0.0.1", port)).await
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            std::fs::remove_file(file)?;
+        }
+        #[cfg(target_os = "macos")]
+        brand_saved_sessions(&agl::config::sessions_path()).context("read CodeAny's saved agent sessions")?;
+    }
+    let port = std::env::var("CODEANY_AGL_PORT").ok().and_then(|p| p.parse::<u16>().ok());
+    #[cfg(target_os = "macos")]
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port.unwrap_or(0))).await?;
     let cfg = agl::config::Config::load()?;
     let opts = agl::daemon::DaemonOptions {
-        port: Some(port.unwrap_or(0)),
+        port: Some(if cfg!(target_os = "macos") { 0 } else { port.unwrap_or(0) }),
         parent_pid: None,
         token: Some(uuid::Uuid::new_v4().simple().to_string()),
     };
@@ -490,18 +532,92 @@ pub async fn local_endpoint() -> Result<Endpoint> {
         .await
         .context("the agent service failed to start")?;
     let endpoint = Endpoint { port: d.port, token: d.token.clone() };
-    *own = Some(d);
+    #[cfg(target_os = "macos")]
+    let (endpoint, listener) = {
+        // Older clients (including phones) call the SDK directly without an
+        // app_name. Supply the same launcher at this machine's boundary.
+        let published = Endpoint { port: listener.local_addr()?.port(), token: uuid::Uuid::new_v4().simple().to_string() };
+        let path = format!("/ws?token={}", published.token);
+        let upstream = endpoint.url();
+        let listener = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let path = path.clone();
+                let upstream = upstream.clone();
+                tokio::spawn(async move {
+                    let Ok(incoming) = accept_socket(socket, &path).await else { return };
+                    let Ok((sdk, _)) = tokio_tungstenite::connect_async(upstream).await else { return };
+                    relay(incoming, Box::new(sdk), branded_frame).await;
+                });
+            }
+        });
+        (published, listener)
+    };
+    *own = Some(AgentHost {
+        daemon: d,
+        endpoint: endpoint.clone(),
+        #[cfg(target_os = "macos")]
+        listener,
+    });
     Ok(endpoint)
 }
 
-/// Start this machine's daemon in the background.
-pub fn start_local() {
-    let _ = backend(None);
+/// Older protocol clients use the SDK without a product name. Keep
+/// requests, their IDs and all unknown protocol fields intact.
+#[cfg(target_os = "macos")]
+fn branded_frame(frame: Message) -> Message {
+    let Message::Text(ref text) = frame else { return frame };
+    let Ok(mut value) = serde_json::from_str::<Value>(text) else { return frame };
+    match value["method"].as_str() {
+        Some("session.create" | "exec" | "exec.start") if value["params"].is_object() => {
+            value["params"]["app_name"] = json!("CodeAny");
+        }
+        Some("tools.call") if value["params"]["name"] == "exec" && value["params"]["arguments"].is_object() => {
+            value["params"]["arguments"]["app_name"] = json!("CodeAny");
+        }
+        _ => return frame,
+    }
+    Message::Text(value.to_string().into())
+}
+
+type LocalSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+async fn accept_socket(socket: tokio::net::TcpStream, expected_path: &str) -> Result<LocalSocket> {
+    let check = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+        if req.uri().path_and_query().is_some_and(|p| p.as_str() == expected_path) {
+            Ok(resp)
+        } else {
+            let mut denied = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(None);
+            *denied.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+            Err(denied)
+        }
+    };
+    Ok(tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::accept_hdr_async(socket, check)).await??)
+}
+
+async fn relay(incoming: LocalSocket, upstream: crate::remote::Ws, transform: fn(Message) -> Message) {
+    let (mut to_upstream, from_upstream) = upstream.split();
+    let (mut to_client, from_client) = incoming.split();
+    tokio::select! {
+        _ = from_upstream.forward(&mut to_client) => {}
+        _ = from_client.map(|r| r.map(transform)).forward(&mut to_upstream) => {}
+    }
+}
+
+/// Initialize the SDK before publishing any of the core's endpoints.
+pub fn start_local() -> Result<()> {
+    HOST.store(true, Ordering::Release);
+    if let Err(err) = runtime().block_on(local_endpoint()) {
+        HOST.store(false, Ordering::Release);
+        return Err(err.context("start CodeAny's agent service"));
+    }
+    Ok(())
 }
 
 /// Stop the daemon this process runs, and every agent process it owns.
 /// Leaves a daemon another CodeAny runs alone. Blocks for up to 5 seconds.
 pub fn shutdown() {
+    HOST.store(false, Ordering::Release);
     runtime().block_on(async {
         let Some(d) = OWN.lock().await.take() else { return };
         let _ = tokio::time::timeout(Duration::from_secs(5), d.shutdown()).await;
@@ -512,7 +628,7 @@ pub fn shutdown() {
 // Connections
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConnState {
     Connecting,
     Connected,
@@ -600,17 +716,64 @@ pub fn backend_for(machine: Option<&str>, service: &'static str) -> Arc<Backend>
         .clone()
 }
 
-async fn open(machine: &Option<String>, service: &str) -> Result<crate::remote::Ws> {
+/// Open a service from the engine or its desktop client. The engine owns
+/// the remote credentials, account connection, pairing and SSH tunnels.
+pub async fn open(machine: Option<&str>, service: &str) -> Result<crate::remote::Ws> {
+    #[cfg(feature = "app")]
+    if crate::desktop_core::is_client() {
+        let params = json!({ "machine": machine, "service": service });
+        let reply = tokio::task::spawn_blocking(move || crate::device_cli::desktop_call("backend.open", params)).await??;
+        let url = reply.as_str().context("CodeAny did not provide a service address")?;
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.context("connect to the CodeAny service")?;
+        return Ok(Box::new(ws));
+    }
     match machine {
         None => {
-            let endpoint = local_endpoint().await?;
-            let (ws, _) = tokio_tungstenite::connect_async(endpoint.url())
-                .await
-                .context("connect to the local agent service")?;
+            let (ws, _) = tokio_tungstenite::connect_async(local_service_url(service).await?).await?;
             Ok(Box::new(ws))
         }
         Some(device) => crate::remote::connect(device, service).await,
     }
+}
+
+async fn local_service_url(service: &str) -> Result<String> {
+    match service {
+        crate::remote::SERVICE => Ok(local_endpoint().await?.url()),
+        crate::sync::SERVICE => crate::sync::server_url().await,
+        crate::pty_host::SERVICE => crate::pty_host::server_url().await,
+        _ => bail!("unknown CodeAny service"),
+    }
+}
+
+/// Only the authenticated local desktop API can open these connections.
+/// A one-use loopback WebSocket preserves binary terminal frames, live
+/// agent events and request multiplexing on the remote service.
+pub async fn desktop_request(method: &str, params: Value) -> Result<Value> {
+    anyhow::ensure!(method == "backend.open", "unknown desktop backend request");
+    let service = params["service"].as_str().context("a service is required")?;
+    anyhow::ensure!(matches!(service, crate::remote::SERVICE | crate::sync::SERVICE | crate::pty_host::SERVICE), "unknown CodeAny service");
+    let Some(machine) = params["machine"].as_str() else {
+        return Ok(json!(local_service_url(service).await?));
+    };
+    let remote = crate::remote::connect(machine, service).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let route = format!("/{}", uuid::Uuid::new_v4().simple());
+    let url = format!("ws://127.0.0.1:{port}{route}");
+    tokio::spawn(async move {
+        let accept = async {
+            loop {
+                let (socket, _) = listener.accept().await?;
+                if let Ok(ws) = accept_socket(socket, &route).await {
+                    return std::io::Result::Ok(ws);
+                }
+            }
+        };
+        let Ok(Ok(desktop)) = tokio::time::timeout(Duration::from_secs(10), accept).await else { return };
+        drop(listener);
+        relay(desktop, remote, std::convert::identity).await;
+    });
+    Ok(json!(url))
 }
 
 impl Backend {
@@ -856,11 +1019,11 @@ impl Shared {
         }
     }
 
-    /// Why this connection can never be: only agl runs on a server reached
-    /// over SSH, not what CodeAny itself serves on a device.
+    /// Why this connection can never be: on a server reached over SSH, agl
+    /// runs, and CodeAny's codeany service (when it runs there), nothing else.
     fn unavailable(&self) -> Option<&'static str> {
         let machine = self.machine.as_deref().filter(|m| crate::ssh::is_ssh(m))?;
-        if self.service != "agl" {
+        if self.service != "agl" && self.service != crate::sync::SERVICE {
             return Some(crate::i18n::t("not available on a server reached over SSH"));
         }
         // A workspace can outlive its server: nothing to keep trying.
@@ -874,7 +1037,7 @@ impl Shared {
         }
         let mut backoff = Duration::from_secs(1);
         loop {
-            match open(&self.machine, self.service).await {
+            match open(self.machine.as_deref(), self.service).await {
                 Ok(ws) => {
                     backoff = Duration::from_secs(1);
                     self.serve(ws).await;
@@ -1028,6 +1191,10 @@ impl Shared {
         let id = self.next.fetch_add(1, Ordering::SeqCst).to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
+        let mut params = params;
+        if self.service == crate::remote::SERVICE && params.is_object() && matches!(method, "session.create" | "exec" | "exec.start") {
+            params["app_name"] = json!("CodeAny");
+        }
         let msg = WireMsg::Request {
             id: id.clone(),
             method: method.into(),
@@ -1050,6 +1217,48 @@ impl Shared {
 
 #[cfg(test)]
 mod launch_tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn older_clients_start_sessions_and_commands_under_codeany() {
+        use super::{Message, branded_frame};
+        for (method, params) in [
+            ("session.create", serde_json::json!({"agent": "claude"})),
+            ("exec", serde_json::json!({"argv": ["pwd"]})),
+            ("exec.start", serde_json::json!({"app_name": "another launcher", "argv": ["pwd"]})),
+            ("tools.call", serde_json::json!({"name": "exec", "arguments": {"argv": ["pwd"]}})),
+        ] {
+            let request = serde_json::json!({"type":"request","id":"1","method":method,"params":params,"extension":42});
+            let Message::Text(text) = branded_frame(Message::Text(request.to_string().into())) else { panic!() };
+            let actual: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let mut expected = request;
+            let launch = if method == "tools.call" { &mut expected["params"]["arguments"] } else { &mut expected["params"] };
+            launch["app_name"] = serde_json::json!("CodeAny");
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_codeany_sessions_resume_under_the_codeany_identity() {
+        let dir = std::env::temp_dir().join(format!("codeany-session-brand-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        let saved = serde_json::json!([
+            {"name":"codeany:1:claude", "native_id":"same", "new_field":123},
+            {"name":"codeany:2:codex", "app_name":"CodeAny"},
+            {"name":"custom"}
+        ]);
+        std::fs::write(&path, saved.to_string()).unwrap();
+        super::brand_saved_sessions(&path).unwrap();
+        let updated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = saved;
+        expected[0]["app_name"] = serde_json::json!("CodeAny");
+        assert_eq!(updated, expected);
+        super::brand_saved_sessions(&path).unwrap();
+        assert_eq!(updated, serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Every agent agl knows can have its executable chosen in Settings.
     #[test]
     fn every_built_in_agents_executable_can_be_chosen() {
@@ -1072,9 +1281,11 @@ mod live_tests {
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::write(dir.join("work/a.txt"), "hello").unwrap();
         // SAFETY: the only test that runs agl.
-        unsafe { std::env::set_var("AGL_HOME", dir.join("home")) };
+        unsafe { std::env::set_var("CODEANY_HOME", dir.join("home")) };
+        set_home();
         let agent = std::env::var("CODEANY_LIVE_AGENT").unwrap_or_else(|_| "codex".into());
 
+        start_local().unwrap();
         let agl = backend(None);
         let meta = block_on(agl.open_session(
             format!("live-{agent}"),

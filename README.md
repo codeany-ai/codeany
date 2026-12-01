@@ -9,9 +9,7 @@ Run Claude Code, Codex, Gemini, OpenCode, Kimi, Cursor, and other agents from on
 
 ## Features
 
-- **Agent mode** (default): threads per project, talking to the coding agents installed on the
-  machine through the embedded [agl](https://github.com/thinkany-ai/agl) session manager:
-  warm sessions, approvals, and steering.
+- **Agent mode** keeps project conversations, approvals and queued messages in the CodeAny service on the machine running the agent.
 - **Editor window** (⌘E, or the editor icon at the bottom of the sidebar): the project in a
   separate window with a file tree, tabbed code editor, Git diff panel, and terminal.
 - **Surfaces** (⌥⌘T): panels that open beside a conversation: browser, terminal, files, diff,
@@ -27,6 +25,25 @@ Run Claude Code, Codex, Gemini, OpenCode, Kimi, Cursor, and other agents from on
 
 ![CodeAny editor window with a project file tree and source code](assets/screenshots/editor-light.webp)
 
+## Running without a desktop
+
+`codeany serve` runs the same background service the desktop uses. Closing the app keeps agents and scheduled jobs running when **Keep running after closing** is enabled. Opening the app reconnects to that service. **Quit CodeAny Completely** stops both processes.
+
+Build the standalone binary from this checkout with `cargo build --release --locked --no-default-features`. Server releases include a checksum-verified installer for Linux and macOS at `https://cdn.codeany.ai/install.sh`, and one for Windows x64 at `https://cdn.codeany.ai/install.ps1`. The coding agent must be installed and signed in on the computer doing the work.
+
+```sh
+codeany service install
+codeany pair '<authorization code from Settings → Devices>'
+codeany threads --json
+codeany run --device build-server --project /srv/project --agent codex --wait "Summarize the tests"
+codeany say --device build-server 123456789 --wait "Run those tests"
+codeany service status
+```
+
+Accept the pairing request on the inviting device. A paired connection requires a reachable network route. A server linked to your relay account can also be reached by your other authorized devices. For a direct SSH connection, select the server's workspace in the desktop and start a conversation there. The server owns its transcript and working directory.
+
+To use CodeAny from an MCP client, register the local executable as a stdio server with `command: "codeany"` and `args: ["mcp"]`. Its tools list devices, workspaces and threads, start or continue conversations, read replies and stop a turn. Pass the device name to target that machine.
+
 ## Development
 
 CodeAny is built with [GPUI](https://gpui.rs) and [gpui-kit](https://gpui-kit.com).
@@ -40,9 +57,7 @@ make release                   # build the release app
 make test                      # run the test suite
 ```
 
-`make dev` launches the bundled dev app and logs to the terminal. Saving a file
-under `src/` or `assets/` rebuilds it and restarts the app; a failed build prints
-the error and keeps the running app. Ctrl-C stops both.
+`make dev` launches the bundled dev app and logs to the terminal. Saving a source file rebuilds and relaunches the development app and service. A failed build leaves the running instance available. Ctrl-C stops the development session.
 
 | Shortcut      | Action              |
 | ------------- | ------------------- |
@@ -83,13 +98,17 @@ Manage connections in **Settings → Devices**.
   threads. Threads live on the machine their agent runs on; the others list them in the
   sidebar under that machine's name, and continuing one there writes it back, so both
   machines see the same conversation.
-- **SSH servers**: run agents on a server that has no CodeAny and no account. Add it by
-  name, host, port and how to sign in (the SSH agent and `~/.ssh/config`, a password, or an
-  identity file), and try it with **Test connection**. CodeAny runs the system `ssh`,
-  installs agl under `~/.codeany/remote` on the server, and reaches it through `ssh -W`;
-  the agents themselves must be installed and signed in there. A server's workspace and
-  threads are kept on this machine only. Servers and a saved password live in `ssh.json`
-  (mode 0600); a server's host key is trusted the first time it connects.
+- **SSH servers** on Linux and macOS run CodeAny without an account. Add a host, port and sign-in
+  method in Settings → Devices. On the first connection CodeAny installs its server
+  under `~/.codeany/remote` and starts `codeany serve`. The system SSH client
+  forwards authenticated connections to the server's loopback listeners. Install
+  and sign in to the coding agents on the server. The server owns its workspaces
+  and conversations, including legacy records transferred from the connecting
+  machine. Choose **Share with my account** on the SSH server row to make
+  it available to other devices on your same account. You can also sign in
+  over SSH and run `~/.codeany/remote/codeany link <relay-url> <account-invitation-code>`.
+  SSH settings and any saved password live in the client's private
+  `ssh.json`. OpenSSH remembers the host key on the first connection.
 
 Each device row shows how it is reached (LAN / Tailscale and cloud round trips, like a
 ping), and lets you rename it here, turn end-to-end encryption on or off, or remove it.

@@ -1,158 +1,235 @@
-//! The engine as the app's windows see it: a gpui entity that runs
-//! [`Engine`] on the window thread, passes the windows' requests on, and
-//! turns what the engine says into gpui notifications and events.
-
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    rc::Rc,
-};
-
-use futures::StreamExt as _;
-use gpui_kit::*;
-
+//! The desktop's view of the independent CodeAny service. Window handles
+//! stay on the GPUI thread. Only the service writes conversation records.
 use crate::{
-    hub::{Engine, HubEvent, Shared},
-    rt::{self, Signal},
+    desktop_core::{Action, Snapshot, client},
+    hub::{HubEvent, Shared},
     tasks::ScheduledTask,
-    threads::UserMessage,
+    threads::{Store, UserMessage},
 };
+use gpui_kit::*;
+use serde_json::json;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub struct Hub {
-    engine: rt::Model<Engine>,
     shared: Rc<RefCell<Shared>>,
-    /// What the engine said, for the windows.
-    said: Rc<RefCell<VecDeque<Signal<HubEvent>>>>,
-    _relay: Task<()>,
+    instance: String,
+    revision: u64,
+    _updates: Task<()>,
 }
 
 impl EventEmitter<HubEvent> for Hub {}
-
 struct GlobalHub(Entity<Hub>);
 impl Global for GlobalHub {}
 
-/// The app's hub, made (and the engine started) on first use.
 pub fn hub(cx: &mut App) -> Entity<Hub> {
-    if let Some(hub) = cx.try_global::<GlobalHub>() {
-        return hub.0.clone();
-    }
-    let hub = cx.new(Hub::new);
-    cx.set_global(GlobalHub(hub.clone()));
-    hub
+    cx.global::<GlobalHub>().0.clone()
+}
+
+pub fn init(snapshot: Snapshot, cx: &mut App) {
+    let hub = cx.new(|cx| Hub::new(snapshot, cx));
+    cx.set_global(GlobalHub(hub));
 }
 
 impl Hub {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let foreground = cx.foreground_executor().clone();
-        let spawner: rt::Spawner = Rc::new(move |future| foreground.spawn(future).detach());
-        let said: Rc<RefCell<VecDeque<Signal<HubEvent>>>> = Rc::default();
-        let (wake, mut woken) = futures::channel::mpsc::unbounded::<()>();
-        let engine = {
-            let said = said.clone();
-            crate::hub::start(spawner, move |signal| {
-                said.borrow_mut().push_back(signal);
-                let _ = wake.unbounded_send(());
-            })
-        };
-        // What the engine says on its own (a reply streams in) reaches the
-        // windows on the next turn of the loop.
-        let relay = cx.spawn(async move |this, cx| {
-            while woken.next().await.is_some() {
-                while woken.try_recv().is_ok() {}
-                if this.update(cx, |this, cx| this.relay(cx)).is_err() {
+    fn new(initial: Snapshot, cx: &mut Context<Self>) -> Self {
+        let updates = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(params) = this.update(
+                    cx,
+                    |h, _| json!({"instance":h.instance,"since":h.revision,"wait":true,"deltas":true}),
+                ) else {
                     break;
+                };
+                let reply = crate::rt::blocking(move || -> anyhow::Result<Option<Snapshot>> {
+                    let value = crate::device_cli::desktop_call("snapshot", params)?;
+                    Ok(serde_json::from_value(value)?)
+                })
+                .await;
+                match reply {
+                    Ok(Some(update)) => {
+                        if this.update(cx, |h, cx| h.apply(update, cx)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("codeany: lost connection to the background service: {err:#}");
+                        crate::rt::sleep(std::time::Duration::from_secs(1)).await;
+                        let _ = crate::rt::blocking(crate::desktop_core::attach).await;
+                    }
                 }
             }
         });
-        let shared = engine.read(Engine::shared);
-        Self { engine, shared, said, _relay: relay }
+        let mut hub = Self {
+            shared: Rc::new(RefCell::new(Shared::new(Store::default()))),
+            instance: String::new(),
+            revision: 0,
+            _updates: updates,
+        };
+        hub.apply(initial, cx);
+        hub
     }
 
-    /// The state the windows read; borrow it briefly, and never across a
-    /// call that may change it.
     pub(crate) fn shared(&self) -> Rc<RefCell<Shared>> {
         self.shared.clone()
     }
 
-    fn relay(&mut self, cx: &mut Context<Self>) {
-        let said: Vec<Signal<HubEvent>> = self.said.borrow_mut().drain(..).collect();
-        let mut notify = false;
-        for signal in said {
-            match signal {
-                Signal::Notify => notify = true,
-                Signal::Emit(event) => cx.emit(event),
+    fn apply(&mut self, mut update: Snapshot, cx: &mut Context<Self>) {
+        if !client::current(&update)
+            || (update.instance == self.instance && update.revision <= self.revision)
+        {
+            return;
+        }
+        let mut s = self.shared.borrow_mut();
+        // Some navigation changes are collected until the next save. Flush
+        // them before replacing the view; a newer write wins over this poll.
+        if self.revision != 0 {
+            if let Err(err) = client::save(&s.store) {
+                eprintln!("codeany: saving desktop edits: {err:#}");
+                return;
+            }
+            if !client::current(&update) {
+                return;
             }
         }
-        if notify {
-            cx.notify();
+        if update
+            .prefixes
+            .iter()
+            .any(|(id, from)| s.thread(*id).is_none_or(|t| t.items.len() < *from))
+        {
+            self.revision = 0;
+            return;
+        }
+        let mut old: HashMap<_, _> = s.store.threads.drain(..).map(|t| (t.id, t)).collect();
+        for mut t in update.threads {
+            if let Some(from) = update.prefixes.get(&t.id) {
+                let previous = old.get_mut(&t.id).expect("validated transcript prefix");
+                previous.items.truncate(*from);
+                previous.items.append(&mut t.items);
+                t.items = std::mem::take(&mut previous.items);
+            }
+            old.insert(t.id, t);
+        }
+        s.store.threads = update
+            .order
+            .iter()
+            .filter_map(|id| old.remove(id))
+            .collect();
+        // A journal reset has no history of what changed while disconnected.
+        if update.reset && self.revision != 0 {
+            update
+                .events
+                .extend(old.into_keys().map(HubEvent::ThreadRemoved));
+            update
+                .events
+                .extend([HubEvent::WorkspacesChanged, HubEvent::TasksChanged]);
+            update.events.extend(
+                update
+                    .agents
+                    .iter()
+                    .map(|(m, _)| HubEvent::AgentsDetected(m.clone())),
+            );
+        }
+        if let Err(err) = crate::desktop_core::set_preferences(&mut s.store, &update.prefs) {
+            eprintln!("codeany: incompatible service preferences: {err}");
+            return;
+        }
+        s.store.workspaces = update.workspaces;
+        s.store.tasks = update.tasks;
+        s.store.publish_project_names();
+        client::reset(&s.store);
+        s.running = update.running;
+        s.pending_prompts = update.pending;
+        s.notes = update.notes;
+        s.unread = update.unread;
+        let visible: Vec<_> = s.views.values().filter_map(|v| v.active).collect();
+        for id in visible {
+            if s.unread.remove(&id) {
+                let _ = client::action(Action::Read(id));
+            }
+        }
+        s.remote_steer = update.steer;
+        s.tasks = update.background;
+        s.tasks_seen_at = update.seen_at;
+        crate::remote::update_client_names(update.name, &update.hosts);
+        s.hosts = update.hosts;
+        s.agents_cache = update.agents.into_iter().collect();
+        client::set_reach(update.reach);
+        self.instance = update.instance;
+        self.revision = update.revision;
+        drop(s);
+        for event in update.events {
+            cx.emit(event);
+        }
+        cx.notify();
+    }
+
+    fn ask(&mut self, act: Action, cx: &mut Context<Self>) -> bool {
+        match client::save(&self.shared.borrow().store).and_then(|()| client::action(act)) {
+            Ok(()) => true,
+            Err(err) => {
+                let detail = format!("{err:#}");
+                eprintln!("codeany: {detail}");
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "CodeAny",
+                            Some(&detail),
+                            &[PromptButton::ok("OK")],
+                            cx,
+                        )
+                    });
+                }
+                false
+            }
         }
     }
 
-    /// Ask the engine, and pass on at once what it says meanwhile.
-    fn ask<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Engine, &mut rt::Cx<Engine>) -> R) -> R {
-        let out = self.engine.update(f);
-        self.relay(cx);
-        out
+    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> bool {
+        self.ask(Action::Enqueue(id, message), cx)
     }
-
     pub fn announce(&mut self, event: HubEvent, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.announce(event, ecx));
+        self.ask(Action::Announce(event), cx);
     }
-
     pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.refresh_hosts(ecx));
+        self.ask(Action::RefreshHosts, cx);
     }
-
     pub fn detect_agents(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.detect_agents(machine, ecx));
+        self.ask(Action::Detect(machine), cx);
     }
-
-    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> String {
-        self.ask(cx, |e, ecx| e.enqueue(id, message, ecx))
-    }
-
     pub fn dispatch_prompt(&mut self, id: u64, steer: bool, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.dispatch_prompt(id, steer, ecx));
+        self.ask(Action::Dispatch(id, steer), cx);
     }
-
-    pub fn remove_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.remove_pending_prompt(id, turn_id, ecx));
+    pub fn remove_pending_prompt(&mut self, id: u64, turn: &str, cx: &mut Context<Self>) {
+        self.ask(Action::RemovePending(id, turn.into()), cx);
     }
-
-    pub fn retry_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.retry_pending_prompt(id, turn_id, ecx));
+    pub fn retry_pending_prompt(&mut self, id: u64, turn: &str, cx: &mut Context<Self>) {
+        self.ask(Action::RetryPending(id, turn.into()), cx);
     }
-
     pub fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.stop(id, ecx));
+        self.ask(Action::Stop(id), cx);
     }
-
-    pub fn answer(&mut self, id: u64, request_id: String, decision: &str, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.answer(id, request_id, decision, ecx));
+    pub fn answer(&mut self, id: u64, request: String, decision: &str, cx: &mut Context<Self>) {
+        self.ask(Action::Answer(id, request, decision.into()), cx);
     }
-
     pub fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.delete_workspace(id, ecx));
+        self.ask(Action::DeleteWorkspace(id.into()), cx);
     }
-
     pub fn remove_thread(&mut self, id: u64, propagate: bool, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.remove_thread(id, propagate, ecx));
+        self.ask(Action::RemoveThread(id, propagate), cx);
     }
-
     pub fn save_task(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.save_task(task, ecx));
+        self.ask(Action::SaveTask(task), cx);
     }
-
     pub fn delete_task(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.delete_task(id, ecx));
+        self.ask(Action::DeleteTask(id.into()), cx);
     }
-
-    pub fn set_task_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.set_task_enabled(id, enabled, ecx));
+    pub fn set_task_enabled(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        self.ask(Action::EnableTask(id.into(), on), cx);
     }
-
     pub fn run_task_now(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.ask(cx, |e, ecx| e.run_task_now(id, ecx));
+        self.ask(Action::RunTask(id.into()), cx);
     }
 }
 
@@ -163,12 +240,18 @@ pub(crate) struct WindowRef {
 }
 
 impl WindowRef {
-    pub fn view(window: AnyWindowHandle, panel: WeakEntity<crate::agent_panel::AgentPanel>, workspace: Option<String>) -> crate::hub::View {
+    pub fn view(
+        window: AnyWindowHandle,
+        panel: WeakEntity<crate::agent_panel::AgentPanel>,
+        workspace: Option<String>,
+    ) -> crate::hub::View {
         crate::hub::View::new(Rc::new(WindowRef { window, panel }), workspace)
     }
 
     pub fn of(view: &crate::hub::View) -> &WindowRef {
-        view.handle.downcast_ref::<WindowRef>().expect("a view's handle is its window")
+        view.handle
+            .downcast_ref::<WindowRef>()
+            .expect("a view's handle is its window")
     }
 }
 

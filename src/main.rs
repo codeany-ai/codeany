@@ -1,5 +1,5 @@
 // A GUI app on Windows: no console window opens with it.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, feature = "app", not(debug_assertions)), windows_subsystem = "windows")]
 // Built without windows, what only they use goes unused.
 #![cfg_attr(not(feature = "app"), allow(dead_code, unused_imports))]
 
@@ -15,6 +15,8 @@ mod background;
 mod chat_tabs;
 mod db;
 mod device_cli;
+mod desktop_core;
+mod desktop_devices;
 mod exec;
 #[cfg(feature = "app")]
 mod file_tree;
@@ -159,8 +161,8 @@ pub fn set_app_menus(cx: &mut App) {
     }
     app_menu.push(MenuItem::separator());
     if background::enabled() {
-        // ⌘Q leaves it running; this one stops it.
-        app_menu.push(MenuItem::action(t("Close CodeAny Windows"), Quit));
+        // Quit closes the desktop, and the service keeps working.
+        app_menu.push(MenuItem::action(t("Quit CodeAny"), Quit));
         app_menu.push(MenuItem::action(t("Quit CodeAny Completely"), QuitCompletely));
     } else {
         app_menu.push(MenuItem::action(t("Quit CodeAny"), Quit));
@@ -199,7 +201,24 @@ fn main() {
     }
     // Agents and computer use run as CodeAny itself (see `agl_bridge::set_home`);
     // those launches come back here first.
-    if let Some(code) = agl::app::hold_from_args() {
+    // Task Scheduler cannot persist an environment block with its action.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("serve"))
+            && args.next().as_deref() == Some(std::ffi::OsStr::new("--home"))
+            && let Some(dir) = args.next() {
+            // SAFETY: no worker thread has started.
+            unsafe { std::env::set_var("CODEANY_HOME", dir); }
+            if args.next().as_deref() == Some(std::ffi::OsStr::new("--background")) {
+                // A scheduled console build must leave its startup console
+                // when the user logs in. Foreground CLI invocations keep it.
+                unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+            }
+        }
+    }
+    agl_bridge::set_home();
+    if let Some(code) = agl_bridge::helper_from_args() {
         std::process::exit(code);
     }
     // Started from a terminal (`make dev`), leave it: an interactive login
@@ -214,6 +233,10 @@ fn main() {
         libc::setsid();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("codeany {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     if matches!(args.first().map(String::as_str), Some("help" | "--help" | "-h")) {
         println!("codeany {}\n\n{}", env!("CARGO_PKG_VERSION"), thread_cli::USAGE);
         std::process::exit(0);
@@ -239,7 +262,6 @@ fn main() {
         std::process::exit(serve::run());
     }
     if args.first().map(String::as_str) == Some("link") {
-        agl_bridge::set_home();
         std::process::exit(remote::serve_cli(&args));
     }
     #[cfg(feature = "app")]
@@ -255,46 +277,35 @@ fn main() {
 /// The app: windows over the engine.
 #[cfg(feature = "app")]
 fn run_app() {
-    // The app runs the engine: one already running here shows its window
-    // instead, and `codeany serve` steps aside for it.
-    let _engine_lock = match serve::lock() {
+    // Only the background service owns the database writer, agent sessions
+    // and device listeners. A second desktop launch reopens the first GUI.
+    let _window_lock = match device_cli::window_lock() {
         Ok(lock) => lock,
-        Err(err) => match device_cli::open_running() {
-            device_cli::Running::ShowedWindow => std::process::exit(0),
-            device_cli::Running::Yielded => {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                loop {
-                    match serve::lock() {
-                        Ok(lock) => break lock,
-                        Err(err) if std::time::Instant::now() > deadline => {
-                            eprintln!("codeany: {err}");
-                            std::process::exit(1);
-                        }
-                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                    }
-                }
-            }
-            device_cli::Running::NoAnswer(why) => {
-                eprintln!("codeany: {err} ({why})");
+        Err(err) => {
+            if let Err(show) = device_cli::reopen_window() {
+                eprintln!("codeany: {err} ({show:#})");
                 std::process::exit(1);
             }
-        },
+            return;
+        }
     };
-
+    let initial = desktop_core::attach().and_then(|()| {
+        let value = device_cli::desktop_call("snapshot", serde_json::json!({"deltas":true}))?;
+        Ok(serde_json::from_value::<desktop_core::Snapshot>(value)?)
+    }).unwrap_or_else(|err| {
+        eprintln!("codeany: opening the desktop: {err:#}");
+        std::process::exit(1);
+    });
     let initial_root = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
         .and_then(|path| path.canonicalize().ok())
         .filter(|path| path.is_dir());
 
-    agl_bridge::set_home();
     // The interface language, before anything is drawn.
     i18n::apply(i18n::preference_from_setting(
         db::Db::open(&paths::database()).ok().and_then(|db| db.setting::<Option<String>>("language")).flatten(),
     ));
-    // Start agl early: it reads the login shell's PATH.
-    agl_bridge::start_local();
-    remote::init();
 
     let app = gpui_kit::application();
     #[cfg(target_os = "macos")]
@@ -309,6 +320,7 @@ fn run_app() {
         .run(move |cx| {
             gpui_kit::init(cx);
             style::init_window_themes(cx);
+            hub_view::init(initial, cx);
 
             terminal::init(cx);
             model_picker::init(cx);
@@ -318,15 +330,11 @@ fn run_app() {
             device_cli::start(cx, background::show);
 
             cx.on_action(|_: &Quit, cx| background::quit(cx));
-            cx.on_action(|_: &QuitCompletely, cx| cx.quit());
+            cx.on_action(|_: &QuitCompletely, cx| background::quit_completely(cx));
             cx.on_app_quit(|_| {
                 // The windows closing now are the ones to open next time.
                 hub::quitting();
-                async {
-                    // The last save may still be on its way to the disk.
-                    db::flush();
-                    agl_bridge::shutdown();
-                }
+                async {}
             })
             .detach();
             #[cfg(target_os = "macos")]
@@ -339,13 +347,10 @@ fn run_app() {
             }
             set_app_menus(cx);
 
-            // Linux has no dock to keep an app with no window within reach:
-            // closing the last one quits, unless CodeAny keeps running in the
-            // background (starting it again shows the window).
-            #[cfg(target_os = "linux")]
+            // The service remains available when the desktop closes.
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() && !background::enabled() {
-                    cx.quit();
+                if cx.windows().is_empty() {
+                    background::quit(cx);
                 }
             })
             .detach();

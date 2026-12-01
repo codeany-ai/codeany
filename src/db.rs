@@ -316,6 +316,28 @@ impl Db {
         );
     }
 
+    /// Store a migrated SSH record and its receipt in the same transaction.
+    /// An SSH disconnect after commit can safely replay the import.
+    pub fn save_ssh_import(&self, key: &str, digest: &str, thread: Option<&Thread>, workspaces: Option<&[crate::threads::Workspace]>) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(t) = thread {
+            tx.execute("INSERT OR REPLACE INTO threads (id,updated_at,meta) VALUES (?1,?2,?3)",
+                params![t.id as i64, t.updated_at as i64, thread_meta(t)])?;
+            tx.execute("DELETE FROM items WHERE thread_id = ?1", [t.id as i64])?;
+            let mut item = tx.prepare("INSERT INTO items (thread_id,seq,data) VALUES (?1,?2,?3)")?;
+            for (seq, data) in t.items.iter().enumerate() {
+                item.execute(params![t.id as i64, seq as i64, serde_json::to_string(data)?])?;
+            }
+        }
+        if let Some(workspaces) = workspaces {
+            tx.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('workspaces',?1)",
+                [serde_json::to_string(workspaces)?])?;
+        }
+        tx.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)", params![key, serde_json::to_string(digest)?])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Every thread, newest first.
     pub fn load_threads(&self) -> Vec<Thread> {
         let mut threads = Vec::new();

@@ -21,24 +21,26 @@ pub fn set_enabled(on: bool) {
     }
 }
 
-/// Quit, as the menu and ⌘Q ask: close the windows and keep running, or
-/// quit for good when running in the background is off.
+/// Quit the desktop; the background preference controls the service.
 pub fn quit(cx: &mut App) {
-    if !enabled() {
+    if enabled() {
+        crate::hub::quitting();
         cx.quit();
-        return;
+    } else {
+        quit_completely(cx);
     }
-    // The windows closing now are the ones to show again.
+}
+
+pub fn quit_completely(cx: &mut App) {
     crate::hub::quitting();
-    for window in cx.windows() {
-        window.update(cx, |_, window, _| window.remove_window()).ok();
+    if let Err(err) = crate::device_cli::stop_core() {
+        eprintln!("codeany: stopping the background service: {err:#}");
     }
-    set_in_dock(false);
+    cx.quit();
 }
 
 /// Show CodeAny again: the windows it had, or a new one.
 pub fn show(cx: &mut App) {
-    set_in_dock(true);
     crate::hub::showing();
     if !cx.windows().is_empty() {
         if let Some(window) = cx.windows().first().copied() {
@@ -57,23 +59,3 @@ pub fn show(cx: &mut App) {
     }
     cx.activate(true);
 }
-
-/// The Dock icon: shown with windows, gone while CodeAny runs without one.
-#[cfg(target_os = "macos")]
-fn set_in_dock(shown: bool) {
-    use objc2::{msg_send, runtime::AnyClass, runtime::AnyObject};
-    // NSApplicationActivationPolicyRegular / Accessory.
-    let policy: isize = if shown { 0 } else { 1 };
-    let Some(class) = AnyClass::get(c"NSApplication") else { return };
-    // SAFETY: sharedApplication returns the app object; the policy is one of
-    // the documented values, set on the main thread (gpui's).
-    unsafe {
-        let app: *mut AnyObject = msg_send![class, sharedApplication];
-        if !app.is_null() {
-            let _: bool = msg_send![app, setActivationPolicy: policy];
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn set_in_dock(_shown: bool) {}

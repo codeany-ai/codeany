@@ -58,8 +58,10 @@ enum Command {
     Devices,
     /// Another start of the app: show a window (see [`open_running`]).
     Window,
-    /// The app starts: `codeany serve` stops for it to run the engine.
-    Yield,
+    CloseWindow,
+    Desktop { method: String, params: Value },
+    Shutdown,
+    Authorize { device: String, action: Box<Command> },
     /// Ask the device whose authorization code this is to connect.
     Pair { code: String },
     /// Whether the device asked accepted; this one shares itself once it has.
@@ -177,12 +179,22 @@ fn cli(args: &[String]) -> Result<String> {
 /// Send `command` to the CodeAny running here (the app, or `codeany
 /// serve`); its answer.
 fn request(thread: Option<u64>, command: Command) -> Result<String> {
+    request_at(&socket_file(), thread, command)
+}
+
+fn request_at(path: &Path, thread: Option<u64>, command: Command) -> Result<String> {
     let not_running = || anyhow!("CodeAny is not running here; open the app, or run `codeany serve`");
-    let socket: Socket = std::fs::read(socket_file())
+    let socket: Socket = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(not_running)?;
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", socket.port)).map_err(|_| not_running())?;
+    let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
+        else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act") { Duration::from_secs(2) }
+        else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
+        else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let request = Request { token: socket.token, thread, command };
     let mut line = serde_json::to_vec(&request)?;
     line.push(b'\n');
@@ -193,42 +205,60 @@ fn request(thread: Option<u64>, command: Command) -> Result<String> {
     if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
 }
 
-/// What the CodeAny already running here does for one starting: the app
-/// shows a window; `codeany serve` steps aside.
-pub enum Running {
-    /// The running app opened a window: this start is done.
-    ShowedWindow,
-    /// `codeany serve` is stopping: the engine is free shortly.
-    Yielded,
-    /// Nothing answers (a CodeAny that is starting or stopping, or older).
-    NoAnswer(String),
+/// Management and desktop RPC are local-only. The peer sync service has
+/// its own dispatcher and credentials.
+pub(crate) fn desktop_call(method: &str, params: Value) -> Result<Value> {
+    let reply = request(None, Command::Desktop { method: method.into(), params })?;
+    Ok(serde_json::from_str(&reply)?)
 }
 
-/// A second start of CodeAny, while another runs the engine here.
-pub fn open_running() -> Running {
-    match request(None, Command::Window) {
-        Ok(_) => Running::ShowedWindow,
-        Err(err) if err.to_string().contains(NO_WINDOW) => match request(None, Command::Yield) {
-            Ok(_) => Running::Yielded,
-            Err(err) => Running::NoAnswer(format!("{err:#}")),
-        },
-        Err(err) => Running::NoAnswer(format!("{err:#}")),
+pub fn stop_core() -> Result<()> {
+    let endpoint = std::fs::read(socket_file())?;
+    request(None, Command::Shutdown)?;
+    // Acknowledging the request precedes draining the SDK and the DB writer.
+    // A script can start a replacement as soon as this command returns.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if crate::serve::lock().is_ok() || std::fs::read(socket_file()).ok().as_ref() != Some(&endpoint) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline { bail!("CodeAny has not finished shutting down"); }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// What `codeany serve` says when asked for a window.
-const NO_WINDOW: &str = "runs without a window";
+pub fn reopen_window() -> Result<()> {
+    request_at(&window_file(), None, Command::Window).map(|_| ())
+}
 
-/// What a window-less CodeAny does when asked to step aside for the app.
+fn window_file() -> PathBuf {
+    crate::paths::home().join("window.json")
+}
+
+#[cfg(feature = "app")]
+pub fn window_lock() -> Result<std::fs::File> {
+    let home = crate::paths::home();
+    std::fs::create_dir_all(&home)?;
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(home.join("window.lock"))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
 static YIELD: OnceLock<tokio::sync::Notify> = OnceLock::new();
-
-/// Resolves once the app asked `codeany serve` to step aside.
 pub async fn yielded() {
     YIELD.get_or_init(tokio::sync::Notify::new).notified().await;
 }
 
-/// Asks from a second start of the app, for the window.
-static WINDOWS: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
+enum WindowAction { Show, Close }
+
+/// Stop the service from the CLI. A desktop still watching the service
+/// exits as well, so its reconnect loop cannot restart the stopped owner.
+pub fn stop_from_cli() -> Result<()> {
+    let _ = request_at(&window_file(), None, Command::CloseWindow);
+    stop_core()
+}
+
+static WINDOWS: OnceLock<mpsc::UnboundedSender<WindowAction>> = OnceLock::new();
 
 /// The devices, as `codeany devices` lists them.
 pub(crate) fn devices() -> Result<String> {
@@ -313,18 +343,21 @@ static ALWAYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// Listen for the command; call once the app runs. `open_window` shows a
 /// window when CodeAny is started again.
 pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
-    let Some(mut asks) = listen() else { return };
+    let Some(mut asks) = listen(true) else { return };
     cx.spawn(async move |cx| {
         while let Some(ask) = asks.next().await {
             cx.update(|cx| authorize(ask, cx));
         }
     })
     .detach();
-    let (tx, mut windows) = mpsc::unbounded::<()>();
+    let (tx, mut windows) = mpsc::unbounded::<WindowAction>();
     let _ = WINDOWS.set(tx);
     cx.spawn(async move |cx| {
-        while windows.next().await.is_some() {
-            cx.update(|cx| open_window(cx));
+        while let Some(action) = windows.next().await {
+            cx.update(|cx| match action {
+                WindowAction::Show => open_window(cx),
+                WindowAction::Close => { crate::hub::quitting(); cx.quit(); }
+            });
         }
     })
     .detach();
@@ -334,7 +367,7 @@ pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
 /// when the thread asking may change files (Full access, Auto edit), and
 /// is refused otherwise. For `codeany serve`; run on the engine's thread.
 pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
-    let Some(mut asks) = listen() else { return };
+    let Some(mut asks) = listen(false) else { return };
     tokio::task::spawn_local(async move {
         while let Some(ask) = asks.next().await {
             let access = engine.read(|e| {
@@ -344,7 +377,18 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
             });
             let answer = match access.as_deref() {
                 Some("full" | "edit") => Ok(()),
-                _ => Err("no one is here to allow it: only a thread with Full access or Auto edit may move files on a device without a window".to_string()),
+                Some("read_only") => Err("this thread is read only".into()),
+                _ => {
+                    // The desktop owns the prompt. Never block the engine
+                    // thread while waiting for the user's decision.
+                    tokio::task::spawn_blocking(move || {
+                        let result = request_at(&window_file(), ask.thread, Command::Authorize {
+                            device: ask.device, action: Box::new(ask.command),
+                        }).map(|_| ()).map_err(|e| format!("a CodeAny window must approve this transfer: {e}"));
+                        let _ = ask.reply.send(result);
+                    });
+                    continue;
+                }
             };
             let _ = ask.reply.send(answer);
         }
@@ -353,24 +397,25 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
 
 /// Serve the command; the person's say on moving files comes through the
 /// receiver.
-fn listen() -> Option<mpsc::UnboundedReceiver<Ask>> {
+fn listen(window: bool) -> Option<mpsc::UnboundedReceiver<Ask>> {
     let (tx, rx) = mpsc::unbounded::<Ask>();
     if ASKS.set(tx).is_err() {
         return None;
     }
-    agl_bridge::runtime().spawn(async {
-        if let Err(err) = serve().await {
+    agl_bridge::runtime().spawn(async move {
+        if let Err(err) = serve(window).await {
             eprintln!("codeany: the device command is unavailable: {err:#}");
         }
     });
     Some(rx)
 }
 
-async fn serve() -> Result<()> {
+async fn serve(window: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let socket = Socket { port: listener.local_addr()?.port(), token: token.clone() };
-    write_private(&socket_file(), &serde_json::to_vec(&socket)?)?;
+    let path = if window { window_file() } else { socket_file() };
+    agl::config::write_private(&path, &serde_json::to_vec(&socket)?)?;
     loop {
         let (stream, _) = listener.accept().await?;
         let token = token.clone();
@@ -380,8 +425,16 @@ async fn serve() -> Result<()> {
             if tokio::io::BufReader::new(read).read_line(&mut line).await.is_err() {
                 return;
             }
+            let mut stop = false;
             let reply = match serde_json::from_str::<Request>(&line) {
-                Ok(r) if r.token == token => match handle(r.thread, r.command).await {
+                Ok(r) if r.token == token => match if window {
+                    handle_window(r.thread, r.command).await
+                } else if matches!(r.command, Command::Shutdown) {
+                    stop = true;
+                    Ok(String::new())
+                } else {
+                    handle(r.thread, r.command).await
+                } {
                     Ok(text) => Reply { ok: true, text },
                     Err(err) => Reply { ok: false, text: format!("{err:#}") },
                 },
@@ -390,29 +443,43 @@ async fn serve() -> Result<()> {
             let mut out = serde_json::to_vec(&reply).unwrap_or_default();
             out.push(b'\n');
             let _ = write.write_all(&out).await;
+            if stop {
+                YIELD.get_or_init(tokio::sync::Notify::new).notify_one();
+            }
         });
     }
 }
 
-/// Only this user may read the token.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+async fn handle_window(thread: Option<u64>, command: Command) -> Result<String> {
+    match command {
+        Command::Window | Command::CloseWindow => {
+            let action = if matches!(command,Command::Window) { WindowAction::Show } else { WindowAction::Close };
+            WINDOWS.get().context("window is starting")?.unbounded_send(action)?;
+        }
+        Command::Authorize { device, action } if matches!(*action, Command::Send { .. } | Command::Fetch { .. }) => {
+            let (reply, receiver) = oneshot::channel();
+            ASKS.get().context("window is starting")?.unbounded_send(Ask { thread, command: *action, device, reply })
+                .map_err(|_| anyhow!("window closed"))?;
+            receiver.await?.map_err(|e| anyhow!(e))?;
+        }
+        _ => bail!("unknown window request"),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)?.write_all(bytes)?;
-    Ok(())
+    Ok(String::new())
 }
 
 async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
     // What this CodeAny answers itself, without the devices.
     match &command {
+        Command::Desktop {method, params} => {
+            let value = if method.starts_with("devices.") {
+                crate::desktop_devices::serve(method, params.clone()).await?
+            } else if method == "backend.open" {
+                crate::agl_bridge::desktop_request(method, params.clone()).await?
+            } else {
+                crate::desktop_core::request(method, params.clone()).await?
+            };
+            return Ok(serde_json::to_string(&value)?);
+        }
         Command::Call { device: None, method, params } => {
             return Ok(serde_json::to_string(&crate::sync::answer(method.clone(), params.clone()).await?)?);
         }
@@ -457,29 +524,19 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
         }
         _ => {}
     }
-    let local = matches!(command, Command::Window | Command::Yield);
-    let devices: Vec<remote::Device> = if local {
-        Vec::new()
-    } else {
-        remote::devices().await.unwrap_or_else(|_| remote::cached_devices()).into_iter().filter(|d| !d.is_self).collect()
+    let devices: Vec<remote::Device> = {
+        let mut devices: Vec<remote::Device> =
+            remote::devices().await.unwrap_or_else(|_| remote::cached_devices()).into_iter().filter(|d| !d.is_self).collect();
+        // Servers reached over SSH, by the name given them in Settings.
+        devices.extend(crate::ssh::devices());
+        devices
     };
     let (device, device_id) = match &command {
         Command::Devices => return Ok(list(&devices).await),
         Command::Pair { .. } | Command::PairCheck { .. } | Command::Invite | Command::Requests | Command::Accept { .. } => {
             unreachable!("answered above")
         }
-        Command::Window => {
-            let windows = WINDOWS.get().ok_or_else(|| anyhow!("CodeAny {NO_WINDOW} here (`codeany serve`)"))?;
-            windows.unbounded_send(()).map_err(|_| anyhow!("CodeAny is closing"))?;
-            return Ok(String::new());
-        }
-        Command::Yield => {
-            if WINDOWS.get().is_some() {
-                bail!("the app runs here");
-            }
-            YIELD.get_or_init(tokio::sync::Notify::new).notify_one();
-            return Ok(String::new());
-        }
+        Command::Window | Command::CloseWindow | Command::Authorize { .. } | Command::Desktop { .. } | Command::Shutdown => bail!("unknown service request"),
         // The service, here or on another device: what it answers.
         Command::Call { device, method, params } => {
             let reply = match device {
@@ -609,23 +666,11 @@ fn authorize(ask: Ask, cx: &mut App) {
         let hub = crate::hub::hub(cx);
         let shared = hub.read(cx).shared();
         let s = shared.borrow();
-        s.thread(id).map(|t| (id, t.access.clone(), t.title.clone()))
+        s.thread(id).map(|t| (id, t.title.clone()))
     });
-    let access = thread.as_ref().map_or("ask", |(_, a, _)| a.as_str());
-    match access {
-        "full" | "edit" => {
-            let _ = ask.reply.send(Ok(()));
-            return;
-        }
-        "read_only" => {
-            let _ = ask.reply.send(Err(
-                "this thread is Read only; the person can change its access under the input to let files move".into(),
-            ));
-            return;
-        }
-        _ => {}
-    }
-    let id = thread.as_ref().map(|(id, _, _)| *id);
+    // The owner already checked access and requires a decision. A stale
+    // GUI snapshot must never silently approve this request.
+    let id = thread.as_ref().map(|(id, _)| *id);
     if id.is_some_and(|id| ALWAYS.lock().unwrap().as_ref().is_some_and(|s| s.contains(&id))) {
         let _ = ask.reply.send(Ok(()));
         return;
@@ -653,7 +698,7 @@ fn authorize(ask: Ask, cx: &mut App) {
         _ => unreachable!(),
     };
     let detail = match &thread {
-        Some((_, _, title)) => format!("{detail}\n{}", tf("Thread: {title}", &[("title", crate::threads::display_title(title))])),
+        Some((_, title)) => format!("{detail}\n{}", tf("Thread: {title}", &[("title", crate::threads::display_title(title))])),
         None => detail,
     };
     let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {

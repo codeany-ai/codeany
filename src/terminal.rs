@@ -248,7 +248,7 @@ impl TerminalView {
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
         let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let device = crate::remote::name_of(&machine);
-        let connect = async move { crate::remote::connect(&machine, crate::pty_host::SERVICE).await };
+        let connect = async move { crate::agl_bridge::open(Some(&machine), crate::pty_host::SERVICE).await };
         crate::agl_bridge::runtime().spawn(run_remote(connect, device, cwd, size, term.clone(), listener, from_view));
         Self::build(term, Link::Remote(to_remote), size, rx, cx)
     }

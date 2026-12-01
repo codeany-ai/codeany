@@ -719,7 +719,9 @@ impl AgentPanel {
             self.remember_workspace();
         }
         self.active = Some(id);
-        self.sm().unread.remove(&id);
+        if self.sm().unread.remove(&id) {
+            let _ = crate::desktop_core::client::action(crate::desktop_core::Action::Read(id));
+        }
         // A folder on another machine is not one to open here.
         if !remote && project != self.project {
             cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
@@ -891,7 +893,7 @@ impl AgentPanel {
         self.start_branch = None;
         self.git_poll = target.map(|(machine, path)| cx.spawn(async move |this, cx| {
             loop {
-                if let Some(machine) = machine.as_deref().filter(|machine| crate::ssh::is_ssh(machine)) {
+                if let Some(machine) = machine.as_deref().filter(|machine| crate::ssh::is_ssh(machine) && !crate::ssh::keeps_own(machine)) {
                     let branch = crate::ssh::current_branch(machine, &path).await;
                     if this.update(cx, |this, cx| {
                         if let Ok(branch) = branch
@@ -1014,8 +1016,9 @@ impl AgentPanel {
             }
         };
 
-        let message = UserMessage { text, images: std::mem::take(&mut self.attachments) };
-        self.hub.update(cx, |hub, cx| hub.enqueue(id, message, cx));
+        let message = UserMessage { text, images: self.attachments.clone() };
+        if !self.hub.update(cx, |hub, cx| hub.enqueue(id, message, cx)) { return; }
+        self.attachments.clear();
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.follow = true;
@@ -1449,15 +1452,8 @@ impl AgentPanel {
             };
             let from_label = self.model_label(&from_agent, from_model.as_deref(), cx);
             let to_label = self.model_label(&agent, model.as_deref(), cx);
-            let same_agent = from_agent == agent;
             if let Some(mut thread) = self.thread_mut(id) {
                 thread.switch(agent.clone(), model.clone(), from_label, to_label);
-            }
-            // Same agent: change the model in place; agl keeps the conversation.
-            if same_agent {
-                if let Some(session) = self.s().sessions.get(&id) {
-                    agl_bridge::backend(session.machine.as_deref()).configure(&session.id, None, Some(model.clone().unwrap_or_else(|| "default".into())), None);
-                }
             }
             self.follow_to_bottom();
         }
@@ -1476,9 +1472,6 @@ impl AgentPanel {
         if let Some(id) = self.active {
             if let Some(mut thread) = self.thread_mut(id) {
                 thread.effort = effort.clone();
-            }
-            if let Some(session) = self.s().sessions.get(&id) {
-                agl_bridge::backend(session.machine.as_deref()).configure(&session.id, None, None, effort);
             }
         }
         self.s().store.save();
@@ -1507,9 +1500,6 @@ impl AgentPanel {
         if let Some(id) = self.active {
             if let Some(mut thread) = self.thread_mut(id) {
                 thread.access = access.to_string();
-            }
-            if let Some(session) = self.s().sessions.get(&id) {
-                agl_bridge::backend(session.machine.as_deref()).configure(&session.id, Some(access.to_string()), None, None);
             }
         }
         self.s().store.save();
@@ -3407,8 +3397,8 @@ impl AgentPanel {
     /// How the workspace's device can be reached, when it is another
     /// CodeAny device (what lives there shows only while it is connected).
     fn device_reach(&self) -> Option<(String, crate::live::Reach)> {
-        let machine = self.machine.clone().filter(|m| !crate::ssh::is_ssh(m))?;
-        let reach = crate::live::reach(&machine);
+        let machine = self.machine.clone().filter(|m| !crate::ssh::is_ssh(m) || crate::ssh::keeps_own(m))?;
+        let reach = crate::desktop_core::client::reach(&machine);
         Some((machine, reach))
     }
 

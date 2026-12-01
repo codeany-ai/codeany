@@ -27,6 +27,10 @@ jobs:
             target: linux_aarch64
           - runner: macos-15
             target: macos_aarch64
+          - runner: macos-15-intel
+            target: macos_x86_64
+          - runner: windows-latest
+            target: windows_x86_64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -45,20 +49,77 @@ jobs:
       - name: Test
         run: cargo test --locked --no-default-features
       - name: Package
+        shell: bash
         run: |
           VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
           NAME="codeany-server_${VERSION}_${{ matrix.target }}.tar.gz"
           mkdir -p target/packages
-          tar -czf "target/packages/$NAME" -C target/release codeany
-          (cd target/packages && shasum -a 256 "$NAME" > "$NAME.sha256")
+          binary=codeany
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=codeany.exe; fi
+          tar -czf "target/packages/$NAME" -C target/release "$binary"
+          (cd target/packages && if command -v sha256sum >/dev/null; then sha256sum "$NAME"; else shasum -a 256 "$NAME"; fi > "$NAME.sha256")
+      - name: Exercise the Windows installer, live upgrade and logon registration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-windows-server.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: codeany-server-${{ matrix.target }}
           path: target/packages/*
 
-  release:
+  sign-macos:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
+    strategy:
+      matrix:
+        target: [macos_aarch64, macos_x86_64]
+    runs-on: macos-15
+    environment: macos-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: codeany-server-${{ matrix.target }}
+          path: packages
+      - name: Sign the standalone CodeAny identity
+        env:
+          CERTIFICATE: ${{ secrets.THINKANY_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.THINKANY_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.THINKANY_API_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.THINKANY_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.THINKANY_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          archive=(packages/*.tar.gz)
+          work=$(mktemp -d "$RUNNER_TEMP/codeany-sign.XXXXXX")
+          keychain="$work/server.keychain-db"
+          trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$work"' EXIT
+          umask 077
+          password=$(openssl rand -hex 32)
+          printf '%s' "$CERTIFICATE" | base64 -D > "$work/cert.p12"
+          printf '%s' "$NOTARY_KEY" > "$work/notary.p8"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$work/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          tar -xzf "${archive[0]}" -C "$work" codeany
+          codesign --force --options runtime --timestamp --identifier ai.codeany.server \
+            --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/codeany"
+          codesign --verify --strict "$work/codeany"
+          ditto -c -k --keepParent "$work/codeany" "$work/server.zip"
+          xcrun notarytool submit "$work/server.zip" --wait --output-format json \
+            --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" > "$work/notary.json"
+          test "$(plutil -extract status raw -o - "$work/notary.json")" = Accepted
+          tar -czf "${archive[0]}" -C "$work" codeany
+          (cd packages && shasum -a 256 *.tar.gz > "$(basename "${archive[0]}").sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codeany-server-${{ matrix.target }}
+          overwrite: true
+          path: packages/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: sign-macos
     runs-on: ubuntu-latest
     # For the Cloudflare secrets of the codeany-desktop R2 bucket.
     environment: macos-release
@@ -124,3 +185,4 @@ jobs:
           cat latest.txt
           put releases/server/latest.txt latest.txt text/plain 'no-cache, max-age=0, must-revalidate'
           put install.sh packaging/install.sh text/plain 'public, max-age=300'
+          put install.ps1 packaging/install.ps1 text/plain 'public, max-age=300'

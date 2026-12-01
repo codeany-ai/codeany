@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use crate::{agl_bridge, db, device_cli, hub, i18n, paths, peer, remote, rt};
+use crate::{agl_bridge, db, device_cli, hub, i18n, paths, remote, rt};
 
 /// One engine per data folder: two would each take the threads for theirs.
 /// Held while the process runs; `Err` when another holds it.
@@ -24,7 +24,7 @@ pub fn lock() -> Result<std::fs::File, String> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "CodeAny already runs on {} (the app, or `codeany serve`); it serves this machine",
+            "A CodeAny service already owns {}",
             paths::home().display()
         )),
         Err(std::fs::TryLockError::Error(err)) => Err(format!("cannot lock {}: {err}", path.display())),
@@ -40,26 +40,16 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    agl_bridge::set_home();
     i18n::apply(i18n::preference_from_setting(
         db::Db::open(&paths::database()).ok().and_then(|db| db.setting::<Option<String>>("language")).flatten(),
     ));
-    agl_bridge::start_local();
-    remote::init();
-    let shared = remote::account().is_some() || !peer::peers().is_empty();
-    if shared {
-        if let Err(err) = remote::set_hosting(true) {
-            eprintln!("codeany: {err:#}");
-            return 1;
-        }
-        match remote::account() {
-            Some((server, id)) => println!("codeany: serving this machine through {server} as {id}; Ctrl-C stops"),
-            None => println!("codeany: serving this machine to paired devices; Ctrl-C stops"),
-        }
-    } else {
-        println!(
-            "codeany: serving this machine to commands here only (`codeany link <relay url> <pairing code>` shares it); Ctrl-C stops"
-        );
+    if let Err(err) = crate::ssh::migration::prepare_agent_home() {
+        eprintln!("codeany: migrating the server's agent configuration: {err:#}");
+        return 1;
+    }
+    if let Err(err) = agl_bridge::start_local() {
+        eprintln!("codeany: {err:#}");
+        return 1;
     }
 
     let local = tokio::task::LocalSet::new();
@@ -67,27 +57,42 @@ pub fn run() -> i32 {
         let spawner: rt::Spawner = Rc::new(|future| {
             tokio::task::spawn_local(future);
         });
-        let engine = hub::start(spawner, |_| {});
+        let engine = hub::start(spawner, crate::desktop_core::changed);
+        crate::desktop_core::start(&engine);
+        // Advertise only after the SDK and this owner's engine can handle
+        // requests, including a first connection from an SSH client.
+        if let Err(err) = crate::sync::write_core_file().await {
+            eprintln!("codeany: could not publish the local services: {err:#}");
+            return 1;
+        }
+        remote::init();
         device_cli::start_headless(engine.clone());
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => break 0,
-                _ = device_cli::yielded() => {
-                    println!("codeany: the app runs here now; stopping");
-                    break 0;
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                    if shared && let remote::HostStatus::Failed(message) = remote::host_status() {
-                        eprintln!("codeany: {message}");
-                        break 1;
-                    }
-                }
+        println!("CodeAny is running. Ctrl-C stops the service.");
+        #[cfg(unix)]
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => { sig.recv().await; }
+                Err(_) => std::future::pending().await,
             }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            _ = terminate => 0,
+            _ = async {
+                // A scheduled Windows process may have no console. Losing
+                // that signal source is unrelated to a requested shutdown.
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => 0,
+            _ = device_cli::yielded() => 0,
         }
     }));
     hub::quitting();
     db::flush();
     remote::stop_hosting();
     agl_bridge::shutdown();
+    crate::sync::remove_core_file();
     code
 }

@@ -15,18 +15,19 @@ PROJECT=${1:-$PWD}
 case $PROJECT in "~"*) PROJECT="$HOME${PROJECT#"~"}" ;; esac
 APP_BIN=target/codeany.app/Contents/MacOS/codeany
 STAMP=target/.dev-stamp
-WATCH="src assets Cargo.toml Cargo.lock"
+WATCH="src assets build.rs packaging/macos packaging/ssh Cargo.toml Cargo.lock"
 APP_PID=
 
 stop_app() {
     if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
         kill "$APP_PID" 2>/dev/null
-        # Give agl a moment to stop its agent processes.
+        # Wait for the development window to release its profile.
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             kill -0 "$APP_PID" 2>/dev/null || break
             sleep 0.2
         done
         kill -9 "$APP_PID" 2>/dev/null
+        "$APP_BIN" service stop >/dev/null 2>&1 || true
     fi
     APP_PID=
 }

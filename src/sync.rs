@@ -140,6 +140,9 @@ pub enum Incoming {
     Command { method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>> },
     /// What the owner of threads shown here says about them.
     Live(crate::live::Arrived),
+    /// CodeAny answers on server `machine`: what this machine kept for it
+    /// moves there.
+    MoveToServer { machine: String },
 }
 
 struct State {
@@ -165,10 +168,9 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether `machine` keeps its own threads and workspaces for this device
-/// to mirror. A server reached over SSH runs no CodeAny: what runs there is
-/// kept here alone.
+/// to mirror. Legacy SSH records stay here until migration commits.
 fn mirrors(machine: &str) -> bool {
-    !crate::ssh::is_ssh(machine)
+    !crate::ssh::is_ssh(machine) || crate::ssh::keeps_own(machine)
 }
 
 /// Start syncing; the agent panel applies what arrives. Call once.
@@ -297,6 +299,36 @@ fn send(incoming: Incoming) {
 
 // ---- Serving ----------------------------------------------------------------
 
+/// `~/.codeany/core.json`: where the engine running here serves its
+/// threads (`{pid, port, token}`), for a device that reaches this machine
+/// over SSH and tunnels to that port. Only this user may read it.
+pub fn core_file() -> std::path::PathBuf {
+    crate::paths::home().join("core.json")
+}
+
+pub async fn write_core_file() -> Result<()> {
+    let url = url::Url::parse(&server_url().await?)?;
+    let token = url.query_pairs().find(|(k, _)| k == "token").ok_or_else(|| anyhow!("missing service token"))?.1.into_owned();
+    let agent = agl_bridge::local_endpoint().await?;
+    let info = json!({
+        "pid": std::process::id(), "port": url.port(), "token": token, "version": env!("CARGO_PKG_VERSION"),
+        "agent": { "port": agent.port, "token": agent.token }
+    });
+    agl::config::write_private(&core_file(), &serde_json::to_vec(&info)?)
+}
+
+/// The engine here stops: no one is to tunnel to it any more.
+pub fn remove_core_file() {
+    let path = core_file();
+    let ours = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|info| info["pid"].as_u64() == Some(u64::from(std::process::id())));
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The local URL of this device's thread service, started on first use.
 pub async fn server_url() -> Result<String> {
     let _guard = START.lock().await;
@@ -380,8 +412,8 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         tokio::task::spawn_blocking(move || project_logo(params))
             .await
             .unwrap_or_else(|err| Err(anyhow!("{err}")))
-    } else if method == "files.put" {
-        tokio::task::spawn_blocking(move || put_file(params))
+    } else if matches!(method.as_str(), "files.put" | "ssh.asset") {
+        tokio::task::spawn_blocking(move || put_file(params, method == "ssh.asset"))
             .await
             .unwrap_or_else(|err| Err(anyhow!("{err}")))
     } else if method.starts_with("git.") || method == "threads.delete" {
@@ -410,7 +442,7 @@ fn project_logo(params: Value) -> Result<Value> {
 
 /// `files.put {name, data}`: save a file another device attached to a
 /// message for an agent here (`data` is base64); answers with its `{path}`.
-fn put_file(params: Value) -> Result<Value> {
+fn put_file(params: Value, imported: bool) -> Result<Value> {
     use base64::Engine as _;
     let name = params["name"].as_str().ok_or_else(|| anyhow!("name is required"))?;
     // Only the file's own name: nothing that climbs out of the folder.
@@ -418,7 +450,12 @@ fn put_file(params: Value) -> Result<Value> {
     let name = if name.is_empty() || name == "." || name == ".." { "file" } else { name };
     let data = params["data"].as_str().ok_or_else(|| anyhow!("data is required"))?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
-    let dir = crate::paths::images().join(uuid::Uuid::new_v4().to_string());
+    let dir = if imported {
+        use sha2::Digest as _;
+        crate::paths::images().join("imported").join(format!("{:x}", sha2::Sha256::digest(&bytes)))
+    } else {
+        crate::paths::images().join(uuid::Uuid::new_v4().to_string())
+    };
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(name);
     std::fs::write(&path, bytes)?;
@@ -532,11 +569,37 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 /// change ([`crate::live`]), and both go when the device does.
 async fn poll() {
     let deletes = std::mem::take(&mut STATE.lock().unwrap().deletes);
-    let reachable: HashMap<String, String> = crate::remote::cached_devices()
+    let mut reachable: HashMap<String, String> = crate::remote::cached_devices()
         .into_iter()
         .filter(|d| !d.is_self && d.usable())
         .map(|d| (d.id.clone(), d.name.clone()))
         .collect();
+    // First contact may involve installing the remote package. One
+    // unreachable SSH host must not delay the devices already connected.
+    static PROBING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    for server in crate::ssh::servers() {
+        let machine = server.machine();
+        if server.core {
+            reachable.insert(machine.clone(), server.name.clone());
+            crate::live::follow(machine.clone());
+        } else if !crate::ssh::try_core_due(&server.id) {
+            continue;
+        }
+        if !PROBING.lock().unwrap().insert(machine.clone()) { continue; }
+        tokio::spawn(async move {
+            let backend = agl_bridge::backend_for(Some(&machine), SERVICE);
+            if let Ok(list) = backend.call("workspaces.list", json!({})).await
+                && crate::ssh::server_of(&machine).is_some_and(|s| s == server)
+            {
+                if !server.core {
+                    send(Incoming::MoveToServer { machine: machine.clone() });
+                } else if let Ok(list) = serde_json::from_value::<Vec<Workspace>>(list) {
+                    send(Incoming::Workspaces { machine: machine.clone(), name: server.name, list });
+                }
+            }
+            PROBING.lock().unwrap().remove(&machine);
+        });
+    }
     // A deletion asked for while the device was away waits for it.
     let mut failed_deletes = Vec::new();
     for (machine, id, checkout) in deletes {
@@ -552,7 +615,7 @@ async fn poll() {
     if !failed_deletes.is_empty() {
         STATE.lock().unwrap().deletes.extend(failed_deletes);
     }
-    for (machine, name) in reachable {
+    for (machine, name) in reachable.into_iter().filter(|(m, _)| !crate::ssh::is_ssh(m)) {
         let backend = agl_bridge::backend_for(Some(&machine), SERVICE);
         // An older CodeAny there has no workspaces to list.
         if let Ok(list) = backend.call("workspaces.list", json!({})).await {

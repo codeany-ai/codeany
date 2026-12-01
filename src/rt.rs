@@ -1,11 +1,10 @@
 //! The small runtime CodeAny's engine runs on, with or without a window.
 //!
 //! The engine ([`crate::hub::Engine`]) is single-threaded state that awaits
-//! agl and the network. In the app it runs on the window's thread; in
-//! `codeany serve` on a thread of its own. This gives it what it needs from
-//! either, in the shape gpui gives a view: [`Model`] (state shared on one
-//! thread), [`Cx`] (spawn, notify, emit), [`WeakModel::update`] from a
-//! spawned task, and [`Task`] (cancelled when dropped, unless detached).
+//! its agent sessions and the network on the service's local executor.
+//! [`Model`] holds state, [`Cx`] schedules work and emits changes, and
+//! [`WeakModel::update`] updates a model from a spawned task. Dropping a
+//! [`Task`] cancels it unless its owner detached it.
 
 use std::{
     cell::{Cell, RefCell},

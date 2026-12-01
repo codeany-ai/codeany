@@ -27,13 +27,13 @@ target="$os-$arch"
 
 command -v curl >/dev/null || fail "curl is needed"
 # Each line of latest.txt: `version <v>`, or `<target> <url> <sha256>`.
-index=$(curl -fsSL "$CDN/releases/server/latest.txt") || fail "cannot reach $CDN"
 if [ -n "${CODEANY_VERSION:-}" ]; then
     version=$CODEANY_VERSION
     name="codeany-server_${version}_${os}_${arch}.tar.gz"
     url="$CDN/releases/$version/$name"
     sha=$(curl -fsSL "$url.sha256" | cut -d' ' -f1) || fail "no CodeAny $version for $target"
 else
+    index=$(curl -fsSL "$CDN/releases/server/latest.txt") || fail "cannot reach $CDN"
     version=$(printf '%s\n' "$index" | awk '$1 == "version" { print $2 }')
     line=$(printf '%s\n' "$index" | awk -v t="$target" '$1 == t { print $2, $3 }')
     [ -n "$line" ] || fail "no CodeAny for $target yet"
@@ -55,7 +55,12 @@ fi
 
 tar -xzf "$tmp/codeany.tar.gz" -C "$tmp"
 mkdir -p "$DIR"
-install -m 755 "$tmp/codeany" "$DIR/codeany" 2>/dev/null || { cp "$tmp/codeany" "$DIR/codeany"; chmod 755 "$DIR/codeany"; }
+# Rename on the same file system so a running service retains its executable.
+stage=$(mktemp "$DIR/.codeany.XXXXXX")
+trap 'rm -rf "$tmp"; rm -f "$stage"' EXIT
+cp "$tmp/codeany" "$stage"
+chmod 755 "$stage"
+mv -f "$stage" "$DIR/codeany"
 echo "Installed $DIR/codeany ($version)"
 
 case ":$PATH:" in

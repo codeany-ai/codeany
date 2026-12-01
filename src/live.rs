@@ -84,6 +84,8 @@ pub struct Pending {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_end: Option<usize>,
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -205,7 +207,7 @@ fn hash_text(text: &str) -> u64 {
     hash
 }
 
-fn item_hash(item: &ChatItem) -> u64 {
+pub(crate) fn item_hash(item: &ChatItem) -> u64 {
     hash_text(&serde_json::to_string(item).unwrap_or_default())
 }
 
@@ -360,6 +362,8 @@ pub fn serves(method: &str) -> bool {
     matches!(
         method,
         "threads.changes"
+            | "ssh.import"
+            | "workspaces.add_project"
             | "threads.fetch"
             | "threads.prompt"
             | "threads.dispatch"
@@ -414,7 +418,7 @@ struct Following {
 static FOLLOWING: LazyLock<Mutex<Following>> = LazyLock::new(|| Mutex::new(Following::default()));
 
 /// How another device's workspaces can be shown now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reach {
     /// Followed: its threads here are as it has them.
     Connected,
@@ -472,6 +476,7 @@ pub fn follow(machine: String) {
 fn reachable(machine: &str) -> bool {
     crate::remote::cached_devices().iter().any(|d| d.id == machine && !d.is_self && d.usable())
         || agl_bridge::is_connected(machine)
+        || crate::ssh::server_of(machine).is_some_and(|s| s.core)
 }
 
 async fn run(machine: &str) {
@@ -498,6 +503,15 @@ async fn run(machine: &str) {
                     crate::sync::arrived(Arrived::Away { machine: machine.to_string() });
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     return;
+                }
+                // An SSH host remains configured while it is offline. Drop
+                // its displayed records and reset the cursor for reconnect.
+                if crate::ssh::is_ssh(machine) {
+                    if FOLLOWING.lock().unwrap().live.remove(machine) {
+                        crate::sync::arrived(Arrived::Away { machine: machine.to_string() });
+                    }
+                    epoch.clear();
+                    cursor = 0;
                 }
                 failures += 1;
                 tokio::time::sleep(Duration::from_secs(u64::from(failures.min(10)))).await;

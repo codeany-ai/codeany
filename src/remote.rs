@@ -67,7 +67,7 @@ struct Account {
 }
 
 /// What Settings → Devices shows about this device's account.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub server: String,
     pub device_id: String,
@@ -76,7 +76,7 @@ pub struct Status {
 }
 
 /// This device's connection to the relay.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostStatus {
     Off,
     /// Online through the relay, or reconnecting to it.
@@ -199,6 +199,11 @@ pub fn describe_error(err: &anyhow::Error) -> String {
 
 /// The computer's own name.
 pub fn device_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(read_device_name).clone()
+}
+
+fn read_device_name() -> String {
     #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output() {
         let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -214,8 +219,26 @@ pub fn device_name() -> String {
         .unwrap_or_else(|| "codeany".into())
 }
 
+// The desktop gets names from the core's snapshot. Rendering a window
+// must never initialize a second copy of the pairing/relay state.
+#[cfg(feature = "app")]
+static CLIENT_NAMES: LazyLock<Mutex<(String, HashMap<String, String>)>> = LazyLock::new(Default::default);
+
+#[cfg(feature = "app")]
+pub fn update_client_names(name: String, hosts: &[Device]) {
+    *CLIENT_NAMES.lock().unwrap() = (
+        name,
+        hosts.iter().map(|d| (d.id.clone(), d.name.clone())).collect(),
+    );
+}
+
 /// This device's name as the others see it.
 pub fn this_name() -> String {
+    #[cfg(feature = "app")]
+    if crate::desktop_core::is_client() {
+        let names = CLIENT_NAMES.lock().unwrap();
+        return if names.0.is_empty() { device_name() } else { names.0.clone() };
+    }
     if account().is_some() {
         if let Some(me) = DEVICES.lock().unwrap().iter().find(|d| d.is_self) {
             return me.name.clone();
@@ -226,6 +249,10 @@ pub fn this_name() -> String {
 
 /// A device's name, for messages.
 pub fn name_of(id: &str) -> String {
+    #[cfg(feature = "app")]
+    if crate::desktop_core::is_client() {
+        return CLIENT_NAMES.lock().unwrap().1.get(id).cloned().unwrap_or_else(|| id.to_string());
+    }
     if crate::ssh::is_ssh(id) {
         return crate::ssh::name_of(id).unwrap_or_else(|| id.to_string());
     }
@@ -257,15 +284,77 @@ fn link(server: String, credential: DeviceCredential, account: Option<String>, h
     Ok(())
 }
 
-/// Join an account with a pairing code from one of its devices.
-/// `host`: share this machine's agents right away.
-pub async fn join(server: String, code: String, host: bool) -> Result<()> {
-    let credential = agl_bridge::spawn({
-        let server = server.clone();
-        async move { NexClient::claim(&server, code.trim(), &device_name(), Some(APP)).await }
-    })
-    .await?;
-    link(server, credential, None, host)
+/// Register this machine using a pairing code. A running core takes over
+/// the account immediately; an offline install records it for first start.
+pub async fn join(server: &str, code: &str, online: bool) -> Result<String> {
+    let name = device_name();
+    let credential = NexClient::claim(server, code.trim(), &name, Some(APP)).await?;
+    let id = credential.device_id.clone();
+    if online {
+        link(server.to_string(), credential, None, true)?;
+    } else {
+        save(&Account {
+            server: server.trim().trim_end_matches('/').to_string(),
+            credential,
+            host: true,
+            account: None,
+        })?;
+    }
+    Ok(format!("linked as {name} ({id})"))
+}
+
+/// Return an existing enrollment, or an error if this host would need to
+/// switch accounts or override an explicit sharing preference.
+fn ssh_enrollment(current: Option<&Account>, server: &str, account_id: &str) -> Result<Option<String>> {
+    if peer::share() == Some(false) || peer::strict() {
+        anyhow::bail!("this server's sharing settings do not allow access by account devices");
+    }
+    if let Some(a) = current {
+        if a.server.trim_end_matches('/') != server.trim_end_matches('/') || a.credential.account_id != account_id {
+            anyhow::bail!("this server is already linked to another account");
+        }
+        return Ok(Some(a.credential.device_id.clone()));
+    }
+    Ok(None)
+}
+
+/// The SSH-installed binary calls this via private localhost IPC. Serialize
+/// two simultaneous invitations, and recheck after the remote claim so a
+/// concurrent sign-in or preference change wins.
+pub async fn enroll_ssh(server: &str, account_id: &str, code: &str) -> Result<String> {
+    static ENROLL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = ENROLL.lock().await;
+    if let Some(id) = ssh_enrollment(STATE.lock().unwrap().account.as_ref(), server, account_id)? {
+        return Ok(id);
+    }
+    let credential = NexClient::claim(server, code, &device_name(), Some(APP)).await?;
+    let id = credential.device_id.clone();
+    let install = || -> Result<()> {
+        if credential.account_id != account_id {
+            anyhow::bail!("the invitation belongs to another account");
+        }
+        let mut state = STATE.lock().unwrap();
+        if ssh_enrollment(state.account.as_ref(), server, account_id)?.is_some() {
+            anyhow::bail!("a device signed in while enrolling");
+        }
+        let account = Account {
+            server: server.trim_end_matches('/').into(), credential: credential.clone(),
+            host: true, account: None,
+        };
+        save(&account)?;
+        state.account = Some(account);
+        Ok(())
+    };
+    if let Err(err) = install() {
+        if let Ok(client) = NexClient::new(server, credential) {
+            let _ = client.revoke(&id).await;
+        }
+        return Err(err);
+    }
+    peer::enable_sharing_if_unset();
+    peer::reset_tickets();
+    start_host();
+    Ok(id)
 }
 
 /// Rename a device: this one everywhere (on the relay too), any other one on
@@ -335,10 +424,6 @@ pub async fn revoke(device_id: String) -> Result<()> {
 /// Whether this machine lets its other devices run agents and read threads.
 pub fn hosting() -> bool {
     peer::share().unwrap_or(false)
-}
-
-pub fn host_status() -> HostStatus {
-    STATE.lock().unwrap().host.clone()
 }
 
 /// Turn sharing this machine's agents on or off, and remember it.
@@ -479,7 +564,7 @@ fn start_host() {
 pub const SELF_ID: &str = "self";
 
 /// One of the user's devices, however it is reached.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     /// The nex device id, or `peer:…` for a device paired only.
     pub id: String,
@@ -757,11 +842,12 @@ pub async fn remeasure() -> Result<()> {
 /// paired, plain otherwise).
 pub async fn connect(device: &str, service: &str) -> Result<Ws> {
     if crate::ssh::is_ssh(device) {
-        // Only agl runs on a server.
-        if service != SERVICE {
-            anyhow::bail!(t("not available on a server reached over SSH"));
-        }
-        return crate::ssh::connect(device).await;
+        // agl, and CodeAny's codeany service where it runs on the server.
+        return match service {
+            SERVICE => crate::ssh::connect(device, false).await,
+            crate::sync::SERVICE => crate::ssh::connect(device, true).await,
+            _ => anyhow::bail!(t("not available on a server reached over SSH")),
+        };
     }
     if let Some(p) = peer::find(device) {
         let (ws, _) = peer::connect(&p, service).await?;
@@ -797,27 +883,19 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
 /// `codeany link <server> <code>`: link this machine to the account, for
 /// `codeany serve` ([`crate::serve`]) to share it.
 pub fn serve_cli(args: &[String]) -> i32 {
-    let rt = agl_bridge::runtime();
-    match args.first().map(String::as_str) {
-        Some("link") => {
-            let (Some(server), Some(code)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: codeany link <relay url> <pairing code>");
-                return 2;
-            };
-            STATE.lock().unwrap().account = None;
-            match rt.block_on(join(server.clone(), code.clone(), false)) {
-                Ok(()) => {
-                    let (_, id) = account().unwrap_or_default();
-                    println!("linked as {} ({id})", device_name());
-                    0
-                }
-                Err(err) => {
-                    eprintln!("codeany: {}", describe_error(&err));
-                    1
-                }
-            }
-        }
-        _ => 2,
+    let [command, server, code] = args else {
+        eprintln!("usage: codeany link <relay url> <pairing code>");
+        return 2;
+    };
+    if command != "link" { return 2; }
+    let result = match crate::serve::lock() {
+        Ok(_lock) => agl_bridge::runtime().block_on(join(server, code, false)),
+        Err(_) => crate::device_cli::desktop_call("devices.join", serde_json::json!({ "server": server, "code": code }))
+            .and_then(|value| Ok(serde_json::from_value(value)?)),
+    };
+    match result {
+        Ok(message) => { println!("{message}"); 0 }
+        Err(err) => { eprintln!("codeany: {}", describe_error(&err)); 1 }
     }
 }
 
@@ -845,7 +923,7 @@ fn site_url() -> String {
 }
 
 /// Where a browser sign-in stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Login {
     Idle,
     /// Waiting for the browser to come back.

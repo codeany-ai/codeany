@@ -248,7 +248,7 @@ struct Ticket {
 }
 
 /// How a device answers directly right now.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectStatus {
     /// Round trip once connected, like a ping.
     pub rtt_ms: Option<u32>,
@@ -258,6 +258,7 @@ pub struct DirectStatus {
     pub note: Option<String>,
     /// Whether it shares its agents, as it says.
     pub share: bool,
+    #[serde(skip, default = "Instant::now")]
     pub at: Instant,
 }
 
@@ -679,6 +680,10 @@ pub fn set_strict(strict: bool) {
 
 pub fn share() -> Option<bool> {
     STATE.lock().unwrap().file.share
+}
+
+pub fn enable_sharing_if_unset() {
+    with_file(|file| { file.share.get_or_insert(true); });
 }
 
 pub fn set_share(on: bool) {
@@ -1646,7 +1651,7 @@ fn learn(peer: &Peer, answer: &Value) {
 
 /// The answer on the connecting device: whom it asked, and the security
 /// code both screens show, while it waits to be accepted there.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Offer {
     pub name: String,
     pub public_key: String,

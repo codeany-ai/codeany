@@ -19,7 +19,7 @@ use crate::{
 };
 
 pub fn is_command(arg: &str) -> bool {
-    matches!(arg, "threads" | "run" | "say" | "show" | "stop" | "workspaces")
+    matches!(arg, "threads" | "run" | "say" | "show" | "watch" | "stop" | "workspace" | "workspaces")
 }
 
 pub const USAGE: &str = "usage:
@@ -32,11 +32,13 @@ pub const USAGE: &str = "usage:
       --wait            wait for the reply and print it
   codeany say <thread> [--wait] <message>          send a message to a thread
   codeany show <thread> [--json]                   print a thread
+  codeany watch <thread> [--json]                  follow updates until the current work finishes
   codeany stop <thread>                            stop its turn
   codeany workspaces [--json]                      list the workspaces
+  codeany workspace add <path> [workspace-id]      add a project to a workspace on its owner
 every command takes --device <name>: run it on that device instead of this one
   codeany serve                                    run CodeAny here without a window
-  codeany service install|uninstall|status         run it at boot (systemd, launchd)
+  codeany service install|uninstall|status|stop    manage the background service
   codeany pair <authorization code>                connect this machine to a device
   codeany link <relay url> <pairing code>          link this machine to your account
   codeany devices | send | fetch                   the other devices, and files to and from them
@@ -109,6 +111,19 @@ fn cli(args: &[String]) -> Result<()> {
     let device = a.device.as_deref();
     match a.command.as_str() {
         "threads" => threads(&a, device),
+        "watch" => {
+            let [id] = a.words.as_slice() else { bail!("usage: codeany watch <thread> [--json]"); };
+            watch(device, thread_id(id)?, a.json)
+        }
+        "workspace" => {
+            let [verb, path, rest @ ..] = a.words.as_slice() else { bail!("{USAGE}"); };
+            if verb != "add" || rest.len() > 1 { bail!("{USAGE}"); }
+            let path = if device.is_some() {PathBuf::from(path)} else {absolute(path)?};
+            let ws = call(device, "workspaces.add_project", json!({"path":path,"workspace":rest.first()}))?;
+            if a.json { println!("{}",serde_json::to_string(&ws)?); }
+            else { println!("{}",ws["id"].as_str().unwrap_or_default()); }
+            Ok(())
+        }
         "workspaces" => {
             let list = call(device, "workspaces.list", json!({}))?;
             if a.json {
@@ -187,6 +202,7 @@ pub(crate) struct Start {
 pub(crate) fn start_thread(device: Option<&str>, prompt: &str, start: Start) -> Result<(u64, String)> {
     let agent = start.agent.unwrap_or_else(|| "claude".into());
     let access = start.access.unwrap_or_else(|| "full".into());
+    anyhow::ensure!(matches!(access.as_str(),"full"|"edit"|"ask"|"read_only"), "unknown access level {access}");
     let mut thread = Thread::new(start.project, agent, access);
     thread.model = start.model;
     thread.title = prompt.lines().next().unwrap_or("").chars().take(60).collect();
@@ -257,6 +273,35 @@ pub(crate) fn fetch(device: Option<&str>, id: u64) -> Result<Update> {
     Ok(serde_json::from_value(value)?)
 }
 
+/// Print visible changes while a turn or background task runs. JSON output
+/// consists of complete snapshots, one per line.
+fn watch(device: Option<&str>, id: u64, as_json: bool) -> Result<()> {
+    use std::io::Write;
+    let mut previous = String::new();
+    loop {
+        let update = fetch(device, id)?;
+        if as_json {
+            let value = serde_json::to_string(&update)?;
+            if previous != value { println!("{value}"); }
+            previous = value;
+        } else {
+            let text = transcript(&update.items).trim_end().to_string();
+            if let Some(suffix) = text.strip_prefix(&previous) { print!("{suffix}"); }
+            else if previous != text { print!("\n{text}"); }
+            std::io::stdout().flush()?;
+            previous = text;
+        }
+        if let Some(error) = update.live.pending.iter().find_map(|p|p.error.as_ref()) {
+            bail!("{error}");
+        }
+        if state(&update.live) == "idle" {
+            if !as_json { println!(); }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 /// Follow thread `id` until turn `turn_id` ends; print the reply.
 fn wait(device: Option<&str>, id: u64, turn_id: &str) -> Result<()> {
     let ended = wait_for(device, id, turn_id, None)?.ok_or_else(|| anyhow!("still running"))?;
@@ -280,7 +325,7 @@ pub(crate) fn wait_for(device: Option<&str>, id: u64, turn_id: &str, limit: Opti
         std::thread::sleep(std::time::Duration::from_millis(800));
         let update = fetch(device, id)?;
         if let Some(end) = update.live.ended.iter().find(|e| e.turn_id == turn_id) {
-            return Ok(Some(Ended { reply: reply(&update.items), error: end.error.clone() }));
+            return Ok(Some(Ended { reply: reply(&update.items[..end.items_end.unwrap_or(update.items.len()).min(update.items.len())]), error: end.error.clone() }));
         }
         if let Some(error) = update.live.pending.iter().find(|p| p.turn_id == turn_id).and_then(|p| p.error.clone()) {
             bail!("the message was not sent: {error}");
@@ -339,7 +384,7 @@ fn thread_id(word: &str) -> Result<u64> {
 
 fn absolute(path: &str) -> Result<PathBuf> {
     let path = match path.strip_prefix("~/") {
-        Some(rest) => dirs_home().join(rest),
+        Some(rest) => crate::paths::user_home().join(rest),
         None => std::env::current_dir()?.join(path),
     };
     let path = path.canonicalize().map_err(|_| anyhow!("no folder {}", path.display()))?;
@@ -347,8 +392,4 @@ fn absolute(path: &str) -> Result<PathBuf> {
         bail!("{} is not a folder", path.display());
     }
     Ok(path)
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }

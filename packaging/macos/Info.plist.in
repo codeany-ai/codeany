@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>@NAME@</string>
+  <key>CFBundleDisplayName</key><string>@NAME@</string>
+  <key>CFBundleIdentifier</key><string>@BUNDLE_ID@</string>
+  <key>CFBundleExecutable</key><string>codeany</string>
+  @ICON_ENTRY@
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleMusicUsageDescription</key><string>An agent running in CodeAny is requesting access to your media library.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>CodeAny connects directly to your other devices on the same network, so using them is fast and stays off the internet.</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+</dict></plist>

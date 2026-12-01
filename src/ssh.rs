@@ -1,15 +1,8 @@
-//! Servers reached over SSH.
-//!
-//! A server needs no CodeAny and no account: it is added in Settings by
-//! name, host and how to sign in, like a connection in Termany. CodeAny runs
-//! the system `ssh` (so `~/.ssh/config`, jump hosts and agents all apply),
-//! installs agl under `~/.codeany/remote` there, starts its daemon, and
-//! talks to it over `ssh -W`, a stream to the daemon's loopback port. The
-//! daemon keeps running when the connection drops, so a turn under way
-//! survives it.
-//!
-//! A server is the machine `ssh:<id>`. Only agl runs there: threads and
-//! workspaces of a server are kept on this machine, not on the server.
+//! Servers reached through the system OpenSSH client. CodeAny installs its
+//! server binary and starts `codeany serve` under the remote account. Both
+//! the conversation service and the embedded agent SDK accept connections
+//! on loopback. SSH forwards each connection, including its authentication.
+//! Existing conversations move to their owner after a durable acknowledgement.
 
 use std::{
     collections::HashMap,
@@ -17,14 +10,14 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -35,15 +28,17 @@ use crate::{
     remote,
 };
 
+#[path = "ssh_migration.rs"]
+pub(crate) mod migration;
+
 const PREFIX: &str = "ssh:";
-/// Where agl and its state live on a server, under its home folder.
+/// The SSH-installed copy of CodeAny under the remote home folder.
 const REMOTE_DIR: &str = ".codeany/remote";
-const RELEASES: &str = "https://github.com/thinkany-ai/agl/releases/download";
 /// Set for the `ssh` CodeAny starts: the password CodeAny, run again by
 /// that `ssh` as its askpass program, answers with.
 const ASKPASS_SECRET: &str = "CODEANY_SSH_ASKPASS_SECRET";
 
-/// Long enough to download agl on a slow link.
+/// Long enough to transfer CodeAny on a slow link.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -84,6 +79,10 @@ pub struct Server {
     /// is readable by the user only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// CodeAny runs on the server and keeps its threads and workspaces
+    /// there; set once what this machine kept for it has moved there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub core: bool,
 }
 
 impl Server {
@@ -149,6 +148,8 @@ struct Removed {
     user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
+    #[serde(default)]
+    core: bool,
 }
 
 impl Removed {
@@ -170,14 +171,32 @@ struct Saved {
     removed: Vec<Removed>,
 }
 
-static SAVED: LazyLock<Mutex<Saved>> = LazyLock::new(|| {
-    let mut saved = std::fs::read_to_string(path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
-        .unwrap_or_default();
+fn read_saved() -> Option<Saved> {
+    let mut saved: Saved = serde_json::from_slice(&std::fs::read(path()).ok()?).ok()?;
     saved.servers.retain(|s| !s.id.is_empty() && s.check().is_ok());
-    Mutex::new(saved)
-});
+    Some(saved)
+}
+
+static SAVED: LazyLock<Mutex<Saved>> = LazyLock::new(|| Mutex::new(read_saved().unwrap_or_default()));
+static FILE_STAMP: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
+
+/// The desktop client and the service share this private config. Only the
+/// service writes it. Readers pick up its atomic replacements.
+fn saved() -> std::sync::MutexGuard<'static, Saved> {
+    let mut saved = SAVED.lock().unwrap();
+    let current = std::fs::metadata(path()).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    let mut stamp = FILE_STAMP.lock().unwrap();
+    if current != *stamp {
+        if let Some(config) = read_saved() {
+            *saved = config;
+            *stamp = current;
+        } else if current.is_none() {
+            *saved = Saved::default();
+            *stamp = None;
+        }
+    }
+    saved
+}
 
 fn path() -> PathBuf {
     crate::paths::home().join("ssh.json")
@@ -190,12 +209,12 @@ fn store(saved: &Saved) -> Result<()> {
 }
 
 pub fn servers() -> Vec<Server> {
-    SAVED.lock().unwrap().servers.clone()
+    saved().servers.clone()
 }
 
 pub fn server_of(machine: &str) -> Option<Server> {
     let id = machine.strip_prefix(PREFIX)?;
-    SAVED.lock().unwrap().servers.iter().find(|s| s.id == id).cloned()
+    saved().servers.iter().find(|s| s.id == id).cloned()
 }
 
 /// The name of server `machine`, while it is still in Settings.
@@ -210,20 +229,26 @@ pub fn save(mut server: Server) -> Result<Server> {
     server.identity_file = server.identity_file.map(|f| f.trim().to_string()).filter(|_| server.auth == Auth::Identity);
     server.password = server.password.filter(|_| server.auth == Auth::Password);
     server.check()?;
-    let mut saved = SAVED.lock().unwrap();
+    let mut saved = saved();
     let mut next = saved.clone();
     let reconnect = match next.servers.iter_mut().find(|s| !server.id.is_empty() && s.id == server.id) {
         Some(existing) => {
             let changed = !existing.same_connection(&server);
+            // Its threads are on the machine it pointed at: another one
+            // keeps none yet.
+            if !existing.core && (&existing.host, &existing.user, existing.port.unwrap_or(22)) != (&server.host, &server.user, server.port.unwrap_or(22)) {
+                bail!("Add a new server for this address so the existing conversations stay with their original host.");
+            }
+            server.core = existing.core;
             *existing = server.clone();
             changed
         }
         None => {
             // One that was here before is the same machine again, and what
             // it left behind is its own once more.
-            server.id = match next.removed.iter().position(|r| r.was(&server)) {
-                Some(at) => next.removed.remove(at).id,
-                None => uuid::Uuid::new_v4().simple().to_string(),
+            (server.id, server.core) = match next.removed.iter().position(|r| r.was(&server)) {
+                Some(at) => { let old = next.removed.remove(at); (old.id, old.core) }
+                None => (uuid::Uuid::new_v4().simple().to_string(), true),
             };
             next.servers.push(server.clone());
             true
@@ -236,6 +261,7 @@ pub fn save(mut server: Server) -> Result<Server> {
     // came back had given up on it.
     if reconnect {
         ENDPOINTS.lock().unwrap().remove(&server.id);
+        CORE_TRIED.lock().unwrap().remove(&server.id);
         crate::agl_bridge::forget(&server.machine());
     }
     Ok(server)
@@ -244,12 +270,12 @@ pub fn save(mut server: Server) -> Result<Server> {
 /// Take the server out of Settings. What CodeAny installed on it stays,
 /// and so do its workspace and conversations here.
 pub fn remove(id: &str) -> Result<()> {
-    let mut saved = SAVED.lock().unwrap();
+    let mut saved = saved();
     let mut next = saved.clone();
     if let Some(at) = next.servers.iter().position(|s| s.id == id) {
         let server = next.servers.remove(at);
         next.removed.retain(|r| !r.was(&server));
-        next.removed.push(Removed { id: server.id, host: server.host, user: server.user, port: server.port });
+        next.removed.push(Removed { id: server.id, host: server.host, user: server.user, port: server.port, core: server.core });
         let extra = next.removed.len().saturating_sub(MAX_REMOVED);
         next.removed.drain(..extra);
     }
@@ -257,7 +283,44 @@ pub fn remove(id: &str) -> Result<()> {
     *saved = next;
     drop(saved);
     ENDPOINTS.lock().unwrap().remove(id);
+    CORE_TRIED.lock().unwrap().remove(id);
     crate::agl_bridge::forget(&format!("{PREFIX}{id}"));
+    Ok(())
+}
+
+/// When each server was last asked whether CodeAny runs there, by id.
+static CORE_TRIED: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(Default::default);
+
+/// Whether to ask server `id` again whether CodeAny runs there (it sets
+/// up over SSH: not every few seconds).
+pub fn try_core_due(id: &str) -> bool {
+    let mut tried = CORE_TRIED.lock().unwrap();
+    let due = tried.get(id).is_none_or(|at| at.elapsed() > Duration::from_secs(30));
+    if due {
+        tried.insert(id.to_string(), std::time::Instant::now());
+    }
+    due
+}
+
+/// Whether CodeAny on server `machine` keeps its threads and workspaces
+/// (they are not kept here, and requests about them go there).
+pub fn keeps_own(machine: &str) -> bool {
+    let Some(id) = machine.strip_prefix(PREFIX) else { return false };
+    let saved = saved();
+    saved.servers.iter().find(|s| s.id == id).map(|s| s.core)
+        .or_else(|| saved.removed.iter().find(|s| s.id == id).map(|s| s.core)).unwrap_or(false)
+}
+
+/// What this machine kept for `machine` moved there: from now on the server
+/// keeps its threads and workspaces.
+pub fn set_keeps_own(expected: &Server) -> Result<()> {
+    let mut saved = saved();
+    let mut next = saved.clone();
+    let server = next.servers.iter_mut().find(|s| s.id == expected.id && s.same_connection(expected))
+        .ok_or_else(|| anyhow!("the SSH server changed during migration"))?;
+    server.core = true;
+    store(&next)?;
+    *saved = next;
     Ok(())
 }
 
@@ -488,14 +551,14 @@ async fn run_once(server: &Server, command: &str, input: Vec<u8>, timeout: Durat
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The build of agl for what `uname -sm` says, if one is published.
+/// The server package for a platform reported by `uname -sm`.
 fn target_of(system: &str) -> Option<&'static str> {
     let mut words = system.split_whitespace();
     match (words.next()?, words.next()?) {
-        ("Linux", "x86_64" | "amd64") => Some("linux-x64"),
-        ("Linux", "aarch64" | "arm64") => Some("linux-arm64"),
-        ("Darwin", "arm64" | "aarch64") => Some("darwin-arm64"),
-        ("Darwin", "x86_64") => Some("darwin-x64"),
+        ("Linux", "x86_64" | "amd64") => Some("linux_x86_64"),
+        ("Linux", "aarch64" | "arm64") => Some("linux_aarch64"),
+        ("Darwin", "arm64" | "aarch64") => Some("macos_aarch64"),
+        ("Darwin", "x86_64") => Some("macos_x86_64"),
         _ => None,
     }
 }
@@ -517,144 +580,93 @@ pub fn test(server: Server) -> impl Future<Output = Result<String>> + Send + 'st
 
 // ---- Setting a server up ----------------------------------------------------
 
-/// Where a server's agl daemon listens, on its loopback.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Authenticated loopback listeners, owned by the same CodeAny process.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Endpoint {
     port: u16,
     token: String,
 }
 
-/// Each server's daemon as last started, by server id, to reconnect
-/// without setting up again.
-static ENDPOINTS: LazyLock<Mutex<HashMap<String, Endpoint>>> = LazyLock::new(Default::default);
-
-/// Run by `sh` on the server: install agl when it is missing or older than
-/// this CodeAny's, start its daemon, and say where it listens. A server that
-/// cannot download agl itself asks for it instead.
-fn setup_script() -> String {
-    SETUP.replace("__VERSION__", agl::protocol::VERSION).replace("__DIR__", REMOTE_DIR).replace("__RELEASES__", RELEASES)
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct Endpoints {
+    #[serde(flatten)]
+    core: Endpoint,
+    agent: Endpoint,
 }
 
-const SETUP: &str = r#"set -eu
-umask 077
-WANT="__VERSION__"
-ROOT="$HOME/__DIR__"
-BIN="$ROOT/agl"
-export AGL_HOME="$ROOT/home"
-mkdir -p "$ROOT"
-newer() {
-  awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y, "."); if (m > n) n = m
-    for (i = 1; i <= n; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 } exit 1 }'
+static ENDPOINTS: LazyLock<Mutex<HashMap<String, Endpoints>>> = LazyLock::new(Default::default);
+static SETTING_UP: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+fn cdn() -> String {
+    std::env::var("CODEANY_CDN").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "https://cdn.codeany.ai".into())
 }
-fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 --connect-timeout 15 --max-time 240 "$1"
-  else wget -q -T 20 -O - "$1"; fi
-}
-sum() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
-  else shasum -a 256 "$1" | awk '{print $1}'; fi
-}
-have="$("$BIN" --version 2>/dev/null | awk '{print $2}')" || have=""
-if [ -z "$have" ] || newer "$WANT" "$have"; then
-  case "$(uname -s)" in
-    Darwin) os=darwin ;;
-    Linux) os=linux ;;
-    *) echo "CodeAny cannot run agents on $(uname -s) servers yet" >&2; exit 1 ;;
-  esac
-  case "$(uname -m)" in
-    arm64|aarch64) arch=arm64 ;;
-    x86_64|amd64) arch=x64 ;;
-    *) echo "CodeAny cannot run agents on $(uname -m) servers yet" >&2; exit 1 ;;
-  esac
-  target="$os-$arch"
-  tmp="$ROOT/.agl.$$"
-  trap 'rm -f "$tmp"' EXIT INT TERM
-  if [ -f "$ROOT/agl.upload" ]; then
-    mv -f "$ROOT/agl.upload" "$tmp"
-  else
-    url="__RELEASES__/v$WANT/agl-$target"
-    want_sum="$(fetch "$url.sha256" 2>/dev/null | awk '{print $1}')" || want_sum=""
-    if [ -z "$want_sum" ] || ! fetch "$url" > "$tmp" 2>/dev/null || [ "$(sum "$tmp")" != "$want_sum" ]; then
-      echo "CODEANY_NEED_UPLOAD $target"
-      exit 0
-    fi
-  fi
-  chmod 755 "$tmp"
-  "$tmp" --version >/dev/null 2>&1 || { echo "the agent service does not run on this server" >&2; exit 1; }
-  if [ -n "$have" ]; then "$BIN" stop >/dev/null 2>&1 || true; fi
-  mv -f "$tmp" "$BIN"
-  trap - EXIT INT TERM
-fi
-"$BIN" start >/dev/null
-printf 'CODEANY_ENDPOINT %s\n' "$(cat "$AGL_HOME/daemon.json")"
-"#;
 
 enum Setup {
-    Ready(Endpoint),
-    /// The server could not download agl for this target.
+    Ready(Endpoints),
     NeedUpload(String),
 }
 
-/// A login shell may print a greeting first: only the marked line counts.
 fn parse_setup(output: &str) -> Result<Setup> {
-    for line in output.lines() {
-        if let Some(info) = line.strip_prefix("CODEANY_ENDPOINT ") {
-            let info: Value = serde_json::from_str(info).context("the server's agent service gave no address")?;
-            let port = info["port"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| anyhow!("the server's agent service gave no port"))?;
-            return Ok(Setup::Ready(Endpoint { port, token: info["token"].as_str().unwrap_or_default().to_string() }));
+    for line in output.lines().rev() {
+        if let Some(info) = line.strip_prefix("CODEANY_CORE ") {
+            let endpoints: Endpoints = serde_json::from_str(info).context("CodeAny returned an invalid service address")?;
+            if [&endpoints.core, &endpoints.agent].iter().any(|e| e.port == 0 || e.token.is_empty()) {
+                bail!("CodeAny returned an incomplete service address");
+            }
+            return Ok(Setup::Ready(endpoints));
         }
         if let Some(target) = line.strip_prefix("CODEANY_NEED_UPLOAD ") {
-            return Ok(Setup::NeedUpload(target.trim().to_string()));
+            if ["linux_x86_64", "linux_aarch64", "macos_aarch64", "macos_x86_64"].contains(&target) {
+                return Ok(Setup::NeedUpload(target.to_string()));
+            }
+            bail!("CodeAny has no server package for {target}");
         }
     }
     bail!(t("the server did not start its agent service"))
 }
 
-async fn setup(server: &Server) -> Result<Endpoint> {
-    let script = setup_script().into_bytes();
-    let target = match parse_setup(&run(server, "sh -s", script.clone(), SETUP_TIMEOUT).await?)? {
-        Setup::Ready(endpoint) => return Ok(endpoint),
+async fn setup(server: &Server) -> Result<Endpoints> {
+    let script = include_bytes!("../packaging/ssh/serve.sh");
+    let upload = format!("package-{}", uuid::Uuid::new_v4().simple());
+    let version = env!("CARGO_PKG_VERSION");
+    let cdn = cdn().replace('\'', "'\\''");
+    let command = format!("sh -s -- '{version}' '{cdn}' '{upload}'");
+    let start = async || parse_setup(&run(server, &command, script.to_vec(), SETUP_TIMEOUT).await?);
+    let target = match start().await? {
+        Setup::Ready(endpoints) => return Ok(endpoints),
         Setup::NeedUpload(target) => target,
     };
-    // The server does not reach GitHub: download here, copy it over.
-    let binary = download(&target).await?;
-    let receive = format!("sh -c 'umask 077; mkdir -p \"$HOME/{REMOTE_DIR}\" && cat > \"$HOME/{REMOTE_DIR}/agl.upload\"'");
-    run(server, &receive, binary, SETUP_TIMEOUT).await?;
-    match parse_setup(&run(server, "sh -s", script, SETUP_TIMEOUT).await?)? {
-        Setup::Ready(endpoint) => Ok(endpoint),
+    let package = download_core(&target).await?;
+    let receive = format!(r#"umask 077; cd "$HOME/{REMOTE_DIR}" && cat > '{upload}'"#);
+    run(server, &receive, package, SETUP_TIMEOUT).await?;
+    let result = start().await;
+    // If another client installed CodeAny in the meantime our upload was unused.
+    let _ = run(server, &format!(r#"rm -f "$HOME/{REMOTE_DIR}/{upload}""#), Vec::new(), TEST_TIMEOUT).await;
+    match result? {
+        Setup::Ready(endpoints) => Ok(endpoints),
         Setup::NeedUpload(_) => bail!(t("the server could not install its agent service")),
     }
 }
 
-/// agl for `target`, of this CodeAny's version: downloaded once, checked
-/// against the checksum published next to it.
-async fn download(target: &str) -> Result<Vec<u8>> {
+/// CodeAny for servers for `target` (`linux_x86_64`…), of this version: the
+/// package, checked against its checksum. `CODEANY_SERVER_PACKAGE` names a
+/// package to bring instead (a build not published yet).
+async fn download_core(target: &str) -> Result<Vec<u8>> {
     use sha2::Digest as _;
-    if !["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"].contains(&target) {
-        bail!("no agent service is published for {target}");
+    if let Ok(path) = std::env::var("CODEANY_SERVER_PACKAGE") {
+        return std::fs::read(&path).with_context(|| format!("cannot read {path}"));
     }
-    let version = agl::protocol::VERSION;
-    let cache = crate::paths::home().join("ssh").join(format!("agl-{version}-{target}"));
-    let url = format!("{RELEASES}/v{version}/agl-{target}");
+    let version = env!("CARGO_PKG_VERSION");
+    let url = format!("{}/releases/{version}/codeany-server_{version}_{target}.tar.gz", cdn());
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(SETUP_TIMEOUT).build()?;
     let get = async |url: &str| client.get(url).send().await?.error_for_status()?.bytes().await;
-    let failed = || tf("Neither the server nor this machine could download the agent service ({url})", &[("url", url.clone())]);
-    let want = get(&format!("{url}.sha256")).await.with_context(failed)?;
+    let want = get(&format!("{url}.sha256")).await.with_context(|| format!("no CodeAny for servers at {url}"))?;
     let want = String::from_utf8_lossy(&want).split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-    let sum = |bytes: &[u8]| sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    if let Ok(bytes) = std::fs::read(&cache) {
-        if sum(&bytes) == want {
-            return Ok(bytes);
-        }
-    }
-    let bytes = get(&url).await.with_context(failed)?.to_vec();
-    if sum(&bytes) != want {
+    let bytes = get(&url).await.with_context(|| format!("cannot download {url}"))?.to_vec();
+    let sum = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if sum != want {
         bail!("checksum mismatch for {url}");
     }
-    if let Some(dir) = cache.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&cache, &bytes);
     Ok(bytes)
 }
 
@@ -688,11 +700,13 @@ impl AsyncWrite for Pipe {
     }
 }
 
-/// A WebSocket to the daemon at `endpoint` on `server`.
-async fn tunnel(server: &Server, endpoint: &Endpoint) -> Result<remote::Ws> {
+async fn tunnel(server: &Server, endpoints: &Endpoints, core: bool) -> Result<remote::Ws> {
+    let (endpoint, path) = if core { (&endpoints.core, "sync") } else { (&endpoints.agent, "ws") };
+    let mut url = url::Url::parse(&format!("ws://127.0.0.1:{}/{path}", endpoint.port))?;
+    url.query_pairs_mut().append_pair("token", &endpoint.token);
     let mut tries = 0;
     loop {
-        match tunnel_once(server, endpoint).await {
+        match tunnel_once(server, endpoint, url.as_str()).await {
             Err(err) => match retry_after(&err, &mut tries) {
                 Some(wait) => tokio::time::sleep(wait).await,
                 None => return Err(err),
@@ -702,7 +716,7 @@ async fn tunnel(server: &Server, endpoint: &Endpoint) -> Result<remote::Ws> {
     }
 }
 
-async fn tunnel_once(server: &Server, endpoint: &Endpoint) -> Result<remote::Ws> {
+async fn tunnel_once(server: &Server, endpoint: &Endpoint, url: &str) -> Result<remote::Ws> {
     let mut child = ssh(server)
         .arg("-W")
         .arg(format!("127.0.0.1:{}", endpoint.port))
@@ -714,7 +728,6 @@ async fn tunnel_once(server: &Server, endpoint: &Endpoint) -> Result<remote::Ws>
         .context(t("cannot run ssh; is OpenSSH installed?"))?;
     let mut stderr = child.stderr.take().expect("piped");
     let pipe = Pipe { stdin: child.stdin.take().expect("piped"), stdout: child.stdout.take().expect("piped"), _child: child };
-    let url = format!("ws://127.0.0.1:{}/ws?token={}", endpoint.port, endpoint.token);
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::client_async(url, pipe)).await {
         Ok(Ok((ws, _))) => {
             // Nothing reads what ssh says from here on; it must not fill up.
@@ -745,21 +758,50 @@ fn removed() -> anyhow::Error {
     anyhow!(t("this server was removed from Settings → Devices"))
 }
 
-/// A WebSocket to the agl daemon of `machine`, set up and started as needed.
-pub async fn connect(machine: &str) -> Result<remote::Ws> {
+/// Forward to one of the two services embedded in the remote CodeAny
+/// process. Concurrent first connections share the installation and startup.
+pub async fn connect(machine: &str, core: bool) -> Result<remote::Ws> {
     let server = server_of(machine).ok_or_else(removed)?;
-    // The daemon as last started, most likely still there.
-    let known = ENDPOINTS.lock().unwrap().get(&server.id).cloned();
-    if let Some(endpoint) = known {
-        if let Ok(ws) = tunnel(&server, &endpoint).await {
+    let lock = SETTING_UP.lock().unwrap().entry(server.id.clone()).or_default().clone();
+    let _guard = lock.lock().await;
+    let cached = ENDPOINTS.lock().unwrap().get(&server.id).cloned();
+    if let Some(known) = cached {
+        if let Ok(ws) = tunnel(&server, &known, core).await {
             return Ok(ws);
         }
         ENDPOINTS.lock().unwrap().remove(&server.id);
     }
-    let endpoint = setup(&server).await?;
-    let ws = tunnel(&server, &endpoint).await?;
-    ENDPOINTS.lock().unwrap().insert(server.id.clone(), endpoint);
+    let endpoints = setup(&server).await?;
+    let ws = tunnel(&server, &endpoints, core).await?;
+    if server_of(machine).is_none_or(|now| !now.same_connection(&server)) {
+        bail!("the SSH server changed during connection");
+    }
+    ENDPOINTS.lock().unwrap().insert(server.id.clone(), endpoints);
     Ok(ws)
+}
+
+/// Enroll this particular SSH server when its owner explicitly selects
+/// sharing. Only a single-use invitation crosses SSH, on stdin. The
+/// account's device credential always stays with its issuing device.
+pub async fn share_with_account(id: &str) -> Result<String> {
+    let machine = format!("{PREFIX}{id}");
+    let server = server_of(&machine).ok_or_else(removed)?;
+    drop(connect(&machine, true).await?);
+    if server_of(&machine).is_none_or(|s| !s.same_connection(&server)) {
+        bail!("the SSH server changed during setup");
+    }
+    let client = remote::client().map_err(|err| anyhow!(err))?;
+    let invitation = client.create_pairing_code().await?;
+    let request = json!({
+        "server": client.server().as_str(),
+        "account_id": client.credential().account_id,
+        "code": invitation.code,
+    });
+    let command = r#"export CODEANY_HOME="$HOME/.codeany"
+bin="$CODEANY_HOME/remote/codeany"
+if [ ! -x "$bin" ]; then bin=$(command -v codeany || echo /Applications/CodeAny.app/Contents/MacOS/codeany); fi
+exec "$bin" service enroll-ssh"#;
+    run(&server, command, serde_json::to_vec(&request)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
 }
 
 // ---- What CodeAny on a device would do --------------------------------------
@@ -898,7 +940,7 @@ mod tests {
 
     #[test]
     fn a_removed_server_is_known_by_where_it_was() {
-        let was = Removed { id: "a".into(), host: "47.0.0.1".into(), user: Some("root".into()), port: None };
+        let was = Removed { id: "a".into(), host: "47.0.0.1".into(), user: Some("root".into()), port: None, core: false };
         let same = Server { user: Some("root".into()), ..server("47.0.0.1") };
         assert!(was.was(&same) && was.was(&Server { port: Some(22), name: "renamed".into(), ..same.clone() }));
         assert!(!was.was(&Server { port: Some(2222), ..same.clone() }));
@@ -908,28 +950,32 @@ mod tests {
 
     #[test]
     fn only_published_builds_are_servers() {
-        assert_eq!(target_of("Linux x86_64"), Some("linux-x64"));
-        assert_eq!(target_of("Linux aarch64"), Some("linux-arm64"));
-        assert_eq!(target_of("Darwin arm64"), Some("darwin-arm64"));
+        assert_eq!(target_of("Linux x86_64"), Some("linux_x86_64"));
+        assert_eq!(target_of("Linux aarch64"), Some("linux_aarch64"));
+        assert_eq!(target_of("Darwin arm64"), Some("macos_aarch64"));
+        assert_eq!(target_of("Darwin x86_64"), Some("macos_x86_64"));
         assert_eq!(target_of("FreeBSD amd64"), None);
         assert_eq!(target_of(""), None);
     }
 
     #[test]
     fn setup_output_is_read_past_a_greeting() {
-        let out = "Welcome to Ubuntu\nCODEANY_ENDPOINT {\"pid\":7,\"port\":40123,\"token\":\"abc\",\"version\":\"0.3.24\"}\n";
-        let Ok(Setup::Ready(endpoint)) = parse_setup(out) else { panic!("no endpoint") };
-        assert_eq!(endpoint, Endpoint { port: 40123, token: "abc".into() });
-        assert!(matches!(parse_setup("CODEANY_NEED_UPLOAD linux-x64\n"), Ok(Setup::NeedUpload(t)) if t == "linux-x64"));
+        let info = r#"{"pid":9,"port":40200,"token":"sync","agent":{"port":40123,"token":"agent"}}"#;
+        let Ok(Setup::Ready(endpoints)) = parse_setup(&format!("Welcome\nCODEANY_CORE {info}\n")) else { panic!("no endpoints") };
+        assert_eq!(endpoints.agent, Endpoint { port: 40123, token: "agent".into() });
+        assert_eq!(endpoints.core, Endpoint { port: 40200, token: "sync".into() });
+        assert!(matches!(parse_setup("CODEANY_NEED_UPLOAD linux_aarch64\n"), Ok(Setup::NeedUpload(t)) if t == "linux_aarch64"));
+        assert!(parse_setup("CODEANY_NEED_UPLOAD ../package").is_err());
+        assert!(parse_setup(&format!("CODEANY_CORE {}", info.replace("sync", ""))).is_err());
         assert!(parse_setup("nothing\n").is_err());
     }
 
     /// `CODEANY_SSH_TEST_HOST=<host> cargo test live_server -- --ignored --nocapture`
     /// adds that server (`CODEANY_HOME` should be a scratch folder), tests
-    /// it, and installs and starts agl on it, as Settings does.
+    /// it, and installs and starts CodeAny on it, as Settings does.
     #[test]
     #[ignore]
-    fn live_server_runs_agl() {
+    fn live_server_runs_codeany() {
         use futures::executor::block_on;
         let host = std::env::var("CODEANY_SSH_TEST_HOST").expect("CODEANY_SSH_TEST_HOST");
         let server = save(Server { name: "live".into(), host, ..Server::default() }).unwrap();
@@ -952,10 +998,8 @@ mod tests {
         let cat = crate::exec::run(Some(&machine), &dir, &["cat", &remote.to_string_lossy()], &[]).unwrap();
         assert_eq!(cat.stdout, "hello");
 
-        // What CodeAny serves on a device is not there, and says so at once.
-        let started = std::time::Instant::now();
-        assert!(block_on(crate::agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE).call("threads.list", json!({}))).is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let threads = block_on(crate::agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE).call("threads.list", json!({}))).unwrap();
+        assert!(threads.is_array());
 
         // Renamed: the connection stays. Pointed elsewhere: it is dropped.
         save(Server { name: "renamed".into(), ..server.clone() }).unwrap();
@@ -996,10 +1040,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn setup_script_is_filled_in() {
-        let script = setup_script();
-        assert!(!script.contains("__"));
-        assert!(script.contains(agl::protocol::VERSION));
-    }
 }

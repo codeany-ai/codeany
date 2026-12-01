@@ -1,22 +1,41 @@
-//! `codeany service install|uninstall|status`: run `codeany serve` at boot
+//! `codeany service install|uninstall|status|stop`: run `codeany serve` at boot
 //! or login, for a machine CodeAny serves without anyone at it: a systemd
 //! user service on Linux (lingering, so it runs with no one logged in), a
 //! LaunchAgent on macOS.
 //!
-//! Where the app runs, it is the engine itself and needs none of this: it
-//! keeps running without a window, and a `codeany serve` steps aside for it.
+//! The desktop and CLI both connect to the same background service.
 
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 
-const USAGE: &str = "usage: codeany service install|uninstall|status";
+const USAGE: &str = "usage: codeany service install|uninstall|status|stop";
 
 pub fn run(args: &[String]) -> i32 {
     let result = match args.get(1).map(String::as_str) {
-        Some("install") => install(),
-        Some("uninstall") => uninstall(),
+        Some("install") => install().map(|_| {
+            let _ = std::fs::remove_file(opt_out());
+        }),
+        Some("uninstall") => uninstall().and_then(|_| {
+            std::fs::create_dir_all(crate::paths::home())?;
+            Ok(std::fs::write(opt_out(), b"")?)
+        }),
         Some("status") => status(),
+        Some("stop") => crate::device_cli::stop_from_cli(),
+        // Used by SSH bootstrap to distinguish a live matching owner from
+        // a stale file after a crash or PID reuse.
+        Some("probe") => probe(),
+        // Windows locks an executable while its service is running.
+        #[cfg(windows)]
+        Some("prepare-update") => match windows_stop_owner(args.get(2).map(PathBuf::from)) {
+            Ok(true) => return 10,
+            Ok(false) => return 0,
+            Err(error) => Err(error),
+        },
+        #[cfg(windows)]
+        Some("remove-owned") => scheduler("remove-owned", false).map(|_| ()),
+
+        Some("enroll-ssh") => enroll_ssh(),
         _ => {
             eprintln!("{USAGE}");
             return 2;
@@ -31,8 +50,38 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+fn opt_out() -> PathBuf {
+    crate::paths::home().join("service-disabled")
+}
+
+/// Installed desktop builds register the service on first launch. Custom
+/// homes and development builds start a private process on demand.
+#[cfg(feature = "app")]
+pub fn start_for_desktop() -> Result<bool> {
+    if cfg!(debug_assertions) || std::env::var_os("CODEANY_HOME").is_some() || opt_out().exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(crate::paths::home())?;
+    #[cfg(target_os = "macos")]
+    if !executable()?
+        .ancestors()
+        .any(|p| p.extension().is_some_and(|s| s == "app"))
+    {
+        return Ok(false);
+    }
+    install()?;
+    Ok(true)
+}
+
 /// This binary, as the service starts it.
 fn executable() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(path);
+    }
     let exe = std::env::current_exe().context("find this program")?;
     Ok(exe.canonicalize().unwrap_or(exe))
 }
@@ -42,14 +91,69 @@ fn running() -> bool {
     crate::device_cli::call(None, "workspaces.list", serde_json::json!({})).is_ok()
 }
 
+fn enroll_ssh() -> Result<()> {
+    use std::io::Read as _;
+    let params: serde_json::Value = serde_json::from_reader(std::io::stdin().lock().take(8192))?;
+    let value = crate::device_cli::desktop_call("devices.enroll_ssh", params)?;
+    println!(
+        "{}",
+        value
+            .as_str()
+            .context("CodeAny returned no enrollment result")?
+    );
+    Ok(())
+}
+
+fn probe() -> Result<()> {
+    let info = crate::device_cli::desktop_call("hello", serde_json::Value::Null)?;
+    let endpoints: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(crate::sync::core_file())?)?;
+    if info["pid"].as_u64().is_none()
+        || info["pid"] != endpoints["pid"]
+        || endpoints["agent"]["port"].as_u64().is_none()
+    {
+        bail!("the background service is starting");
+    }
+    println!("{}", info["version"].as_str().context("missing version")?);
+    Ok(())
+}
+
 fn status() -> Result<()> {
+    #[cfg(windows)]
+    let installed = scheduler("status", false)? == "installed";
+    #[cfg(not(windows))]
     let installed = unit_path().is_some_and(|p| p.exists());
-    println!("service: {}", if installed { "installed" } else { "not installed" });
-    println!("CodeAny here: {}", if running() { "running" } else { "not running" });
+    println!(
+        "service: {}",
+        if installed {
+            "installed"
+        } else {
+            "not installed"
+        }
+    );
+    println!(
+        "CodeAny here: {}",
+        if running() { "running" } else { "not running" }
+    );
     if let Some(path) = unit_path().filter(|p| p.exists()) {
         println!("unit: {}", path.display());
     }
     Ok(())
+}
+
+/// Multiple installs under one login can run with different data folders.
+/// Keep the existing service name for the release profile.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn profile_suffix() -> String {
+    use sha2::Digest as _;
+    let home = crate::paths::home();
+    if home == crate::paths::user_home().join(".codeany") {
+        return String::new();
+    }
+    let root = std::path::absolute(&home).unwrap_or(home);
+    let root = root.canonicalize().unwrap_or(root);
+    let digest = sha2::Sha256::digest(root.as_os_str().as_encoded_bytes());
+    format!("-{}", &format!("{digest:x}")[..16])
 }
 
 // ---- Linux: systemd --user --------------------------------------------------
@@ -60,14 +164,22 @@ fn unit_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| crate::paths::user_home().join(".config"));
-    Some(config.join("systemd/user/codeany.service"))
+    Some(config.join(format!("systemd/user/codeany{}.service", profile_suffix())))
 }
 
 #[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> Result<()> {
-    let output = crate::command("systemctl").arg("--user").args(args).output().context("run systemctl")?;
+    let output = crate::command("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .context("run systemctl")?;
     if !output.status.success() {
-        bail!("systemctl --user {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
+        bail!(
+            "systemctl --user {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     Ok(())
 }
@@ -78,34 +190,58 @@ fn install() -> Result<()> {
     let path = unit_path().expect("a unit path on Linux");
     let home = crate::paths::home();
     let mut env = String::new();
+    // Escape the service manager's unit syntax and specifier expansion.
+    let quote = |path: &std::path::Path| -> Result<String> {
+        let s = path.to_str().context("invalid service path")?;
+        anyhow::ensure!(!s.contains(['\n', '\r']), "invalid service path");
+        Ok(s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%"))
+    };
     // A data folder set for this shell stays the service's.
     if std::env::var_os("CODEANY_HOME").is_some() {
-        env.push_str(&format!("Environment=\"CODEANY_HOME={}\"\n", home.display()));
+        env.push_str(&format!("Environment=\"CODEANY_HOME={}\"\n", quote(&home)?));
     }
     let unit = format!(
         "[Unit]\nDescription=CodeAny\nAfter=network-online.target\nWants=network-online.target\n\n\
          [Service]\nExecStart=\"{}\" serve\n{env}Restart=on-failure\nRestartSec=5\n\n\
          [Install]\nWantedBy=default.target\n",
-        exe.display()
+        quote(&exe)?.replace('$', "$$")
     );
     std::fs::create_dir_all(path.parent().expect("a folder"))?;
     std::fs::write(&path, unit)?;
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", "codeany.service"])?;
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let args = if running() {
+        vec!["enable", name]
+    } else {
+        vec!["enable", "--now", name]
+    };
+    systemctl(&args)?;
     // Keep running with no one logged in (a server).
     let user = std::env::var("USER").unwrap_or_default();
-    let linger = crate::command("loginctl").args(["enable-linger", &user]).output();
+    let linger = crate::command("loginctl")
+        .args(["enable-linger", &user])
+        .output();
     if !linger.is_ok_and(|o| o.status.success()) {
-        eprintln!("codeany: could not enable lingering; CodeAny runs while {user} is logged in (`sudo loginctl enable-linger {user}` keeps it running)");
+        eprintln!(
+            "codeany: could not enable lingering; CodeAny runs while {user} is logged in (`sudo loginctl enable-linger {user}` keeps it running)"
+        );
     }
-    println!("CodeAny runs as a service now (`systemctl --user status codeany`, logs: `journalctl --user -u codeany`)");
+    println!(
+        "CodeAny runs as a service now (`systemctl --user status codeany`, logs: `journalctl --user -u codeany`)"
+    );
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn uninstall() -> Result<()> {
     let path = unit_path().expect("a unit path on Linux");
-    let _ = systemctl(&["disable", "--now", "codeany.service"]);
+    let _ = systemctl(&[
+        "disable",
+        "--now",
+        path.file_name().unwrap().to_str().unwrap(),
+    ]);
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
@@ -117,11 +253,13 @@ fn uninstall() -> Result<()> {
 // ---- macOS: a LaunchAgent ----------------------------------------------------
 
 #[cfg(target_os = "macos")]
-const LABEL: &str = "ai.codeany.serve";
+fn label() -> String {
+    format!("ai.codeany.serve{}", profile_suffix())
+}
 
 #[cfg(target_os = "macos")]
 fn unit_path() -> Option<PathBuf> {
-    Some(crate::paths::user_home().join(format!("Library/LaunchAgents/{LABEL}.plist")))
+    Some(crate::paths::user_home().join(format!("Library/LaunchAgents/{}.plist", label())))
 }
 
 #[cfg(target_os = "macos")]
@@ -132,9 +270,15 @@ fn domain() -> String {
 
 #[cfg(target_os = "macos")]
 fn install() -> Result<()> {
+    std::fs::create_dir_all(crate::paths::home())?;
     let exe = executable()?;
     let path = unit_path().expect("a plist path on macOS");
-    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let label = label();
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
     let log = crate::paths::home().join("serve.log");
     let mut env = String::new();
     if std::env::var_os("CODEANY_HOME").is_some() {
@@ -143,12 +287,36 @@ fn install() -> Result<()> {
             escape(&crate::paths::home().to_string_lossy())
         );
     }
-    // Started again if it fails, not when it stops for the app (`yield`).
+    // launchd can attribute a desktop app's background job to its signed
+    // bundle even though it is launched at login without a window.
+    let association = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| p.file_name().is_some_and(|name| name == "Contents"))
+        .and_then(|p| {
+            crate::command("/usr/bin/plutil")
+                .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+                .arg(p.join("Info.plist"))
+                .output()
+                .ok()
+        })
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .filter(|id| matches!(id.trim(), "ai.codeany.desktop" | "ai.codeany.desktop.dev"))
+        .map(|id| {
+            format!(
+                "<key>AssociatedBundleIdentifiers</key><array><string>{}</string></array>",
+                id.trim()
+            )
+        })
+        .unwrap_or_default();
+    // A deliberate shutdown stays stopped until the next launch/login.
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>Label</key><string>{LABEL}</string>
+<key>Label</key><string>{label}</string>
+{association}
 <key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>
 {env}<key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -160,11 +328,39 @@ fn install() -> Result<()> {
         log = escape(&log.to_string_lossy()),
     );
     std::fs::create_dir_all(path.parent().expect("a folder"))?;
-    let _ = crate::command("launchctl").args(["bootout", &format!("{}/{LABEL}", domain())]).output();
+    let job = format!("{}/{label}", domain());
+    if std::fs::read_to_string(&path).is_ok_and(|s| s == plist)
+        && crate::command("launchctl")
+            .args(["print", &job])
+            .output()?
+            .status
+            .success()
+    {
+        if !running() {
+            let result = crate::command("launchctl")
+                .args(["kickstart", &job])
+                .output()?;
+            anyhow::ensure!(
+                result.status.success(),
+                "launchctl kickstart: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return Ok(());
+    }
+    let _ = crate::command("launchctl")
+        .args(["bootout", &format!("{}/{label}", domain())])
+        .output();
     std::fs::write(&path, plist)?;
-    let output = crate::command("launchctl").args(["bootstrap", &domain()]).arg(&path).output()?;
+    let output = crate::command("launchctl")
+        .args(["bootstrap", &domain()])
+        .arg(&path)
+        .output()?;
     if !output.status.success() {
-        bail!("launchctl bootstrap: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!(
+            "launchctl bootstrap: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     println!("CodeAny runs at login now (log: {})", log.display());
     Ok(())
@@ -173,7 +369,10 @@ fn install() -> Result<()> {
 #[cfg(target_os = "macos")]
 fn uninstall() -> Result<()> {
     let path = unit_path().expect("a plist path on macOS");
-    let _ = crate::command("launchctl").args(["bootout", &format!("{}/{LABEL}", domain())]).output();
+    let label = label();
+    let _ = crate::command("launchctl")
+        .args(["bootout", &format!("{}/{label}", domain())])
+        .output();
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
@@ -181,19 +380,113 @@ fn uninstall() -> Result<()> {
     Ok(())
 }
 
-// ---- Elsewhere ---------------------------------------------------------------
+// ---- Windows: per-user Task Scheduler entry -------------------------------
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
 fn unit_path() -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn windows_stop_owner(target: Option<PathBuf>) -> Result<bool> {
+    let Ok(owner) = crate::device_cli::desktop_call("hello", serde_json::Value::Null) else {
+        return Ok(false);
+    };
+    let Some(owner_path) = owner["executable"].as_str() else {
+        return Ok(false);
+    };
+    let target = match target {
+        Some(path) => path,
+        None => executable()?,
+    };
+    if std::fs::canonicalize(owner_path)? != target.canonicalize()? {
+        return Ok(false);
+    }
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let pid = owner["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .context("missing CodeAny PID")?;
+    // Acquire a wait handle to this exact process before shutting it down.
+    // Releasing the engine lock precedes Windows unmapping its executable.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    anyhow::ensure!(
+        !handle.is_null(),
+        "cannot wait for CodeAny to exit: {}",
+        std::io::Error::last_os_error()
+    );
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    crate::device_cli::stop_core()?;
+    let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), 20_000) };
+    anyhow::ensure!(
+        status == WAIT_OBJECT_0,
+        "CodeAny is still using its installed executable"
+    );
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn scheduler(action: &str, start: bool) -> Result<String> {
+    use base64::Engine as _;
+    let script: Vec<u8> = include_str!("../packaging/windows/service.ps1")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    let mut command = crate::command("powershell.exe");
+    let output = command
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env("CODEANY_TASK_ACTION", action)
+        .env("CODEANY_TASK_START", if start { "1" } else { "0" })
+        .env("CODEANY_TASK_EXE", std::env::current_exe()?)
+        .env(
+            "CODEANY_TASK_HOME",
+            std::path::absolute(crate::paths::home())?,
+        )
+        .output()
+        .context("run Windows Task Scheduler")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Windows Task Scheduler: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(windows)]
+fn install() -> Result<()> {
+    std::fs::create_dir_all(crate::paths::home())?;
+    scheduler("install", !running())?;
+    println!("CodeAny runs at login for this Windows user.");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn uninstall() -> Result<()> {
+    scheduler("remove", false)?;
+    if !windows_stop_owner(None)? && running() {
+        crate::device_cli::stop_core()?;
+    }
+    Ok(())
+}
+
+// ---- Elsewhere ---------------------------------------------------------------
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn unit_path() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn install() -> Result<()> {
     bail!("not on this system yet: start `codeany serve` with the Task Scheduler")
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn uninstall() -> Result<()> {
     bail!("not on this system yet")
 }

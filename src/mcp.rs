@@ -44,7 +44,7 @@ pub fn run() -> i32 {
 fn answer(method: &str, params: &Value) -> Result<Value> {
     match method {
         "initialize" => Ok(json!({
-            "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL),
+            "protocolVersion": match params["protocolVersion"].as_str() { Some(version @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => version, _ => PROTOCOL },
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "codeany", "version": env!("CARGO_PKG_VERSION") },
             "instructions": "CodeAny runs coding agents on the user's devices. Start a thread on a device \
@@ -113,6 +113,13 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": thread, "device": device } },
         },
         {
+            "name": "wait_for_turn",
+            "description": "Wait up to 10 minutes for a previously submitted turn, identified by the thread and turn IDs returned when wait was false.",
+            "inputSchema": { "type":"object", "required":["thread_id","turn_id"], "properties":{
+                "thread_id": thread,"turn_id":{"type":"string"},"device":device
+            } },
+        },
+        {
             "name": "stop_thread",
             "description": "Stop a thread's running turn.",
             "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": thread, "device": device } },
@@ -131,7 +138,7 @@ fn call_tool(name: &str, args: &Value) -> Result<String> {
     let wait = args["wait"].as_bool().unwrap_or(true);
     let follow = |id: u64, turn_id: &str| -> Result<String> {
         if !wait {
-            return Ok(format!("Sent. Thread {id}; read it with get_thread."));
+            return Ok(serde_json::to_string(&json!({"thread_id":id,"turn_id":turn_id}))?);
         }
         Ok(match thread_cli::wait_for(device, id, turn_id, Some(WAIT))? {
             Some(ended) => match ended.error {
@@ -167,6 +174,14 @@ fn call_tool(name: &str, args: &Value) -> Result<String> {
             let update = thread_cli::fetch(device, id()?)?;
             let title = update.meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
             Ok(format!("# {title}\nstate: {}\n\n{}", thread_cli::state(&update.live), thread_cli::transcript(&update.items)))
+        }
+        "wait_for_turn" => {
+            let id = id()?;
+            let turn_id = args["turn_id"].as_str().ok_or_else(|| anyhow!("turn_id is required"))?;
+            Ok(match thread_cli::wait_for(device, id, turn_id, Some(WAIT))? {
+                Some(ended) => serde_json::to_string(&json!({"thread_id":id,"turn_id":turn_id,"reply":ended.reply,"error":ended.error}))?,
+                None => format!("Thread {id} is still working."),
+            })
         }
         "stop_thread" => {
             crate::device_cli::call(device, "threads.stop", json!({ "id": id()? }))?;

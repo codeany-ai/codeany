@@ -27,21 +27,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$PROFILE/codeany" "$APP/Contents/MacOS/codeany"
 cp "assets/$ICON.icns" "$APP/Contents/Resources/"
-cat > "$APP/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>$NAME</string>
-  <key>CFBundleDisplayName</key><string>$NAME</string>
-  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleExecutable</key><string>codeany</string>
-  <key>CFBundleIconFile</key><string>$ICON</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>CodeAny connects directly to your other devices on the same network, so using them is fast and stays off the internet.</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
-</dict></plist>
-PLIST
+sed -e "s|@NAME@|$NAME|g" -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" \
+    -e "s|@VERSION@|$VERSION|g" -e "s|@ICON_ENTRY@|<key>CFBundleIconFile</key><string>$ICON</string>|g" \
+    packaging/macos/Info.plist.in > "$APP/Contents/Info.plist"
+# Debug builds need their own bundle identity for macOS privacy prompts too.
+# The release pipeline signs the finished bundle after adding Sparkle.
+if [ "$PROFILE" != release ]; then
+    /usr/bin/codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
+fi
 echo "$APP"

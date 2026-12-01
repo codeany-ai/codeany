@@ -25,10 +25,6 @@ pub(crate) const EMOJIS: &[&str] = &[
     "🐼", "🍎", "☕", "🎯", "🧠",
 ];
 
-/// Id prefix of the one workspace an older CodeAny (without workspaces)
-/// offers: all of that device's conversations.
-pub(crate) use crate::threads::LEGACY_WORKSPACE as LEGACY;
-
 pub enum WorkspaceMenuEvent {
     Activate(String),
     /// Show the workspace in a window of its own.

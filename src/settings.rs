@@ -18,6 +18,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde_json::json;
+
+use crate::desktop_devices::{self, call as device_call};
 
 use crate::{
     agent_icons::agent_icon,
@@ -238,6 +241,8 @@ pub struct Settings {
     autostart_error: Option<String>,
     /// Every device, while Devices is shown.
     devices: Option<Result<Vec<remote::Device>, String>>,
+    loading_devices: bool,
+    device_state: Option<desktop_devices::State>,
     /// A sign-in, sign-out or other device action is under way.
     busy: bool,
     /// The last device action's failure.
@@ -245,11 +250,11 @@ pub struct Settings {
     name_input: Option<Entity<InputState>>,
     /// The authorization code pasted to connect a device.
     auth_input: Option<Entity<InputState>>,
-    /// The connection code typed to verify one.
     /// The SSH server being added or changed, with its inputs.
     ssh_form: Option<ssh_pane::SshForm>,
     /// Why a server could not be removed.
     ssh_error: Option<String>,
+    ssh_shares: HashMap<String, ssh_pane::Share>,
     /// Enter in each input does what its button does.
     _input_subscriptions: Vec<Subscription>,
     /// The device being renamed.
@@ -337,12 +342,15 @@ impl Settings {
             autostart: None,
             autostart_error: None,
             devices: None,
+            loading_devices: false,
+            device_state: None,
             busy: false,
             device_error: None,
             name_input: None,
             auth_input: None,
             ssh_form: None,
             ssh_error: None,
+            ssh_shares: HashMap::new(),
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
@@ -462,7 +470,7 @@ impl Settings {
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
-        if section == Section::Devices {
+        if matches!(section, Section::Devices | Section::General) {
             self.watch_devices(cx);
         }
         cx.notify();
@@ -664,16 +672,19 @@ impl Settings {
     }
 
     fn render_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(state) = &self.device_state else {
+            return div().when_some(self.device_error.clone(), |view, err| view.child(Self::error_banner(err, cx)));
+        };
         let input = self.port_input.get_or_insert_with(|| cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(peer::default_port().to_string());
-            if let Some(port) = peer::configured_port() {
-                state.set_value(port.to_string(), window, cx);
+            let mut input = InputState::new(window, cx).placeholder(state.default_port.to_string());
+            if let Some(port) = state.configured_port {
+                input.set_value(port.to_string(), window, cx);
             }
-            state
+            input
         })).clone();
-        let port_override = peer::port_override();
-        let mut hint = t("Leave blank to use the default. Changes take effect after restarting CodeAny.").to_string();
-        if let Some(port) = peer::port() {
+        let port_override = state.port_override;
+        let mut hint = t("Leave blank to use the default. Restart the CodeAny background service to apply changes.").to_string();
+        if let Some(port) = state.port {
             hint.push(' ');
             hint.push_str(&tf("Listening on TCP {port}.", &[("port", port.to_string())]));
         }
@@ -684,15 +695,24 @@ impl Settings {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let value = input.read(cx).value();
                     let value = value.trim();
-                    let result = if value.is_empty() {
-                        peer::save_port(None).map_err(|err| err.to_string())
+                    let port = if value.is_empty() {
+                        None
+                    } else if let Ok(port) = value.parse::<std::num::NonZeroU16>() {
+                        Some(port)
                     } else {
-                        value.parse::<std::num::NonZeroU16>()
-                            .map_err(|_| t("Enter a port from 1 to 65535.").to_string())
-                            .and_then(|port| peer::save_port(Some(port)).map_err(|err| err.to_string()))
+                        this.port_error = Some(t("Enter a port from 1 to 65535.").into());
+                        this.port_saved = false;
+                        cx.notify();
+                        return;
                     };
-                    this.port_saved = result.is_ok();
-                    this.port_error = result.err();
+                    cx.spawn(async move |this, cx| {
+                        let result = device_call::<()>("devices.save_port", json!(port)).await;
+                        this.update(cx, |this, cx| {
+                            this.port_saved = result.is_ok();
+                            this.port_error = result.err().map(|err| err.to_string());
+                            cx.notify();
+                        }).ok();
+                    }).detach();
                     cx.notify();
                 })))
             .into_any_element();
@@ -735,10 +755,10 @@ impl Settings {
                 div().text_size(TEXT).child(t("Managed by CODEANY_PEER_PORT.")),
             ))
             .when(self.port_saved, |this| this.child(
-                div().text_size(TEXT).child(t("Port saved. Restart CodeAny to apply it.")),
+                div().text_size(TEXT).child(t("Port saved. Restart the CodeAny background service to apply it.")),
             ))
             .when_some(self.port_error.clone(), |this, err| this.child(Self::error_banner(err, cx)))
-            .when_some(peer::listen_error(), |this, err| this.child(Self::error_banner(
+            .when_some(state.listen_error.clone(), |this, err| this.child(Self::error_banner(
                 format!("{} {err}", t("Could not listen for device connections.")),
                 cx,
             )))
@@ -2432,40 +2452,49 @@ impl Render for Settings {
 impl Settings {
     /// Keep the device list and sign-in state fresh while Devices is shown.
     fn watch_devices(&mut self, cx: &mut Context<Self>) {
-        self.load_devices(cx);
+        if self.section == Section::Devices {
+            self.load_devices(cx);
+        }
         self._devices_poll = Some(cx.spawn(async move |this, cx| {
-            let mut tick = 0u32;
+            let mut tick = 0;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                tick += 1;
-                // Rendering Devices starts this again; stop a while after,
-                // unless a browser sign-in is still under way.
-                let pending = remote::login_status() == remote::Login::Pending;
+                let state = device_call::<desktop_devices::State>("devices.state", json!({})).await;
                 let Ok(showing) = this.update(cx, |this, cx| {
-                    // A browser sign-in finishing, a request arriving.
-                    cx.notify();
-                    if tick % 5 == 0 {
-                        this.load_devices(cx);
-                    }
-                    let showing = this.section == Section::Devices && (pending || this.link.is_some() || tick < 300);
+                    let showing = matches!(this.section, Section::General | Section::Devices);
                     if !showing {
                         this._devices_poll = None;
+                        return false;
                     }
-                    showing
-                }) else {
-                    break;
-                };
-                if !showing {
-                    break;
-                }
+                    match state {
+                        Ok(state) => {
+                            let signed_in = this.device_state.as_ref().is_some_and(|last| last.account.is_none()) && state.account.is_some();
+                            this.device_state = Some(state);
+                            if signed_in { this.after_account_change(cx); }
+                        }
+                        Err(err) => this.device_error = Some(err.to_string()),
+                    }
+                    if this.section == Section::Devices && tick > 0 && tick % 5 == 0 {
+                        this.load_devices(cx);
+                    }
+                    cx.notify();
+                    true
+                }) else { break };
+                if !showing { break; }
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                tick += 1;
             }
         }));
     }
 
     fn load_devices(&mut self, cx: &mut Context<Self>) {
+        if self.loading_devices {
+            return;
+        }
+        self.loading_devices = true;
         cx.spawn(async move |this, cx| {
-            let devices = remote::devices().await.map_err(|e| remote::describe_error(&e));
+            let devices = device_call("devices.list", json!({})).await.map_err(|e| remote::describe_error(&e));
             this.update(cx, |this, cx| {
+                this.loading_devices = false;
                 this.devices = Some(devices);
                 cx.notify();
             })
@@ -2509,7 +2538,7 @@ impl Settings {
     fn sign_in_browser(&mut self, cx: &mut Context<Self>) {
         self.device_error = None;
         cx.spawn(async move |this, cx| {
-            let started = remote::start_login(true).await;
+            let started = device_call::<String>("devices.login", json!({})).await;
             this.update(cx, |this, cx| {
                 match started {
                     Ok(url) => cx.open_url(&url),
@@ -2518,26 +2547,6 @@ impl Settings {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
-        // Notice when the browser comes back.
-        let was_signed_in = remote::account().is_some();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
-                let pending = remote::login_status() == remote::Login::Pending;
-                let signed_in = remote::account().is_some() && !was_signed_in;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-                if signed_in {
-                    this.update(cx, |this, cx| this.after_account_change(cx)).ok();
-                    break;
-                }
-                if !pending {
-                    break;
-                }
-            }
         })
         .detach();
         cx.notify();
@@ -2558,14 +2567,14 @@ impl Settings {
     fn save_rename(&mut self, cx: &mut Context<Self>) {
         let (Some(input), Some(id)) = (self.name_input.clone(), self.renaming.take()) else { return };
         let name = input.read(cx).value().trim().to_string();
-        self.device_action(remote::rename(id, name), cx);
+        self.device_action(device_call("devices.rename", json!({ "id": id, "name": name })), cx);
     }
 
     fn refresh_now(&mut self, cx: &mut Context<Self>) {
         self.measuring = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = remote::remeasure().await;
+            let result = device_call::<()>("devices.measure", json!({})).await;
             this.update(cx, |this, cx| {
                 this.measuring = false;
                 if let Err(err) = result {
@@ -2581,9 +2590,21 @@ impl Settings {
     /// Copy a fresh authorization code, good for ten minutes; the row counts
     /// down meanwhile.
     fn copy_invite(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(peer::new_invite()));
+        cx.spawn(async move |this, cx| {
+            let code = device_call::<String>("devices.invite", json!({})).await;
+            this.update(cx, |this, cx| match code {
+                Ok(code) => this.copied_invite(code, cx),
+                Err(err) => {
+                    this.device_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }).ok();
+        }).detach();
+    }
+
+    fn copied_invite(&mut self, code: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
         self.copied = true;
-        self.watch_invite(cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
             this.update(cx, |this, cx| {
@@ -2599,12 +2620,24 @@ impl Settings {
     /// A fresh authorization code as a QR code, in a dialog over Settings,
     /// for a phone to scan.
     fn show_invite_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(image) = qr_image(&peer::new_invite()) else {
+        cx.spawn_in(window, async move |this, cx| {
+            let code = device_call::<String>("devices.invite", json!({})).await;
+            this.update_in(cx, |this, window, cx| match code {
+                Ok(code) => this.display_invite_qr(&code, window, cx),
+                Err(err) => {
+                    this.device_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }).ok();
+        }).detach();
+    }
+
+    fn display_invite_qr(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(image) = qr_image(code) else {
             self.device_error = Some(t("The authorization code is too long for a QR code.").into());
             cx.notify();
             return;
         };
-        self.watch_invite(cx);
         cx.notify();
         window.open_dialog(cx, move |dialog, _, cx| {
             let theme = cx.theme();
@@ -2637,35 +2670,22 @@ impl Settings {
         });
         // A device that scanned it asks to connect: close the dialog, so its
         // request shows with the button to accept it.
-        let asked = peer::requests().len();
+        let asked = self.device_state.as_ref().map_or(0, |s| s.requests.len());
         cx.spawn_in(window, async move |this, cx| {
-            while peer::invite_expires_in().is_some() {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                if peer::requests().len() > asked {
-                    this.update_in(cx, |_, window, cx| {
+            let deadline = std::time::Instant::now() + peer::INVITE_TTL;
+            while std::time::Instant::now() < deadline {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let open = this.update_in(cx, |this, window, cx| {
+                    if this.device_state.as_ref().is_some_and(|s| s.requests.len() > asked) {
                         window.close_dialog(cx);
-                        cx.notify();
-                    })
-                    .ok();
-                    return;
-                }
+                        false
+                    } else {
+                        this.section == Section::Devices
+                    }
+                });
+                if !matches!(open, Ok(true)) { break; }
             }
-        })
-        .detach();
-    }
-
-    /// Keep the code's time left fresh in the hint until it runs out.
-    fn watch_invite(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            while peer::invite_expires_in().is_some() {
-                cx.background_executor().timer(std::time::Duration::from_secs(15)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    return;
-                }
-            }
-            this.update(cx, |_, cx| cx.notify()).ok();
-        })
-        .detach();
+        }).detach();
     }
 
     // ---- Connecting devices
@@ -2686,7 +2706,7 @@ impl Settings {
     /// stops trusting it.
     fn close_link(&mut self, cx: &mut Context<Self>) {
         if let Some(Link::Connect { offer: Some(offer), connected: false, .. }) = &self.link {
-            peer::remove(&offer.public_key);
+            self.device_action(device_call("devices.unpair", json!({ "key": offer.public_key })), cx);
         }
         self.link = None;
         self._link_poll = None;
@@ -2704,13 +2724,13 @@ impl Settings {
             cx.notify();
             return;
         }
-        self.start_pairing(agl_pair(peer::pair_with_code(code)), cx);
+        self.start_pairing(device_call("devices.pair", json!({ "code": code })), cx);
     }
 
     /// Turn on end-to-end encryption with one of the account's devices.
     fn connect_device(&mut self, nex_id: String, cx: &mut Context<Self>) {
         self.close_link(cx);
-        self.start_pairing(agl_pair(peer::pair_with_device(nex_id)), cx);
+        self.start_pairing(device_call("devices.pair_account", json!({ "id": nex_id })), cx);
     }
 
     fn start_pairing(
@@ -2752,7 +2772,7 @@ impl Settings {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
                 let key = public_key.clone();
-                let done = crate::agl_bridge::spawn(async move { peer::check(&key).await }).await.unwrap_or(false);
+                let done = device_call("devices.check", json!({ "key": key })).await.unwrap_or(false);
                 let Ok(still_open) = this.update(cx, |this, cx| {
                     let Some(Link::Connect { offer: Some(offer), connected, .. }) = &mut this.link else { return false };
                     if offer.public_key != public_key {
@@ -2781,15 +2801,15 @@ impl Settings {
         }
         let tab = self.device_tab;
         let mut page = div().child(Self::heading("Devices", cx)).child(self.render_device_tabs(cx));
-        let error = self.device_error.clone().or_else(|| match remote::login_status() {
-            remote::Login::Failed(err) => Some(err),
+        let error = self.device_error.clone().or_else(|| match self.device_state.as_ref().map(|s| &s.login) {
+            Some(remote::Login::Failed(err)) => Some(err.clone()),
             _ => None,
         });
         if let Some(error) = error {
             page = page.child(Self::error_banner(error, cx));
         }
         // Devices asking to connect, on every tab: accepting is all it takes.
-        for (ix, request) in peer::requests().into_iter().enumerate() {
+        for (ix, request) in self.device_state.iter().flat_map(|s| s.requests.iter().cloned()).enumerate() {
             page = page.child(self.render_request(ix, request, cx));
         }
         match tab {
@@ -2802,7 +2822,7 @@ impl Settings {
 
     /// A device asking to connect: its name and the security code its
     /// screen shows too, to accept or decline.
-    fn render_request(&self, ix: usize, request: peer::Request, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_request(&self, ix: usize, request: desktop_devices::PairRequest, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (decline, accept) = (request.public_key.clone(), request.public_key.clone());
         div()
@@ -2825,7 +2845,7 @@ impl Settings {
                     .child(
                         div()
                             .text_color(theme.muted_foreground)
-                            .child(tf("Security code: {code} (the same on both screens)", &[("code", request.code())])),
+                            .child(tf("Security code: {code} (the same on both screens)", &[("code", request.code.clone())])),
                     ),
             )
             .child(
@@ -2833,9 +2853,7 @@ impl Settings {
                     .ghost()
                     .app_label(t("Decline"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        peer::decline(&decline);
-                        this.load_devices(cx);
-                        cx.notify();
+                        this.device_action(device_call("devices.decline", json!({ "key": decline })), cx);
                     })),
             )
             .child(
@@ -2843,11 +2861,7 @@ impl Settings {
                     .primary()
                     .app_label(t("Accept"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if peer::accept(&accept).is_some() {
-                            this.after_account_change(cx);
-                        }
-                        this.load_devices(cx);
-                        cx.notify();
+                        this.device_action(device_call("devices.accept", json!({ "key": accept })), cx);
                     })),
             )
     }
@@ -2948,8 +2962,9 @@ impl Settings {
     fn render_this_device(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let busy = self.busy;
-        let status = remote::status();
-        let pending_login = remote::login_status() == remote::Login::Pending;
+        let Some(state) = &self.device_state else { return div().into_any_element() };
+        let status = state.account.clone();
+        let pending_login = state.login == remote::Login::Pending;
         let me = self
             .devices
             .as_ref()
@@ -3019,7 +3034,7 @@ impl Settings {
                         .app_label(t("Sign out"))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.device_action(remote::sign_out(), cx)
+                            this.device_action(device_call("devices.sign_out", json!({})), cx)
                         })),
                 )
                 .into_any_element(),
@@ -3043,9 +3058,8 @@ impl Settings {
                         Button::new("cancel-sign-in")
                             .ghost()
                             .app_label(t("Cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                remote::cancel_login();
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.device_action(device_call("devices.cancel_login", json!({})), cx);
                             })),
                     )
                 })
@@ -3087,7 +3101,7 @@ impl Settings {
 
         // The authorization code another device pastes to connect.
         // A fresh code on every copy, good for ten minutes.
-        let hint = match peer::invite_expires_in() {
+        let hint = match state.invite_left {
             Some(left) => tf(
                 "Copied. Paste it into “Connect a device” on your other machine within {minutes} min.",
                 &[("minutes", left.as_secs().div_ceil(60).max(1).to_string())],
@@ -3119,42 +3133,32 @@ impl Settings {
             cx,
         ));
 
-        let sharing = remote::hosting();
+        let sharing = state.hosting;
         card = card.child(Self::row(
             "Share this machine",
             Some(if sharing {
-                t("Your other devices can run agents here and see this machine's threads while CodeAny is open.").into()
+                t("Your other devices can run agents and see threads here while the CodeAny background service is running.").into()
             } else {
                 t("Your other devices cannot run agents here or see its threads.").into()
             }),
             Switch::new("share-agents")
                 .checked(sharing)
                 .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    if let Err(err) = remote::set_hosting(*on) {
-                        this.device_error = Some(format!("{err:#}"));
-                    }
-                    // The relay lists the services a moment later.
-                    let refresh = cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-                        this.update(cx, |this, cx| this.after_account_change(cx)).ok();
-                    });
-                    refresh.detach();
-                    cx.notify();
+                    this.device_action(device_call("devices.set_hosting", json!({ "enabled": on })), cx);
                 }))
                 .into_any_element(),
             cx,
         ));
 
-        let verified = peer::peers().iter().filter(|p| !p.pending).count();
+        let verified = state.verified;
         if ACCOUNTS && status.is_some() && verified > 0 {
             card = card.child(Self::row(
                 "Only end-to-end encrypted devices",
                 Some(t("Devices in the account that are not connected by code can no longer reach this one. Encrypted ones keep working, directly or through the cloud.").into()),
                 Switch::new("strict")
-                    .checked(peer::strict())
+                    .checked(state.strict)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        peer::set_strict(*on);
-                        this.after_account_change(cx);
+                        this.device_action(device_call("devices.set_strict", json!({ "enabled": on })), cx);
                     }))
                     .into_any_element(),
                 cx,
@@ -3472,9 +3476,7 @@ impl Settings {
                     ix,
                     question,
                     cx.listener(move |this, _, _, cx| {
-                        peer::remove(&key);
-                        this.confirm = None;
-                        this.after_account_change(cx);
+                        this.device_action(device_call("devices.unpair", json!({ "key": key })), cx);
                     }),
                     cx,
                 );
@@ -3485,7 +3487,7 @@ impl Settings {
                 let confirmation = self.confirm_row(
                     ix,
                     tf("Remove {name} from the account? It has to sign in again to come back.", &[("name", device.name.clone())]),
-                    cx.listener(move |this, _, _, cx| this.device_action(remote::revoke(id.clone()), cx)),
+                    cx.listener(move |this, _, _, cx| this.device_action(device_call("devices.revoke", json!({ "id": id })), cx)),
                     cx,
                 );
                 (None, Some(confirmation))
@@ -3499,8 +3501,7 @@ impl Settings {
                             .app_label(if pending { t("Cancel") } else { t("Remove") })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if pending {
-                                    peer::remove(&key);
-                                    this.after_account_change(cx);
+                                    this.device_action(device_call("devices.unpair", json!({ "key": key })), cx);
                                 } else {
                                     this.confirm = Some(Confirm::Unpair(key.clone()));
                                     cx.notify();
@@ -3624,13 +3625,6 @@ impl Settings {
                     ),
             )
     }
-}
-
-/// Start a pairing on the agent runtime, where its sockets live.
-fn agl_pair(
-    pairing: impl std::future::Future<Output = anyhow::Result<peer::Offer>> + Send + 'static,
-) -> impl std::future::Future<Output = anyhow::Result<peer::Offer>> + 'static {
-    crate::agl_bridge::spawn(pairing)
 }
 
 /// Why a paired device does not answer directly, in plain words.

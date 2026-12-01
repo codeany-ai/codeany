@@ -295,6 +295,9 @@ impl Worktree {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: u64,
+    /// Stable identity for replaying a create after a lost acknowledgement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_key: Option<String>,
     pub title: String,
     /// The folder the agent works in, on `machine`.
     pub project: Option<PathBuf>,
@@ -407,8 +410,12 @@ const MAX_HANDOFF_CHARS: usize = 60_000;
 
 impl Thread {
     pub fn new(project: Option<PathBuf>, agent: String, access: String) -> Self {
+        // Integers up to 2^53-1 round-trip through phone/JS clients. Separate
+        // CLI processes can now create threads in the same millisecond.
+        let key = uuid::Uuid::new_v4();
         Self {
-            id: now_millis(),
+            id: key.as_u128() as u64 & ((1 << 53) - 1),
+            creation_key: Some(key.to_string()),
             title: "New thread".into(),
             project,
             machine: None,
@@ -475,6 +482,7 @@ impl Thread {
     pub fn meta_clone(&self) -> Thread {
         Thread {
             id: self.id,
+            creation_key: self.creation_key.clone(),
             title: self.title.clone(),
             project: self.project.clone(),
             machine: self.machine.clone(),
@@ -954,7 +962,7 @@ pub struct Store {
     #[serde(skip)]
     tasks_stamp: (i64, i64),
     #[serde(skip)]
-    db: Option<Db>,
+    pub(crate) db: Option<Db>,
 }
 
 /// A workspace: projects and conversations on one device, under a name and
@@ -1062,7 +1070,7 @@ impl Workspace {
 
     /// Whether it lives on a server reached over SSH (see `crate::ssh`).
     pub fn on_ssh_server(&self) -> bool {
-        self.device.as_deref().is_some_and(crate::ssh::is_ssh)
+        self.device.as_deref().is_some_and(|m| crate::ssh::is_ssh(m) && !crate::ssh::keeps_own(m))
     }
 }
 
@@ -1383,6 +1391,13 @@ impl Store {
     /// Write what changed.
     pub fn save(&self) {
         self.publish_project_names();
+        #[cfg(feature = "app")]
+        if crate::desktop_core::is_client() {
+            if let Err(err) = crate::desktop_core::client::save(self) {
+                eprintln!("codeany: saving desktop changes: {err:#}");
+            }
+            return;
+        }
         let Some(db) = &self.db else { return };
         db.set_setting("agent", &self.agent);
         db.set_setting("access", &self.access);
@@ -1447,11 +1462,11 @@ impl Typography {
 }
 
 /// Whether what runs on `machine` is kept in this device's database: its
-/// own, and a server reached over SSH (it runs no CodeAny to keep it). What
+/// own, and legacy SSH records until their migration commits. What
 /// another CodeAny device owns lives there alone and shows here only while
 /// that device is connected.
 pub fn kept_here(machine: Option<&str>) -> bool {
-    machine.is_none_or(crate::ssh::is_ssh)
+    machine.is_none_or(|m| crate::ssh::is_ssh(m) && !crate::ssh::keeps_own(m))
 }
 
 /// A cheap measure of how much an item shows, which changes whenever it
@@ -1480,12 +1495,7 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+
 
 /// "4:38 PM" today, "Oct 12, 4:38 PM" before that, in local time.
 pub fn clock_time(secs: u64) -> String {

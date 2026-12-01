@@ -45,7 +45,41 @@ Filename: "{app}\codeany.exe"; Description: "{cm:LaunchProgram,CodeAny}"; Flags:
 ; The in-app updater runs Setup silently with /RELAUNCH=1: start the new version.
 Filename: "{app}\codeany.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
 
+[UninstallRun]
+; Only remove the logon task if it points at this installation.
+Filename: "{app}\codeany.exe"; Parameters: "service prepare-update"; Flags: runhidden waituntilterminated
+Filename: "{app}\codeany.exe"; Parameters: "service remove-owned"; Flags: runhidden waituntilterminated
+
 [Code]
+var
+  RestartService: Boolean;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ProgramPath: String;
+  Code: Integer;
+begin
+  Result := '';
+  ProgramPath := ExpandConstant('{app}\codeany.exe');
+  if FileExists(ProgramPath) then begin
+    { Old releases interpret unknown CLI arguments as a request to show a window.
+      Always use this installer's CLI to prepare the old installation. }
+    ExtractTemporaryFile('codeany.exe');
+    if ExecAsOriginalUser(ExpandConstant('{tmp}\codeany.exe'), 'service prepare-update "' + ProgramPath + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then begin
+      if Code = 10 then RestartService := True;
+      if Code = 1 then Result := 'CodeAny could not finish shutting down its background service.';
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if (CurStep = ssPostInstall) and RestartService then
+    ExecAsOriginalUser(ExpandConstant('{app}\codeany.exe'), 'serve', '', SW_HIDE, ewNoWait, Code);
+end;
+
 function Relaunch: Boolean;
 begin
   Result := ExpandConstant('{param:relaunch|0}') = '1';

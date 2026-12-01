@@ -1,0 +1,67 @@
+# Install CodeAny for the current Windows user. CODEANY_VERSION pins a release.
+& {
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') {
+    throw 'CodeAny for Windows requires an x64 machine.'
+}
+$cdn = if ($env:CODEANY_CDN) { $env:CODEANY_CDN.TrimEnd('/') } else { 'https://cdn.codeany.ai' }
+$dir = if ($env:CODEANY_INSTALL_DIR) { $env:CODEANY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'CodeAny\bin' }
+$dir = [IO.Path]::GetFullPath($dir)
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+# Stage on the destination volume so replacing an existing executable is atomic.
+$tmp = New-Item -ItemType Directory -Path (Join-Path $dir ('.install-' + [guid]::NewGuid()))
+$destination = Join-Path $dir 'codeany.exe'
+$restart = $false
+try {
+    $manifest = Join-Path $tmp 'manifest'
+    $version = $env:CODEANY_VERSION
+    if ($version) {
+        if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid CodeAny release version.' }
+        $url = "$cdn/releases/$version/codeany-server_${version}_windows_x86_64.tar.gz"
+        Invoke-WebRequest -UseBasicParsing "$url.sha256" -OutFile $manifest
+        $sum = ((Get-Content -LiteralPath $manifest -Raw).Trim() -split '\s+')[0]
+    } else {
+        Invoke-WebRequest -UseBasicParsing "$cdn/releases/server/latest.txt" -OutFile $manifest
+        $index = Get-Content -LiteralPath $manifest -Raw
+        $version = [regex]::Match($index, '(?m)^version[ \t]+(\d+\.\d+\.\d+)[ \t]*\r?$').Groups[1].Value
+        $line = [regex]::Match($index, '(?m)^windows-x86_64[ \t]+(\S+)[ \t]+([a-fA-F0-9]{64})[ \t]*\r?$')
+        if (-not $version -or -not $line.Success) { throw 'The server release has no Windows x64 package.' }
+        $url = $line.Groups[1].Value
+        $sum = $line.Groups[2].Value
+    }
+    $archive = Join-Path $tmp 'codeany.tar.gz'
+    Invoke-WebRequest -UseBasicParsing $url -OutFile $archive
+    if ($sum -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $sum) {
+        throw 'CodeAny download checksum mismatch.'
+    }
+    tar.exe -xzf $archive -C $tmp codeany.exe
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot extract codeany.exe.' }
+    $staged = Join-Path $tmp 'codeany.exe'
+    if ((& $staged --version) -ne "codeany $version" -or $LASTEXITCODE -ne 0) { throw 'Unexpected CodeAny version.' }
+    $lock = [IO.FileStream]::new((Join-Path $dir '.install.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    try {
+        if (-not [IO.File]::Exists($destination)) {
+            [IO.File]::Move($staged, $destination)
+        } elseif ((Get-FileHash -LiteralPath $staged).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
+            # The private local API checks the owner's executable. A separate
+            # desktop installation can stay up throughout this update.
+            & $staged service prepare-update $destination
+            $restart = $LASTEXITCODE -eq 10
+            if (-not $restart -and $LASTEXITCODE -ne 0) { throw 'Cannot stop the previous CodeAny service.' }
+            [IO.File]::Replace($staged, $destination, (Join-Path $tmp 'previous.exe'))
+        }
+    } finally {
+        try {
+            if ($restart) { Start-Process -FilePath $destination -ArgumentList 'serve' -WindowStyle Hidden }
+        } finally { $lock.Dispose() }
+    }
+    Write-Output "Installed $destination ($version)."
+    if (($env:Path -split ';') -notcontains $dir) {
+        Write-Output "Add $dir to your user PATH to run codeany from a new terminal."
+    }
+    Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start CodeAny at login."
+} finally {
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+}
+}
