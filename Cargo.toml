@@ -63,6 +63,7 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.26" }
 nex = { git = "https://github.com/thinkany-ai/nex", rev = "12ea252" }
 tokio-tungstenite = "0.26"
@@ -87,6 +88,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Globalization", "Win32_System_Threading", "Win32_System_Console"] }
+
+[build-dependencies]
+sha2 = "0.10"
 
 [profile.dev]
 opt-level = 1

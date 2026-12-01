@@ -34,6 +34,7 @@ pub fn init(snapshot: Snapshot, cx: &mut App) {
 impl Hub {
     fn new(initial: Snapshot, cx: &mut Context<Self>) -> Self {
         let updates = cx.spawn(async move |this, cx| {
+            let mut last_attach_error = None;
             loop {
                 let Ok((base_instance, base_revision)) = this.update(cx, |h, _| (h.instance.clone(), h.revision)) else {
                     break;
@@ -60,7 +61,16 @@ impl Hub {
                     Err(err) => {
                         eprintln!("codeany: lost connection to the background service: {err:#}");
                         crate::rt::sleep(std::time::Duration::from_secs(1)).await;
-                        let _ = crate::rt::blocking(crate::desktop_core::attach).await;
+                        match crate::rt::blocking(crate::desktop_core::attach).await {
+                            Ok(()) => last_attach_error = None,
+                            Err(err) => {
+                                let detail = format!("{err:#}");
+                                if last_attach_error.as_ref() != Some(&detail) {
+                                    last_attach_error = Some(detail);
+                                    let _ = this.update(cx, |_, cx| Self::report::<()>(Err(err), cx));
+                                }
+                            }
+                        }
                     }
                 }
             }

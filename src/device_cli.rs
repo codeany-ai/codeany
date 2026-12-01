@@ -91,8 +91,8 @@ struct Reply {
     text: String,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Socket {
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Socket {
     port: u16,
     token: String,
 }
@@ -179,30 +179,87 @@ fn cli(args: &[String]) -> Result<String> {
 /// Send `command` to the CodeAny running here (the app, or `codeany
 /// serve`); its answer.
 fn request(thread: Option<u64>, command: Command) -> Result<String> {
-    request_at(&socket_file(), thread, command)
+    current_socket()?.request(thread, command)
+}
+
+fn current_socket() -> Result<Socket> {
+    #[cfg(feature = "app")]
+    if crate::desktop_core::is_client() {
+        // A restarted service publishes a new token. The desktop uses it
+        // only after attach() has checked that service's build.
+        return DESKTOP_ENDPOINT.lock().unwrap().clone()
+            .context("Waiting for the CodeAny background service");
+    }
+    Socket::read(&socket_file())
 }
 
 fn request_at(path: &Path, thread: Option<u64>, command: Command) -> Result<String> {
-    let not_running = || anyhow!("CodeAny is not running here; open the app, or run `codeany serve`");
-    let socket: Socket = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(not_running)?;
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", socket.port)).map_err(|_| not_running())?;
-    let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
-        else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act") { Duration::from_secs(2) }
-        else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
-        else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let request = Request { token: socket.token, thread, command };
-    let mut line = serde_json::to_vec(&request)?;
-    line.push(b'\n');
-    stream.write_all(&line)?;
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply)?;
-    let reply: Reply = serde_json::from_str(&reply).map_err(|_| anyhow!("CodeAny closed the connection"))?;
-    if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
+    Socket::read(path)?.request(thread, command)
+}
+
+fn not_running() -> anyhow::Error {
+    anyhow!("CodeAny is not running here; open the app, or run `codeany serve`")
+}
+
+impl Socket {
+    fn read(path: &Path) -> Result<Self> {
+        std::fs::read(path).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(not_running)
+    }
+
+    #[cfg(feature = "app")]
+    pub(crate) fn desktop_call(&self, method: &str, params: Value) -> Result<Value> {
+        let reply = self.request(None, Command::Desktop { method: method.into(), params })?;
+        Ok(serde_json::from_str(&reply)?)
+    }
+
+    pub(crate) fn stop_core(&self) -> Result<()> {
+        self.request(None, Command::Shutdown)?;
+        // Acknowledging the request precedes draining the SDK and the DB writer.
+        // A script can start a replacement as soon as this command returns.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if crate::serve::lock().is_ok() || Socket::read(&socket_file()).ok().as_ref() != Some(self) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline { bail!("CodeAny has not finished shutting down"); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn request(&self, thread: Option<u64>, command: Command) -> Result<String> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).map_err(|_| not_running())?;
+        let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
+            else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act") { Duration::from_secs(2) }
+            else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
+            else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let request = Request { token: self.token.clone(), thread, command };
+        let mut line = serde_json::to_vec(&request)?;
+        line.push(b'\n');
+        stream.write_all(&line)?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply)?;
+        let reply: Reply = serde_json::from_str(&reply).map_err(|_| anyhow!("CodeAny closed the connection"))?;
+        if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
+    }
+}
+
+#[cfg(feature = "app")]
+static DESKTOP_ENDPOINT: Mutex<Option<Socket>> = Mutex::new(None);
+
+#[cfg(feature = "app")]
+pub(crate) fn desktop_hello() -> Result<(Socket, Value)> {
+    let socket = Socket::read(&socket_file())?;
+    let info = socket.desktop_call("hello", Value::Null)?;
+    Ok((socket, info))
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn use_desktop_endpoint(socket: Socket) {
+    *DESKTOP_ENDPOINT.lock().unwrap() = Some(socket);
 }
 
 /// Management and desktop RPC are local-only. The peer sync service has
@@ -213,18 +270,7 @@ pub(crate) fn desktop_call(method: &str, params: Value) -> Result<Value> {
 }
 
 pub fn stop_core() -> Result<()> {
-    let endpoint = std::fs::read(socket_file())?;
-    request(None, Command::Shutdown)?;
-    // Acknowledging the request precedes draining the SDK and the DB writer.
-    // A script can start a replacement as soon as this command returns.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if crate::serve::lock().is_ok() || std::fs::read(socket_file()).ok().as_ref() != Some(&endpoint) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline { bail!("CodeAny has not finished shutting down"); }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    current_socket()?.stop_core()
 }
 
 pub fn reopen_window() -> Result<()> {

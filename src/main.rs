@@ -279,28 +279,59 @@ fn main() {
     }
 }
 
+/// Startup can fail before there is a workspace window to host a prompt.
+#[cfg(feature = "app")]
+fn desktop_startup_error(detail: String) -> ! {
+    eprintln!("codeany: {detail}");
+    gpui_kit::application().run(move |cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(480.), px(280.)), cx)),
+            ..Default::default()
+        };
+        if let Err(err) = cx.open_window(options, move |window, cx| {
+            window.set_window_title("CodeAny");
+            window.on_next_frame(move |window, cx| {
+                let answer = window.prompt(PromptLevel::Critical, "CodeAny", Some(&detail), &[PromptButton::ok("OK")], cx);
+                cx.spawn(async move |_| {
+                    let _ = answer.await;
+                    std::process::exit(1);
+                }).detach();
+            });
+            cx.new(|_| Empty)
+        }) {
+            eprintln!("codeany: could not show the startup error: {err:#}");
+            std::process::exit(1);
+        }
+        cx.on_window_closed(|_, _| std::process::exit(1)).detach();
+        cx.activate(true);
+    });
+    std::process::exit(1)
+}
+
 /// The app: windows over the engine.
 #[cfg(feature = "app")]
 fn run_app() {
     // Only the background service owns the database writer, agent sessions
     // and device listeners. A second desktop launch reopens the first GUI.
-    let _window_lock = match device_cli::window_lock() {
+    let window_lock = match device_cli::window_lock() {
         Ok(lock) => lock,
         Err(err) => {
             if let Err(show) = device_cli::reopen_window() {
-                eprintln!("codeany: {err} ({show:#})");
-                std::process::exit(1);
+                desktop_startup_error(format!("{err} ({show:#})"));
             }
             return;
         }
     };
-    let initial = desktop_core::attach().and_then(|()| {
+    let initial = match desktop_core::attach().and_then(|()| {
         let value = device_cli::desktop_call("snapshot", serde_json::json!({"deltas":true}))?;
         Ok(serde_json::from_value::<desktop_core::Snapshot>(value)?)
-    }).unwrap_or_else(|err| {
-        eprintln!("codeany: opening the desktop: {err:#}");
-        std::process::exit(1);
-    });
+    }) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            drop(window_lock);
+            desktop_startup_error(format!("Could not open CodeAny.\n\n{err:#}"))
+        }
+    };
     let initial_root = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)

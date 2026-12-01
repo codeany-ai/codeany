@@ -21,6 +21,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+const PROTOCOL: u64 = 1;
+const BUILD_ID: &str = env!("CODEANY_BUILD_ID");
 static CLIENT: AtomicBool = AtomicBool::new(false);
 pub fn is_client() -> bool {
     CLIENT.load(Ordering::Acquire)
@@ -69,7 +71,7 @@ pub async fn request(method: &str, params: Value) -> Result<Value> {
     let sender = REQUESTS.get().context("CodeAny is starting")?;
     if method == "hello" {
         return Ok(
-            json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1,"pid":std::process::id(),"instance":*INSTANCE,"executable":std::env::current_exe().ok()}),
+            json!({"version":env!("CARGO_PKG_VERSION"),"protocol":PROTOCOL,"build":BUILD_ID,"pid":std::process::id(),"instance":*INSTANCE,"executable":std::env::current_exe().ok()}),
         );
     }
     if method == "snapshot" && params["wait"] == true && params["instance"] == **INSTANCE {
@@ -646,6 +648,30 @@ pub(crate) mod client {
     }
 }
 
+/// A package upgrade follows the service manager's normal restart path.
+/// Equal-version preview builds may be unrelated, with active work in
+/// either one. Only the same build can supply this desktop's sessions.
+#[cfg(any(feature = "app", test))]
+fn use_running_build(info: &Value, current: &str, build: &str) -> Result<bool> {
+    let version = info["version"].as_str().context("missing service version")?;
+    let protocol = info["protocol"].as_u64().context("missing service protocol")?;
+    let service = info["executable"].as_str().unwrap_or("the running CodeAny service");
+    let order = semver::Version::parse(version)?.cmp_precedence(&semver::Version::parse(current)?);
+    if order.is_gt() && protocol == PROTOCOL {
+        // An older desktop can still use a newer protocol-compatible release.
+        return Ok(true);
+    }
+    if order.is_gt() || protocol > PROTOCOL {
+        bail!("A newer CodeAny background service is running ({version}, {service}). Open its matching desktop or update this app.");
+    }
+    if order.is_lt() {
+        return Ok(false);
+    }
+    anyhow::ensure!(protocol == PROTOCOL && info["build"] == build,
+        "A different build of CodeAny {version} is running at {service}. After its tasks finish, stop that background service and reopen this app.");
+    Ok(true)
+}
+
 #[cfg(feature = "app")]
 pub fn attach() -> Result<()> {
     use std::{process::Stdio, time::Instant};
@@ -662,31 +688,16 @@ pub fn attach() -> Result<()> {
                 crate::paths::home().join("serve.log").display()
             );
         }
-        if let Ok(info) = crate::device_cli::desktop_call("hello", Value::Null) {
-            let version = info["version"]
-                .as_str()
-                .context("missing service version")?;
-            let numbers = |v: &str| {
-                v.split(['.', '-'])
-                    .take(3)
-                    .map(str::parse::<u64>)
-                    .collect::<Result<Vec<_>, _>>()
-            };
-            let current = env!("CARGO_PKG_VERSION");
-            let newer_service = numbers(version)? > numbers(current)?;
-            if (version == current || newer_service) && info["protocol"] == 1 {
+        if let Ok((endpoint, info)) = crate::device_cli::desktop_hello() {
+            if use_running_build(&info, env!("CARGO_PKG_VERSION"), BUILD_ID)? {
+                crate::device_cli::use_desktop_endpoint(endpoint);
                 if let Some(mut child) = child.take() {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
+                    std::thread::spawn(move || { let _ = child.wait(); });
                 }
                 return Ok(());
             }
-            if newer_service {
-                bail!("The running CodeAny service is newer. Update the desktop to {version}.");
-            }
             if !started {
-                crate::device_cli::stop_core()?;
+                endpoint.stop_core()?;
             }
         }
         if !started && let Ok(lock) = crate::serve::lock() {
@@ -730,6 +741,28 @@ pub fn attach() -> Result<()> {
 mod tests {
     use super::*;
     use crate::threads::ChatItem;
+
+    #[test]
+    fn desktop_only_attaches_to_its_matching_build_and_protocol() {
+        let mut hello = json!({"version":"0.1.21", "protocol":PROTOCOL, "build":"new", "executable":"/old/codeany"});
+        assert!(use_running_build(&hello, "0.1.21", "new").unwrap());
+        for previous in [json!("old"), Value::Null] {
+            hello["build"] = previous;
+            let error = use_running_build(&hello, "0.1.21", "new").unwrap_err().to_string();
+            assert!(error.contains("/old/codeany") && error.contains("tasks finish"));
+        }
+        hello["build"] = json!("new");
+        hello["protocol"] = json!(0);
+        assert!(use_running_build(&hello, "0.1.21", "new").is_err());
+    }
+
+    #[test]
+    fn only_an_older_package_can_be_restarted_for_an_upgrade() {
+        let hello = json!({"version":"1.0.0-beta.2", "protocol":PROTOCOL});
+        assert!(!use_running_build(&hello, "1.0.0", "new").unwrap());
+        assert!(use_running_build(&hello, "1.0.0-beta.1", "old").unwrap());
+        assert!(use_running_build(&json!({"version":"0.9.0", "protocol":PROTOCOL+1}), "1.0.0", "new").is_err());
+    }
 
     #[test]
     fn transcript_delta_keeps_only_the_matching_prefix() {
