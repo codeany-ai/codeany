@@ -2537,6 +2537,10 @@ impl AgentPanel {
 
     pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.report();
+        self.follow_workspace_device();
+        if let Some(notice) = self.render_device_notice(true, cx) {
+            return notice;
+        }
         let theme = cx.theme().clone();
 
         // Threads, as one list per project.
@@ -3368,7 +3372,90 @@ impl AgentPanel {
 
     /// A new thread: one heading and the composer; the project and the rest
     /// are picked in the bar under it.
+    /// The workspace's device, as it is reached now: a device reached
+    /// another way (a direct link, the relay) goes by another id, and the
+    /// workspace moves to it.
+    fn follow_workspace_device(&mut self) {
+        let device = self
+            .s()
+            .store
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.workspace.as_ref())
+            .map(|w| w.device.clone());
+        if let Some(device) = device
+            && device != self.machine
+        {
+            self.machine = device;
+        }
+    }
+
+    /// How the workspace's device can be reached, when it is another
+    /// CodeAny device (what lives there shows only while it is connected).
+    fn device_reach(&self) -> Option<(String, crate::live::Reach)> {
+        let machine = self.machine.clone().filter(|m| !crate::ssh::is_ssh(m))?;
+        let reach = crate::live::reach(&machine);
+        Some((machine, reach))
+    }
+
+    /// In place of the workspace's conversations while its device is not
+    /// connected: nothing of it is kept here to show instead.
+    fn render_device_notice(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::live::Reach;
+        let (machine, reach) = self.device_reach()?;
+        let fallback = self
+            .s()
+            .store
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.workspace.as_ref())
+            .and_then(|w| w.device_name.clone());
+        let name = self.machine_name(&machine, fallback.as_deref());
+        let (icon, title, detail) = match reach {
+            Reach::Connected => return None,
+            Reach::Connecting => (IconName::Loader, tf("Connecting to {name}…", &[("name", name)]), None),
+            Reach::Outdated => (
+                IconName::TriangleAlert,
+                tf("{name} needs a newer CodeAny", &[("name", name.clone())]),
+                Some(tf("Update CodeAny on {name} to see its conversations here.", &[("name", name)])),
+            ),
+            Reach::Unavailable => (
+                IconName::Monitor,
+                tf("{name} is unavailable", &[("name", name)]),
+                Some(t("Its conversations show here while it is online and connected.").to_string()),
+            ),
+        };
+        let theme = cx.theme().clone();
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .when(compact, |this| this.pt(px(48.)))
+                .when(!compact, |this| this.justify_center().pb(px(64.)).bg(theme.background))
+                .px_6()
+                .gap(layout::SPACE_2)
+                .text_center()
+                .child(Icon::new(icon).size(if compact { px(20.) } else { px(28.) }).text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(if compact { TEXT } else { rems(1.25) })
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .when_some(detail, |this, detail| {
+                    this.child(div().text_size(TEXT).text_color(theme.muted_foreground).child(detail))
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_empty(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.follow_workspace_device();
+        if let Some(notice) = self.render_device_notice(false, cx) {
+            return notice;
+        }
         let theme = cx.theme().clone();
         div()
             .size_full()

@@ -17,14 +17,12 @@
 //! - `git.project {path}`: the current branch and available local branches;
 //! - `git.prepare {id, path, branch, worktree}`: prepare a thread's checkout.
 //!
-//! The other devices poll the list, fetch what changed, and show those
-//! threads under the device's name in their sidebar. Continuing one there
-//! runs its agent here (as before) and puts the result back, so both
-//! devices see the same conversation.
-//!
-//! That is how devices too old for [`crate::live`] still do it. A device
-//! that has it is the only writer of its threads: the others follow its
-//! changes as they happen and ask it to act, never writing a copy back.
+//! What lives on another device is never kept here. While it is connected
+//! this device lists its workspaces each round and follows its threads as
+//! they change ([`crate::live`]), asking it to act on them; when it goes,
+//! they go too, and its workspaces show as unavailable. A device too old to
+//! answer `threads.changes` shows as needing an update. `threads.list`,
+//! `threads.get` and `threads.put` are still served for such older devices.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -46,9 +44,6 @@ type WorktreeCheckout = (std::path::PathBuf, Worktree);
 
 pub const SERVICE: &str = "codeany";
 const POLL: Duration = Duration::from_secs(6);
-/// Unsettled threads of another device are mirrored; settled ones only
-/// when already here.
-const MAX_MIRRORED: usize = 60;
 
 /// What changed about a thread, cheaply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,10 +128,6 @@ pub enum Incoming {
     Put(Thread),
     /// Another device deleted a thread that runs here.
     Delete(u64),
-    /// A thread that runs on another device, as that device has it now.
-    Mirror(Thread),
-    /// Write back the threads kept here for `machine` that it did not list.
-    Resend { machine: String, listed: HashSet<u64> },
     /// Another device made a workspace that lives here.
     PutWorkspace(Workspace),
     /// Another device deleted a workspace that lives here.
@@ -144,8 +135,6 @@ pub enum Incoming {
     /// The workspaces that live on `machine` (called `name`), as it has
     /// them now: every one of them shows here.
     Workspaces { machine: String, name: String, list: Vec<Workspace> },
-    /// A thread `machine` no longer has.
-    Gone { machine: String, id: u64 },
     /// Another device asks the window to act on a thread that runs here
     /// (see [`crate::live`]).
     Command { method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>> },
@@ -158,17 +147,8 @@ struct State {
     local: HashMap<u64, Thread>,
     /// Workspaces that live here, as last saved.
     workspaces: Vec<Workspace>,
-    /// Threads that run on another device: (device, id) → what that device
-    /// has, as far as we know; a change from it is pushed there.
-    known: HashMap<(String, u64), Fingerprint>,
-    /// Changed here, not yet written back to their device.
-    dirty: HashMap<(String, u64), Thread>,
-    /// Ids each device listed last time, to notice deletions.
-    listed: HashMap<String, HashSet<u64>>,
     /// Ids deleted here that their device should drop.
     deletes: Vec<(String, u64, Option<WorktreeCheckout>)>,
-    /// Devices whose missing threads the agent panel should write back.
-    resend: Vec<String>,
     inbox: Option<mpsc::UnboundedSender<Incoming>>,
     url: Option<String>,
 }
@@ -177,11 +157,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
         local: HashMap::new(),
         workspaces: Vec::new(),
-        known: HashMap::new(),
-        dirty: HashMap::new(),
-        listed: HashMap::new(),
         deletes: Vec::new(),
-        resend: Vec::new(),
         inbox: None,
         url: None,
     })
@@ -201,15 +177,8 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     {
         let mut state = STATE.lock().unwrap();
         state.inbox = Some(tx);
-        for thread in threads {
-            match &thread.machine {
-                None => {
-                    state.local.insert(thread.id, thread.clone());
-                }
-                Some(machine) => {
-                    state.known.insert((machine.clone(), thread.id), Fingerprint::of(thread));
-                }
-            }
+        for thread in threads.iter().filter(|t| t.machine.is_none()) {
+            state.local.insert(thread.id, thread.clone());
         }
     }
     agl_bridge::runtime().spawn(async {
@@ -221,8 +190,9 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     rx
 }
 
-/// After every save: serve the new local threads, and queue changes to
-/// other devices' threads for writing back.
+/// After every save: serve the new local threads, and send what changed
+/// here on another device's thread (a title, archiving) to that device,
+/// which keeps it.
 pub fn saved(threads: &[Thread]) {
     let mut state = STATE.lock().unwrap();
     // Copy only the local threads that changed since the last save.
@@ -236,20 +206,9 @@ pub fn saved(threads: &[Thread]) {
     }
     drop(state);
     crate::live::publish_saved(threads);
-    let mut state = STATE.lock().unwrap();
-    // A thread nobody wrote in yet is not worth showing elsewhere.
-    for thread in threads.iter().filter(|t| !t.items.is_empty()) {
-        let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) else { continue };
-        // Its owner keeps the record: only what may change here goes there.
-        if crate::live::is_live(machine) {
+    for thread in threads {
+        if let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) {
             crate::live::saved(machine, thread);
-            continue;
-        }
-        let key = (machine.clone(), thread.id);
-        let fp = Fingerprint::of(thread);
-        if state.known.get(&key) != Some(&fp) {
-            state.known.insert(key.clone(), fp);
-            state.dirty.insert(key, thread.clone());
         }
     }
 }
@@ -298,13 +257,6 @@ fn behind(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
     theirs.items > ours.items
 }
 
-/// A copy with fingerprint `ours` went another way than the record
-/// `theirs`: as many items, saying something else (each device saw a turn
-/// the other did not write down). The record wins, so every device ends up
-/// with one conversation instead of keeping its own.
-fn diverged(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
-    theirs.items == ours.items && ours.content != 0 && theirs.content != 0 && ours.content != theirs.content
-}
 
 /// A write the agent panel did not take (a turn of its own was under way):
 /// serve its own copy again, so the writer sees the record moved on and
@@ -315,26 +267,12 @@ pub fn refused(thread: &Thread) {
     }
 }
 
-/// Queue threads kept here for writing back to their device.
-pub fn resend(threads: &[Thread]) {
-    let mut state = STATE.lock().unwrap();
-    for thread in threads {
-        if let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) {
-            state.dirty.insert((machine.clone(), thread.id), thread.clone());
-        }
-    }
-}
-
 /// Deleted here: delete it on its device too.
 pub fn deleted(machine: &str, id: u64, checkout: Option<WorktreeCheckout>) {
     if !mirrors(machine) {
         return;
     }
-    let mut state = STATE.lock().unwrap();
-    let key = (machine.to_string(), id);
-    state.known.remove(&key);
-    state.dirty.remove(&key);
-    state.deletes.push((key.0, id, checkout));
+    STATE.lock().unwrap().deletes.push((machine.to_string(), id, checkout));
 }
 
 /// Have the window carry out another device's request; false when no
@@ -587,17 +525,17 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 
 // ---- Mirroring other devices ------------------------------------------------
 
+/// Ask the devices for what lives on them. Nothing of theirs is kept
+/// here: their workspaces come with each round, their threads as they
+/// change ([`crate::live`]), and both go when the device does.
 async fn poll() {
-    // Write back first, so a list never undoes a change made here.
-    let (dirty, deletes) = {
-        let mut state = STATE.lock().unwrap();
-        (state.dirty.clone(), std::mem::take(&mut state.deletes))
-    };
+    let deletes = std::mem::take(&mut STATE.lock().unwrap().deletes);
     let reachable: HashMap<String, String> = crate::remote::cached_devices()
         .into_iter()
         .filter(|d| !d.is_self && d.usable())
         .map(|d| (d.id.clone(), d.name.clone()))
         .collect();
+    // A deletion asked for while the device was away waits for it.
     let mut failed_deletes = Vec::new();
     for (machine, id, checkout) in deletes {
         if !reachable.contains_key(&machine) {
@@ -612,43 +550,6 @@ async fn poll() {
     if !failed_deletes.is_empty() {
         STATE.lock().unwrap().deletes.extend(failed_deletes);
     }
-    // Never written blind: each device's threads as it has them now.
-    let mut records: HashMap<String, HashMap<u64, Fingerprint>> = HashMap::new();
-    for (machine, _) in dirty.keys() {
-        if records.contains_key(machine) || !reachable.contains_key(machine) {
-            continue;
-        }
-        let Ok(list) = agl_bridge::backend_for(Some(machine), SERVICE).call("threads.list", json!({})).await else { continue };
-        let Ok(list) = serde_json::from_value::<Vec<Summary>>(list) else { continue };
-        records.insert(machine.clone(), list.into_iter().map(|s| (s.id, s.fp)).collect());
-    }
-    for ((machine, id), mut thread) in dirty {
-        let Some(record) = records.get(&machine) else { continue };
-        let fp = Fingerprint::of(&thread);
-        if record.get(&id).is_some_and(|theirs| behind(&fp, theirs) || diverged(&fp, theirs)) {
-            // The device continued it past this copy (another device, or its
-            // own window, while this one was away), or wrote the same turns
-            // down otherwise: its record wins, and the list below fetches it.
-            let mut state = STATE.lock().unwrap();
-            if state.dirty.get(&(machine.clone(), id)).is_some_and(|t| Fingerprint::of(t) == fp) {
-                state.dirty.remove(&(machine.clone(), id));
-            }
-            // Known as this copy, which the record is not: fetched even when settled.
-            state.known.insert((machine.clone(), id), fp);
-            continue;
-        }
-        thread.machine = None;
-        thread.machine_name = None;
-        let call = agl_bridge::backend_for(Some(&machine), SERVICE)
-            .call("threads.put", json!({ "thread": thread }));
-        if call.await.is_ok() {
-            let mut state = STATE.lock().unwrap();
-            if state.dirty.get(&(machine.clone(), id)).is_some_and(|t| Fingerprint::of(t) == fp) {
-                state.dirty.remove(&(machine, id));
-            }
-        }
-    }
-
     for (machine, name) in reachable {
         let backend = agl_bridge::backend_for(Some(&machine), SERVICE);
         // An older CodeAny there has no workspaces to list.
@@ -657,71 +558,9 @@ async fn poll() {
                 send(Incoming::Workspaces { machine: machine.clone(), name: name.clone(), list });
             }
         }
-        // Its threads arrive as they change, when it keeps their record.
-        crate::live::follow(machine.clone());
-        if crate::live::is_live(&machine) {
-            continue;
-        }
-        let Ok(list) = backend.call("threads.list", json!({})).await else { continue };
-        let Ok(list) = serde_json::from_value::<Vec<Summary>>(list) else { continue };
-        let ids: HashSet<u64> = list.iter().map(|s| s.id).collect();
-        let (wanted, gone) = {
-            let mut state = STATE.lock().unwrap();
-            let mut fresh: Vec<&Summary> = list
-                .iter()
-                .filter(|s| {
-                    let key = (machine.clone(), s.id);
-                    let here = state.known.get(&key);
-                    // Ours not yet written back wins until it is.
-                    // A settled one is fetched too when a copy came here
-                    // through another route to the device (it replaces that).
-                    let elsewhere = || state.known.keys().any(|(m, id)| *id == s.id && m != &machine);
-                    !state.dirty.contains_key(&key)
-                        && here != Some(&s.fp)
-                        && (here.is_some() || !s.fp.settled || elsewhere())
-                })
-                .collect();
-            fresh.sort_by_key(|s| std::cmp::Reverse(s.fp.updated_at));
-            let unknown: Vec<u64> = fresh
-                .iter()
-                .filter(|s| !state.known.contains_key(&(machine.clone(), s.id)))
-                .skip(MAX_MIRRORED)
-                .map(|s| s.id)
-                .collect();
-            let wanted: Vec<u64> = fresh.iter().map(|s| s.id).filter(|id| !unknown.contains(id)).collect();
-            let gone: Vec<u64> = match state.listed.insert(machine.clone(), ids.clone()) {
-                // Listed before and not now: deleted there.
-                Some(before) => before
-                    .difference(&ids)
-                    .copied()
-                    .filter(|id| !state.dirty.contains_key(&(machine.clone(), *id)))
-                    .collect(),
-                // The first list since launch: a thread kept here that the
-                // device lacks may never have reached it; write it back
-                // rather than lose it.
-                None => {
-                    state.resend.push(machine.clone());
-                    Vec::new()
-                }
-            };
-            (wanted, gone)
-        };
-        let resend = std::mem::take(&mut STATE.lock().unwrap().resend);
-        if resend.contains(&machine) {
-            send(Incoming::Resend { machine: machine.clone(), listed: ids.clone() });
-        }
-        for id in gone {
-            STATE.lock().unwrap().known.remove(&(machine.clone(), id));
-            send(Incoming::Gone { machine: machine.clone(), id });
-        }
-        for id in wanted {
-            let Ok(value) = backend.call("threads.get", json!({ "id": id })).await else { continue };
-            let Ok(Some(mut thread)) = serde_json::from_value::<Option<Thread>>(value) else { continue };
-            thread.machine = Some(machine.clone());
-            thread.machine_name = Some(name.clone());
-            STATE.lock().unwrap().known.insert((machine.clone(), id), Fingerprint::of(&thread));
-            send(Incoming::Mirror(thread));
-        }
+        // Its threads arrive as they change. One too old to keep their
+        // record shows as needing an update, not as copies.
+        crate::live::follow(machine);
     }
 }
 
@@ -751,17 +590,13 @@ mod tests {
         let (ours, theirs) = (Fingerprint::of(&there), Fingerprint::of(&here));
         assert_eq!(ours.items, theirs.items);
         assert!(!behind(&ours, &theirs));
-        assert!(diverged(&ours, &theirs));
+        assert_ne!(ours.content, theirs.content);
 
         // The same turns folded in at different moments are the same conversation.
         let mut later = here.clone();
         later.items.pop();
         later.items.push(ChatItem::TurnEnd { ms: Some(7), at: Some(101) });
-        assert!(!diverged(&Fingerprint::of(&later), &theirs));
-
-        // A device too old to send a hash is judged as before.
-        let old = Fingerprint { content: 0, ..theirs };
-        assert!(!diverged(&ours, &old));
+        assert_eq!(Fingerprint::of(&later).content, theirs.content);
     }
 
     #[test]

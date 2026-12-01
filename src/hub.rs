@@ -187,9 +187,11 @@ impl Shared {
     }
 
     /// The device that keeps thread `id`'s record when it is another one
-    /// (that device acts on it; this one only asks).
+    /// (that device acts on it; this one only asks, and while it is out of
+    /// reach the asking fails). A server reached over SSH keeps nothing:
+    /// this device drives the agent there.
     pub fn remote_owner(&self, id: u64) -> Option<String> {
-        self.thread(id)?.machine.clone().filter(|m| live::is_live(m))
+        self.thread(id)?.machine.clone().filter(|m| !crate::ssh::is_ssh(m))
     }
 
     /// The queue shown for another device's thread: what it has, then what
@@ -1226,6 +1228,8 @@ impl Hub {
             live::forget(&machine, id);
             self.remove_thread(id, false, cx);
         }
+        // Connected now: the workspace shows its threads, even none.
+        cx.notify();
     }
 
     pub fn remove_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
@@ -1359,6 +1363,36 @@ impl Hub {
         self.s().store.save();
         // This window and any other showing it move on.
         self.announce(HubEvent::WorkspacesChanged, cx);
+        cx.notify();
+    }
+
+    /// `machine` went out of reach: its threads are its own, so nothing of
+    /// them stays here (they come back, as it has them, when it does). Its
+    /// workspaces stay listed, to show it as unavailable. Tabs and tasks
+    /// that point at its threads are kept for then.
+    fn unload_machine(&mut self, machine: &str, cx: &mut Context<Self>) {
+        let mut s = self.sm();
+        let ids: Vec<u64> =
+            s.store.threads.iter().filter(|t| t.machine.as_deref() == Some(machine)).map(|t| t.id).collect();
+        for id in &ids {
+            if let Some(session) = s.sessions.remove(id) {
+                agl_bridge::backend(session.machine.as_deref()).close(session.id);
+            }
+            s.running.remove(id);
+            s.remote_pending.remove(id);
+            s.remote_steer.remove(id);
+            s.recent_ends.remove(id);
+            s.notes.remove(id);
+            s.unread.remove(id);
+            live::forget(machine, *id);
+        }
+        // A message still on its way there fails, rather than vanish.
+        let waiting: Vec<u64> = ids.iter().copied().filter(|id| s.outbox.contains_key(id)).collect();
+        s.store.threads.retain(|t| t.machine.as_deref() != Some(machine) || waiting.contains(&t.id));
+        drop(s);
+        for id in ids {
+            cx.emit(HubEvent::ThreadChanged(id));
+        }
         cx.notify();
     }
 
@@ -1678,7 +1712,8 @@ impl Hub {
     fn apply_incoming(&mut self, incoming: crate::sync::Incoming, cx: &mut Context<Self>) {
         use crate::sync::Incoming;
         match incoming {
-            Incoming::Put(thread) | Incoming::Mirror(thread) => {
+            // An older CodeAny wrote back a thread that runs here.
+            Incoming::Put(thread) => {
                 let id = thread.id;
                 let mut s = self.sm();
                 // A turn under way here owns the thread until it ends. The
@@ -1690,24 +1725,9 @@ impl Hub {
                     return;
                 }
                 let shown = s.is_shown(id);
-                // The same thread through a route to its device that is gone
-                // (a direct link since replaced by the relay gives the device
-                // another id): the copy from the device as it is reached now
-                // takes its place, or it would never be updated again.
-                let stale = s
-                    .thread(id)
-                    .and_then(|existing| existing.machine.clone())
-                    .filter(|old| thread.machine.is_some() && thread.machine.as_ref() != Some(old) && s.machine_gone(old));
-                let mut route_dropped = false;
-                if let Some(old) = &stale {
-                    if let Some(existing) = s.thread_mut(id) {
-                        existing.machine = thread.machine.clone();
-                    }
-                    route_dropped = s.drop_route(old);
-                }
                 match s.thread_mut(id) {
                     // Another thread that happens to share the id: leave it.
-                    Some(existing) if existing.machine != thread.machine => return,
+                    Some(existing) if existing.machine.is_some() => return,
                     Some(existing) => {
                         let grew = thread.items.len() > existing.items.len();
                         *existing = thread;
@@ -1717,14 +1737,8 @@ impl Hub {
                     }
                     None => s.store.threads.push(thread),
                 }
-                // A device seen for the first time gets a workspace to show it in.
-                s.store.ensure_workspaces(&remote::this_name());
                 s.store.save();
                 drop(s);
-                if route_dropped {
-                    // A window showing a workspace that went moves on.
-                    self.announce(HubEvent::WorkspacesChanged, cx);
-                }
                 cx.emit(HubEvent::ThreadChanged(id));
                 cx.notify();
             }
@@ -1741,6 +1755,18 @@ impl Hub {
             Incoming::Workspaces { machine, name, list } => {
                 let mut s = self.sm();
                 let mut changed = false;
+                // The device says which workspaces are its own: one shown
+                // under another id it went by (a direct link, the relay) is
+                // the same workspace, reached now as `machine`.
+                for ws in s.store.workspaces.iter_mut() {
+                    if ws.device.as_deref().is_some_and(|d| d != machine && !crate::ssh::is_ssh(d))
+                        && list.iter().any(|r| r.id == ws.id)
+                    {
+                        ws.device = Some(machine.clone());
+                        ws.device_name = Some(name.clone());
+                        changed = true;
+                    }
+                }
                 for ws in s.store.workspaces.iter_mut().filter(|w| w.device.as_deref() == Some(machine.as_str())) {
                     if let Some(theirs) = list.iter().find(|r| r.id == ws.id) {
                         if (&ws.title, &ws.icon, &ws.projects, &ws.project_names, &ws.project_icons, &ws.removed_projects)
@@ -1803,44 +1829,13 @@ impl Hub {
                     self.remove_thread(id, false, cx);
                 }
             }
-            Incoming::Resend { machine, listed } => {
-                let missing: Vec<Thread> = self
-                    .s()
-                    .store
-                    .threads
-                    .iter()
-                    .filter(|t| t.machine.as_deref() == Some(machine.as_str()) && !listed.contains(&t.id))
-                    .cloned()
-                    .collect();
-                crate::sync::resend(&missing);
-            }
             Incoming::Command { method, params, reply } => {
                 let result = self.command(&method, params, cx);
                 let _ = reply.send(result);
             }
             Incoming::Live(live::Arrived::Update { machine, update }) => self.apply_update(machine, *update, cx),
             Incoming::Live(live::Arrived::Listed { machine, listed }) => self.apply_listed(machine, listed, cx),
-            Incoming::Live(live::Arrived::Away { machine }) => {
-                let mut s = self.sm();
-                let ids: Vec<u64> =
-                    s.store.threads.iter().filter(|t| t.machine.as_deref() == Some(machine.as_str())).map(|t| t.id).collect();
-                for id in ids {
-                    if s.remote_pending.remove(&id).is_some() || s.running.contains(&id) {
-                        s.running.remove(&id);
-                        s.remote_steer.remove(&id);
-                        s.notes.remove(&id);
-                        s.rebuild_pending(id);
-                    }
-                }
-                drop(s);
-                cx.notify();
-            }
-            Incoming::Gone { machine, id } => {
-                let theirs = self.s().store.threads.iter().any(|t| t.id == id && t.machine.as_deref() == Some(machine.as_str()));
-                if theirs {
-                    self.remove_thread(id, false, cx);
-                }
-            }
+            Incoming::Live(live::Arrived::Away { machine }) => self.unload_machine(&machine, cx),
         }
     }
 

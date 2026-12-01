@@ -1263,7 +1263,7 @@ impl Store {
     /// Open `~/.codeany/codeany.db`.
     pub fn load() -> Self {
         let path = crate::paths::database();
-        let store = match Db::open(&path) {
+        let mut store = match Db::open(&path) {
             Ok(db) => Store {
                 agent: db.setting("agent").flatten(),
                 access: db.setting("access").unwrap_or_else(default_access),
@@ -1297,12 +1297,21 @@ impl Store {
                 Store::default()
             }
         };
+        store.drop_other_devices();
         // Threads are written off the UI thread from now on.
         if let Some(db) = &store.db {
             crate::db::start_writer(db, &path);
         }
         store.publish_project_names();
         store
+    }
+
+    /// What another device keeps is shown only while it is connected,
+    /// never from here: copies a former version kept are dropped (the next
+    /// save deletes their rows).
+    fn drop_other_devices(&mut self) {
+        self.threads.retain(|t| kept_here(t.machine.as_deref()));
+        self.workspaces.retain(|w| kept_here(w.device.as_deref()));
     }
 
     /// Tell [`project_label`] what the projects are called. This device's
@@ -1392,7 +1401,8 @@ impl Store {
         db.set_setting("agent_args", &self.agent_args);
         db.set_setting("enabled_agents", &self.enabled_agents);
         db.set_setting("remote_dirs", &self.remote_dirs);
-        db.set_setting("workspaces", &self.workspaces);
+        let workspaces: Vec<&Workspace> = self.workspaces.iter().filter(|w| kept_here(w.device.as_deref())).collect();
+        db.set_setting("workspaces", &workspaces);
         db.set_setting("active_workspace", &self.active_workspace);
         db.set_setting("windows", &self.windows);
         db.set_setting("workspace_themes", &self.workspace_themes);
@@ -1401,8 +1411,9 @@ impl Store {
         }
         // A copy is cheap next to serializing every item to see what changed;
         // that happens on the writer's thread.
-        if !crate::db::save_in_background(self.threads.clone()) {
-            if let Err(err) = db.save_threads(&self.threads) {
+        let threads: Vec<Thread> = self.threads.iter().filter(|t| kept_here(t.machine.as_deref())).cloned().collect();
+        if !crate::db::save_in_background(threads.clone()) {
+            if let Err(err) = db.save_threads(&threads) {
                 eprintln!("codeany: saving threads failed: {err}");
             }
         }
@@ -1410,6 +1421,14 @@ impl Store {
         crate::sync::saved(&self.threads);
         crate::sync::saved_workspaces(&self.workspaces);
     }
+}
+
+/// Whether what runs on `machine` is kept in this device's database: its
+/// own, and a server reached over SSH (it runs no CodeAny to keep it). What
+/// another CodeAny device owns lives there alone and shows here only while
+/// that device is connected.
+pub fn kept_here(machine: Option<&str>) -> bool {
+    machine.is_none_or(crate::ssh::is_ssh)
 }
 
 /// A cheap measure of how much an item shows, which changes whenever it
@@ -1819,5 +1838,51 @@ mod context_tests {
         ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
         thread.switch("codex".into(), None, "Claude".into(), "Codex".into());
         assert_eq!(thread.context, None);
+    }
+}
+
+#[cfg(test)]
+mod other_devices_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_of_another_device_is_kept_here() {
+        let path = std::env::temp_dir().join(format!("codeany-other-devices-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let thread = |id: u64, machine: Option<&str>| {
+            let mut t = Thread::new(None, "claude".into(), "full".into());
+            t.id = id;
+            t.machine = machine.map(str::to_string);
+            t.items.push(ChatItem::Assistant("hi".into()));
+            t
+        };
+        let (mine, theirs, server) = (thread(1, None), thread(2, Some("dev_mini")), thread(3, Some("ssh:box")));
+        let workspace = |device: Option<&str>| Workspace::new("w".into(), None, device.map(str::to_string), None);
+
+        // A former version kept another device's thread and workspace.
+        let db = Db::open(&path).unwrap();
+        db.save_threads(&[mine.clone(), theirs.clone(), server.clone()]).unwrap();
+        db.set_setting("workspaces", &vec![workspace(None), workspace(Some("dev_mini")), workspace(Some("ssh:box"))]);
+        drop(db);
+
+        // Opened again: they are not shown, and the next save drops them.
+        let db = Db::open(&path).unwrap();
+        let mut store = Store { threads: db.load_threads(), workspaces: db.setting("workspaces").unwrap(), db: Some(db), ..Default::default() };
+        store.drop_other_devices();
+        let ids: Vec<u64> = store.threads.iter().map(|t| t.id).collect();
+        assert!(ids.contains(&mine.id) && ids.contains(&server.id) && !ids.contains(&theirs.id));
+        assert_eq!(store.workspaces.len(), 2);
+
+        // Shown again while it is connected: still never saved.
+        store.threads.push(theirs.clone());
+        store.workspaces.push(workspace(Some("dev_mini")));
+        store.save();
+        let db = Db::open(&path).unwrap();
+        let saved: Vec<u64> = db.load_threads().iter().map(|t| t.id).collect();
+        assert!(saved.contains(&mine.id) && saved.contains(&server.id) && !saved.contains(&theirs.id));
+        let workspaces: Vec<Workspace> = db.setting("workspaces").unwrap();
+        assert!(workspaces.iter().all(|w| w.device.as_deref() != Some("dev_mini")));
+        assert_eq!(workspaces.len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 }

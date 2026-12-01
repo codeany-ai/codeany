@@ -115,6 +115,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("the device refused the authorization code; copy it again", "设备拒绝了授权码；请重新复制"),
     ("no device is asking to connect; click Connect a device on the other one first", "没有设备请求连接；请先在另一台设备上点击“连接设备”"),
     ("that code does not match; check it on the device that is connecting", "代码不匹配；请在发起连接的设备上核对"),
+    ("Connecting to {name}…", "正在连接 {name}…"),
+    ("{name} needs a newer CodeAny", "{name} 上的 CodeAny 版本过旧"),
+    ("Update CodeAny on {name} to see its conversations here.", "请在 {name} 上更新 CodeAny，才能在这里查看它的对话。"),
+    ("{name} is unavailable", "{name} 不可用"),
+    ("Its conversations show here while it is online and connected.", "设备在线并已连接时，才能在这里查看和继续它的对话。"),
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
@@ -228,6 +233,11 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("the device refused the authorization code; copy it again", "裝置拒絕了授權碼；請重新複製"),
     ("no device is asking to connect; click Connect a device on the other one first", "沒有裝置要求連線；請先在另一台裝置上點選「連接裝置」"),
     ("that code does not match; check it on the device that is connecting", "代碼不符；請在發起連線的裝置上核對"),
+    ("Connecting to {name}…", "正在連線 {name}…"),
+    ("{name} needs a newer CodeAny", "{name} 上的 CodeAny 版本過舊"),
+    ("Update CodeAny on {name} to see its conversations here.", "請在 {name} 上更新 CodeAny，才能在這裡查看它的對話。"),
+    ("{name} is unavailable", "{name} 無法使用"),
+    ("Its conversations show here while it is online and connected.", "裝置在線並已連線時，才能在這裡查看和繼續它的對話。"),
 ];
 
 pub const JA: &[(&str, &str)] = &[
@@ -341,6 +351,11 @@ pub const JA: &[(&str, &str)] = &[
     ("the device refused the authorization code; copy it again", "デバイスが認証コードを拒否しました。もう一度コピーしてください"),
     ("no device is asking to connect; click Connect a device on the other one first", "接続を要求しているデバイスがありません。先にもう一方のデバイスで「デバイスを接続」をクリックしてください"),
     ("that code does not match; check it on the device that is connecting", "コードが一致しません。接続元のデバイスで確認してください"),
+    ("Connecting to {name}…", "{name} に接続しています…"),
+    ("{name} needs a newer CodeAny", "{name} の CodeAny を更新してください"),
+    ("Update CodeAny on {name} to see its conversations here.", "{name} の CodeAny を更新すると、ここで会話を表示できます。"),
+    ("{name} is unavailable", "{name} は利用できません"),
+    ("Its conversations show here while it is online and connected.", "デバイスがオンラインで接続されているときに、ここで会話を表示できます。"),
 ];
 
 pub const KO: &[(&str, &str)] = &[
@@ -454,4 +469,9 @@ pub const KO: &[(&str, &str)] = &[
     ("the device refused the authorization code; copy it again", "기기가 인증 코드를 거부했습니다. 다시 복사하세요"),
     ("no device is asking to connect; click Connect a device on the other one first", "연결을 요청하는 기기가 없습니다. 먼저 다른 기기에서 기기 연결을 클릭하세요"),
     ("that code does not match; check it on the device that is connecting", "코드가 일치하지 않습니다. 연결 중인 기기에서 확인하세요"),
+    ("Connecting to {name}…", "{name}에 연결하는 중…"),
+    ("{name} needs a newer CodeAny", "{name}의 CodeAny를 업데이트해야 합니다"),
+    ("Update CodeAny on {name} to see its conversations here.", "{name}에서 CodeAny를 업데이트하면 여기에서 대화를 볼 수 있습니다."),
+    ("{name} is unavailable", "{name}을(를) 사용할 수 없습니다"),
+    ("Its conversations show here while it is online and connected.", "기기가 온라인 상태로 연결되어 있을 때 여기에서 대화를 볼 수 있습니다."),
 ];

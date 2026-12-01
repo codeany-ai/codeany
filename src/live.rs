@@ -399,6 +399,8 @@ struct Following {
     live: HashSet<String>,
     /// Owners whose changes are being followed now.
     running: HashSet<String>,
+    /// Owners too old to keep the record: shown as needing an update.
+    outdated: HashSet<String>,
     /// What each owner's threads last said about the fields this device may
     /// change: a change here differs from it and is sent.
     known: HashMap<(String, u64), Patch>,
@@ -408,10 +410,31 @@ struct Following {
 
 static FOLLOWING: LazyLock<Mutex<Following>> = LazyLock::new(|| Mutex::new(Following::default()));
 
-/// Whether `machine` keeps the record of its threads, so this device asks
-/// it to act on them instead of writing copies.
-pub fn is_live(machine: &str) -> bool {
-    FOLLOWING.lock().unwrap().live.contains(machine)
+/// How another device's workspaces can be shown now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Followed: its threads here are as it has them.
+    Connected,
+    /// Reachable, its threads not in yet.
+    Connecting,
+    /// Its CodeAny is too old to be followed.
+    Outdated,
+    /// Out of reach.
+    Unavailable,
+}
+
+/// How `machine`'s workspaces can be shown now.
+pub fn reach(machine: &str) -> Reach {
+    let state = FOLLOWING.lock().unwrap();
+    if state.live.contains(machine) {
+        Reach::Connected
+    } else if state.outdated.contains(machine) {
+        Reach::Outdated
+    } else if state.running.contains(machine) || reachable(machine) {
+        Reach::Connecting
+    } else {
+        Reach::Unavailable
+    }
 }
 
 /// What arrives from an owner, for the hub to apply.
@@ -434,7 +457,11 @@ pub fn follow(machine: String) {
     }
     agl_bridge::runtime().spawn(async move {
         run(&machine).await;
-        FOLLOWING.lock().unwrap().running.remove(&machine);
+        {
+            let mut state = FOLLOWING.lock().unwrap();
+            state.running.remove(&machine);
+            state.live.remove(&machine);
+        }
         crate::sync::arrived(Arrived::Away { machine });
     });
 }
@@ -459,8 +486,13 @@ async fn run(machine: &str) {
             Ok(changes) => changes,
             Err(err) => {
                 if format!("{err:#}").contains("unknown method") {
-                    // An older CodeAny: mirrored by polling, as it was.
-                    FOLLOWING.lock().unwrap().live.remove(machine);
+                    // An older CodeAny: nothing of it shows until it is updated.
+                    {
+                        let mut state = FOLLOWING.lock().unwrap();
+                        state.live.remove(machine);
+                        state.outdated.insert(machine.to_string());
+                    }
+                    crate::sync::arrived(Arrived::Away { machine: machine.to_string() });
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     return;
                 }
@@ -470,7 +502,11 @@ async fn run(machine: &str) {
             }
         };
         failures = 0;
-        FOLLOWING.lock().unwrap().live.insert(machine.to_string());
+        {
+            let mut state = FOLLOWING.lock().unwrap();
+            state.outdated.remove(machine);
+            state.live.insert(machine.to_string());
+        }
         let reset = changes.reset;
         epoch = changes.epoch;
         cursor = changes.cursor;
