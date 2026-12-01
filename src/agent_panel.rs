@@ -185,6 +185,9 @@ pub struct AgentPanel {
     chat_top: usize,
     /// The question rail's mark under the pointer: its row.
     rail_hover: Option<usize>,
+    /// Whether the transcript is wide enough for the question rail beside
+    /// its text (as last laid out).
+    rail_fits: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -373,6 +376,7 @@ impl AgentPanel {
             follow: true,
             chat_top: 0,
             rail_hover: None,
+            rail_fits: false,
             _subscriptions: subscriptions,
         }
     }
@@ -2985,6 +2989,7 @@ impl AgentPanel {
                     .min_h_0()
                     .min_w_0()
                     .child(rows)
+                    .child(self.measure_rail_room(cx))
                     .children(self.render_question_rail(cx)),
             )
             .when(!self.follow, |this| {
@@ -3066,6 +3071,11 @@ impl AgentPanel {
     /// drawn longer: pointing at one shows the question and the start of its
     /// answer, clicking one scrolls to it.
     fn render_question_rail(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // A narrow transcript has no margin beside its text: the marks would
+        // sit on it.
+        if !self.rail_fits {
+            return None;
+        }
         let questions = self.rail_questions();
         if questions.len() < 2 {
             return None;
@@ -3164,6 +3174,39 @@ impl AgentPanel {
                 .child(div().flex().flex_col().children(marks))
                 .into_any_element(),
         )
+    }
+
+    /// Notes, as the transcript is laid out, whether the question rail fits
+    /// beside its text column; drawing nothing.
+    fn measure_rail_room(&self, cx: &mut Context<Self>) -> AnyElement {
+        // The rail and a gap, on each side of the centered column.
+        let needed = layout::CONTENT_MAX + layout::SPACE_6 * 2.;
+        let panel = cx.entity().downgrade();
+        let fits = self.rail_fits;
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let now = bounds.size.width >= needed;
+                        if now != fits {
+                            panel
+                                .update(cx, |this, cx| {
+                                    this.rail_fits = now;
+                                    if !now {
+                                        this.rail_hover = None;
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            )
+            .into_any_element()
     }
 
     /// Bring the transcript's rows up to date with thread `id`: one per
