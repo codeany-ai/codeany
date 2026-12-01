@@ -658,8 +658,13 @@ mod tests {
 
             // A command is the window's to carry out.
             ask("4", "threads.stop", json!({ "id": t.id })).await;
-            let command = tokio::time::timeout(Duration::from_secs(10), inbox.next()).await.unwrap().unwrap();
-            let crate::sync::Incoming::Command { method, reply, .. } = command else { panic!("not a command") };
+            // The inbox is the process's: other tests' writes pass through it too.
+            let (method, reply) = loop {
+                let incoming = tokio::time::timeout(Duration::from_secs(10), inbox.next()).await.unwrap().unwrap();
+                if let crate::sync::Incoming::Command { method, reply, .. } = incoming {
+                    break (method, reply);
+                }
+            };
             assert_eq!(method, "threads.stop");
             reply.send(Ok(json!({ "ok": true }))).unwrap();
             let (id, done) = next().await;
