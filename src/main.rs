@@ -31,6 +31,7 @@ mod remote;
 mod search_palette;
 mod style;
 mod surface_host;
+mod live;
 mod sync;
 mod surfaces;
 mod tasks;

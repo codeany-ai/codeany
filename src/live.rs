@@ -1,0 +1,682 @@
+//! One record of each thread, the same on every device.
+//!
+//! A thread belongs to the device its agent runs on, and only that device
+//! writes it: its transcript, its queue of messages, whether a turn is under
+//! way. Every other device (another computer, a phone) shows that record and
+//! asks the owner to act on it (send a message, stop, answer an approval,
+//! rename, archive) instead of driving the agent itself and writing back a
+//! copy. So whichever device you look from, a thread reads the same.
+//!
+//! On the `codeany` service, besides what [`crate::sync`] serves:
+//!
+//! - `threads.changes {epoch, cursor}`: waits (up to [`WAIT`]) until something
+//!   changes after `cursor`, then answers what did: each thread's meta,
+//!   live state, and its items from the first one that changed. A cursor
+//!   from another run of CodeAny (`epoch`), or one too old, gets `reset`:
+//!   every thread's size and hash, to fetch those that differ.
+//! - `threads.fetch {id}`: one thread in full, as an update from item 0.
+//! - `threads.prompt {thread, turn_id, message}`: queue a message (making
+//!   the thread first if the owner does not have it yet).
+//! - `threads.dispatch {id, steer}`, `threads.unqueue {id, turn_id}`,
+//!   `threads.retry {id, turn_id}`, `threads.stop {id}`,
+//!   `threads.answer {id, request_id, decision}`, `threads.patch {id, ..}`.
+//!
+//! An owner too old to know `threads.changes` is mirrored as before
+//! ([`crate::sync`]'s polling and writing back).
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    agl_bridge,
+    threads::{ChatItem, Thread, UserMessage},
+};
+
+/// How long a `threads.changes` waits for something to change.
+const WAIT: Duration = Duration::from_secs(20);
+/// Changes remembered per thread, to send only the items that changed.
+const KEPT_CHANGES: usize = 64;
+/// Deletions remembered, to tell devices that were away.
+const KEPT_DELETES: usize = 256;
+/// Turns that ended, kept per thread for the devices that sent them.
+pub const KEPT_ENDS: usize = 8;
+
+// ---- What travels ------------------------------------------------------------
+
+/// What a thread's owner is doing with it right now.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Live {
+    #[serde(default)]
+    pub running: bool,
+    /// A note on the "Working…" line: retries, stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Whether a message can be put into the running turn.
+    #[serde(default)]
+    pub steer: bool,
+    /// Messages waiting for the agent, the first one next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Pending>,
+    /// The turns that ended last, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<Ended>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    pub turn_id: String,
+    pub message: UserMessage,
+    /// `waiting`, `sending`, `accepted`, `queued` or `failed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ended {
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One thread as it changed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Update {
+    pub id: u64,
+    #[serde(default)]
+    pub deleted: bool,
+    /// The thread without its items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Thread>,
+    /// `items` replace everything from this index on.
+    #[serde(default)]
+    pub from: usize,
+    #[serde(default)]
+    pub items: Vec<ChatItem>,
+    /// How many items the thread has, and their hash: to check the copy.
+    #[serde(default)]
+    pub len: usize,
+    #[serde(default)]
+    pub content: u64,
+    #[serde(default)]
+    pub live: Live,
+}
+
+/// A thread's size and hash, in a reset.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Listed {
+    pub id: u64,
+    pub len: usize,
+    pub content: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Changes {
+    epoch: String,
+    cursor: u64,
+    #[serde(default)]
+    reset: bool,
+    /// With `reset`: every thread there is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    listed: Vec<Listed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    updates: Vec<Update>,
+}
+
+/// The fields another device may change on a thread it does not own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Patch {
+    pub title: String,
+    pub workspace: Option<String>,
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub access: String,
+    pub settled: bool,
+}
+
+impl Patch {
+    pub fn of(thread: &Thread) -> Self {
+        Self {
+            title: thread.title.clone(),
+            workspace: thread.workspace.clone(),
+            agent: thread.agent.clone(),
+            model: thread.model.clone(),
+            effort: thread.effort.clone(),
+            access: thread.access.clone(),
+            settled: thread.settled,
+        }
+    }
+}
+
+// ---- The owner's side -------------------------------------------------------
+
+struct Entry {
+    thread: Arc<Thread>,
+    /// Each item's hash, to find the first that changed.
+    hashes: Vec<u64>,
+    meta: String,
+    live: Live,
+    /// What last changed cheaply: (updated_at, items, last item's weight).
+    quick: (u64, usize, usize),
+    content: u64,
+    seq: u64,
+    /// (seq, first item that changed then), oldest first.
+    changes: VecDeque<(u64, usize)>,
+}
+
+struct Feed {
+    epoch: String,
+    seq: u64,
+    entries: HashMap<u64, Entry>,
+    /// (seq, id) of threads deleted, oldest first.
+    deleted: VecDeque<(u64, u64)>,
+    /// Nothing before this seq is known any more.
+    floor: u64,
+}
+
+static FEED: LazyLock<Mutex<Feed>> = LazyLock::new(|| {
+    Mutex::new(Feed {
+        epoch: uuid::Uuid::new_v4().simple().to_string(),
+        seq: 0,
+        entries: HashMap::new(),
+        deleted: VecDeque::new(),
+        floor: 0,
+    })
+});
+static WAKE: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+fn hash_text(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn item_hash(item: &ChatItem) -> u64 {
+    hash_text(&serde_json::to_string(item).unwrap_or_default())
+}
+
+/// Whether a thread of this device is worth telling others about: one
+/// with a transcript, or a message on its way to one.
+fn shown(thread: &Thread, live: Option<&Live>) -> bool {
+    !thread.items.is_empty() || live.is_some_and(|l| l.running || !l.pending.is_empty())
+}
+
+/// The threads that run here as they are now, with what their agents are
+/// doing (`None`: as last published). Threads missing from `threads` were
+/// deleted. Call after every change; unchanged threads cost little.
+pub fn publish<'a>(threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
+    let mut feed = FEED.lock().unwrap();
+    let start = feed.seq;
+    let mut present = HashSet::new();
+    for (thread, live) in threads {
+        if thread.machine.is_some() {
+            continue;
+        }
+        let live = live.or_else(|| feed.entries.get(&thread.id).map(|e| e.live.clone())).unwrap_or_default();
+        if !shown(thread, Some(&live)) {
+            continue;
+        }
+        present.insert(thread.id);
+        let quick = (
+            thread.updated_at,
+            thread.items.len(),
+            thread.items.last().map(crate::threads::item_weight).unwrap_or(0),
+        );
+        let meta = serde_json::to_string(&thread.meta_clone()).unwrap_or_default();
+        let entry = feed.entries.get(&thread.id);
+        let items_changed = entry.is_none_or(|e| e.quick != quick);
+        let meta_changed = entry.is_none_or(|e| e.meta != meta);
+        let live_changed = entry.is_none_or(|e| e.live != live);
+        if !items_changed && !meta_changed && !live_changed {
+            continue;
+        }
+        let (hashes, from) = if items_changed {
+            let hashes: Vec<u64> = thread.items.iter().map(item_hash).collect();
+            let old = entry.map(|e| e.hashes.as_slice()).unwrap_or(&[]);
+            let same = old.iter().zip(&hashes).take_while(|(a, b)| a == b).count();
+            let from = if same == old.len() && same == hashes.len() { hashes.len() } else { same };
+            (hashes, from)
+        } else {
+            let e = entry.unwrap();
+            (e.hashes.clone(), e.hashes.len())
+        };
+        let content = if items_changed { crate::sync::content_hash(&thread.items) } else { entry.unwrap().content };
+        let snapshot = if items_changed || meta_changed { Arc::new(thread.clone()) } else { entry.unwrap().thread.clone() };
+        feed.seq += 1;
+        let seq = feed.seq;
+        let mut changes = feed.entries.remove(&thread.id).map(|e| e.changes).unwrap_or_default();
+        changes.push_back((seq, from));
+        while changes.len() > KEPT_CHANGES {
+            changes.pop_front();
+        }
+        feed.entries.insert(
+            thread.id,
+            Entry { thread: snapshot, hashes, meta, live, quick, content, seq, changes },
+        );
+    }
+    let gone: Vec<u64> = feed.entries.keys().filter(|id| !present.contains(id)).copied().collect();
+    for id in gone {
+        feed.entries.remove(&id);
+        feed.seq += 1;
+        let seq = feed.seq;
+        feed.deleted.push_back((seq, id));
+        while feed.deleted.len() > KEPT_DELETES {
+            if let Some((seq, _)) = feed.deleted.pop_front() {
+                feed.floor = feed.floor.max(seq);
+            }
+        }
+    }
+    if feed.seq != start {
+        let seq = feed.seq;
+        drop(feed);
+        WAKE.send_replace(seq);
+    }
+}
+
+/// Only meta changed (a save): publish it with the live state as it was.
+pub fn publish_saved(threads: &[Thread]) {
+    publish(threads.iter().map(|t| (t, None)));
+}
+
+fn update_of(entry: &Entry, from: usize) -> Update {
+    let from = from.min(entry.thread.items.len());
+    Update {
+        id: entry.thread.id,
+        deleted: false,
+        meta: Some(entry.thread.meta_clone()),
+        from,
+        items: entry.thread.items[from..].to_vec(),
+        len: entry.thread.items.len(),
+        content: entry.content,
+        live: entry.live.clone(),
+    }
+}
+
+/// `threads.changes`.
+async fn changes(params: Value) -> Result<Value> {
+    let epoch = params["epoch"].as_str().unwrap_or_default().to_string();
+    let cursor = params["cursor"].as_u64().unwrap_or(0);
+    let mut wake = WAKE.subscribe();
+    let current = FEED.lock().unwrap().epoch.clone();
+    if epoch == current && cursor > 0 {
+        let _ = tokio::time::timeout(WAIT, wake.wait_for(|seq| *seq > cursor)).await;
+    }
+    let feed = FEED.lock().unwrap();
+    let mut out = Changes { epoch: feed.epoch.clone(), cursor: feed.seq, ..Default::default() };
+    if epoch != feed.epoch || cursor == 0 || cursor < feed.floor || cursor > feed.seq {
+        out.reset = true;
+        out.listed = feed
+            .entries
+            .values()
+            .map(|e| Listed { id: e.thread.id, len: e.thread.items.len(), content: e.content })
+            .collect();
+        // Meta and live state are small: they come along, items are fetched.
+        out.updates = feed.entries.values().map(|e| update_of(e, e.thread.items.len())).collect();
+        return Ok(serde_json::to_value(out)?);
+    }
+    for entry in feed.entries.values().filter(|e| e.seq > cursor) {
+        // Changes older than the ones kept: everything.
+        let known = entry.changes.front().is_some_and(|(seq, _)| *seq <= cursor + 1);
+        let from = if known {
+            entry.changes.iter().filter(|(seq, _)| *seq > cursor).map(|(_, from)| *from).min().unwrap_or(0)
+        } else {
+            0
+        };
+        out.updates.push(update_of(entry, from));
+    }
+    for (_, id) in feed.deleted.iter().filter(|(seq, _)| *seq > cursor) {
+        if !feed.entries.contains_key(id) {
+            out.updates.push(Update {
+                id: *id,
+                deleted: true,
+                meta: None,
+                from: 0,
+                items: Vec::new(),
+                len: 0,
+                content: 0,
+                live: Live::default(),
+            });
+        }
+    }
+    Ok(serde_json::to_value(out)?)
+}
+
+/// Whether `method` is one of these, served by [`serve`].
+pub fn serves(method: &str) -> bool {
+    matches!(
+        method,
+        "threads.changes"
+            | "threads.fetch"
+            | "threads.prompt"
+            | "threads.dispatch"
+            | "threads.unqueue"
+            | "threads.retry"
+            | "threads.stop"
+            | "threads.answer"
+            | "threads.patch"
+    )
+}
+
+/// One request of another device.
+pub async fn serve(method: String, params: Value) -> Result<Value> {
+    match method.as_str() {
+        "threads.changes" => changes(params).await,
+        "threads.fetch" => {
+            let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
+            let feed = FEED.lock().unwrap();
+            Ok(match feed.entries.get(&id) {
+                Some(entry) => serde_json::to_value(update_of(entry, 0))?,
+                None => Value::Null,
+            })
+        }
+        // What only the window can do: it carries the request out.
+        _ => {
+            let (reply, answer) = futures::channel::oneshot::channel();
+            if !crate::sync::send_command(method, params, reply) {
+                return Err(anyhow!("CodeAny is not ready on that device"));
+            }
+            answer.await.map_err(|_| anyhow!("CodeAny closed"))?.map_err(|err| anyhow!(err))
+        }
+    }
+}
+
+// ---- Other devices' threads --------------------------------------------------
+
+#[derive(Default)]
+struct Following {
+    /// Owners that keep the record (answer `threads.changes`).
+    live: HashSet<String>,
+    /// Owners whose changes are being followed now.
+    running: HashSet<String>,
+    /// What each owner's threads last said about the fields this device may
+    /// change: a change here differs from it and is sent.
+    known: HashMap<(String, u64), Patch>,
+    /// Changes not yet taken by their owner.
+    patches: HashMap<(String, u64), Value>,
+}
+
+static FOLLOWING: LazyLock<Mutex<Following>> = LazyLock::new(|| Mutex::new(Following::default()));
+
+/// Whether `machine` keeps the record of its threads, so this device asks
+/// it to act on them instead of writing copies.
+pub fn is_live(machine: &str) -> bool {
+    FOLLOWING.lock().unwrap().live.contains(machine)
+}
+
+/// What arrives from an owner, for the hub to apply.
+pub enum Arrived {
+    Update { machine: String, update: Box<Update> },
+    /// Every thread `machine` has (after a reset).
+    Listed { machine: String, listed: Vec<Listed> },
+    /// `machine` is out of reach: nothing of it runs as far as this device
+    /// can tell, until it says so again.
+    Away { machine: String },
+}
+
+/// Follow `machine`'s threads while it is reachable. Cheap to call again.
+pub fn follow(machine: String) {
+    {
+        let mut state = FOLLOWING.lock().unwrap();
+        if !state.running.insert(machine.clone()) {
+            return;
+        }
+    }
+    agl_bridge::runtime().spawn(async move {
+        run(&machine).await;
+        FOLLOWING.lock().unwrap().running.remove(&machine);
+        crate::sync::arrived(Arrived::Away { machine });
+    });
+}
+
+fn reachable(machine: &str) -> bool {
+    crate::remote::cached_devices().iter().any(|d| d.id == machine && !d.is_self && d.usable())
+        || agl_bridge::is_connected(machine)
+}
+
+async fn run(machine: &str) {
+    let backend = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE);
+    let mut epoch = String::new();
+    let mut cursor = 0u64;
+    let mut failures = 0u32;
+    loop {
+        if !reachable(machine) {
+            return;
+        }
+        flush_patches(machine).await;
+        let reply = backend.call("threads.changes", json!({ "epoch": epoch, "cursor": cursor })).await;
+        let changes = match reply.and_then(|v| Ok(serde_json::from_value::<Changes>(v)?)) {
+            Ok(changes) => changes,
+            Err(err) => {
+                if format!("{err:#}").contains("unknown method") {
+                    // An older CodeAny: mirrored by polling, as it was.
+                    FOLLOWING.lock().unwrap().live.remove(machine);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    return;
+                }
+                failures += 1;
+                tokio::time::sleep(Duration::from_secs(u64::from(failures.min(10)))).await;
+                continue;
+            }
+        };
+        failures = 0;
+        FOLLOWING.lock().unwrap().live.insert(machine.to_string());
+        let reset = changes.reset;
+        epoch = changes.epoch;
+        cursor = changes.cursor;
+        for update in changes.updates {
+            crate::sync::arrived(Arrived::Update { machine: machine.to_string(), update: Box::new(update) });
+        }
+        if reset {
+            crate::sync::arrived(Arrived::Listed { machine: machine.to_string(), listed: changes.listed });
+        }
+    }
+}
+
+/// Fetch thread `id` from `machine` in full (a copy here went astray).
+pub fn refetch(machine: String, id: u64) {
+    agl_bridge::runtime().spawn(async move {
+        let backend = agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE);
+        let Ok(value) = backend.call("threads.fetch", json!({ "id": id })).await else { return };
+        let Ok(Some(update)) = serde_json::from_value::<Option<Update>>(value) else { return };
+        crate::sync::arrived(Arrived::Update { machine, update: Box::new(update) });
+    });
+}
+
+/// The hub applied what `machine` said about thread `id`.
+pub fn applied(machine: &str, thread: &Thread) {
+    FOLLOWING.lock().unwrap().known.insert((machine.to_string(), thread.id), Patch::of(thread));
+}
+
+/// The hub dropped thread `id` of `machine`.
+pub fn forget(machine: &str, id: u64) {
+    let mut state = FOLLOWING.lock().unwrap();
+    let key = (machine.to_string(), id);
+    state.known.remove(&key);
+    state.patches.remove(&key);
+}
+
+/// Saved here: what changed on a thread `machine` owns goes to it.
+pub fn saved(machine: &str, thread: &Thread) {
+    let key = (machine.to_string(), thread.id);
+    let mut state = FOLLOWING.lock().unwrap();
+    // Not on its owner yet: it goes along with its first message.
+    let Some(known) = state.known.get(&key) else { return };
+    let now = Patch::of(thread);
+    if *known == now {
+        return;
+    }
+    let mut patch = serde_json::to_value(&now).unwrap_or(Value::Null);
+    patch["id"] = json!(thread.id);
+    // A switch of agent or model is marked in the transcript as here.
+    if (known.agent != now.agent || known.model != now.model)
+        && let Some(ChatItem::Handoff { from_label, to_label, .. }) = thread.items.last()
+    {
+        patch["from_label"] = json!(from_label);
+        patch["to_label"] = json!(to_label);
+    }
+    state.known.insert(key.clone(), now);
+    state.patches.insert(key, patch);
+    drop(state);
+    let machine = machine.to_string();
+    agl_bridge::runtime().spawn(async move { flush_patches(&machine).await });
+}
+
+async fn flush_patches(machine: &str) {
+    let patches: Vec<((String, u64), Value)> = {
+        let state = FOLLOWING.lock().unwrap();
+        state.patches.iter().filter(|((m, _), _)| m == machine).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let backend = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE);
+    for (key, patch) in patches {
+        if backend.call("threads.patch", patch.clone()).await.is_ok() {
+            let mut state = FOLLOWING.lock().unwrap();
+            if state.patches.get(&key) == Some(&patch) {
+                state.patches.remove(&key);
+            }
+        }
+    }
+}
+
+/// Ask `machine` to carry out `method` on one of its threads.
+pub async fn ask(machine: String, method: &'static str, params: Value) -> Result<Value, String> {
+    agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE)
+        .call(method, params)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: u64, items: &[&str]) -> Thread {
+        let mut t = Thread::new(None, "claude".into(), "full".into());
+        t.id = id;
+        t.items = items.iter().map(|s| ChatItem::Assistant((*s).into())).collect();
+        t
+    }
+
+    /// The feed is one per process: tests take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    fn take(cursor: u64) -> Changes {
+        let epoch = FEED.lock().unwrap().epoch.clone();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let value = rt.block_on(changes(json!({ "epoch": epoch, "cursor": cursor }))).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn only_what_changed_travels() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let id = 9_000_001;
+        let mut t = thread(id, &["a", "b"]);
+        publish(std::iter::once((&t, Some(Live::default()))));
+        let cursor = FEED.lock().unwrap().seq;
+
+        // A reply grows in place: only the last item is sent.
+        t.items[1] = ChatItem::Assistant("bc".into());
+        t.updated_at += 1;
+        publish(std::iter::once((&t, Some(Live { running: true, ..Default::default() }))));
+        let changes = take(cursor);
+        let update = changes.updates.iter().find(|u| u.id == id).unwrap();
+        assert_eq!(update.from, 1);
+        assert_eq!(update.items.len(), 1);
+        assert_eq!(update.len, 2);
+        assert!(update.live.running);
+
+        // Applied to a copy, it is the record.
+        let mut copy = thread(id, &["a", "b"]);
+        copy.items.truncate(update.from);
+        copy.items.extend(update.items.clone());
+        assert_eq!(crate::sync::content_hash(&copy.items), update.content);
+
+        // Deleted: said so.
+        let cursor = changes.cursor;
+        publish(std::iter::empty());
+        let changes = take(cursor);
+        assert!(changes.updates.iter().any(|u| u.id == id && u.deleted));
+    }
+
+    /// Over the real service: a request waiting for changes holds up no
+    /// other, a change wakes it, and a command reaches the window.
+    #[test]
+    fn the_service_answers_while_a_device_waits() {
+        use futures::{SinkExt as _, StreamExt as _};
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inbox = crate::sync::start(&[]);
+        let rt = agl_bridge::runtime();
+        rt.block_on(async {
+            let url = crate::sync::server_url().await.unwrap();
+            let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let mut ask = async |id: &str, method: &str, params: Value| {
+                let msg = agl::protocol::WireMsg::Request { id: id.into(), method: method.into(), params }.to_json();
+                tx.send(tokio_tungstenite::tungstenite::Message::Text(msg.into())).await.unwrap();
+            };
+            let mut next = async || -> (String, Value) {
+                loop {
+                    let msg = tokio::time::timeout(Duration::from_secs(10), rx.next()).await.unwrap().unwrap().unwrap();
+                    if let Ok(agl::protocol::WireMsg::Response { id, result, error }) =
+                        serde_json::from_str::<agl::protocol::WireMsg>(msg.to_text().unwrap())
+                    {
+                        return (id, result.unwrap_or_else(|| json!({ "error": error })));
+                    }
+                }
+            };
+            ask("1", "threads.changes", json!({ "epoch": "", "cursor": 0 })).await;
+            let (_, first) = next().await;
+            let first: Changes = serde_json::from_value(first).unwrap();
+            assert!(first.reset);
+
+            // Waits for a change; meanwhile another request is answered.
+            ask("2", "threads.changes", json!({ "epoch": first.epoch, "cursor": first.cursor })).await;
+            ask("3", "machine.info", json!({})).await;
+            let (id, info) = next().await;
+            assert_eq!(id, "3");
+            assert_eq!(info["threads"], 2);
+
+            let t = thread(9_000_003, &["hi"]);
+            publish(std::iter::once((&t, Some(Live { running: true, ..Default::default() }))));
+            let (id, changed) = next().await;
+            assert_eq!(id, "2");
+            let changed: Changes = serde_json::from_value(changed).unwrap();
+            let update = changed.updates.iter().find(|u| u.id == t.id).unwrap();
+            assert!(update.live.running);
+            assert_eq!(update.items.len(), 1);
+
+            // A command is the window's to carry out.
+            ask("4", "threads.stop", json!({ "id": t.id })).await;
+            let command = tokio::time::timeout(Duration::from_secs(10), inbox.next()).await.unwrap().unwrap();
+            let crate::sync::Incoming::Command { method, reply, .. } = command else { panic!("not a command") };
+            assert_eq!(method, "threads.stop");
+            reply.send(Ok(json!({ "ok": true }))).unwrap();
+            let (id, done) = next().await;
+            assert_eq!(id, "4");
+            assert_eq!(done["ok"], true);
+            publish(std::iter::empty());
+        });
+    }
+
+    #[test]
+    fn a_new_device_gets_everything_listed() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let id = 9_000_002;
+        let t = thread(id, &["x"]);
+        publish(std::iter::once((&t, None)));
+        let changes = take(0);
+        assert!(changes.reset);
+        assert!(changes.listed.iter().any(|l| l.id == id && l.len == 1));
+    }
+}

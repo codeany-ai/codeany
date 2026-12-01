@@ -17,13 +17,25 @@ use crate::{
     agl_bridge::{self, SessionOptions},
     git,
     i18n::{t, tf},
-    remote,
+    live, remote,
     tasks::{self, RunStatus, ScheduledTask, Target},
     threads::{ChatItem, Store, Thread, UserMessage, Worktree, delete_thread_files},
 };
 
 /// How often the account's other machines are looked up while signed in.
 const HOSTS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long changes here gather before the other devices are told.
+const PUBLISH_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Ask `machine` to act on one of its threads, without waiting.
+fn ask_owner(machine: String, method: &'static str, params: serde_json::Value) {
+    agl_bridge::runtime().spawn(async move {
+        if let Err(err) = live::ask(machine, method, params).await {
+            eprintln!("codeany: {method} on another device failed: {err}");
+        }
+    });
+}
 
 /// How often scheduled tasks are checked for one that is due.
 const TASKS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
@@ -40,6 +52,7 @@ pub(crate) struct Session {
     _events: Task<()>,
 }
 
+#[derive(Clone)]
 pub(crate) enum PromptState {
     Waiting,
     Sending,
@@ -47,6 +60,7 @@ pub(crate) enum PromptState {
     Failed(String),
 }
 
+#[derive(Clone)]
 pub(crate) struct PendingPrompt {
     pub turn_id: String,
     pub message: UserMessage,
@@ -60,6 +74,29 @@ impl PendingPrompt {
 
     pub fn is_submitted(&self) -> bool {
         matches!(self.state, PromptState::Sending | PromptState::Accepted { .. })
+    }
+
+    /// As another device is told about it.
+    fn to_live(&self) -> live::Pending {
+        let (state, error) = match &self.state {
+            PromptState::Waiting => ("waiting", None),
+            PromptState::Sending => ("sending", None),
+            PromptState::Accepted { queued: false } => ("accepted", None),
+            PromptState::Accepted { queued: true } => ("queued", None),
+            PromptState::Failed(err) => ("failed", Some(err.clone())),
+        };
+        live::Pending { turn_id: self.turn_id.clone(), message: self.message.clone(), state: state.into(), error }
+    }
+
+    fn from_live(pending: &live::Pending) -> Self {
+        let state = match pending.state.as_str() {
+            "sending" => PromptState::Sending,
+            "accepted" => PromptState::Accepted { queued: false },
+            "queued" => PromptState::Accepted { queued: true },
+            "failed" => PromptState::Failed(pending.error.clone().unwrap_or_default()),
+            _ => PromptState::Waiting,
+        };
+        Self { turn_id: pending.turn_id.clone(), message: pending.message.clone(), state }
     }
 }
 
@@ -116,6 +153,16 @@ pub(crate) struct Shared {
     /// by thread and turn id: added to the transcript when their turn starts,
     /// so every copy of the thread has them, not only the sender's.
     foreign_prompts: HashMap<u64, HashMap<String, UserMessage>>,
+    /// Another device's threads: the messages waiting there, as it says.
+    remote_pending: HashMap<u64, Vec<live::Pending>>,
+    /// Another device's threads: messages sent from here it has not taken
+    /// yet (on their way, or failed to get there).
+    outbox: HashMap<u64, Vec<PendingPrompt>>,
+    /// Another device's threads whose running turn takes more messages.
+    remote_steer: HashSet<u64>,
+    /// This device's threads: the turns that ended last, for the devices
+    /// that sent them.
+    recent_ends: HashMap<u64, VecDeque<live::Ended>>,
 }
 
 impl Shared {
@@ -134,7 +181,51 @@ impl Shared {
     }
 
     pub fn can_steer(&self, id: u64) -> bool {
-        self.running.contains(&id) && self.live_agl_session(id).is_some_and(|s| s.features.iter().any(|f| f == "steer"))
+        self.running.contains(&id)
+            && (self.remote_steer.contains(&id)
+                || self.live_agl_session(id).is_some_and(|s| s.features.iter().any(|f| f == "steer")))
+    }
+
+    /// The device that keeps thread `id`'s record when it is another one
+    /// (that device acts on it; this one only asks).
+    pub fn remote_owner(&self, id: u64) -> Option<String> {
+        self.thread(id)?.machine.clone().filter(|m| live::is_live(m))
+    }
+
+    /// The queue shown for another device's thread: what it has, then what
+    /// is on its way there from here.
+    fn rebuild_pending(&mut self, id: u64) {
+        let mut queue: VecDeque<PendingPrompt> =
+            self.remote_pending.get(&id).map(|list| list.iter().map(PendingPrompt::from_live).collect()).unwrap_or_default();
+        for prompt in self.outbox.get(&id).into_iter().flatten() {
+            if !queue.iter().any(|p| p.turn_id == prompt.turn_id) {
+                queue.push_back(prompt.clone());
+            }
+        }
+        if queue.is_empty() {
+            self.pending_prompts.remove(&id);
+        } else {
+            self.pending_prompts.insert(id, queue);
+        }
+    }
+
+    /// What this device's thread `id` is doing, for the other devices.
+    fn live_of(&self, id: u64) -> live::Live {
+        live::Live {
+            running: self.running.contains(&id),
+            note: self.notes.get(&id).cloned(),
+            steer: self.can_steer(id),
+            pending: self.pending_prompts.get(&id).map(|q| q.iter().map(PendingPrompt::to_live).collect()).unwrap_or_default(),
+            ended: self.recent_ends.get(&id).map(|e| e.iter().cloned().collect()).unwrap_or_default(),
+        }
+    }
+
+    fn record_end(&mut self, id: u64, turn_id: &str, error: Option<String>) {
+        let ends = self.recent_ends.entry(id).or_default();
+        ends.push_back(live::Ended { turn_id: turn_id.to_string(), error });
+        while ends.len() > live::KEPT_ENDS {
+            ends.pop_front();
+        }
     }
 
     pub fn is_busy(&self, id: u64) -> bool {
@@ -306,6 +397,8 @@ impl Hub {
 
 pub struct Hub {
     shared: Rc<RefCell<Shared>>,
+    /// A publish to the other devices is due shortly.
+    publishing: bool,
 }
 
 impl EventEmitter<HubEvent> for Hub {}
@@ -388,6 +481,9 @@ impl Hub {
         // And tabs that strayed into another workspace's row go too.
         store.drop_foreign_tabs();
 
+        // The other devices see this one's threads as they change.
+        cx.observe_self(|this, cx| this.schedule_publish(cx)).detach();
+
         // Threads written here by other devices, and theirs to mirror.
         let mut inbox = crate::sync::start(&store.threads);
         cx.spawn(async move |this, cx| {
@@ -455,7 +551,12 @@ impl Hub {
                 task_runs: HashMap::new(),
                 task_rows: HashMap::new(),
                 foreign_prompts: HashMap::new(),
+                remote_pending: HashMap::new(),
+                outbox: HashMap::new(),
+                remote_steer: HashSet::new(),
+                recent_ends: HashMap::new(),
             })),
+            publishing: false,
         }
     }
 
@@ -572,6 +673,10 @@ impl Hub {
     /// Queue `message` on thread `id` and send it when the agent can take
     /// it; the id of the turn it will be.
     pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> String {
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            return self.enqueue_remote(id, machine, message, cx);
+        }
         let pending = PendingPrompt::new(message);
         let turn_id = pending.turn_id.clone();
         self.sm().pending_prompts.entry(id).or_default().push_back(pending);
@@ -702,6 +807,14 @@ impl Hub {
     }
 
     pub fn dispatch_prompt(&mut self, id: u64, steer: bool, cx: &mut Context<Self>) {
+        // Its owner sends what waits there; steering is asked of it.
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            if steer {
+                ask_owner(machine, "threads.dispatch", serde_json::json!({ "id": id, "steer": true }));
+            }
+            return;
+        }
         let mut s = self.sm();
         let running = s.running.contains(&id);
         if running && !(steer && s.can_steer(id)) {
@@ -769,7 +882,374 @@ impl Hub {
         cx.notify();
     }
 
+    // ---- Another device's threads -------------------------------------------
+
+    /// Queue `message` on thread `id`, which `machine` keeps: it is sent
+    /// there, and shows here as that device has it.
+    fn enqueue_remote(&mut self, id: u64, machine: String, message: UserMessage, cx: &mut Context<Self>) -> String {
+        let pending = PendingPrompt::new(message);
+        let turn_id = pending.turn_id.clone();
+        {
+            let mut s = self.sm();
+            s.outbox.entry(id).or_default().push(pending);
+            s.rebuild_pending(id);
+        }
+        self.send_remote(id, machine, turn_id.clone(), cx);
+        self.s().store.save();
+        turn_id
+    }
+
+    /// Send the message `turn_id` waiting here to `machine`.
+    fn send_remote(&mut self, id: u64, machine: String, turn_id: String, cx: &mut Context<Self>) {
+        let (thread, message) = {
+            let mut s = self.sm();
+            let Some(mut thread) = s.thread(id).map(Thread::meta_clone) else { return };
+            thread.machine = None;
+            thread.machine_name = None;
+            let Some(prompt) = s.outbox.get_mut(&id).and_then(|o| o.iter_mut().find(|p| p.turn_id == turn_id)) else {
+                return;
+            };
+            prompt.state = PromptState::Sending;
+            let message = prompt.message.clone();
+            s.rebuild_pending(id);
+            (thread, message)
+        };
+        cx.spawn(async move |this, cx| {
+            let mut message = message;
+            let mut result = Ok(serde_json::Value::Null);
+            if !message.images.is_empty() {
+                match upload_attachments(&machine, &message.images).await {
+                    Ok(paths) => message.images = paths,
+                    Err(err) => result = Err(err),
+                }
+            }
+            if result.is_ok() {
+                let params = serde_json::json!({ "thread": thread, "turn_id": turn_id, "message": message });
+                result = live::ask(machine.clone(), "threads.prompt", params).await;
+            }
+            this.update(cx, |this, cx| {
+                let mut s = this.sm();
+                let error = match result {
+                    Ok(reply) => {
+                        // What the owner queues now, until it says more.
+                        if let Ok(live) = serde_json::from_value::<live::Live>(reply["live"].clone()) {
+                            s.remote_pending.insert(id, live.pending);
+                        }
+                        if let Some(outbox) = s.outbox.get_mut(&id) {
+                            outbox.retain(|p| p.turn_id != turn_id);
+                            if outbox.is_empty() {
+                                s.outbox.remove(&id);
+                            }
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        if let Some(prompt) = s.outbox.get_mut(&id).and_then(|o| o.iter_mut().find(|p| p.turn_id == turn_id)) {
+                            prompt.state = PromptState::Failed(err.clone());
+                        }
+                        Some(err)
+                    }
+                };
+                s.rebuild_pending(id);
+                drop(s);
+                if let Some(err) = error {
+                    this.finish_task_run(&turn_id, Some(err), cx);
+                }
+                cx.emit(HubEvent::ThreadChanged(id));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Publish this device's threads to the others shortly, once however
+    /// often it changes meanwhile.
+    fn schedule_publish(&mut self, cx: &mut Context<Self>) {
+        if self.publishing {
+            return;
+        }
+        self.publishing = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PUBLISH_DELAY).await;
+            this.update(cx, |this, _| {
+                this.publishing = false;
+                let s = this.s();
+                live::publish(
+                    s.store.threads.iter().filter(|t| t.machine.is_none()).map(|t| (t, Some(s.live_of(t.id)))),
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Another device asks to act on a thread that runs here.
+    fn command(&mut self, method: &str, params: serde_json::Value, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
+        let id = params["id"].as_u64().or_else(|| params["thread"]["id"].as_u64()).ok_or("id is required")?;
+        let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none());
+        let ok = serde_json::json!({ "ok": true });
+        if method == "threads.prompt" {
+            let message: UserMessage = serde_json::from_value(params["message"].clone()).map_err(|e| e.to_string())?;
+            let turn_id = params["turn_id"].as_str().map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            if self.s().thread(id).is_none() {
+                let mut thread: Thread = serde_json::from_value(params["thread"].clone()).map_err(|e| e.to_string())?;
+                thread.machine = None;
+                thread.machine_name = None;
+                thread.items.clear();
+                thread.native_ids.clear();
+                thread.seen.clear();
+                thread.context = None;
+                let mut s = self.sm();
+                if thread.workspace.as_ref().is_some_and(|w| !s.store.workspaces.iter().any(|ws| &ws.id == w && ws.device.is_none())) {
+                    thread.workspace = None;
+                }
+                s.store.threads.insert(0, thread);
+            } else if !ours(self) {
+                return Err("that thread does not run on this device".into());
+            }
+            let known = {
+                let s = self.s();
+                s.pending_prompts.get(&id).is_some_and(|q| q.iter().any(|p| p.turn_id == turn_id))
+                    || s.recent_ends.get(&id).is_some_and(|e| e.iter().any(|e| e.turn_id == turn_id))
+            };
+            // Sent again (an answer that got lost): queued once.
+            if !known {
+                let pending = PendingPrompt { turn_id: turn_id.clone(), message, state: PromptState::Waiting };
+                self.sm().pending_prompts.entry(id).or_default().push_back(pending);
+                self.dispatch_prompt(id, false, cx);
+            }
+            self.s().store.save();
+            cx.emit(HubEvent::ThreadChanged(id));
+            cx.notify();
+            let live = self.s().live_of(id);
+            return Ok(serde_json::json!({ "turn_id": turn_id, "live": live }));
+        }
+        if !ours(self) {
+            return Err("that thread does not run on this device".into());
+        }
+        let text = |key: &str| params[key].as_str().map(str::to_string).ok_or(format!("{key} is required"));
+        match method {
+            "threads.dispatch" => self.dispatch_prompt(id, params["steer"].as_bool().unwrap_or(false), cx),
+            "threads.unqueue" => self.remove_pending_prompt(id, &text("turn_id")?, cx),
+            "threads.retry" => self.retry_pending_prompt(id, &text("turn_id")?, cx),
+            "threads.stop" => self.stop(id, cx),
+            "threads.answer" => self.answer(id, text("request_id")?, &text("decision")?, cx),
+            "threads.patch" => self.patch(id, &params, cx)?,
+            other => return Err(format!("unknown method '{other}'")),
+        }
+        Ok(ok)
+    }
+
+    /// What another device changed on thread `id`, which runs here.
+    fn patch(&mut self, id: u64, params: &serde_json::Value, cx: &mut Context<Self>) -> Result<(), String> {
+        let patch: live::Patch = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+        let mut s = self.sm();
+        let workspace_here = patch
+            .workspace
+            .as_ref()
+            .is_none_or(|w| s.store.workspaces.iter().any(|ws| &ws.id == w && ws.device.is_none()));
+        let session = s.live_agl_session(id).map(|session| session.id.clone());
+        let Some(thread) = s.thread_mut(id) else { return Err("thread is gone".into()) };
+        let mut configure = (None, None, None);
+        if patch.agent != thread.agent || patch.model != thread.model {
+            let from_label = params["from_label"].as_str().map(str::to_string).unwrap_or_else(|| {
+                thread.model.clone().unwrap_or_else(|| thread.agent.clone())
+            });
+            let to_label = params["to_label"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| patch.model.clone().unwrap_or_else(|| patch.agent.clone()));
+            if patch.agent == thread.agent {
+                configure.1 = Some(patch.model.clone().unwrap_or_else(|| "default".into()));
+            }
+            thread.switch(patch.agent.clone(), patch.model.clone(), from_label, to_label);
+        }
+        if patch.effort != thread.effort {
+            thread.effort = patch.effort.clone();
+            configure.2 = patch.effort.clone();
+        }
+        if patch.access != thread.access {
+            thread.access = patch.access.clone();
+            configure.0 = Some(patch.access.clone());
+        }
+        thread.title = patch.title;
+        thread.settled = patch.settled;
+        if workspace_here {
+            thread.workspace = patch.workspace;
+        }
+        s.store.save();
+        drop(s);
+        if let Some(session) = session
+            && (configure.0.is_some() || configure.1.is_some() || configure.2.is_some())
+        {
+            agl_bridge::backend(None).configure(&session, configure.0, configure.1, configure.2);
+        }
+        cx.emit(HubEvent::ThreadChanged(id));
+        cx.notify();
+        Ok(())
+    }
+
+    /// What `machine` says about one of its threads shown here.
+    fn apply_update(&mut self, machine: String, update: live::Update, cx: &mut Context<Self>) {
+        let id = update.id;
+        if update.deleted {
+            let theirs = self.s().thread(id).is_some_and(|t| t.machine.as_deref() == Some(machine.as_str()));
+            live::forget(&machine, id);
+            if theirs {
+                self.remove_thread(id, false, cx);
+            }
+            return;
+        }
+        let mut s = self.sm();
+        // The same thread through a route to its device that is gone: this
+        // route takes its place.
+        let stale = s.thread(id).and_then(|t| t.machine.clone()).filter(|old| *old != machine && s.machine_gone(old));
+        let mut route_dropped = false;
+        if let Some(old) = &stale {
+            if let Some(existing) = s.thread_mut(id) {
+                existing.machine = Some(machine.clone());
+            }
+            route_dropped = s.drop_route(old);
+        }
+        let name = s.machine_name(&machine, None);
+        let shown = s.is_shown(id);
+        let (before, grew, intact) = match s.thread_mut(id) {
+            // Another thread that happens to share the id: leave it.
+            Some(existing) if existing.machine.as_deref() != Some(machine.as_str()) => return,
+            Some(existing) => {
+                let before = existing.items.len();
+                let intact = update.from <= existing.items.len();
+                if intact {
+                    existing.items.truncate(update.from);
+                    existing.items.extend(update.items);
+                }
+                if let Some(mut meta) = update.meta {
+                    meta.items = std::mem::take(&mut existing.items);
+                    meta.machine = Some(machine.clone());
+                    meta.machine_name = existing.machine_name.take().or(Some(name));
+                    *existing = meta;
+                }
+                let intact = intact
+                    && existing.items.len() == update.len
+                    && crate::sync::content_hash(&existing.items) == update.content.max(1);
+                (before, existing.items.len() > before, intact)
+            }
+            None => {
+                let Some(mut thread) = update.meta.filter(|_| update.from == 0) else {
+                    drop(s);
+                    live::refetch(machine, id);
+                    return;
+                };
+                thread.items = update.items;
+                thread.machine = Some(machine.clone());
+                thread.machine_name = Some(name);
+                let intact = thread.items.len() == update.len && crate::sync::content_hash(&thread.items) == update.content.max(1);
+                let grew = !thread.items.is_empty();
+                s.store.threads.push(thread);
+                (0, grew, intact)
+            }
+        };
+        if !intact {
+            live::refetch(machine.clone(), id);
+        }
+        // What the owner is doing with it.
+        let live = update.live;
+        let was_running = s.running.contains(&id);
+        if live.running {
+            s.running.insert(id);
+        } else {
+            s.running.remove(&id);
+        }
+        match &live.note {
+            Some(note) => {
+                s.notes.insert(id, note.clone());
+            }
+            None => {
+                s.notes.remove(&id);
+            }
+        }
+        if live.steer {
+            s.remote_steer.insert(id);
+        } else {
+            s.remote_steer.remove(&id);
+        }
+        s.remote_pending.insert(id, live.pending);
+        s.rebuild_pending(id);
+        let finished = was_running && !live.running;
+        if (grew || finished) && !shown && !live.running {
+            s.unread.insert(id);
+        }
+        let task_ends: Vec<(String, Option<String>)> = live
+            .ended
+            .iter()
+            .filter(|end| s.task_runs.contains_key(&end.turn_id))
+            .map(|end| (end.turn_id.clone(), end.error.clone()))
+            .collect();
+        if let Some(thread) = s.thread(id) {
+            live::applied(&machine, thread);
+        }
+        // Saved once it settles or grows, not with every streamed word.
+        if s.thread(id).is_some_and(|t| t.items.len() != before) || !live.running {
+            s.store.ensure_workspaces(&remote::this_name());
+            s.store.save();
+        }
+        drop(s);
+        for (turn_id, error) in task_ends {
+            self.finish_task_run(&turn_id, error, cx);
+        }
+        if route_dropped {
+            self.announce(HubEvent::WorkspacesChanged, cx);
+        }
+        if finished {
+            cx.emit(HubEvent::TurnFinished);
+        }
+        cx.emit(HubEvent::ThreadChanged(id));
+        cx.notify();
+    }
+
+    /// Every thread `machine` has: those shown here that it lacks are gone.
+    fn apply_listed(&mut self, machine: String, listed: Vec<live::Listed>, cx: &mut Context<Self>) {
+        let ids: HashSet<u64> = listed.iter().map(|l| l.id).collect();
+        let gone: Vec<u64> = {
+            let s = self.s();
+            s.store
+                .threads
+                .iter()
+                .filter(|t| t.machine.as_deref() == Some(machine.as_str()) && !ids.contains(&t.id))
+                // One made here whose first message is still on its way.
+                .filter(|t| !t.items.is_empty() && !s.outbox.contains_key(&t.id))
+                .map(|t| t.id)
+                .collect()
+        };
+        for id in gone {
+            live::forget(&machine, id);
+            self.remove_thread(id, false, cx);
+        }
+    }
+
     pub fn remove_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            let mut s = self.sm();
+            let here = s.outbox.get(&id).and_then(|o| o.iter().position(|p| p.turn_id == turn_id));
+            match here {
+                // Not there yet: it never goes.
+                Some(ix) if !matches!(s.outbox[&id][ix].state, PromptState::Sending) => {
+                    let prompt = s.outbox.get_mut(&id).unwrap().remove(ix);
+                    delete_pasted_images(&prompt.message.images);
+                    if s.outbox.get(&id).is_some_and(Vec::is_empty) {
+                        s.outbox.remove(&id);
+                    }
+                    s.rebuild_pending(id);
+                }
+                Some(_) => {}
+                None => ask_owner(machine, "threads.unqueue", serde_json::json!({ "id": id, "turn_id": turn_id })),
+            }
+            drop(s);
+            cx.notify();
+            return;
+        }
         {
             let mut s = self.sm();
             let Some(prompts) = s.pending_prompts.get_mut(&id) else { return };
@@ -787,6 +1267,19 @@ impl Hub {
     }
 
     pub fn retry_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            let failed_here = self.s().outbox.get(&id).is_some_and(|o| {
+                o.iter().any(|p| p.turn_id == turn_id && matches!(p.state, PromptState::Failed(_)))
+            });
+            if failed_here {
+                self.send_remote(id, machine, turn_id.to_string(), cx);
+            } else {
+                ask_owner(machine, "threads.retry", serde_json::json!({ "id": id, "turn_id": turn_id }));
+            }
+            cx.notify();
+            return;
+        }
         let retry = match self.sm().pending_prompt_mut(id, turn_id) {
             Some(prompt) if matches!(prompt.state, PromptState::Failed(_)) => {
                 prompt.state = PromptState::Waiting;
@@ -801,6 +1294,11 @@ impl Hub {
     }
 
     pub fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            ask_owner(machine, "threads.stop", serde_json::json!({ "id": id }));
+            return;
+        }
         if let Some(session) = self.s().sessions.get(&id) {
             agl_bridge::backend(session.machine.as_deref()).abort(&session.id);
         }
@@ -808,6 +1306,15 @@ impl Hub {
     }
 
     pub fn answer(&mut self, id: u64, request_id: String, decision: &str, cx: &mut Context<Self>) {
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            ask_owner(
+                machine,
+                "threads.answer",
+                serde_json::json!({ "id": id, "request_id": request_id, "decision": decision }),
+            );
+            return;
+        }
         if let Some(session) = self.s().sessions.get(&id) {
             agl_bridge::backend(session.machine.as_deref()).approve(session.id.clone(), request_id, decision.to_string());
         }
@@ -862,6 +1369,10 @@ impl Hub {
             agl_bridge::backend(session.machine.as_deref()).close(session.id);
         }
         s.running.remove(&id);
+        s.remote_pending.remove(&id);
+        s.remote_steer.remove(&id);
+        s.recent_ends.remove(&id);
+        s.outbox.remove(&id);
         if let Some(prompts) = s.pending_prompts.remove(&id) {
             for prompt in prompts {
                 delete_pasted_images(&prompt.message.images);
@@ -1303,6 +1814,27 @@ impl Hub {
                     .collect();
                 crate::sync::resend(&missing);
             }
+            Incoming::Command { method, params, reply } => {
+                let result = self.command(&method, params, cx);
+                let _ = reply.send(result);
+            }
+            Incoming::Live(live::Arrived::Update { machine, update }) => self.apply_update(machine, *update, cx),
+            Incoming::Live(live::Arrived::Listed { machine, listed }) => self.apply_listed(machine, listed, cx),
+            Incoming::Live(live::Arrived::Away { machine }) => {
+                let mut s = self.sm();
+                let ids: Vec<u64> =
+                    s.store.threads.iter().filter(|t| t.machine.as_deref() == Some(machine.as_str())).map(|t| t.id).collect();
+                for id in ids {
+                    if s.remote_pending.remove(&id).is_some() || s.running.contains(&id) {
+                        s.running.remove(&id);
+                        s.remote_steer.remove(&id);
+                        s.notes.remove(&id);
+                        s.rebuild_pending(id);
+                    }
+                }
+                drop(s);
+                cx.notify();
+            }
             Incoming::Gone { machine, id } => {
                 let theirs = self.s().store.threads.iter().any(|t| t.id == id && t.machine.as_deref() == Some(machine.as_str()));
                 if theirs {
@@ -1360,6 +1892,7 @@ impl Hub {
             AgentEvent::TurnEnded { turn_id, error, .. } => {
                 // A message that never got a turn of its own (dropped from the queue).
                 s.take_foreign_prompt(id, turn_id);
+                s.record_end(id, turn_id, error.clone());
                 if let Some(pending) = s.pending_prompt_mut(id, turn_id) {
                     // The agent could not launch this turn. Keep the message
                     // and its attachments available for retry.

@@ -21,6 +21,10 @@
 //! threads under the device's name in their sidebar. Continuing one there
 //! runs its agent here (as before) and puts the result back, so both
 //! devices see the same conversation.
+//!
+//! That is how devices too old for [`crate::live`] still do it. A device
+//! that has it is the only writer of its threads: the others follow its
+//! changes as they happen and ask it to act, never writing a copy back.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -82,7 +86,7 @@ impl Fingerprint {
 /// over each item's kind, weight, and a message's text and attachments).
 /// The time a turn ended is left out: each device folds the same turn in
 /// at its own moment.
-fn content_hash(items: &[ChatItem]) -> u64 {
+pub(crate) fn content_hash(items: &[ChatItem]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
@@ -142,6 +146,11 @@ pub enum Incoming {
     Workspaces { machine: String, name: String, list: Vec<Workspace> },
     /// A thread `machine` no longer has.
     Gone { machine: String, id: u64 },
+    /// Another device asks the window to act on a thread that runs here
+    /// (see [`crate::live`]).
+    Command { method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>> },
+    /// What the owner of threads shown here says about them.
+    Live(crate::live::Arrived),
 }
 
 struct State {
@@ -225,9 +234,17 @@ pub fn saved(threads: &[Thread]) {
             state.local.insert(thread.id, thread.clone());
         }
     }
+    drop(state);
+    crate::live::publish_saved(threads);
+    let mut state = STATE.lock().unwrap();
     // A thread nobody wrote in yet is not worth showing elsewhere.
     for thread in threads.iter().filter(|t| !t.items.is_empty()) {
         let Some(machine) = thread.machine.as_ref().filter(|m| mirrors(m)) else { continue };
+        // Its owner keeps the record: only what may change here goes there.
+        if crate::live::is_live(machine) {
+            crate::live::saved(machine, thread);
+            continue;
+        }
         let key = (machine.clone(), thread.id);
         let fp = Fingerprint::of(thread);
         if state.known.get(&key) != Some(&fp) {
@@ -320,6 +337,20 @@ pub fn deleted(machine: &str, id: u64, checkout: Option<WorktreeCheckout>) {
     state.deletes.push((key.0, id, checkout));
 }
 
+/// Have the window carry out another device's request; false when no
+/// window takes requests.
+pub fn send_command(method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>>) -> bool {
+    match &STATE.lock().unwrap().inbox {
+        Some(tx) => tx.unbounded_send(Incoming::Command { method, params, reply }).is_ok(),
+        None => false,
+    }
+}
+
+/// What an owner said, for the window.
+pub fn arrived(arrived: crate::live::Arrived) {
+    send(Incoming::Live(arrived));
+}
+
 fn send(incoming: Incoming) {
     if let Some(tx) = &STATE.lock().unwrap().inbox {
         let _ = tx.unbounded_send(incoming);
@@ -365,38 +396,60 @@ pub async fn server_url() -> Result<String> {
 
 async fn serve(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
     let (mut sink, mut stream) = ws.split();
-    while let Some(Ok(msg)) = stream.next().await {
-        let Message::Text(text) = msg else {
-            if matches!(msg, Message::Close(_)) {
+    // Requests are answered as they finish: one waiting for changes
+    // (`threads.changes`) holds up no other.
+    let (replies, mut outgoing) = mpsc::unbounded::<String>();
+    let writer = async move {
+        while let Some(reply) = outgoing.next().await {
+            if sink.send(Message::Text(reply.into())).await.is_err() {
                 break;
             }
-            continue;
-        };
-        let Ok(WireMsg::Request { id, method, params }) = serde_json::from_str::<WireMsg>(&text) else { continue };
-        let handled = if method == "projects.logo" {
-            // It walks the project's folder: off the socket's thread.
-            tokio::task::spawn_blocking(move || project_logo(params))
-                .await
-                .unwrap_or_else(|err| Err(anyhow!("{err}")))
-        } else if method == "files.put" {
-            tokio::task::spawn_blocking(move || put_file(params))
-                .await
-                .unwrap_or_else(|err| Err(anyhow!("{err}")))
-        } else if method.starts_with("git.") || method == "threads.delete" {
-            tokio::task::spawn_blocking(move || handle(&method, params))
-                .await
-                .unwrap_or_else(|err| Err(anyhow!("{err}")))
-        } else {
-            handle(&method, params)
-        };
-        let (result, error) = match handled {
-            Ok(value) => (Some(value), None),
-            Err(err) => (None, Some(format!("{err:#}"))),
-        };
-        let reply = WireMsg::Response { id, result, error }.to_json();
-        if sink.send(Message::Text(reply.into())).await.is_err() {
-            break;
         }
+    };
+    let reader = async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(WireMsg::Request { id, method, params }) = serde_json::from_str::<WireMsg>(&text) else { continue };
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let handled = answer(method, params).await;
+                let (result, error) = match handled {
+                    Ok(value) => (Some(value), None),
+                    Err(err) => (None, Some(format!("{err:#}"))),
+                };
+                let _ = replies.unbounded_send(WireMsg::Response { id, result, error }.to_json());
+            });
+        }
+    };
+    tokio::select! {
+        _ = writer => {}
+        _ = reader => {}
+    }
+}
+
+async fn answer(method: String, params: Value) -> Result<Value> {
+    if crate::live::serves(&method) {
+        crate::live::serve(method, params).await
+    } else if method == "projects.logo" {
+        // It walks the project's folder: off the socket's thread.
+        tokio::task::spawn_blocking(move || project_logo(params))
+            .await
+            .unwrap_or_else(|err| Err(anyhow!("{err}")))
+    } else if method == "files.put" {
+        tokio::task::spawn_blocking(move || put_file(params))
+            .await
+            .unwrap_or_else(|err| Err(anyhow!("{err}")))
+    } else if method.starts_with("git.") || method == "threads.delete" {
+        tokio::task::spawn_blocking(move || handle(&method, params))
+            .await
+            .unwrap_or_else(|err| Err(anyhow!("{err}")))
+    } else {
+        handle(&method, params)
     }
 }
 
@@ -520,7 +573,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             };
             Ok(json!({ "cwd": cwd }))
         }
-        "machine.info" => Ok(json!({ "name": crate::remote::this_name() })),
+        "machine.info" => Ok(json!({ "name": crate::remote::this_name(), "threads": 2 })),
         // The folder of a thread with no project, as this device gives its own.
         "threads.dir" => {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
@@ -603,6 +656,11 @@ async fn poll() {
             if let Ok(list) = serde_json::from_value::<Vec<Workspace>>(list) {
                 send(Incoming::Workspaces { machine: machine.clone(), name: name.clone(), list });
             }
+        }
+        // Its threads arrive as they change, when it keeps their record.
+        crate::live::follow(machine.clone());
+        if crate::live::is_live(&machine) {
+            continue;
         }
         let Ok(list) = backend.call("threads.list", json!({})).await else { continue };
         let Ok(list) = serde_json::from_value::<Vec<Summary>>(list) else { continue };

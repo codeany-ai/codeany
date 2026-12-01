@@ -470,6 +470,32 @@ impl Thread {
         }
     }
 
+    /// Everything but the transcript, without copying it: what another
+    /// device is told about the thread besides its items.
+    pub fn meta_clone(&self) -> Thread {
+        Thread {
+            id: self.id,
+            title: self.title.clone(),
+            project: self.project.clone(),
+            machine: self.machine.clone(),
+            machine_name: self.machine_name.clone(),
+            workspace: self.workspace.clone(),
+            agent: self.agent.clone(),
+            access: self.access.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            native_ids: self.native_ids.clone(),
+            seen: self.seen.clone(),
+            worktree: self.worktree.clone(),
+            start_branch: self.start_branch.clone(),
+            settled: self.settled,
+            task: self.task.clone(),
+            context: self.context,
+            items: Vec::new(),
+            updated_at: self.updated_at,
+        }
+    }
+
     pub fn session_name(&self) -> String {
         format!("codeany:{}:{}", self.id, self.agent)
     }
