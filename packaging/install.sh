@@ -43,7 +43,7 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-echo "Downloading CodeAny $version for $target…"
+echo "Downloading CodeAny ${version} for ${target}…"
 curl -fsSL "$url" -o "$tmp/codeany.tar.gz" || fail "download failed: $url"
 
 if command -v sha256sum >/dev/null; then

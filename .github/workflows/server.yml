@@ -1,0 +1,126 @@
+# CodeAny for servers: the binary without windows (`--no-default-features`)
+# that `codeany serve`, the thread commands and `codeany mcp` run from. On a
+# v* tag the packages go to that tag's GitHub Release and the CDN, with the
+# index install.sh reads (releases/server/latest.txt) and install.sh itself.
+# Apart from the desktop workflows, so a problem here holds up no app release.
+name: Server
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux_x86_64
+          - runner: ubuntu-22.04-arm
+            target: linux_aarch64
+          - runner: macos-15
+            target: macos_aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server
+      - name: Build
+        run: cargo build --release --locked --no-default-features
+      - name: Test
+        run: cargo test --locked --no-default-features
+      - name: Package
+        run: |
+          VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
+          NAME="codeany-server_${VERSION}_${{ matrix.target }}.tar.gz"
+          mkdir -p target/packages
+          tar -czf "target/packages/$NAME" -C target/release codeany
+          (cd target/packages && shasum -a 256 "$NAME" > "$NAME.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codeany-server-${{ matrix.target }}
+          path: target/packages/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    # For the Cloudflare secrets of the codeany-desktop R2 bucket.
+    environment: macos-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          pattern: codeany-server-*
+          merge-multiple: true
+      - name: Attach to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "CodeAny ${TAG#v}" --notes ""
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber packages/codeany-server_*
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish to the CDN
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          BUCKET=codeany-desktop
+          CDN=https://cdn.codeany.ai
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::warning::No Cloudflare secrets: the packages are on the GitHub Release only"
+            exit 0
+          fi
+          wrangler=(npx --yes wrangler@4.154.0)
+          put() {
+            "${wrangler[@]}" r2 object put "$BUCKET/$1" --remote --file "$2" --content-type "$3" --cache-control "$4"
+          }
+
+          # The files of a version never change once published.
+          for file in packages/codeany-server_*; do
+            put "releases/$VERSION/$(basename "$file")" "$file" application/octet-stream 'public, max-age=31536000, immutable'
+          done
+
+          # What install.sh installs. A rerun of an older tag must not move it back.
+          live=$(curl -fsS -H 'Cache-Control: no-cache' "$CDN/releases/server/latest.txt" | awk '$1 == "version" { print $2 }' || true)
+          if [[ -n "$live" && "$(printf '%s\n%s\n' "$live" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            echo "The CDN already offers $live; leaving latest.txt as it is"
+            exit 0
+          fi
+          {
+            echo "version $VERSION"
+            for sum in packages/codeany-server_*.sha256; do
+              name=$(basename "$sum" .sha256)
+              target=${name#codeany-server_${VERSION}_}
+              target=${target%.tar.gz}
+              echo "${target/_/-} $CDN/releases/$VERSION/$name $(cut -d' ' -f1 "$sum")"
+            done
+          } > latest.txt
+          cat latest.txt
+          put releases/server/latest.txt latest.txt text/plain 'no-cache, max-age=0, must-revalidate'
+          put install.sh packaging/install.sh text/plain 'public, max-age=300'
