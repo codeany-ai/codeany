@@ -290,7 +290,7 @@ impl AgentPanel {
                     .border_color(theme.border)
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
-                    .child(t("Give your bot a name and avatar to start chatting."))
+                    .child(t("No bots yet"))
                     .child(
                         div()
                             .id("bots-empty-create")
