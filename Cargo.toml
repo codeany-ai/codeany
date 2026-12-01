@@ -28,6 +28,8 @@ default = ["app"]
 app = ["dep:gpui-kit", "dep:gpui-webview", "dep:wry"]
 # Opt in locally while the Open Artifact setup is under development.
 artifacts = ["app"]
+# Multi-bot chats are available in opt-in desktop builds.
+bot-groups = ["app"]
 
 [dependencies]
 gpui-kit = { version = "0.8.1", optional = true, features = [

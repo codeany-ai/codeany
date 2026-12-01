@@ -141,7 +141,7 @@ impl AgentPanel {
         let answer = window.prompt(
             PromptLevel::Warning,
             &tf("Delete the bot “{name}”?", &[("name", name)]),
-            Some(t("Its chats are deleted too, and it leaves its group chats.")),
+            Some(t("This also deletes its conversations.")),
             &[PromptButton::ok(t("Delete")), PromptButton::cancel(t("Cancel"))],
             cx,
         );
@@ -191,10 +191,12 @@ impl AgentPanel {
             let updated = chat.map_or(bot.created_at, |t| t.updated_at.max(bot.created_at));
             entries.push(BotEntry::Bot(bot.clone(), chat.map(|t| t.id), updated));
         }
-        for thread in s.store.threads.iter().filter(|t| t.is_group_chat() && !t.settled && self.in_active_workspace(t)) {
-            let group = thread.group.as_ref().expect("a group");
-            let members = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
-            entries.push(BotEntry::Group(thread.id, thread.title.clone(), members, thread.updated_at));
+        if cfg!(feature = "bot-groups") {
+            for thread in s.store.threads.iter().filter(|t| t.is_group_chat() && !t.settled && self.in_active_workspace(t)) {
+                let group = thread.group.as_ref().expect("a group");
+                let members = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                entries.push(BotEntry::Group(thread.id, thread.title.clone(), members, thread.updated_at));
+            }
         }
         // Like a messenger: the latest conversation first.
         entries.sort_by_key(|e| {
@@ -253,12 +255,14 @@ impl AgentPanel {
                     .items_center()
                     .invisible()
                     .group_hover("bots-section", |this| this.visible())
-                    .child(
-                        icon_button("new-group-chat", IconName::Users)
-                            .accessibility_label(t("New group chat"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_group_dialog(None, window, cx)))
-                            .app_tooltip(t("New group chat")),
-                    )
+                    .when(cfg!(feature = "bot-groups"), |actions| {
+                        actions.child(
+                            icon_button("new-group-chat", IconName::Users)
+                                .accessibility_label(t("New group chat"))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_group_dialog(None, window, cx)))
+                                .app_tooltip(t("New group chat")),
+                        )
+                    })
                     .child(
                         icon_button("new-bot", IconName::Plus)
                             .accessibility_label(t("Create bot"))
@@ -286,7 +290,7 @@ impl AgentPanel {
                     .border_color(theme.border)
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
-                    .child(t("Make a bot from an agent: give it a name, a face and instructions, then chat with it alone or with several in a group."))
+                    .child(t("Give your bot a name and avatar to start chatting."))
                     .child(
                         div()
                             .id("bots-empty-create")

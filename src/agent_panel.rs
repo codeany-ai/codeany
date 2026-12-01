@@ -348,6 +348,7 @@ impl AgentPanel {
         })
         .detach();
         crate::hub_view::prune(&mut shared.borrow_mut(), cx);
+        shared.borrow_mut().store.close_hidden_chat_tabs();
         let borrowed = shared.borrow();
         let store = &borrowed.store;
         crate::style::set_typography(store.typography.clone(), cx);
@@ -629,7 +630,7 @@ impl AgentPanel {
     /// Reopen the tab closed last whose thread still exists.
     pub fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(id) = self.closed_tabs.pop() {
-            if self.s().store.threads.iter().any(|t| t.id == id) {
+            if self.s().thread(id).is_some_and(Thread::can_open_chat) {
                 self.tab_set_mut().open(id);
                 self.show_active_tab(window, cx);
                 return;
@@ -660,7 +661,7 @@ impl AgentPanel {
     /// the tab already showing it.
     fn open_in_new_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.s();
-        let Some(thread) = s.thread(id) else {
+        let Some(thread) = s.thread(id).filter(|t| t.can_open_chat()) else {
             return;
         };
         // Another project's or workspace's thread gets its tab when
@@ -748,7 +749,7 @@ impl AgentPanel {
     pub fn select_thread(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let (project, remote, machine, home) = {
             let s = self.s();
-            let Some(thread) = s.thread(id) else {
+            let Some(thread) = s.thread(id).filter(|t| t.can_open_chat()) else {
                 return;
             };
             (
@@ -1208,7 +1209,7 @@ impl AgentPanel {
     }
 
     pub(crate) fn thread_title(&self, id: u64) -> Option<String> {
-        self.s().thread(id).map(|thread| thread.title.clone())
+        self.s().thread(id).filter(|t| t.can_open_chat()).map(|t| t.title.clone())
     }
 
     /// Where a task made in thread `id` sends its runs: a bot's chat to the

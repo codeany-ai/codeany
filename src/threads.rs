@@ -695,6 +695,12 @@ impl Thread {
         self.group.is_some() && self.bot.is_none()
     }
 
+    /// Whether the desktop can open this conversation. Member threads supply inline work.
+    #[cfg(any(feature = "app", test))]
+    pub fn can_open_chat(&self) -> bool {
+        self.member_of.is_none() && (cfg!(feature = "bot-groups") || !self.is_group_chat())
+    }
+
     /// When the last turn ended, if one has.
     pub fn last_turn_at(&self) -> Option<u64> {
         self.items.iter().rev().find_map(|item| match item {
@@ -1408,6 +1414,18 @@ impl Store {
             let Some(workspace) = set.workspace.clone() else { continue };
             // A thread not known (yet) is left to the sweep of gone threads.
             set.retain_threads(|id| homes.get(&id).is_none_or(|home| home.as_ref() == Some(&workspace)));
+        }
+    }
+
+    /// Discard tabs that this desktop cannot open, including tabs saved before workspaces.
+    #[cfg(any(feature = "app", test))]
+    pub fn close_hidden_chat_tabs(&mut self) {
+        let hidden: std::collections::HashSet<_> =
+            self.threads.iter().filter(|thread| !thread.can_open_chat()).map(|thread| thread.id).collect();
+        if !hidden.is_empty() {
+            for set in &mut self.tabs {
+                set.retain_threads(|id| !hidden.contains(&id));
+            }
         }
     }
 
@@ -2186,6 +2204,41 @@ mod workspace_tests {
         store.drop_foreign_tabs();
         assert_eq!((store.tabs[0].tabs.clone(), store.tabs[0].active), (vec![Some(1), None], 1));
         assert_eq!(store.tabs[1].tabs, [Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn older_tabs_restore_only_chats_the_desktop_can_open() {
+        use crate::{bots::Chat, chat_tabs::TabSet};
+        let mut store = Store::default();
+        let mut private = thread(None, None);
+        private.bot = Some("bot".into());
+        private.group = Some(Chat::default());
+        let mut group = thread(None, None);
+        group.group = Some(Chat { group: Some("group".into()), ..Default::default() });
+        let mut member = thread(None, None);
+        member.bot = private.bot.clone();
+        member.member_of = Some(group.id);
+        let (bot_chat, group_chat, topic) = (private.id, group.id, member.id);
+        store.threads.extend([private, group, member]);
+        for workspace in [Some("workspace".into()), None] {
+            store.tabs.push(TabSet {
+                project: None, workspace, tabs: vec![Some(group_chat), Some(topic), Some(bot_chat)], active: 2,
+            });
+        }
+        store.tabs.push(TabSet { project: None, workspace: None, tabs: vec![Some(group_chat)], active: 0 });
+        store.close_hidden_chat_tabs();
+        for set in &store.tabs[..2] {
+            if cfg!(feature = "bot-groups") {
+                assert_eq!(set.tabs, [Some(group_chat), Some(bot_chat)]);
+            } else {
+                assert_eq!(set.tabs, [Some(bot_chat)]);
+            }
+            assert_eq!(set.current(), Some(bot_chat));
+        }
+        let lone = &store.tabs[2];
+        assert_eq!(lone.tabs, [cfg!(feature = "bot-groups").then_some(group_chat)]);
+        assert_eq!(lone.active, 0);
+        assert_eq!(store.threads.len(), 3);
     }
 }
 

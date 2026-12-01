@@ -339,6 +339,7 @@ impl Settings {
             let destination = name.map(|name| target_label(&task.target, task.fresh, &name));
             let settings = cx.entity().downgrade();
             let last_thread = task.last_thread;
+            let show_run_actions = cfg!(feature = "bot-groups") || !matches!(task.target, Target::Group(_));
             let menu = Button::new(("task-menu", ix))
                 .ghost()
                 .app_icon(IconName::Ellipsis)
@@ -355,15 +356,15 @@ impl Settings {
                         menu.item(style::menu_item_with_icon(t("Edit"), IconName::Pencil).on_click(on(|this, id, window, cx| {
                             this.edit_task(id, window, cx)
                         })))
-                        .item(style::menu_item_with_icon(t("Run now"), IconName::Play).disabled(running).on_click(on(
-                            |this, id, _, cx| {
-                                if let Some(panel) = this.agent_panel.upgrade() {
-                                    panel.update(cx, |panel, cx| panel.run_task_now(id, cx));
-                                }
-                            },
-                        )))
-                        .item(
-                            style::menu_item_with_icon(t("Open last run"), IconName::MessageSquare)
+                        .when(show_run_actions, |menu| {
+                            menu.item(style::menu_item_with_icon(t("Run now"), IconName::Play).disabled(running).on_click(on(
+                                |this, id, _, cx| {
+                                    if let Some(panel) = this.agent_panel.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.run_task_now(id, cx));
+                                    }
+                                },
+                            )))
+                            .item(style::menu_item_with_icon(t("Open last run"), IconName::MessageSquare)
                                 .disabled(last_thread.is_none())
                                 .on_click(on(|this, id, window, cx| {
                                     let Some(panel) = this.agent_panel.upgrade() else { return };
@@ -373,8 +374,8 @@ impl Settings {
                                         window.close_dialog(cx);
                                         panel.update(cx, |panel, cx| panel.select_thread(thread, window, cx));
                                     }
-                                })),
-                        )
+                                })))
+                        })
                         .separator()
                         .item(style::menu_item_with_icon(t("Delete"), IconName::Trash).on_click(on(|this, id, _, cx| {
                             this.task_delete = Some(id.to_string());
