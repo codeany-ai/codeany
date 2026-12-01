@@ -92,6 +92,13 @@ pub async fn request(method: &str, params: Value) -> Result<Value> {
     recv.await?
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotProfile {
+    pub name: String,
+    pub avatar: String,
+    pub description: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Action {
     Save(Edits),
@@ -111,6 +118,16 @@ pub enum Action {
     EnableTask(String, bool),
     RunTask(String),
     Read(u64),
+    CreateBot {
+        profile: BotProfile,
+        preferred_agent: Option<String>,
+        access: String,
+        workspace: Option<String>,
+    },
+    EditBotProfile {
+        id: String,
+        profile: BotProfile,
+    },
     SaveBot {
         bot: Bot,
         memory: Option<(String, String)>,
@@ -190,6 +207,34 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::DeleteTask(id) => e.delete_task(&id, cx),
         Action::EnableTask(id, enabled) => e.set_task_enabled(&id, enabled, cx),
         Action::RunTask(id) => e.run_task_now(&id, cx),
+        Action::CreateBot { profile, preferred_agent, access, workspace } => {
+            let agent = {
+                let shared = e.shared();
+                let s = shared.borrow();
+                let detected = s.agents_cache.get(&None)
+                    .and_then(|result| result.as_deref().ok())
+                    .unwrap_or_default();
+                bots::available_agent(detected, &s.store.enabled_agents, preferred_agent.as_deref())
+                    .map(|agent| agent.id.clone())
+                    .unwrap_or_default()
+            };
+            let bot = Bot {
+                description: profile.description,
+                workspace,
+                ..Bot::new(profile.name, profile.avatar, agent, access)
+            };
+            anyhow::ensure!(e.shared().borrow().store.bot(&bot.id).is_none(), "bot ID is already in use");
+            result = json!(bot.id);
+            e.save_bot(bot, cx);
+        }
+        Action::EditBotProfile { id, profile } => {
+            check_profile_id(&id)?;
+            let mut bot = e.shared().borrow().store.bot(&id).cloned().context("bot is gone")?;
+            bot.name = profile.name;
+            bot.avatar = profile.avatar;
+            bot.description = profile.description;
+            e.save_bot(bot, cx);
+        }
         Action::SaveBot { bot, memory } => {
             check_profile_id(&bot.id)?;
             if let Some((before, after)) = memory {
@@ -513,6 +558,9 @@ fn apply_edits(e: &mut Engine, cx: &mut Cx<Engine>, edits: Edits) -> Result<()> 
     drop(s);
     for (id, value) in patches {
         e.patch(id, &value, cx).map_err(|err| anyhow!(err))?;
+    }
+    if prefs.get("enabled_agents").is_some() {
+        e.configure_pending_bots(cx);
     }
     shared.borrow().store.save();
     if prefs.get("language").is_some() {

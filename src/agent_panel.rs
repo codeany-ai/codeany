@@ -111,6 +111,26 @@ impl ChatTab {
     }
 }
 
+/// The agent the private composer's picker can open. Keep an installed
+/// selection even if it was later disabled for new chats. When the chosen
+/// CLI is missing, the fallback is offered for explicit selection only.
+fn private_chat_selection(
+    thread: &Thread,
+    detected: Option<&[AgentInfo]>,
+    enabled: &[String],
+    preferred: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let agents = detected.unwrap_or_default();
+    if agents.iter().any(|a| a.available && a.id == thread.agent) {
+        return (Some(thread.agent.clone()), thread.model.clone(), thread.effort.clone());
+    }
+    (crate::bots::available_agent(agents, enabled, preferred).map(|a| a.id.clone()), None, None)
+}
+
+fn needs_private_agent_choice(thread: &Thread, offered: Option<&str>) -> bool {
+    thread.is_bot_chat() && !thread.agent.is_empty() && offered != Some(thread.agent.as_str())
+}
+
 pub enum AgentPanelEvent {
     OpenFile(PathBuf),
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
@@ -1038,6 +1058,18 @@ impl AgentPanel {
             return;
         }
 
+        let private = self.active_thread().filter(|t| t.is_bot_chat()).map(|thread| {
+            let agent = self.composer_selection(Some(&thread)).0;
+            (needs_private_agent_choice(&thread, agent.as_deref()), thread.agent.is_empty(), agent)
+        });
+        if let Some((needs_choice, unconfigured, selected)) = private {
+            let Some(agent) = selected.filter(|_| !needs_choice) else { return };
+            if unconfigured {
+                // Persist the first choice before dispatching the topic.
+                self.choose_model(agent, None, Some(None), cx);
+            }
+        }
+
         let id = match self.active {
             Some(id) => id,
             None => {
@@ -1410,7 +1442,8 @@ impl AgentPanel {
     fn show_agents(&mut self, cx: &mut Context<Self>) {
         let machine = self.agents_machine.clone();
         let agents = self.s().agents_cache.get(&machine).cloned();
-        if let Some(Ok(agents)) = &agents {
+        self.agents = agents;
+        if let Some(Ok(agents)) = &self.agents {
             let enabled = self.s().store.enabled_agents.clone();
             let usable = |a: &AgentInfo| a.available && enabled.contains(&a.id);
             // The next new thread's agent must be one installed and enabled there.
@@ -1421,10 +1454,7 @@ impl AgentPanel {
             // Starred models of agents turned off stay starred, out of sight.
             let favorites: Vec<(String, String)> =
                 self.s().store.favorites.iter().filter(|(a, _)| enabled.contains(a)).cloned().collect();
-            let agent = match self.active_thread() {
-                Some(thread) => Some(thread.agent.clone()),
-                None => self.agent.clone(),
-            };
+            let agent = self.composer_selection(self.active_thread().as_deref()).0;
             // The picker offers the enabled agents, and the open thread's
             // own even if it has been turned off since.
             let offered: Vec<AgentInfo> = agents
@@ -1441,7 +1471,6 @@ impl AgentPanel {
                 }
             });
         }
-        self.agents = agents;
         cx.notify();
     }
 
@@ -1473,9 +1502,6 @@ impl AgentPanel {
                 }
             }
             HubEvent::AgentsDetected(machine) => {
-                if machine.is_none() {
-                    self.refresh_bot_agents(cx);
-                }
                 if &self.agents_machine == machine {
                     self.show_agents(cx);
                 }
@@ -1594,15 +1620,27 @@ impl AgentPanel {
         cx.notify();
     }
 
+    fn composer_selection(&self, thread: Option<&Thread>) -> (Option<String>, Option<String>, Option<String>) {
+        match thread {
+            Some(t) if t.is_bot_chat() => {
+                let detected = self.agents.as_ref().and_then(|r| r.as_deref().ok());
+                let state = self.s();
+                private_chat_selection(t, detected, &state.store.enabled_agents, state.store.agent.as_deref())
+            }
+            Some(t) => (Some(t.agent.clone()), t.model.clone(), t.effort.clone()),
+            None => (self.agent.clone(), self.model.clone(), self.effort.clone()),
+        }
+    }
+
     fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = open;
         if open {
-            let (agent, model, effort) = match self.active_thread() {
-                Some(thread) => (thread.agent.clone(), thread.model.clone(), thread.effort.clone()),
-                None => (self.agent.clone().unwrap_or_default(), self.model.clone(), self.effort.clone()),
-            };
-            self.picker
-                .update(cx, |picker, cx| picker.open(agent, model, effort, window, cx));
+            let (agent, model, effort) = self.composer_selection(self.active_thread().as_deref());
+            if let Some(agent) = agent {
+                self.picker.update(cx, |picker, cx| picker.open(agent, model, effort, window, cx));
+            } else {
+                self.picker_open = false;
+            }
         } else {
             self.focus_composer(window, cx);
         }
@@ -4586,16 +4624,14 @@ impl AgentPanel {
         let composer = self.composer.read(cx).value();
         let is_artifacts = self.is_artifacts_command(&composer);
         let has_text = !composer.trim().is_empty() || !self.attachments.is_empty();
-        let can_send = is_artifacts || has_text && (thread.is_some() || self.agent.is_some());
+        let (agent, model, effort) = self.composer_selection(thread);
+        let needs_choice = thread.is_some_and(|t| needs_private_agent_choice(t, agent.as_deref()));
+        let can_send = is_artifacts || has_text && !needs_choice && (agent.is_some() || thread.is_some_and(Thread::is_group_chat));
         let will_queue = !is_artifacts && group.is_none()
             && thread.is_some_and(|t| self.is_busy(t.id) || self.s().pending_prompts.contains_key(&t.id));
         let entity = cx.entity().downgrade();
 
         // Agent and model, for the open thread or the next new one.
-        let (agent, model, effort) = match thread {
-            Some(thread) => (Some(thread.agent.clone()), thread.model.clone(), thread.effort.clone()),
-            None => (self.agent.clone(), self.model.clone(), self.effort.clone()),
-        };
         let agent_picker = match (&self.agents, agent) {
             _ if !show_agent_controls => div().into_any_element(),
             (None, _) => div()
@@ -4685,9 +4721,20 @@ impl AgentPanel {
                 .child(t("No agent installed"))
                 .into_any_element(),
             (Some(Ok(_)), Some(agent)) => {
-                let label = self.model_label(&agent, model.as_deref(), cx);
+                // A new bot runs the provider's default. Only name that model
+                // when the provider actually identified it as the default.
+                let unknown_default = model.is_none() && thread.is_some_and(Thread::is_bot_chat)
+                    && !self.picker.read(cx).models(&agent).is_some_and(|models| models.iter().any(|m| m.default));
+                let label = if let Some(t) = thread.filter(|_| needs_choice) {
+                    format!("{} · {}", self.model_label(&t.agent, t.model.as_deref(), cx), crate::i18n::t("Not installed"))
+                } else if unknown_default {
+                    self.agent_display_name(&agent)
+                } else {
+                    self.model_label(&agent, model.as_deref(), cx)
+                };
+                let icon = thread.filter(|_| needs_choice).map_or(agent.as_str(), |t| t.agent.as_str());
                 // The effort rides along, where the model offers a choice.
-                let effort_label = (!self.model_efforts(&agent, model.as_deref(), cx).is_empty())
+                let effort_label = (!needs_choice && !unknown_default && !self.model_efforts(&agent, model.as_deref(), cx).is_empty())
                     .then(|| crate::model_picker::effort_label(effort.as_deref()));
                 let picker = self.picker.clone();
                 Popover::new("model-picker")
@@ -4708,7 +4755,7 @@ impl AgentPanel {
                                     .items_center()
                                     .gap(layout::SPACE_2)
                                     .text_size(TEXT)
-                                    .child(agent_icon(&agent, crate::style::size::icon_pixels(cx), cx))
+                                    .child(agent_icon(icon, crate::style::size::icon_pixels(cx), cx))
                                     .child(label)
                                     .when_some(effort_label, |this, effort| {
                                         this.child(div().text_color(theme.muted_foreground).child(effort))
@@ -5699,6 +5746,34 @@ fn summarize_group(items: &[ChatItem], ixs: &[usize]) -> (String, usize, IconNam
 mod group_tests {
     use super::{Block, group_items, split_turns, summarize_group, tool_line, worked_for};
     use crate::threads::{ChatItem, ToolStatus};
+
+    #[test]
+    fn private_chat_resolves_a_runnable_agent_before_its_first_send() {
+        use super::{AgentInfo, Thread, needs_private_agent_choice, private_chat_selection};
+        let agent = |id: &str, available: bool| -> AgentInfo {
+            serde_json::from_value(serde_json::json!({"id":id,"available":available})).unwrap()
+        };
+        let detected = [agent("claude", false), agent("codex", true), agent("gemini", true)];
+        let enabled = ["claude", "codex", "gemini"].map(String::from);
+        let mut chat = Thread::new(None, "claude".into(), "ask".into());
+        chat.bot = Some("reviewer".into());
+        chat.model = Some("opus".into());
+        chat.effort = Some("high".into());
+        assert_eq!(private_chat_selection(&chat, None, &enabled, None), (None, None, None));
+        assert_eq!(private_chat_selection(&chat, Some(&detected[..1]), &enabled, None), (None, None, None));
+        assert_eq!(private_chat_selection(&chat, Some(&detected), &[], None), (None, None, None));
+        let offered = private_chat_selection(&chat, Some(&detected), &enabled, Some("gemini"));
+        assert_eq!(offered, (Some("gemini".into()), None, None));
+        assert!(needs_private_agent_choice(&chat, offered.0.as_deref()));
+        chat.agent.clear();
+        assert!(!needs_private_agent_choice(&chat, Some("codex")));
+        assert_eq!(private_chat_selection(&chat, Some(&detected), &enabled, None), (Some("codex".into()), None, None));
+        chat.agent = "codex".into();
+        chat.model = Some("chosen".into());
+        let selected = private_chat_selection(&chat, Some(&detected), &[], Some("gemini"));
+        assert_eq!(selected, (Some("codex".into()), Some("chosen".into()), Some("high".into())));
+        assert!(!needs_private_agent_choice(&chat, selected.0.as_deref()));
+    }
 
     #[test]
     fn private_chat_tab_keeps_the_bot_identity_while_its_topic_runs() {

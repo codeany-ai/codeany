@@ -538,6 +538,9 @@ pub fn start(spawner: rt::Spawner, sink: impl Fn(rt::Signal<HubEvent>) + 'static
     model.update(|this, cx| {
         crate::sync::saved_workspaces(&this.s().store.workspaces);
         this.schedule_publish(cx);
+        if this.s().store.bots.iter().any(|bot| bot.agent.is_empty()) {
+            this.detect_agents(None, cx);
+        }
     });
     model
 }
@@ -775,6 +778,9 @@ impl Engine {
                     s.detecting.remove(&machine);
                     s.agents_cache.insert(machine.clone(), agents);
                 }
+                if machine.is_none() {
+                    this.configure_pending_bots(cx);
+                }
                 cx.emit(HubEvent::AgentsDetected(machine));
                 cx.notify();
             })
@@ -808,6 +814,9 @@ impl Engine {
         let Some(thread) = s.thread(id) else {
             return Task::ready(Err("thread is gone".into()));
         };
+        if thread.bot.is_some() && thread.agent.is_empty() {
+            return Task::ready(Err(crate::i18n::t("Agents unavailable").into()));
+        }
         let machine = thread.machine.clone();
         let agent = thread.agent.clone();
         let name = thread.session_name(fresh.as_deref());
@@ -1758,6 +1767,23 @@ impl Engine {
     }
 
     // ---- Bots ---------------------------------------------------------------
+
+    /// A bot created before local agent detection can run once an enabled
+    /// agent becomes available. Saving its first default also updates chats
+    /// that are still waiting for an agent.
+    pub(crate) fn configure_pending_bots(&mut self, cx: &mut Cx<Self>) {
+        let pending = {
+            let s = self.s();
+            let Some(Ok(agents)) = s.agents_cache.get(&None) else { return };
+            let Some(agent) = bots::available_agent(agents, &s.store.enabled_agents, s.store.agent.as_deref()) else { return };
+            s.store.bots.iter().filter(|bot| bot.agent.is_empty()).map(|bot| {
+                Bot { agent: agent.id.clone(), ..bot.clone() }
+            }).collect::<Vec<_>>()
+        };
+        for bot in pending {
+            self.save_bot(bot, cx);
+        }
+    }
 
     /// Add a bot, or replace the one with its id. Its chats follow: the
     /// agent, model and access of the next turn, and the name.

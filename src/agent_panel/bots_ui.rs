@@ -33,41 +33,20 @@ enum BotEntry {
 impl AgentPanel {
     // ---- Actions ------------------------------------------------------------
 
-    /// The agents a bot can run on: this device's, turned on and installed
-    /// (bots run here).
-    fn bot_agents(&self) -> Option<Result<Vec<agl::protocol::AgentInfo>, String>> {
-        let enabled = self.s().store.enabled_agents.clone();
-        self.local_agents_result().map(|result| {
-            result.map(|agents| agents.into_iter().filter(|a| a.available && enabled.contains(&a.id)).collect())
-        })
-    }
-
-    pub(super) fn refresh_bot_agents(&self, cx: &mut Context<Self>) {
-        if let Some((dialog, _)) = &self.bot_dialog {
-            let agents = self.bot_agents();
-            let favorites = self.s().store.favorites.clone();
-            dialog.update(cx, |dialog, cx| dialog.set_agents(agents, favorites, cx));
-        }
-    }
-
     /// Make a bot, or edit bot `id`.
     pub(crate) fn open_bot_dialog(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let bot = id.and_then(|id| self.s().store.bot(&id).cloned());
-        let editing = bot.is_some();
-        let agents = match self.bot_agents() {
-            detected @ Some(Ok(_)) => detected,
-            _ => {
-                self.detect_agents(None, cx);
-                None
+        let bot = match &id {
+            Some(id) => {
+                let Some(bot) = self.s().store.bot(id).cloned() else { return };
+                Some(bot)
             }
+            None => None,
         };
-        let favorites = self.s().store.favorites.clone();
-        // A new bot starts on what the composer runs on.
-        let default = (self.agent.clone(), self.model.clone(), self.effort.clone());
-        let access = self.access.clone();
-        let memory = bot.as_ref().map(|b| bots::read_memory(&b.id));
-        let dialog = cx.new(|cx| BotDialog::new(bot, agents, favorites, default, access, memory, window, cx));
-        let subscription = cx.subscribe_in(&dialog, window, Self::on_bot_dialog);
+        let editing = id.is_some();
+        let dialog = cx.new(|cx| BotDialog::new(bot, window, cx));
+        let subscription = cx.subscribe_in(&dialog, window, move |this: &mut Self, _, event, window, cx| {
+            this.on_bot_dialog(id.as_deref(), event, window, cx)
+        });
         self.bot_dialog = Some((dialog.clone(), subscription));
         let content = dialog.clone();
         window.open_dialog(cx, move |popup, _, _| {
@@ -81,46 +60,24 @@ impl AgentPanel {
         window.defer(cx, move |window, cx| dialog.update(cx, |dialog, cx| dialog.focus(window, cx)));
     }
 
-    fn on_bot_dialog(&mut self, dialog: &Entity<BotDialog>, event: &BotDialogEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // A model starred in its picker is starred for every picker; the dialog stays.
-        if let BotDialogEvent::ToggleFavorite { agent, model } = event {
-            let key = (agent.clone(), model.clone());
-            {
-                let mut s = self.sm();
-                match s.store.favorites.iter().position(|f| *f == key) {
-                    Some(ix) => {
-                        s.store.favorites.remove(ix);
-                    }
-                    None => s.store.favorites.push(key),
+    fn on_bot_dialog(&mut self, id: Option<&str>, event: &BotDialogEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mut created = None;
+        if let BotDialogEvent::Save(profile) = event {
+            if let Some(id) = id {
+                if !self.hub.update(cx, |hub, cx| hub.edit_bot_profile(id, profile.clone(), cx)) {
+                    return;
                 }
-                s.store.save();
-            }
-            let favorites = self.s().store.favorites.clone();
-            self.picker.update(cx, |picker, cx| picker.set_favorites(favorites.clone(), cx));
-            dialog.update(cx, |dialog, cx| dialog.set_favorites(favorites, cx));
-            return;
-        }
-        let mut open = None;
-        if let BotDialogEvent::Save(bot, memory) = event {
-            let is_new = self.s().store.bot(&bot.id).is_none();
-            let mut bot = bot.clone();
-            if is_new {
-                bot.workspace = self.workspace.clone();
-                open = Some(bot.id.clone());
-            }
-            if !self.hub.update(cx, |hub, cx| hub.save_bot(bot, memory.clone(), cx)) {
-                return;
+            } else {
+                let Some(id) = self.hub.update(cx, |hub, cx| {
+                    hub.create_bot(profile.clone(), self.agent.clone(), self.access.clone(), self.workspace.clone(), cx)
+                }) else { return };
+                created = Some(id);
             }
             self.bots_expanded = true;
         }
         window.close_dialog(cx);
         self.bot_dialog = None;
-        match event {
-            BotDialogEvent::OpenAgentSettings => cx.emit(super::AgentPanelEvent::OpenAgentSettings),
-            BotDialogEvent::SignIn(command) => cx.emit(super::AgentPanelEvent::RunInTerminal(command.clone())),
-            _ => {}
-        }
-        if let Some(id) = open {
+        if let Some(id) = created {
             self.open_bot(&id, window, cx);
         }
         cx.notify();
@@ -487,7 +444,6 @@ impl AgentPanel {
             let bot = s.store.bot(thread.bot.as_deref()?)?.clone();
             (thread, bot)
         };
-        let agent = self.model_label(&thread.agent, thread.model.as_deref(), cx);
         Some(
             div()
                 .size_full()
@@ -520,30 +476,21 @@ impl AgentPanel {
                 })
                 .child(
                     div()
+                        .id("edit-bot")
                         .mt(layout::SPACE_2)
                         .flex()
                         .items_center()
-                        .gap(layout::SPACE_2)
+                        .gap(px(4.))
                         .text_size(TEXT)
                         .text_color(theme.muted_foreground)
-                        .child(crate::agent_icons::agent_icon(&thread.agent, crate::style::size::icon_pixels(cx), cx))
-                        .child(agent)
-                        .child(
-                            div()
-                                .id("edit-bot")
-                                .ml(layout::SPACE_2)
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .cursor_pointer()
-                                .hover(|this| this.text_color(theme.foreground))
-                                .child(Icon::new(IconName::Pencil).size(ICON))
-                                .child(t("Edit"))
-                                .on_click({
-                                    let id = bot.id.clone();
-                                    cx.listener(move |this, _, window, cx| this.open_bot_dialog(Some(id.clone()), window, cx))
-                                }),
-                        ),
+                        .cursor_pointer()
+                        .hover(|this| this.text_color(theme.foreground))
+                        .child(Icon::new(IconName::Pencil).size(ICON))
+                        .child(t("Edit"))
+                        .on_click({
+                            let id = bot.id.clone();
+                            cx.listener(move |this, _, window, cx| this.open_bot_dialog(Some(id.clone()), window, cx))
+                        }),
                 )
                 .child(
                     div()

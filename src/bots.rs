@@ -24,6 +24,7 @@ use std::{collections::HashMap, path::PathBuf};
 use gpui_kit::component::ActiveTheme as _;
 #[cfg(feature = "app")]
 use gpui_kit::*;
+use agl::protocol::AgentInfo;
 use serde::{Deserialize, Serialize};
 
 /// How many bots a group chat holds, at least and at most.
@@ -56,6 +57,7 @@ pub struct Bot {
     /// What it is told at the start of each session: its role, its manner.
     #[serde(default)]
     pub instructions: String,
+    /// Empty until an enabled local agent is available.
     pub agent: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -94,6 +96,13 @@ impl Bot {
     pub fn handle(&self) -> String {
         format!("@{}", self.name)
     }
+}
+
+/// A local agent a new bot can use, preferring the user's current agent.
+pub(crate) fn available_agent<'a>(agents: &'a [AgentInfo], enabled: &[String], preferred: Option<&str>) -> Option<&'a AgentInfo> {
+    agents.iter()
+        .filter(|agent| agent.available && enabled.contains(&agent.id))
+        .min_by_key(|agent| Some(agent.id.as_str()) != preferred)
 }
 
 /// A group of bots: who is in it, what it is for and how they work

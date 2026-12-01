@@ -1,12 +1,13 @@
 //! The desktop's view of the independent CodeAny service. Window handles
 //! stay on the GPUI thread. Only the service writes conversation records.
 use crate::{
-    bots::{Bot, Group},
-    desktop_core::{Action, Snapshot, client},
+    bots::Group,
+    desktop_core::{Action, BotProfile, Snapshot, client},
     hub::{HubEvent, Shared},
     tasks::ScheduledTask,
     threads::{Store, UserMessage},
 };
+use anyhow::Context as _;
 use gpui_kit::*;
 use serde_json::json;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -237,14 +238,23 @@ impl Hub {
         Self::report(result, cx)
     }
 
-    pub fn save_bot(
+    pub fn create_bot(
         &mut self,
-        bot: Bot,
-        memory: Option<(String, String)>,
+        profile: BotProfile,
+        preferred_agent: Option<String>,
+        access: String,
+        workspace: Option<String>,
         cx: &mut Context<Self>,
-    ) -> bool {
-        self.ask(Action::SaveBot { bot, memory }, cx)
+    ) -> Option<String> {
+        let result = self.request(Action::CreateBot { profile, preferred_agent, access, workspace })
+            .and_then(|value| serde_json::from_value(value).context("CodeAny returned no bot ID"));
+        Self::report(result, cx)
     }
+
+    pub fn edit_bot_profile(&mut self, id: &str, profile: BotProfile, cx: &mut Context<Self>) -> bool {
+        self.ask(Action::EditBotProfile { id: id.into(), profile }, cx)
+    }
+
     pub fn delete_bot(&mut self, id: &str, cx: &mut Context<Self>) {
         self.ask(Action::DeleteBot(id.into()), cx);
     }
