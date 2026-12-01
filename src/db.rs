@@ -257,7 +257,7 @@ impl Db {
             };
             let thread = match task.target {
                 Target::Thread(id) => Some(id as i64),
-                Target::NewThread => None,
+                Target::NewThread | Target::Bot(_) | Target::Group(_) => None,
             };
             tx.execute(
                 "INSERT INTO scheduled_tasks (id, owner, thread_id, enabled, next_run_at, updated_at, data)

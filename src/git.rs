@@ -80,7 +80,8 @@ pub struct ProjectGit {
 impl ProjectGit {
     pub fn read(project: &Path) -> Option<Self> {
         let repo = toplevel(None, project)?;
-        let worktrees = crate::paths::worktree_dir(&repo, 0).parent()?.to_path_buf();
+        // Of the device that has the repository.
+        let worktrees = crate::paths::worktrees();
         let branch = git_checked(project, &["symbolic-ref", "--quiet", "--short", "HEAD"])
             .ok()
             .map(|branch| branch.trim().to_string());

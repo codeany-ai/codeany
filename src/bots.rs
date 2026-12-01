@@ -1,0 +1,800 @@
+//! Bots: agents with a name, a face and standing instructions, to talk to
+//! one to one or several at once in a group chat.
+//!
+//! A bot's private chat is an ordinary thread that names the bot
+//! (`Thread::bot`); the bot's instructions open each of its agent sessions.
+//! A group ([`Group`]) is kept like a bot: who is in it, what it is for,
+//! its rules, and a profile, memory and workspace under `groups/<id>`. Its
+//! chat is a thread of its own (`Thread::group`, a [`Chat`] naming the
+//! group) that runs no agent: it keeps the messages, and each bot in it
+//! works in a hidden member thread (`Thread::member_of`), whose turns read
+//! the new messages and whose answers are posted back to the chat. A
+//! member thread grown large or gone cold gives way to a fresh one.
+//!
+//! A bot's private chat is built the same way, as a group of one: the
+//! chat the user sees (`Thread::bot` and `Thread::group`) keeps the
+//! messages, and the bot works in hidden topic threads, one at a time. A
+//! new topic, with a fresh context, starts when the old one has grown
+//! large or gone cold, or when the bot asks for one with [`NEW_TOPIC`];
+//! the transcripts of the topics before stay for it to look back through.
+
+use std::{collections::HashMap, path::PathBuf};
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::*;
+use serde::{Deserialize, Serialize};
+
+/// How many bots a group chat holds, at least and at most.
+pub const GROUP_MIN: usize = 2;
+pub const GROUP_MAX: usize = 6;
+
+/// How many replies bots may trigger in each other, by mentioning one
+/// another, after one message of the user's: so two bots cannot talk forever.
+pub const MAX_BOT_HOPS: u32 = 8;
+
+/// What a bot answers in a group when it has nothing to add.
+pub const PASS: &str = "[PASS]";
+
+/// Faces offered for a new bot.
+pub const AVATARS: [&str; 24] = [
+    "🤖", "🦊", "🐼", "🐙", "🦉", "🐝", "🦄", "🐳", "🐯", "🐸", "🐧", "🦁",
+    "🧠", "🧑‍💻", "🕵️", "🧙", "🎨", "📚", "🧪", "🛠️", "🚀", "📈", "✍️", "🌱",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    /// An emoji.
+    pub avatar: String,
+    /// One line on what it is for, shown under its name and to the other
+    /// bots of a group.
+    #[serde(default)]
+    pub description: String,
+    /// What it is told at the start of each session: its role, its manner.
+    #[serde(default)]
+    pub instructions: String,
+    pub agent: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub access: String,
+    /// The folder it works in; `None`: a folder of each chat's own.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+    /// The workspace it belongs to, as projects and chats do; `None`: this
+    /// device's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub created_at: u64,
+}
+
+impl Bot {
+    pub fn new(name: String, avatar: String, agent: String, access: String) -> Self {
+        Self {
+            id: crate::ids::new(crate::ids::BOT),
+            name,
+            avatar,
+            description: String::new(),
+            instructions: String::new(),
+            agent,
+            model: None,
+            effort: None,
+            access,
+            folder: None,
+            workspace: None,
+            created_at: crate::threads::now_secs(),
+        }
+    }
+
+    /// The handle others mention it by.
+    pub fn handle(&self) -> String {
+        format!("@{}", self.name)
+    }
+}
+
+/// A group of bots: who is in it, what it is for and how they work
+/// together. Its chat is a thread whose [`Chat`] names it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    /// One line on what it is for.
+    #[serde(default)]
+    pub description: String,
+    /// How its bots work together (who leads, who does what, how they
+    /// answer): told to each at the start of its sessions in the group.
+    #[serde(default)]
+    pub rules: String,
+    /// Its bots, by id, in the order they were added.
+    pub bots: Vec<String>,
+    /// The folder its bots share; `None`: its own workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    pub created_at: u64,
+}
+
+impl Group {
+    pub fn new(name: String, bots: Vec<String>, folder: Option<PathBuf>) -> Self {
+        Self {
+            id: crate::ids::new(crate::ids::GROUP),
+            name,
+            description: String::new(),
+            rules: String::new(),
+            bots,
+            folder,
+            created_at: crate::threads::now_secs(),
+        }
+    }
+}
+
+/// A chat of bots, as its thread keeps it: what was said, and how far
+/// each bot has read. A group's chat, or a bot's private chat (a chat of
+/// one).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Chat {
+    /// The group it is the chat of; `None`: a bot's private chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The bots in it, by id, in the order they were added: the group's.
+    pub bots: Vec<String>,
+    pub messages: Vec<GroupMessage>,
+    /// Each bot's member thread, by bot id.
+    #[serde(default)]
+    pub members: HashMap<String, u64>,
+    /// How many of `messages` each bot has been given, by bot id.
+    #[serde(default)]
+    pub seen: HashMap<String, usize>,
+    /// The folder its bots work in, the group's or the bot's; `None`: the
+    /// group's or bot's own workspace (`Thread::chat_workspace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    /// A private chat's topics, oldest first: each a thread of the bot's,
+    /// with a context of its own. The last is the one its messages go to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<Topic>,
+    /// The bot asked for its next message to start a new topic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_topic: bool,
+}
+
+/// A topic of a bot's private chat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Topic {
+    /// The hidden thread the bot works in for it.
+    pub thread: u64,
+    /// The first of the chat's messages it took.
+    pub from: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroupMessage {
+    /// The bot that wrote it; `None` is the user.
+    pub from: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PathBuf>,
+    pub at: u64,
+    /// The bot could not answer: `text` says why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub error: bool,
+    /// The thread the bot wrote it in, for its work to be looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<u64>,
+    /// The scheduled task that sent it, by id: a run of it, in the user's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
+impl GroupMessage {
+    pub fn user(text: String, images: Vec<PathBuf>) -> Self {
+        Self { from: None, text, images, at: crate::threads::now_secs(), error: false, thread: None, task: None }
+    }
+
+    pub fn bot(bot: &str, text: String, error: bool) -> Self {
+        Self { from: Some(bot.to_string()), text, images: Vec::new(), at: crate::threads::now_secs(), error, thread: None, task: None }
+    }
+}
+
+/// The bots `text` mentions by `@name`, of `among`, in the order given.
+/// The longest name wins where one is the start of another ("@Ann" in
+/// "@Anna").
+pub fn mentions<'a>(text: &str, among: impl IntoIterator<Item = &'a Bot>) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut bots: Vec<&Bot> = among.into_iter().collect();
+    bots.sort_by_key(|b| std::cmp::Reverse(b.name.chars().count()));
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for bot in bots {
+        let handle = bot.handle().to_lowercase();
+        if handle.len() < 2 {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&handle).map(|at| at + from) {
+            let end = at + handle.len();
+            from = end;
+            // Not the start of a longer word: "@Ann" is not in "@Annie".
+            let next = lower[end..].chars().next();
+            if next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+                continue;
+            }
+            if taken.iter().any(|&(s, e)| at < e && s < end) {
+                continue;
+            }
+            taken.push((at, end));
+            if !found.iter().any(|(_, id)| id == &bot.id) {
+                found.push((at, bot.id.clone()));
+            }
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Whether a bot's answer in a group means it stays quiet.
+pub fn is_pass(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || text.eq_ignore_ascii_case(PASS) || text.trim_matches(|c| c == '`' || c == '*').eq_ignore_ascii_case(PASS)
+}
+
+/// Where a bot's session is: what its memory notes are for.
+pub enum Setting<'a> {
+    /// A topic of its private chat, or a thread of its own from before.
+    Private,
+    /// A group's chat: the group's rules, and what it remembers.
+    Group { rules: &'a str, memory: &'a str },
+}
+
+/// What opens each session of `bot`'s: who it is, how to behave, what it
+/// (and, in a group chat, the group) remembers, and where its earlier
+/// conversations are kept.
+pub fn persona(bot: &Bot, memory: &str, setting: Setting) -> String {
+    let mut text = format!("<codeany-bot>\nYou are \"{}\", a bot the user made in CodeAny.", bot.name);
+    if !bot.description.trim().is_empty() {
+        text.push_str(&format!(" What you are for: {}", bot.description.trim()));
+    }
+    if !bot.instructions.trim().is_empty() {
+        text.push_str(&format!("\n\nYour instructions:\n{}", bot.instructions.trim()));
+    }
+    let memory = clip_memory(memory);
+    if !memory.is_empty() {
+        text.push_str(&format!("\n\nWhat you remember from earlier conversations:\n<memory>\n{memory}\n</memory>"));
+    }
+    text.push_str("\n\nYou have many conversations with the user, alone and in group chats; each starts fresh. ");
+    match setting {
+        Setting::Private => text.push_str(&format!(
+            "To remember something for all of them (the user's preferences, facts about their work, decisions made), \
+             end your reply with {REMEMBER_OPEN}one short note{REMEMBER_CLOSE}, one block per note: \
+             CodeAny keeps it and shows it to you in every conversation, and the user does not see the block. \
+             Only what will matter later; never secrets."
+        )),
+        Setting::Group { rules, memory: group } => {
+            if !rules.trim().is_empty() {
+                text.push_str(&format!("\n\nThe rules of this group chat, for every bot in it:\n<group-rules>\n{}\n</group-rules>\n\n", rules.trim()));
+            }
+            let group = clip_memory(group);
+            if !group.is_empty() {
+                text.push_str(&format!("\n\nWhat this group chat remembers:\n<group-memory>\n{group}\n</group-memory>\n\n"));
+            }
+            text.push_str(&format!(
+                "To remember something for this group chat (a decision, an agreement, who does what), \
+                 end your reply with {REMEMBER_OPEN}one short note{REMEMBER_CLOSE}, one block per note: \
+                 every bot here is shown it in its sessions in this group. Something about the user that matters \
+                 in all your conversations goes in {REMEMBER_ME_OPEN}one short note{REMEMBER_CLOSE} instead, for you alone. \
+                 The user does not see the blocks. Only what will matter later; never secrets."
+            ));
+        }
+    }
+    text.push_str(&format!(
+        " Transcripts of your earlier conversations, group chats among them, are in {}: \
+         search and read them when the user refers to past work.",
+        transcripts_dir(&bot.id).display()
+    ));
+    if matches!(setting, Setting::Private) {
+        text.push_str(&format!(
+            "\n\nThis is a topic of your private chat with the user: the chat goes on, but each topic is a session of its own. \
+             When the user's latest message turns to something unrelated to this topic, or a task is done and what was said \
+             will not be needed again, end your reply with {NEW_TOPIC}: the user's next message then opens a new topic, \
+             with your memory and the chat's last messages but not this context. The user does not see the tag."
+        ));
+    }
+    text.push_str("\n</codeany-bot>\n\n");
+    text
+}
+
+/// The newest part of a memory that opens a session.
+fn clip_memory(memory: &str) -> String {
+    let memory = memory.trim();
+    match memory.char_indices().nth(MEMORY_PROMPT_CHARS) {
+        // The newest notes are at the end: keep those.
+        Some(_) => {
+            let skip = memory.chars().count() - MEMORY_PROMPT_CHARS;
+            format!("…{}", memory.chars().skip(skip).collect::<String>())
+        }
+        None => memory.to_string(),
+    }
+}
+
+/// What a bot ends a reply with in its private chat to start a new topic
+/// with the next message.
+pub const NEW_TOPIC: &str = "<new-topic/>";
+
+/// `text` without its [`NEW_TOPIC`] tags, and whether it had one.
+pub fn take_new_topic(text: &str) -> (String, bool) {
+    if !text.contains(NEW_TOPIC) {
+        return (text.to_string(), false);
+    }
+    (text.replace(NEW_TOPIC, "").trim_end().to_string(), true)
+}
+
+/// How many of a chat's last messages a new topic starts with.
+const TOPIC_RECAP_MESSAGES: usize = 10;
+/// How long each of them may be.
+const TOPIC_RECAP_CHARS: usize = 2_000;
+
+/// The last of `earlier` messages, for a new session to go on from, each
+/// as `name` calls its writer.
+fn recap(earlier: &[GroupMessage], name: impl Fn(&Option<String>) -> String) -> Vec<String> {
+    let kept: Vec<&GroupMessage> = earlier.iter().filter(|m| !m.error).collect();
+    kept[kept.len().saturating_sub(TOPIC_RECAP_MESSAGES)..]
+        .iter()
+        .map(|m| {
+            let text = m.text.trim();
+            match text.char_indices().nth(TOPIC_RECAP_CHARS) {
+                Some((cut, _)) => format!("{}: {}…", name(&m.from), &text[..cut]),
+                None => format!("{}: {text}", name(&m.from)),
+            }
+        })
+        .collect()
+}
+
+/// The prompt that gives `me` the user's `new` messages in its private
+/// chat; a new topic also gets the chat's `earlier` messages to go on from.
+pub fn chat_prompt(me: &Bot, earlier: &[GroupMessage], new: &[GroupMessage], fresh: bool) -> String {
+    let said: Vec<String> = new.iter().filter(|m| m.from.is_none()).map(|m| m.text.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let said = said.join("\n\n");
+    if !fresh {
+        return said;
+    }
+    let recap = recap(earlier, |from| (if from.is_some() { "You" } else { "User" }).to_string());
+    if recap.is_empty() {
+        return said;
+    }
+    format!(
+        "<codeany-chat>\nA new topic of your private chat. The chat's last messages before it, for context:\n<messages>\n{}\n</messages>\n\
+         Earlier topics are in {}.\n</codeany-chat>\n\n{said}",
+        recap.join("\n\n"),
+        transcripts_dir(&me.id).display(),
+    )
+}
+
+/// How much of a bot's memory opens a session.
+const MEMORY_PROMPT_CHARS: usize = 12_000;
+
+pub const REMEMBER_OPEN: &str = "<remember>";
+pub const REMEMBER_CLOSE: &str = "</remember>";
+
+pub const REMEMBER_ME_OPEN: &str = "<remember scope=\"me\">";
+
+/// `text` without its `<remember>` blocks, and the notes in them. A block
+/// still being written (no end yet) is cut off too.
+pub fn take_memories(text: &str) -> (String, Vec<String>) {
+    let (shown, mut notes, mine) = take_scoped_memories(text);
+    notes.extend(mine);
+    (shown, notes)
+}
+
+/// `text` without its `<remember>` blocks; the notes in plain ones, and in
+/// those for the bot alone (`<remember scope="me">`).
+pub fn take_scoped_memories(text: &str) -> (String, Vec<String>, Vec<String>) {
+    let mut rest = text;
+    let mut shown = String::new();
+    let (mut notes, mut mine) = (Vec::new(), Vec::new());
+    loop {
+        let plain = rest.find(REMEMBER_OPEN).map(|at| (at, REMEMBER_OPEN, false));
+        let me = rest.find(REMEMBER_ME_OPEN).map(|at| (at, REMEMBER_ME_OPEN, true));
+        let Some((start, open, personal)) = [plain, me].into_iter().flatten().min_by_key(|(at, _, _)| *at) else { break };
+        shown.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        match after.find(REMEMBER_CLOSE) {
+            Some(end) => {
+                let note = after[..end].trim();
+                if !note.is_empty() {
+                    (if personal { &mut mine } else { &mut notes }).push(note.to_string());
+                }
+                rest = &after[end + REMEMBER_CLOSE.len()..];
+            }
+            None => rest = "",
+        }
+    }
+    shown.push_str(rest);
+    if notes.is_empty() && mine.is_empty() && shown.len() == text.len() {
+        return (text.to_string(), notes, mine);
+    }
+    (shown.trim_end().to_string(), notes, mine)
+}
+
+pub fn memory_path(bot: &str) -> std::path::PathBuf {
+    crate::paths::bot_profile_dir(bot).join("MEMORY.md")
+}
+
+/// Write who `bot` is into its profile: `IDENTITY.md` (its name, face and
+/// what it is for) and `SOUL.md` (its instructions). Written from its
+/// settings, as they are saved.
+pub fn write_profile(bot: &Bot) {
+    write_files(&crate::paths::bot_profile_dir(&bot.id), profile_files(bot));
+}
+
+/// Write who `group` is into its profile: `IDENTITY.md` (its name, what it
+/// is for and its bots, `members` naming them) and `RULES.md`.
+pub fn write_group_profile(group: &Group, members: &[Bot]) {
+    write_files(&crate::paths::group_profile_dir(&group.id), group_profile_files(group, members));
+}
+
+/// Write each of `files` into `dir`, unless it says so already.
+fn write_files(dir: &std::path::Path, files: [(&'static str, String); 2]) {
+    let _ = std::fs::create_dir_all(dir);
+    for (name, text) in files {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str())
+            && let Err(err) = std::fs::write(&path, text)
+        {
+            eprintln!("codeany: cannot write {}: {err}", path.display());
+        }
+    }
+}
+
+/// A string as YAML reads it: JSON strings are YAML strings too, quotes and all.
+fn quote(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+/// A file's text: `text` and an end of line, or nothing.
+fn body(text: &str) -> String {
+    match text.trim() {
+        "" => String::new(),
+        text => format!("{text}\n"),
+    }
+}
+
+/// The files of `group`'s profile written from its settings, by name.
+fn group_profile_files(group: &Group, members: &[Bot]) -> [(&'static str, String); 2] {
+    let mut identity = format!("---\nname: {}\ndescription: {}\nmembers:\n", quote(&group.name), quote(group.description.trim()));
+    for id in &group.bots {
+        let name = members.iter().find(|b| &b.id == id).map_or("(removed bot)", |b| b.name.as_str());
+        identity.push_str(&format!("  - id: {}\n    name: {}\n", quote(id), quote(name)));
+    }
+    identity.push_str("---\n");
+    [("IDENTITY.md", identity), ("RULES.md", body(&group.rules))]
+}
+
+/// The files of `bot`'s profile written from its settings, by name.
+fn profile_files(bot: &Bot) -> [(&'static str, String); 2] {
+    let identity = format!(
+        "---\nname: {}\navatar: {}\ndescription: {}\n---\n",
+        quote(&bot.name),
+        quote(&bot.avatar),
+        quote(bot.description.trim()),
+    );
+    [("IDENTITY.md", identity), ("SOUL.md", body(&bot.instructions))]
+}
+
+/// What group `id` remembers is kept here.
+pub fn group_memory_path(id: &str) -> std::path::PathBuf {
+    crate::paths::group_profile_dir(id).join("MEMORY.md")
+}
+
+pub fn transcripts_dir(bot: &str) -> std::path::PathBuf {
+    crate::paths::bot_dir(bot).join("transcripts")
+}
+
+/// What bot `bot` remembers.
+pub fn read_memory(bot: &str) -> String {
+    read_memory_at(&memory_path(bot))
+}
+
+pub fn read_memory_at(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+pub fn write_memory(bot: &str, text: &str) {
+    write_memory_at(&memory_path(bot), text);
+}
+
+fn write_memory_at(path: &std::path::Path, text: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(err) = std::fs::write(&path, text) {
+        eprintln!("codeany: cannot write {}: {err}", path.display());
+    }
+}
+
+/// Add `notes` to what bot `bot` remembers, each a dated line.
+pub fn remember(bot: &str, notes: &[String]) {
+    remember_at(&memory_path(bot), notes);
+}
+
+/// Add `notes` to the memory kept at `path`, each a dated line.
+pub fn remember_at(path: &std::path::Path, notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    let mut memory = read_memory_at(path);
+    if memory.trim().is_empty() {
+        memory = "# Memory\n\n".into();
+    } else if !memory.ends_with('\n') {
+        memory.push('\n');
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    for note in notes {
+        let line = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Said again: once is enough.
+        if memory.lines().any(|l| l.ends_with(&line)) {
+            continue;
+        }
+        memory.push_str(&format!("- {date}: {line}\n"));
+    }
+    write_memory_at(path, &memory);
+}
+
+/// A conversation as Markdown, for the transcripts a bot can look back
+/// through: who said what, without the work in between.
+pub fn transcript(title: &str, started: u64, lines: &[(String, String)]) -> String {
+    let date = chrono::DateTime::from_timestamp(started as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+    let mut text = format!("# {title}\n\nStarted {date}\n");
+    for (who, said) in lines {
+        text.push_str(&format!("\n## {who}\n\n{}\n", said.trim()));
+    }
+    text
+}
+
+/// Write `text` as transcript `name` of bot `bot`.
+pub fn save_transcript(bot: &str, name: &str, text: &str) {
+    let dir = transcripts_dir(bot);
+    let _ = std::fs::create_dir_all(&dir);
+    if let Err(err) = std::fs::write(dir.join(format!("{name}.md")), text) {
+        eprintln!("codeany: cannot write a transcript of {bot}: {err}");
+    }
+}
+
+/// A transcript's file name: when its conversation started, then its id.
+pub fn transcript_name(prefix: &str, id: u64, started: u64) -> String {
+    let date = chrono::DateTime::from_timestamp(started as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    format!("{date}-{prefix}{id}")
+}
+
+/// The prompt that gives `me` a group's messages from `from` on: who is
+/// there, what was said since it last took part, and how to answer.
+pub fn group_prompt(
+    title: &str,
+    me: &Bot,
+    bots: &[&Bot],
+    earlier: &[GroupMessage],
+    messages: &[GroupMessage],
+    mentioned: bool,
+    folder: &std::path::Path,
+) -> String {
+    let name_of = |id: &Option<String>| match id {
+        None => "User".to_string(),
+        Some(id) => bots.iter().find(|b| &b.id == id).map(|b| b.handle()).unwrap_or_else(|| "@(removed bot)".into()),
+    };
+    let others: Vec<String> = bots
+        .iter()
+        .filter(|b| b.id != me.id)
+        .map(|b| {
+            if b.description.trim().is_empty() {
+                b.handle()
+            } else {
+                format!("{} ({})", b.handle(), b.description.trim())
+            }
+        })
+        .collect();
+    let mut transcript = Vec::new();
+    // Not its own words, which it knows, nor the errors of others' turns.
+    for message in messages.iter().filter(|m| !m.error && m.from.as_deref() != Some(me.id.as_str())) {
+        let mut line = format!("{}: {}", name_of(&message.from), message.text.trim());
+        for image in &message.images {
+            line.push_str(&format!("\n[attached: {}]", image.display()));
+        }
+        transcript.push(line);
+    }
+    let mut text = format!(
+        "<codeany-group>\nThis is the group chat \"{title}\". In it: the user, you ({}), and {}.\n{}\
+         New messages since you last spoke:\n<messages>\n{}\n</messages>\n\n\
+         Reply as your next message in the group: it is posted as yours, so write it directly, with no name in front. \
+         To hand work to another bot or ask it something, mention it by its @name; it answers after you. \
+         Mention a bot only when you need it to act.\n\n\
+         Every bot here works in the same folder, {}: what one writes there the others can read and build on. \
+         Others may be working in it at the same time, so keep to the files your task needs, \
+         and say in your reply which files you made or changed.",
+        me.handle(),
+        if others.is_empty() { "no other bots".to_string() } else { others.join(", ") },
+        {
+            // A fresh session of the bot's: what was said before, to go on from.
+            let earlier = recap(earlier, |from| if from.as_deref() == Some(me.id.as_str()) { "You".to_string() } else { name_of(from) });
+            if earlier.is_empty() {
+                String::new()
+            } else {
+                format!("You are picking up in a fresh session. The messages before, for context:\n<earlier>\n{}\n</earlier>\n", earlier.join("\n\n"))
+            }
+        },
+        transcript.join("\n\n"),
+        folder.display(),
+    );
+    if !mentioned {
+        text.push_str(&format!(
+            " Nobody addressed you by name: if you have nothing useful to add, reply with exactly {PASS} and nothing else."
+        ));
+    }
+    text.push_str("\n</codeany-group>");
+    text
+}
+
+/// A bot's face: its emoji on a tinted disc of `size`.
+pub fn avatar(emoji: &str, seed: &str, size: Pixels, cx: &App) -> Div {
+    let theme = cx.theme();
+    let hue = seed.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 360;
+    let tint = hsla(hue as f32 / 360., 0.55, if theme.is_dark() { 0.32 } else { 0.86 }, 1.);
+    div()
+        .size(size)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(tint)
+        .text_size(size * 0.58)
+        .line_height(size)
+        .child(SharedString::from(emoji.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's `test` attribute would shadow the standard one.
+    use super::{
+        Bot, GroupMessage, NEW_TOPIC, PASS, chat_prompt, group_prompt, is_pass, mentions, take_memories, take_new_topic,
+        Group, group_profile_files, profile_files, take_scoped_memories,
+    };
+
+    #[test]
+    fn a_group_profile_says_who_is_in_it_and_its_rules() {
+        let ann = Bot::new("Ann".into(), "🦊".into(), "claude".into(), "edit".into());
+        let mut group = Group::new("Team".into(), vec![ann.id.clone(), "bot_gone".into()], None);
+        group.rules = "Ann leads.".into();
+        assert!(group.id.starts_with("grp_"));
+        let [(identity_name, identity), (rules_name, rules)] = group_profile_files(&group, &[ann.clone()]);
+        assert_eq!((identity_name, rules_name), ("IDENTITY.md", "RULES.md"));
+        assert_eq!(
+            identity,
+            format!(
+                "---\nname: \"Team\"\ndescription: \"\"\nmembers:\n  - id: \"{}\"\n    name: \"Ann\"\n  - id: \"bot_gone\"\n    name: \"(removed bot)\"\n---\n",
+                ann.id
+            )
+        );
+        assert_eq!(rules, "Ann leads.\n");
+    }
+
+    #[test]
+    fn a_profile_says_who_the_bot_is() {
+        let mut bot = Bot::new("小李 \"Li\"".into(), "🦊".into(), "claude".into(), "edit".into());
+        bot.description = "秘书: 日程".into();
+        bot.instructions = "  Be brief.  ".into();
+        let [(identity_name, identity), (soul_name, soul)] = profile_files(&bot);
+        assert_eq!((identity_name, soul_name), ("IDENTITY.md", "SOUL.md"));
+        assert_eq!(identity, "---\nname: \"小李 \\\"Li\\\"\"\navatar: \"🦊\"\ndescription: \"秘书: 日程\"\n---\n");
+        assert_eq!(soul, "Be brief.\n");
+    }
+
+    #[test]
+    fn notes_for_the_bot_alone_are_kept_apart() {
+        let (shown, shared, mine) =
+            take_scoped_memories("Ok.\n<remember>We use pnpm</remember>\n<remember scope=\"me\">User likes tabs</remember>");
+        assert_eq!(shown, "Ok.");
+        assert_eq!(shared, vec!["We use pnpm".to_string()]);
+        assert_eq!(mine, vec!["User likes tabs".to_string()]);
+    }
+
+    #[test]
+    fn a_fresh_session_in_a_group_gets_the_messages_before() {
+        let a = Bot::new("Ann".into(), "🦊".into(), "claude".into(), "edit".into());
+        let b = Bot::new("Bob".into(), "🐼".into(), "claude".into(), "edit".into());
+        let earlier = vec![GroupMessage::user("plan it".into(), Vec::new()), GroupMessage::bot(&a.id, "planned".into(), false)];
+        let new = vec![GroupMessage::user("go".into(), Vec::new())];
+        let folder = std::path::Path::new("/tmp/g");
+        let prompt = group_prompt("Team", &a, &[&a, &b], &earlier, &new, true, folder);
+        assert!(prompt.contains("<earlier>\nUser: plan it\n\nYou: planned\n</earlier>"));
+        assert!(!group_prompt("Team", &a, &[&a, &b], &[], &new, true, folder).contains("<earlier>"));
+    }
+
+    #[test]
+    fn a_new_topic_tag_is_taken_out() {
+        assert_eq!(take_new_topic(&format!("Done.\n\n{NEW_TOPIC}")), ("Done.".to_string(), true));
+        assert_eq!(take_new_topic("Done."), ("Done.".to_string(), false));
+    }
+
+    #[test]
+    fn a_topic_gets_the_users_words_and_a_new_one_the_chat_before() {
+        let bot = Bot::new("Ann".into(), "🦊".into(), "claude".into(), "edit".into());
+        let earlier = vec![
+            GroupMessage::user("fix the build".into(), Vec::new()),
+            GroupMessage::bot(&bot.id, "fixed".into(), false),
+            GroupMessage::bot(&bot.id, "no credit".into(), true),
+        ];
+        let new = vec![GroupMessage::user("now the docs".into(), Vec::new())];
+        assert_eq!(chat_prompt(&bot, &earlier, &new, false), "now the docs");
+        let fresh = chat_prompt(&bot, &earlier, &new, true);
+        assert!(fresh.contains("User: fix the build\n\nYou: fixed\n</messages>"));
+        assert!(!fresh.contains("no credit"));
+        assert!(fresh.ends_with("</codeany-chat>\n\nnow the docs"));
+        assert_eq!(chat_prompt(&bot, &[], &new, true), "now the docs");
+    }
+
+    #[test]
+    fn memories_are_taken_out_of_the_answer() {
+        let (shown, notes) = take_memories("Done.\n<remember>User likes tabs</remember>\n<remember> Repo uses pnpm </remember>");
+        assert_eq!(shown, "Done.");
+        assert_eq!(notes, vec!["User likes tabs", "Repo uses pnpm"]);
+        // Still streaming: the half-written block stays out of sight.
+        assert_eq!(take_memories("Done.\n<remember>User li").0, "Done.");
+        assert_eq!(take_memories("plain").0, "plain");
+        assert!(take_memories("plain").1.is_empty());
+    }
+
+    fn bot(id: &str, name: &str) -> Bot {
+        let mut b = Bot::new(name.into(), "🤖".into(), "codex".into(), "full".into());
+        b.id = id.into();
+        b
+    }
+
+    #[test]
+    fn mentions_find_bots_by_name_in_order() {
+        let bots = [bot("a", "Ann"), bot("b", "Anna"), bot("c", "代码审查")];
+        assert_eq!(mentions("@anna and @Ann, then @代码审查 please", &bots), vec!["b", "a", "c"]);
+        assert_eq!(mentions("ask @Annie or email ann@x.com", &bots), Vec::<String>::new());
+        assert_eq!(mentions("@Ann @Ann", &bots), vec!["a"]);
+    }
+
+    #[test]
+    fn mentions_take_names_with_spaces() {
+        let bots = [bot("a", "Code Reviewer"), bot("b", "Code")];
+        assert_eq!(mentions("hey @code reviewer, and @Code.", &bots), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn pass_is_recognized() {
+        assert!(is_pass(" [PASS] "));
+        assert!(is_pass("`[pass]`"));
+        assert!(is_pass(""));
+        assert!(!is_pass("[PASS] but also this"));
+    }
+
+    #[test]
+    fn group_prompt_names_everyone() {
+        let a = bot("a", "Ann");
+        let mut b = bot("b", "Bo");
+        b.description = "tests things".into();
+        let messages = vec![
+            GroupMessage::user("hi all".into(), Vec::new()),
+            GroupMessage::bot("b", "hello".into(), false),
+            GroupMessage::bot("b", "boom".into(), true),
+            GroupMessage::bot("a", "my own words".into(), false),
+        ];
+        let folder = std::path::Path::new("/tmp/team");
+        let prompt = group_prompt("Team", &a, &[&a, &b], &[], &messages, false, folder);
+        assert!(prompt.contains("same folder, /tmp/team"));
+        assert!(prompt.contains("you (@Ann)"));
+        assert!(prompt.contains("@Bo (tests things)"));
+        assert!(prompt.contains("User: hi all\n\n@Bo: hello"));
+        assert!(!prompt.contains("boom"));
+        assert!(!prompt.contains("my own words"));
+        assert!(prompt.contains(PASS));
+        assert!(!group_prompt("Team", &a, &[&a, &b], &[], &messages, true, folder).contains(PASS));
+    }
+}

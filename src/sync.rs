@@ -192,7 +192,8 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     {
         let mut state = STATE.lock().unwrap();
         state.inbox = Some(tx);
-        for thread in threads {
+        // Bots and their chats stay on this device.
+        for thread in threads.iter().filter(|t| !t.is_bot_space()) {
             match &thread.machine {
                 None => {
                     state.local.insert(thread.id, thread.clone());
@@ -217,9 +218,11 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
 pub fn saved(threads: &[Thread]) {
     let mut state = STATE.lock().unwrap();
     // Copy only the local threads that changed since the last save.
-    let ids: HashSet<u64> = threads.iter().filter(|t| t.machine.is_none()).map(|t| t.id).collect();
+    // Bots and their chats stay on this device.
+    let local = |t: &&Thread| t.machine.is_none() && !t.is_bot_space();
+    let ids: HashSet<u64> = threads.iter().filter(local).map(|t| t.id).collect();
     state.local.retain(|id, _| ids.contains(id));
-    for thread in threads.iter().filter(|t| t.machine.is_none()) {
+    for thread in threads.iter().filter(local) {
         let fp = Fingerprint::of(thread);
         if state.local.get(&thread.id).map(Fingerprint::of) != Some(fp) {
             state.local.insert(thread.id, thread.clone());
@@ -477,8 +480,11 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 && let Some((project, worktree)) =
                     serde_json::from_value::<Option<WorktreeCheckout>>(params["checkout"].clone())?
             {
-                match worktree.validate_on_host(&project, id) {
-                    Ok(()) => worktree.cleanup(),
+                // Another thread here still works in it.
+                let shared = STATE.lock().unwrap().local.values().any(|t| t.worktree.as_ref().is_some_and(|w| w.same(&worktree)));
+                match worktree.validate_on_host(&project) {
+                    Ok(()) if !shared => worktree.cleanup(),
+                    Ok(()) => {}
                     Err(err) => eprintln!("codeany: kept worktree {}: {err}", worktree.path.display()),
                 }
             }
@@ -503,13 +509,12 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             Ok(serde_json::to_value(git::ProjectGit::read(std::path::Path::new(path)))?)
         }
         "git.prepare" => {
-            let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
             let path = params["path"].as_str().ok_or_else(|| anyhow!("path is required"))?;
             let project = std::path::Path::new(path);
             let worktree: Option<Worktree> = serde_json::from_value(params["worktree"].clone())?;
             let branch = params["branch"].as_str();
             let cwd = if let Some(worktree) = worktree {
-                worktree.validate_on_host(project, id).map_err(|err| anyhow!(err))?;
+                worktree.validate_on_host(project).map_err(|err| anyhow!(err))?;
                 worktree.prepare(branch).map_err(|err| anyhow!(err))?;
                 worktree.dir_for(project)
             } else {

@@ -1090,6 +1090,14 @@ impl Workspace {
                 self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
+            AgentPanelEvent::OpenTask(id) => {
+                let id = id.clone();
+                self.settings.update(cx, |settings, cx| {
+                    settings.show_tasks(cx);
+                    settings.edit_task(&id, window, cx);
+                });
+                self.open_settings(&OpenSettings, window, cx);
+            }
             AgentPanelEvent::RunInTerminal(command) => {
                 self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
             }
@@ -1293,6 +1301,8 @@ impl Workspace {
         let local_device = crate::remote::this_name();
         let others = threads
             .iter()
+            // A bot's work in a chat is opened from the chat.
+            .filter(|thread| thread.member_of.is_none() && !thread.is_group_chat())
             .map(|thread| {
                 let device = match thread.machine.as_deref() {
                     Some(id) => panel.machine_name(id, thread.machine_name.as_deref()),

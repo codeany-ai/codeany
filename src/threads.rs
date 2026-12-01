@@ -77,11 +77,18 @@ pub struct UserMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<PathBuf>,
+    /// The scheduled task that sent it, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// It starts a new session of the thread: the agent does not remember
+    /// what came before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
 }
 
 impl From<String> for UserMessage {
     fn from(text: String) -> Self {
-        Self { text, images: Vec::new() }
+        Self { text, ..Default::default() }
     }
 }
 
@@ -145,7 +152,7 @@ impl UserMessage {
                 .strip_prefix("\n- ")
                 .map(|rest| rest.split("\n- ").map(PathBuf::from).collect());
             if let Some(images) = images.filter(|paths| paths.iter().all(|p| !p.as_os_str().is_empty())) {
-                return Self { text: text[..at.saturating_sub(2)].to_string(), images };
+                return Self { text: text[..at.saturating_sub(2)].to_string(), images, ..Default::default() };
             }
         }
         text.into()
@@ -196,13 +203,21 @@ pub enum ChatItem {
     Error(String),
 }
 
-/// A git worktree a thread works in, on a branch of its own, so threads on
-/// one project do not edit the same files.
+/// A git worktree threads work in, on a branch of its own, so threads on
+/// one project do not edit the same files, unless they share one to go on
+/// with the same work. It is removed with the last thread in it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Worktree {
+    /// `wt_…`: several threads can work in one worktree, each carrying it.
+    /// Empty for one made before worktrees had ids, until it is given one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// The repository's main checkout.
     pub repo: PathBuf,
-    /// Where the worktree is checked out, under `~/.codeany/worktrees`.
+    /// Where the worktree is checked out: `~/.codeany/worktrees/<its
+    /// id>/<repository's folder>` (before it had an id,
+    /// `~/.codeany/worktrees/<repository's folder>/<the id of the thread
+    /// that made it>`).
     pub path: PathBuf,
     pub branch: String,
     /// The project folder resolved inside the checkout by the owning device.
@@ -213,15 +228,23 @@ pub struct Worktree {
 // Preparing and deleting a worktree both touch the repository's worktree list.
 static WORKTREE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How many characters of a worktree's id end its branch's name, to keep
+/// branches of the same title apart.
+const BRANCH_SUFFIX: usize = 6;
+
 impl Worktree {
-    /// A worktree for thread `id` of `project`, named after its title.
+    /// A new worktree of `project` for thread `thread`, its branch named after `title`.
     #[cfg(test)]
-    pub fn plan(project: &Path, id: u64, title: &str) -> Option<Self> {
+    pub fn plan(project: &Path, thread: u64, title: &str) -> Option<Self> {
         let git = crate::git::ProjectGit::read(project)?;
-        Some(Self::from_project(&git, id, title))
+        Some(Self::from_project(&git, thread, title))
     }
 
-    pub fn from_project(git: &crate::git::ProjectGit, id: u64, title: &str) -> Self {
+    /// A new worktree of the repository of the project `git` reads, made for
+    /// thread `thread`, its branch named after `title`, in the worktrees
+    /// folder of the device that has it. A device from before worktrees had
+    /// ids keeps them by the thread's id, and takes only those.
+    pub fn from_project(git: &crate::git::ProjectGit, thread: u64, title: &str) -> Self {
         let mut slug = String::new();
         for c in title.chars() {
             if c.is_ascii_alphanumeric() {
@@ -234,30 +257,75 @@ impl Worktree {
             }
         }
         let slug = slug.trim_end_matches('-');
-        // The id keeps branches apart; its last digits are enough for that.
-        let suffix = id % 1_000_000;
+        let id = crate::ids::new(crate::ids::WORKTREE);
+        // Such a device gives its `worktrees/<repository's folder>`, a
+        // device since its `worktrees`.
+        let by_thread = git.worktrees.file_name().is_some_and(|name| name != "worktrees");
+        let suffix = if by_thread { (thread % 1_000_000).to_string() } else { id[id.len() - BRANCH_SUFFIX..].to_string() };
         let branch = if slug.is_empty() {
-            format!("codeany/thread-{suffix}")
+            format!("codeany/worktree-{suffix}")
         } else {
             format!("codeany/{slug}-{suffix}")
         };
         // Join with the separator of the device that owns the checkout.
+        let separator = git.path_separator.to_string();
+        let repo = git.repo.to_string_lossy();
+        let folder = repo.trim_end_matches(git.path_separator).rsplit(git.path_separator).next().filter(|f| !f.is_empty()).unwrap_or("repo");
         let mut path = git.worktrees.clone().into_os_string();
-        path.push(git.path_separator.to_string());
-        path.push(id.to_string());
-        Self { repo: git.repo.clone(), path: path.into(), branch, checkout_dir: None }
+        path.push(&separator);
+        if by_thread {
+            path.push(thread.to_string());
+        } else {
+            path.push(&id);
+            path.push(&separator);
+            path.push(folder);
+        }
+        Self { id, repo: git.repo.clone(), path: path.into(), branch, checkout_dir: None }
     }
 
-    pub fn validate_on_host(&self, project: &Path, id: u64) -> Result<(), String> {
+    /// Whether this is a worktree of `project`'s repository that CodeAny
+    /// made, as a request from another device must show before it is
+    /// checked out or removed: in the worktrees folder by its id (or where
+    /// one was made before, by its thread's), on a `codeany/` branch that
+    /// ends as that id does.
+    pub fn validate_on_host(&self, project: &Path) -> Result<(), String> {
+        let invalid = || "Invalid worktree for this project".to_string();
         let repo = crate::git::toplevel(None, project).ok_or("The project is not a Git repository")?;
+        let suffix = if self.id.is_empty() {
+            // Before ids: in `worktrees/<repository's folder>/<thread id>`.
+            let thread: u64 = self.path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse().ok()).ok_or_else(invalid)?;
+            if self.path != crate::paths::worktree_dir(&repo, thread) {
+                return Err(invalid());
+            }
+            (thread % 1_000_000).to_string()
+        } else {
+            let well_formed = self.id.strip_prefix(&format!("{}_", crate::ids::WORKTREE)).is_some_and(|hex| {
+                hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            });
+            let placed = self.path == crate::paths::worktree_checkout(&self.id, &repo)
+                // Given an id later, it stays where it was made.
+                || self.path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse().ok())
+                    .is_some_and(|thread| self.path == crate::paths::worktree_dir(&repo, thread));
+            if !well_formed || !placed {
+                return Err(invalid());
+            }
+            match self.path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u64>().ok()) {
+                Some(thread) => (thread % 1_000_000).to_string(),
+                None => self.id[self.id.len() - BRANCH_SUFFIX..].to_string(),
+            }
+        };
         let managed_branch = self.branch.strip_prefix("codeany/").is_some_and(|name| {
-            name.ends_with(&format!("-{}", id % 1_000_000))
-                && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            name.ends_with(&format!("-{suffix}")) && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         });
-        if self.repo != repo || self.path != crate::paths::worktree_dir(&repo, id) || !managed_branch {
-            return Err("Invalid worktree for this project".into());
+        if self.repo != repo || !managed_branch {
+            return Err(invalid());
         }
         Ok(())
+    }
+
+    /// Whether `other` is this worktree: the same id, or the same folder.
+    pub fn same(&self, other: &Worktree) -> bool {
+        (!self.id.is_empty() && self.id == other.id) || self.path == other.path
     }
 
     pub fn prepare(&self, base: Option<&str>) -> Result<(), String> {
@@ -336,6 +404,16 @@ pub struct Thread {
     /// reported: what the next message sends again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    /// The bot it is a chat with (or, with `member_of`, works for in a group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    /// A chat of bots, a group's or a bot's private one: it runs no agent
+    /// itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<crate::bots::Chat>,
+    /// The group chat whose bot `bot` works here, out of sight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_of: Option<u64>,
     pub items: Vec<ChatItem>,
     pub updated_at: u64,
 }
@@ -408,7 +486,7 @@ const MAX_HANDOFF_CHARS: usize = 60_000;
 impl Thread {
     pub fn new(project: Option<PathBuf>, agent: String, access: String) -> Self {
         Self {
-            id: now_millis(),
+            id: next_thread_id(),
             title: "New thread".into(),
             project,
             machine: None,
@@ -425,9 +503,49 @@ impl Thread {
             settled: false,
             task: None,
             context: None,
+            bot: None,
+            group: None,
+            member_of: None,
             items: Vec::new(),
             updated_at: now_secs(),
         }
+    }
+
+    /// The folder of its own a thread with no project works in, under
+    /// `threads`. A bot's thread works in its chat's instead
+    /// ([`Thread::chat_workspace`]).
+    pub fn own_dir(&self) -> PathBuf {
+        crate::paths::thread_dir(self.id)
+    }
+
+    /// Where the bots of this chat (a bot's private chat, or a group chat)
+    /// work: the folder chosen for it, else a workspace of its own, a
+    /// private chat's in its bot's folder and a group's in the group's.
+    pub fn chat_workspace(&self) -> Option<PathBuf> {
+        let group = self.group.as_ref()?;
+        Some(group.folder.clone().unwrap_or_else(|| match (&self.bot, &group.group) {
+            (Some(bot), _) => crate::paths::bot_dir(bot).join("workspace"),
+            (None, Some(id)) => crate::paths::group_dir(id).join("workspace"),
+            // A group's chat from before groups had ids, not yet given one.
+            (None, None) => crate::paths::thread_dir(self.id),
+        }))
+    }
+
+    /// A bot's private chat, a group chat, or a bot's work in one: listed
+    /// under Bots, apart from projects and chats, and kept on this device.
+    pub fn is_bot_space(&self) -> bool {
+        self.bot.is_some() || self.group.is_some() || self.member_of.is_some()
+    }
+
+    /// A bot's private chat: the one the user sees (a group of one, whose
+    /// topics are hidden threads), or, before topics, a thread of its own.
+    pub fn is_bot_chat(&self) -> bool {
+        self.bot.is_some() && self.member_of.is_none()
+    }
+
+    /// A group chat of several bots.
+    pub fn is_group_chat(&self) -> bool {
+        self.group.is_some() && self.bot.is_none()
     }
 
     /// When the last turn ended, if one has.
@@ -447,9 +565,10 @@ impl Thread {
     }
 
     /// Where the agent works: its worktree, the project, or for a local thread without
-    /// one, its own folder under `~/.codeany/threads`. A remote thread
+    /// one, its own folder under `~/.codeany/threads` (a bot's, its chat's
+    /// workspace: `chat` is the chat it works for). A remote thread
     /// without a folder lets the remote agl pick.
-    pub fn cwd(&self) -> Option<PathBuf> {
+    pub fn cwd(&self, chat: Option<&Thread>) -> Option<PathBuf> {
         if let Some(project) = &self.project {
             return Some(match &self.worktree {
                 Some(worktree) if self.machine.is_none() => worktree.dir_for(project),
@@ -460,7 +579,10 @@ impl Thread {
         if self.machine.is_some() {
             return None;
         }
-        let dir = crate::paths::thread_dir(self.id);
+        let dir = match chat.filter(|_| self.member_of.is_some()).and_then(Thread::chat_workspace) {
+            Some(dir) => dir,
+            None => self.own_dir(),
+        };
         match std::fs::create_dir_all(&dir) {
             Ok(()) => Some(dir),
             Err(err) => {
@@ -921,6 +1043,12 @@ pub struct Store {
     /// none shows `theme`.
     #[serde(default)]
     pub workspace_themes: HashMap<String, String>,
+    /// The bots made on this device.
+    #[serde(default)]
+    pub bots: Vec<crate::bots::Bot>,
+    /// The groups of bots made on this device; each has a chat.
+    #[serde(default)]
+    pub groups: Vec<crate::bots::Group>,
     /// The scheduled tasks this device runs: the `scheduled_tasks` table.
     #[serde(skip)]
     pub tasks: Vec<crate::tasks::ScheduledTask>,
@@ -1013,7 +1141,7 @@ impl Workspace {
 
     pub fn new(title: String, icon: Option<String>, device: Option<String>, device_name: Option<String>) -> Self {
         Self {
-            id: uuid::Uuid::new_v4().simple().to_string(),
+            id: crate::ids::new(crate::ids::WORKSPACE),
             title,
             icon,
             device,
@@ -1041,6 +1169,28 @@ impl Workspace {
 }
 
 impl Store {
+    pub fn bot(&self, id: &str) -> Option<&crate::bots::Bot> {
+        self.bots.iter().find(|b| b.id == id)
+    }
+
+    pub fn group(&self, id: &str) -> Option<&crate::bots::Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    /// The group `thread` is the chat of.
+    pub fn group_of(&self, thread: &Thread) -> Option<&crate::bots::Group> {
+        self.group(thread.group.as_ref()?.group.as_deref()?)
+    }
+
+    /// The workspace `bot` shows in: the one it names when that is one of
+    /// this device's, else this device's first. Bots run here, so only this
+    /// device's workspaces have them.
+    pub fn bot_workspace(&self, bot: &crate::bots::Bot) -> Option<&Workspace> {
+        let mut local = self.workspaces.iter().filter(|w| w.device.is_none());
+        let first = local.clone().next();
+        bot.workspace.as_ref().and_then(|id| local.find(|w| &w.id == id)).or(first)
+    }
+
     /// The workspace the window shows.
     pub fn active_workspace(&self) -> Option<&Workspace> {
         let id = self.active_workspace.as_ref()?;
@@ -1140,6 +1290,8 @@ impl Default for Store {
             active_workspace: None,
             windows: Vec::new(),
             workspace_themes: HashMap::new(),
+            bots: Vec::new(),
+            groups: Vec::new(),
             tasks: Vec::new(),
             tasks_stamp: (0, 0),
             db: None,
@@ -1181,8 +1333,14 @@ pub fn provider_error(text: &str) -> Option<String> {
 /// Remove what CodeAny keeps for a thread on disk: the images its tools
 /// saved and the user pasted, and its working folder if it had no project.
 pub fn delete_thread_files(thread: &Thread) {
-    if thread.project.is_none() && thread.machine.is_none() {
-        let _ = std::fs::remove_dir_all(crate::paths::thread_dir(thread.id));
+    if thread.is_group_chat() {
+        // The group's profile and workspace; a folder chosen for it stays.
+        if let Some(group) = thread.group.as_ref().and_then(|c| c.group.as_deref()) {
+            let _ = std::fs::remove_dir_all(crate::paths::group_dir(group));
+        }
+    } else if thread.project.is_none() && thread.machine.is_none() && !thread.is_bot_space() {
+        // A bot's thread leaves its chat's workspace to the chat.
+        let _ = std::fs::remove_dir_all(thread.own_dir());
     }
     for item in &thread.items {
         let images = match item {
@@ -1262,6 +1420,8 @@ impl Store {
                 active_workspace: db.setting("active_workspace").flatten(),
                 windows: db.setting("windows").unwrap_or_default(),
                 workspace_themes: db.setting("workspace_themes").unwrap_or_default(),
+                bots: db.setting("bots").unwrap_or_default(),
+                groups: db.setting("groups").unwrap_or_default(),
                 tasks: db.load_tasks(),
                 tasks_stamp: db.tasks_stamp(),
                 db: Some(db),
@@ -1370,6 +1530,8 @@ impl Store {
         db.set_setting("active_workspace", &self.active_workspace);
         db.set_setting("windows", &self.windows);
         db.set_setting("workspace_themes", &self.workspace_themes);
+        db.set_setting("bots", &self.bots);
+        db.set_setting("groups", &self.groups);
         if let Err(err) = db.save_tasks(&self.tasks) {
             eprintln!("codeany: saving scheduled tasks failed: {err}");
         }
@@ -1410,6 +1572,21 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A new thread's id: the time in milliseconds, made unique, since a group
+/// chat makes several threads at once.
+fn next_thread_id() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_millis();
+    let mut last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let id = now.max(last + 1);
+        match LAST.compare_exchange_weak(last, id, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 fn now_millis() -> u64 {
@@ -1465,10 +1642,10 @@ mod tests {
         let plain = UserMessage::from("hi");
         assert_eq!(UserMessage::from_prompt(&plain.prompt()), plain);
 
-        let attached = UserMessage { text: "look\n\nat this".into(), images: vec!["/tmp/a.png".into(), "/tmp/b.png".into()] };
+        let attached = UserMessage { text: "look\n\nat this".into(), images: vec!["/tmp/a.png".into(), "/tmp/b.png".into()], ..Default::default() };
         assert_eq!(UserMessage::from_prompt(&attached.prompt()), attached);
 
-        let only = UserMessage { text: String::new(), images: vec!["/tmp/report.pdf".into()] };
+        let only = UserMessage { text: String::new(), images: vec!["/tmp/report.pdf".into()], ..Default::default() };
         assert_eq!(UserMessage::from_prompt(&only.prompt()), only);
 
         let prefixed = format!(
@@ -1558,16 +1735,42 @@ mod worktree_plan_tests {
     fn names_the_branch_after_the_title() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let plan = Worktree::plan(&src, 1_700_000_123_456, "Fix the Login bug!").unwrap();
-        assert_eq!(plan.branch, "codeany/fix-the-login-bug-123456");
-        assert!(plan.validate_on_host(&src, 1_700_000_123_456).is_ok());
-        assert!(plan.validate_on_host(&src, 42).is_err());
-        // Named after the checkout's folder, whatever it is called (CI's is `codeany`).
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).file_name().unwrap();
-        assert!(plan.path.ends_with(Path::new("worktrees").join(repo).join("1700000123456")));
+        assert!(plan.id.starts_with("wt_"));
+        assert_eq!(plan.branch, format!("codeany/fix-the-login-bug-{}", &plan.id[plan.id.len() - 6..]));
+        assert!(plan.validate_on_host(&src).is_ok());
+        // In the worktrees folder by its id, then its repository's folder.
+        assert_eq!(plan.path, crate::paths::worktree_checkout(&plan.id, &plan.repo));
+        // A request naming another branch, folder or id is refused.
+        let mut forged = plan.clone();
+        forged.branch = "main".into();
+        assert!(forged.validate_on_host(&src).is_err());
+        let mut forged = plan.clone();
+        forged.path = std::env::temp_dir();
+        assert!(forged.validate_on_host(&src).is_err());
+        let mut forged = plan.clone();
+        forged.id = "wt_../../etc".into();
+        assert!(forged.validate_on_host(&src).is_err());
+        // One made before worktrees had ids, named by its thread, still is
+        // CodeAny's, with an id given later or not.
+        let mut old = plan.clone();
+        old.path = crate::paths::worktree_dir(&old.repo, 1_700_000_123_456);
+        old.branch = "codeany/fix-the-login-bug-123456".into();
+        assert!(old.validate_on_host(&src).is_ok());
+        old.id = String::new();
+        assert!(old.validate_on_host(&src).is_ok());
+        old.branch = "codeany/fix-the-login-bug-654321".into();
+        assert!(old.validate_on_host(&src).is_err());
         // A project below the repository's top maps to the same folder in the worktree.
         assert_eq!(plan.dir_for(&src), plan.path.join("src"));
         let plan = Worktree::plan(&src, 42, "修一下登录").unwrap();
-        assert_eq!(plan.branch, "codeany/thread-42");
+        assert_eq!(plan.branch, format!("codeany/worktree-{}", &plan.id[plan.id.len() - 6..]));
+        // A device from before worktrees had ids gets one by the thread's id.
+        let mut git = crate::git::ProjectGit::read(&src).unwrap();
+        git.worktrees = crate::paths::worktree_dir(&git.repo, 0).parent().unwrap().to_path_buf();
+        let old = Worktree::from_project(&git, 1_700_000_123_456, "Fix it");
+        assert_eq!(old.branch, "codeany/fix-it-123456");
+        assert_eq!(old.path, crate::paths::worktree_dir(&old.repo, 1_700_000_123_456));
+        assert!(old.validate_on_host(&src).is_ok());
     }
 }
 

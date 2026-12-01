@@ -28,10 +28,48 @@ pub fn thread_dir(id: u64) -> PathBuf {
     home().join("threads").join(id.to_string())
 }
 
-/// Where a thread's git worktree of `repo` is checked out.
+/// Everything of bot `id`'s: its `profile` (who it is and what it
+/// remembers, the part to export), its `transcripts` and its `workspace`.
+pub fn bot_dir(id: &str) -> PathBuf {
+    home().join("bots").join(id)
+}
+
+/// Who bot `id` is: `IDENTITY.md`, `SOUL.md` and `MEMORY.md`.
+pub fn bot_profile_dir(id: &str) -> PathBuf {
+    bot_dir(id).join("profile")
+}
+
+/// Everything of group `id`'s: its `profile` (who is in it, its rules and
+/// what it remembers) and its `workspace`.
+pub fn group_dir(id: &str) -> PathBuf {
+    home().join("groups").join(id)
+}
+
+/// Who group `id` is: `IDENTITY.md`, `RULES.md` and `MEMORY.md`.
+pub fn group_profile_dir(id: &str) -> PathBuf {
+    group_dir(id).join("profile")
+}
+
+/// Where worktrees are checked out: `<worktree id>/<repository's folder>`,
+/// one folder for each repository a worktree takes in.
+pub fn worktrees() -> PathBuf {
+    home().join("worktrees")
+}
+
+/// Where worktree `worktree` checks out `repo`.
+pub fn worktree_checkout(worktree: &str, repo: &std::path::Path) -> PathBuf {
+    worktrees().join(worktree).join(repo_folder(repo))
+}
+
+/// Where a thread's worktree of `repo` was checked out before worktrees
+/// had ids, by the id of the thread that made it: those stay there.
 pub fn worktree_dir(repo: &std::path::Path, id: u64) -> PathBuf {
-    let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-    home().join("worktrees").join(name).join(id.to_string())
+    worktrees().join(repo_folder(repo)).join(id.to_string())
+}
+
+/// A repository's folder name, as worktrees are filed by.
+fn repo_folder(repo: &std::path::Path) -> String {
+    repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into())
 }
 
 /// The agent engine's state: its sessions, history and config.
