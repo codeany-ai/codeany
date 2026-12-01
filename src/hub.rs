@@ -223,6 +223,8 @@ impl Shared {
 
     pub fn can_steer(&self, id: u64) -> bool {
         self.running.contains(&id)
+            // A scheduled prompt requesting a fresh session waits until the current turn is idle.
+            && self.pending_prompts.get(&id).and_then(VecDeque::front).is_none_or(|p| !p.message.fresh)
             && (self.remote_steer.contains(&id)
                 || self.live_agl_session(id).is_some_and(|s| s.features.iter().any(|f| f == "steer")))
     }
@@ -3105,6 +3107,23 @@ fn turn_answer(items: &[ChatItem]) -> (Option<String>, Option<String>) {
 mod bot_tests {
     // Not `super::*`: gpui's `test` attribute would shadow the standard one.
     use super::{ChatItem, chat_messages, merge_folder, turn_answer};
+
+    #[test]
+    fn a_fresh_queued_prompt_cannot_steer_the_current_session() {
+        use super::{PendingPrompt, Shared, Store, UserMessage};
+        let mut s = Shared::new(Store::default());
+        s.running.insert(7);
+        s.remote_steer.insert(7);
+        let fresh = PendingPrompt::new(UserMessage { fresh: true, ..Default::default() });
+        let fresh_id = fresh.turn_id.clone();
+        let queue = s.pending_prompts.entry(7).or_default();
+        queue.push_back(fresh);
+        queue.push_back(PendingPrompt::new("continue".into()));
+        assert!(!s.can_steer(7));
+        let pending = s.take_pending_prompt(7, &fresh_id).expect("the fresh prompt is still waiting");
+        assert!(!pending.is_submitted());
+        assert!(s.can_steer(7));
+    }
 
     #[test]
     fn a_folder_merges_into_another_keeping_both_of_a_name() {

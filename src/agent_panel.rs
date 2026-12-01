@@ -1597,25 +1597,14 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Copy and the time, under a finished turn's answer.
-    fn render_turn_actions(&self, thread_id: u64, items: &[ChatItem], turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
+    /// Copy, time and token usage under a finished turn.
+    fn render_turn_actions(&self, thread_id: u64, items: &[ChatItem], turn: &Turn, end: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let answer = turn.visible.iter().rev().find_map(|&ix| match &items[ix] {
-            ChatItem::Assistant(text) => Some((ix, without_control_lines(text).into_owned())),
-            _ => None,
-        });
-        let at = turn.work.iter().chain(&turn.visible).find_map(|&ix| match items[ix] {
-            ChatItem::TurnEnd { at, .. } => at,
-            _ => None,
-        });
-        let usage = turn.work.iter().chain(&turn.visible).find_map(|&ix| match items[ix] {
-            ChatItem::TurnEnd { usage: Some(usage), .. } => Some((ix, usage)),
-            _ => None,
-        });
-        let Some((ix, text)) = answer else {
+        let ChatItem::TurnEnd { at, usage, .. } = items[end] else { return div().into_any_element() };
+        let answer = turn.copyable_answer(items);
+        if answer.is_none() && usage.is_none() {
             return div().into_any_element();
-        };
-        let copied = self.copied == Some((thread_id, ix));
+        }
         div()
             .mt(layout::SPACE_1)
             .flex()
@@ -1623,8 +1612,9 @@ impl AgentPanel {
             .gap(layout::SPACE_2)
             .text_size(TEXT)
             .text_color(theme.muted_foreground)
-            .child(
-                div()
+            .when_some(answer, |row, (ix, text)| {
+                let copied = self.copied == Some((thread_id, ix));
+                row.child(div()
                     .id(("copy-answer", ix))
                     .size(layout::CONTROL)
                     .flex()
@@ -1638,10 +1628,10 @@ impl AgentPanel {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                         this.copied = Some((thread_id, ix));
                         cx.notify();
-                    })),
-            )
+                    })))
+            })
             .when_some(at, |this, at| this.child(clock_time(at)))
-            .when_some(usage, |this, (end, usage)| {
+            .when_some(usage, |this, usage| {
                 this.child(render_turn_usage(end, usage, crate::threads::cache_miss(items, end), cx))
             })
             .into_any_element()
@@ -3374,8 +3364,8 @@ impl AgentPanel {
             .enumerate()
             .map(|(n, turn)| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                let live = n == last && running && !turn.finished;
-                (n, turn.user, live, turn.finished, turn.ms).hash(&mut h);
+                let live = n == last && running && turn.end.is_none();
+                (n, turn.user, live, turn.end, turn.ms).hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
                     (ix, std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
@@ -3446,7 +3436,7 @@ impl AgentPanel {
             );
             first = false;
         }
-        let live = n + 1 == self.chat_turns.len() && running && !turn.finished;
+        let live = n + 1 == self.chat_turns.len() && running && turn.end.is_none();
         let has_work = turn.work.iter().any(|&ix| !is_hidden(&thread.items[ix]));
         if live || !has_work {
             // In progress: everything in order, the newest steps open.
@@ -3485,8 +3475,8 @@ impl AgentPanel {
             }
             row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, cx));
         }
-        if turn.finished && !live {
-            row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, cx));
+        if let Some(end) = turn.end {
+            row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, end, cx));
         }
         row.into_any_element()
     }
@@ -5305,7 +5295,17 @@ struct Turn {
     /// Final message, errors, plans, pending approvals, handoffs.
     visible: Vec<usize>,
     ms: Option<u64>,
-    finished: bool,
+    end: Option<usize>,
+}
+
+impl Turn {
+    fn copyable_answer(&self, items: &[ChatItem]) -> Option<(usize, String)> {
+        self.visible.iter().rev().find_map(|&ix| {
+            let ChatItem::Assistant(text) = &items[ix] else { return None };
+            let text = without_control_lines(text);
+            (!text.trim().is_empty()).then(|| (ix, text.into_owned()))
+        })
+    }
 }
 
 /// An image the agent made: the answer itself, so it stays in view.
@@ -5435,11 +5435,10 @@ fn split_turns(items: &[ChatItem]) -> Vec<Turn> {
         if user.is_none() && body.is_empty() {
             return;
         }
-        let ms = body.iter().find_map(|&ix| match items[ix] {
-            ChatItem::TurnEnd { ms, .. } => Some(ms),
+        let end = body.iter().find_map(|&ix| match items[ix] {
+            ChatItem::TurnEnd { ms, .. } => Some((ix, ms)),
             _ => None,
         });
-        let finished = ms.is_some();
         // The final message is the last thing the agent said after its last tool.
         let last_tool = body.iter().rposition(|&ix| matches!(items[ix], ChatItem::Tool { .. }));
         let final_message = body
@@ -5461,8 +5460,8 @@ fn split_turns(items: &[ChatItem]) -> Vec<Turn> {
             user,
             work,
             visible,
-            ms: ms.flatten(),
-            finished,
+            ms: end.and_then(|(_, ms)| ms),
+            end: end.map(|(ix, _)| ix),
         });
         body.clear();
     };
@@ -5697,9 +5696,26 @@ mod group_tests {
         let turns = split_turns(&items);
         assert_eq!(turns.len(), 2);
         assert_eq!((turns[0].user, &turns[0].work, &turns[0].visible), (Some(0), &vec![1, 2, 3, 5], &vec![4]));
-        assert!(turns[0].finished);
+        assert_eq!(turns[0].end, Some(5));
+        assert_eq!(turns[0].copyable_answer(&items), Some((4, "Answer".into())));
         assert_eq!(worked_for(turns[0].ms), "Worked for 6m 21s");
-        assert!(!turns[1].finished);
+        assert_eq!(turns[1].end, None);
+    }
+
+    #[test]
+    fn finished_turns_keep_usage_without_a_copyable_answer() {
+        let usage = crate::threads::TurnUsage { output: 11, ..Default::default() };
+        for item in [
+            tool("Run", ToolStatus::Done),
+            ChatItem::Error("failed".into()),
+            ChatItem::Assistant("[MODE_UPDATE] yolo".into()),
+        ] {
+            let items = [ChatItem::User("go".into()), item, ChatItem::TurnEnd { ms: None, at: None, usage: Some(usage) }];
+            let turns = split_turns(&items);
+            let end = turns[0].end.expect("a finished turn has a footer");
+            assert!(matches!(items[end], ChatItem::TurnEnd { usage: Some(u), .. } if u == usage));
+            assert_eq!(turns[0].copyable_answer(&items), None);
+        }
     }
 
     #[test]

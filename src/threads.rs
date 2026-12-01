@@ -566,12 +566,17 @@ pub enum CacheMiss {
 /// A context smaller than this is cheap to send again: no warning.
 const MISS_MIN_CONTEXT: u64 = 20_000;
 
+/// Look back only as far as the last explicit reset of all native sessions.
+fn since_fresh_prompt(items: &[ChatItem]) -> impl Iterator<Item = (usize, &ChatItem)> {
+    items.iter().enumerate().rev().take_while(|(_, item)| !matches!(item, ChatItem::User(message) if message.fresh))
+}
+
 /// Whether the turn ending at item `end` sent the conversation again
 /// instead of reading it from the cache; how much it sent, and why.
 pub fn cache_miss(items: &[ChatItem], end: usize) -> Option<(u64, CacheMiss)> {
     let ChatItem::TurnEnd { ms, at, usage: Some(usage) } = items.get(end)? else { return None };
     // The turn before, and what it left in the context.
-    let (before, prev_at, prev_context) = items[..end].iter().enumerate().rev().find_map(|(ix, item)| match item {
+    let (before, prev_at, prev_context) = since_fresh_prompt(&items[..end]).find_map(|(ix, item)| match item {
         ChatItem::TurnEnd { at, usage, .. } => Some((ix, *at, usage.and_then(|u| u.context))),
         _ => None,
     })?;
@@ -827,6 +832,20 @@ impl Thread {
         ))
     }
 
+    /// Each agent resumes its own native conversation after a handoff. A
+    /// model switch within that conversation keeps its cumulative counters.
+    fn previous_session_usage(&self) -> Option<&TurnUsage> {
+        let mut agent = self.agent.as_str();
+        since_fresh_prompt(&self.items).find_map(|(_, item)| match item {
+            ChatItem::Handoff { from_agent, .. } => {
+                agent = from_agent;
+                None
+            }
+            ChatItem::TurnEnd { usage: Some(u), .. } if agent == self.agent && u.session.is_some() => Some(u),
+            _ => None,
+        })
+    }
+
     /// Fold one agl event into the transcript.
     pub fn apply(&mut self, event: AgentEvent) {
         self.updated_at = now_secs();
@@ -996,11 +1015,10 @@ impl Thread {
                     )),
                 }
                 let ms = timing.as_ref().and_then(|t| t["total_ms"].as_u64());
-                let previous = self.items.iter().rev().find_map(|item| match item {
-                    ChatItem::TurnEnd { usage: Some(u), .. } if u.session.is_some() => Some(*u),
-                    _ => None,
+                let usage = usage.as_ref().and_then(|u| {
+                    let previous = if u["total"].is_object() { self.previous_session_usage() } else { None };
+                    TurnUsage::from_turn(u, previous)
                 });
-                let usage = usage.as_ref().and_then(|u| TurnUsage::from_turn(u, previous.as_ref()));
                 self.items.push(ChatItem::TurnEnd {
                     ms,
                     at: Some(now_secs()),
@@ -2176,13 +2194,16 @@ mod context_tests {
         assert!((rate - 40226.0 / (4.0 + 40226.0 + 18987.0)).abs() < 1e-9);
     }
 
+    fn codex(input: u64, cached: u64, output: u64) -> Value {
+        json!({
+            "total": {"inputTokens": input, "cachedInputTokens": cached, "outputTokens": output},
+            "last": {"totalTokens": 30_000},
+        })
+    }
+
     #[test]
     fn a_codex_turn_is_what_it_added_to_the_session() {
         let mut thread = Thread::new(None, "codex".into(), "full".into());
-        let codex = |input: u64, cached: u64, output: u64| json!({
-            "total": {"inputTokens": input, "cachedInputTokens": cached, "outputTokens": output},
-            "last": {"totalTokens": 30_000},
-        });
         ended(&mut thread, codex(10_000, 2_000, 500));
         ended(&mut thread, codex(40_000, 26_000, 800));
         let usages: Vec<TurnUsage> = thread.items.iter().filter_map(|i| match i {
@@ -2197,6 +2218,32 @@ mod context_tests {
         ended(&mut thread, codex(5_000, 0, 100));
         let Some(ChatItem::TurnEnd { usage: Some(last), .. }) = thread.items.last() else { panic!() };
         assert_eq!((last.input, last.output), (5_000, 100));
+    }
+
+    #[test]
+    fn cumulative_usage_follows_the_native_conversation_across_handoffs_and_resets() {
+        let mut thread = Thread::new(None, "codex".into(), "full".into());
+        ended(&mut thread, codex(1_000, 100, 50));
+        thread.switch("codex".into(), Some("another model".into()), "a".into(), "b".into());
+        ended(&mut thread, codex(1_500, 200, 100));
+        thread.switch("other".into(), None, "b".into(), "other".into());
+        ended(&mut thread, codex(3_000, 500, 300));
+        thread.switch("codex".into(), None, "other".into(), "a".into());
+        ended(&mut thread, codex(4_000, 800, 400));
+        thread.items.push(ChatItem::User(UserMessage { fresh: true, ..Default::default() }));
+        ended(&mut thread, codex(9_000, 2_000, 650));
+        ended(&mut thread, codex(10_000, 2_250, 750));
+        thread.switch("other".into(), None, "a".into(), "other".into());
+        ended(&mut thread, codex(4_500, 750, 400));
+
+        let turns: Vec<_> = thread.items.iter().filter_map(|item| match item {
+            ChatItem::TurnEnd { usage: Some(u), .. } => Some((u.input, u.cache_read, u.output)),
+            _ => None,
+        }).collect();
+        assert_eq!(turns, [
+            (900, 100, 50), (400, 100, 50), (2_500, 500, 300), (1_900, 600, 300),
+            (7_000, 2_000, 650), (750, 250, 100), (3_750, 750, 400),
+        ]);
     }
 
     #[test]
@@ -2231,6 +2278,16 @@ mod context_tests {
             user(), turn(1_200, 150_500, 151_000),
         ];
         assert_eq!(cache_miss(&switched, 4), Some((150_500, CacheMiss::Switched)));
+
+        // A fresh task deliberately starts without the old conversation.
+        // Only its next turn has a previous cache to compare against.
+        let reset = vec![
+            user(), turn(1_000, 150_000, 150_000),
+            ChatItem::User(UserMessage { fresh: true, ..Default::default() }), turn(10_000, 151_000, 152_000),
+            user(), turn(20_000, 152_000, 153_000),
+        ];
+        assert_eq!(cache_miss(&reset, 3), None);
+        assert_eq!(cache_miss(&reset, 5), Some((152_000, CacheMiss::Expired { idle: 9_990 })));
 
         // A small conversation is not worth a warning.
         let small = vec![user(), turn(1_000, 5_000, 5_000), user(), turn(9_000, 5_100, 5_200)];
