@@ -1,63 +1,91 @@
 // A GUI app on Windows: no console window opens with it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Built without windows, what only they use goes unused.
+#![cfg_attr(not(feature = "app"), allow(dead_code, unused_imports))]
 
+#[cfg(feature = "app")]
 mod agent_icons;
+#[cfg(feature = "app")]
 mod agent_panel;
 mod agl_bridge;
+#[cfg(feature = "app")]
 mod autostart;
+#[cfg(feature = "app")]
 mod background;
 mod chat_tabs;
 mod db;
 mod device_cli;
 mod exec;
+#[cfg(feature = "app")]
 mod file_tree;
 mod git;
+#[cfg(feature = "app")]
 mod git_panel;
 mod hub;
+#[cfg(feature = "app")]
 mod hub_view;
 mod i18n;
+#[cfg(feature = "app")]
 mod icons;
+#[cfg(feature = "app")]
 mod keymap;
 mod mcp;
+#[cfg(feature = "app")]
 mod model_picker;
+#[cfg(feature = "app")]
 mod settings;
 mod ssh;
+#[cfg(feature = "app")]
 mod panel_views;
 mod paths;
 mod peer;
+#[cfg(feature = "app")]
 mod project_avatar;
+mod project_logo;
+#[cfg(feature = "app")]
 mod project_dialog;
+#[cfg(feature = "app")]
 mod project_filter;
+#[cfg(feature = "app")]
 mod project_picker;
 mod pty_host;
 mod remote;
 mod rt;
 mod serve;
+#[cfg(feature = "app")]
 mod search_palette;
+#[cfg(feature = "app")]
 mod style;
+#[cfg(feature = "app")]
 mod surface_host;
 mod live;
 mod sync;
+#[cfg(feature = "app")]
 mod surfaces;
 mod tasks;
+#[cfg(feature = "app")]
 mod terminal;
 mod themes;
 mod thread_cli;
 mod threads;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "app", target_os = "macos"))]
 mod updater;
 /// Sparkle is macOS only; Windows and Linux read the CDN's release feed.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "app", not(target_os = "macos")))]
 #[path = "online_updater.rs"]
 mod updater;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "app", target_os = "macos"))]
 #[allow(dead_code)]
 mod online_updater;
+#[cfg(feature = "app")]
 mod workspace;
+#[cfg(feature = "app")]
 mod workspace_switcher;
 
+#[cfg(feature = "app")]
 use std::path::PathBuf;
 
+#[cfg(feature = "app")]
 use gpui_kit::*;
 
 /// A command to run out of sight. Windows opens a console window for every
@@ -76,6 +104,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 }
 
 
+#[cfg(feature = "app")]
 actions!(
     codeany,
     [
@@ -113,10 +142,13 @@ actions!(
 );
 
 /// Set when the updater runs, so the menu offers "Check for Updates…".
+#[cfg(feature = "app")]
 struct UpdaterRunning;
+#[cfg(feature = "app")]
 impl Global for UpdaterRunning {}
 
 /// The menu bar, in the current language; set again when it changes.
+#[cfg(feature = "app")]
 pub fn set_app_menus(cx: &mut App) {
     use i18n::t;
     let mut app_menu = vec![MenuItem::action(t("Settings…"), OpenSettings)];
@@ -201,6 +233,19 @@ fn main() {
         agl_bridge::set_home();
         std::process::exit(remote::serve_cli(&args));
     }
+    #[cfg(feature = "app")]
+    run_app();
+    // Built without windows: a command it does not know.
+    #[cfg(not(feature = "app"))]
+    {
+        eprintln!("codeany {} (no windows in this build)\n\n{}", env!("CARGO_PKG_VERSION"), thread_cli::USAGE);
+        std::process::exit(if args.is_empty() { 0 } else { 2 });
+    }
+}
+
+/// The app: windows over the engine.
+#[cfg(feature = "app")]
+fn run_app() {
     // The app runs the engine: one already running here shows its window
     // instead, and `codeany serve` steps aside for it.
     let _engine_lock = match serve::lock() {

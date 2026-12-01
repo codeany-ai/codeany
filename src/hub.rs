@@ -450,6 +450,7 @@ pub fn start(spawner: rt::Spawner, sink: impl Fn(rt::Signal<HubEvent>) + 'static
     model
 }
 
+#[cfg(feature = "app")]
 pub use crate::hub_view::{Hub, hub};
 
 /// The biggest file sent along with a message to another device.
@@ -1840,7 +1841,7 @@ impl Engine {
                     let before = s.store.workspaces.len();
                     s.store.workspaces.retain(|w| {
                         w.device.as_deref() != Some(machine.as_str())
-                            || w.id.starts_with(crate::workspace_switcher::LEGACY)
+                            || w.id.starts_with(crate::threads::LEGACY_WORKSPACE)
                             || list.iter().any(|r| r.id == w.id)
                     });
                     gone = s.store.workspaces.len() != before;

@@ -26,6 +26,7 @@ use futures::{
     StreamExt as _,
     channel::{mpsc, oneshot},
 };
+#[cfg(feature = "app")]
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -272,6 +273,7 @@ static ASKS: OnceLock<mpsc::UnboundedSender<Ask>> = OnceLock::new();
 /// Threads where "Always allow in this thread" was picked, until quit.
 static ALWAYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+#[cfg(feature = "app")]
 /// Listen for the command; call once the app runs. `open_window` shows a
 /// window when CodeAny is started again.
 pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
@@ -524,6 +526,7 @@ fn human_size(bytes: usize) -> String {
 }
 
 /// Allow a move by the thread's access, asking when it says to.
+#[cfg(feature = "app")]
 fn authorize(ask: Ask, cx: &mut App) {
     let thread = ask.thread.and_then(|id| {
         let hub = crate::hub::hub(cx);

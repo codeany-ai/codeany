@@ -64,24 +64,11 @@ pub fn chrome_button(id: &'static str) -> Button {
         .p_0()
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Typography {
-    pub family: Option<String>,
-    pub size: u8,
-}
-
-impl Default for Typography {
-    fn default() -> Self {
-        Self { family: None, size: 14 }
-    }
-}
+pub use crate::threads::Typography;
 
 impl Global for Typography {}
 
 impl Typography {
-    pub const SIZES: std::ops::RangeInclusive<u8> = 11..=20;
-
     fn apply(&self, theme: &mut Theme) {
         let family = self.family.as_deref().unwrap_or(".SystemUIFont");
         theme.font_family = family.to_owned().into();

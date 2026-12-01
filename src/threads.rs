@@ -907,7 +907,7 @@ pub struct Store {
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
-    pub typography: crate::style::Typography,
+    pub typography: Typography,
     #[serde(default)]
     pub threads: Vec<Thread>,
     /// The nex device new threads run on; `None` is this machine.
@@ -1227,6 +1227,7 @@ pub fn delete_thread_files(thread: &Thread) {
 
 /// Save an image pasted into the composer under `~/.codeany/images`.
 /// Formats agents may not read (TIFF, BMP, …) are converted to PNG.
+#[cfg(feature = "app")]
 pub fn save_pasted_image(image: &gpui_kit::Image) -> Option<PathBuf> {
     use gpui_kit::ImageFormat;
     let (bytes, ext) = match image.format {
@@ -1421,6 +1422,28 @@ impl Store {
         crate::sync::saved(&self.threads);
         crate::sync::saved_workspaces(&self.workspaces);
     }
+}
+
+/// Id prefix of the one workspace an older CodeAny (without workspaces)
+/// offers: all of that device's conversations.
+pub const LEGACY_WORKSPACE: &str = "legacy:";
+
+/// The interface's font, as chosen in Settings.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Typography {
+    pub family: Option<String>,
+    pub size: u8,
+}
+
+impl Default for Typography {
+    fn default() -> Self {
+        Self { family: None, size: 14 }
+    }
+}
+
+impl Typography {
+    pub const SIZES: std::ops::RangeInclusive<u8> = 11..=20;
 }
 
 /// Whether what runs on `machine` is kept in this device's database: its

@@ -22,7 +22,7 @@ pub fn is_command(arg: &str) -> bool {
     matches!(arg, "threads" | "run" | "say" | "show" | "stop" | "workspaces")
 }
 
-const USAGE: &str = "usage:
+pub const USAGE: &str = "usage:
   codeany threads [--all] [--json]                 list the threads
   codeany run [options] <prompt>                   start a thread
       --project <dir>   where it works (default: this folder; on another

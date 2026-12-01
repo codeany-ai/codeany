@@ -402,7 +402,7 @@ fn project_logo(params: Value) -> Result<Value> {
     if !path.is_absolute() || !path.is_dir() {
         return Ok(Value::Null);
     }
-    Ok(match crate::project_avatar::logo_png(path) {
+    Ok(match crate::project_logo::logo_png(path) {
         Some(png) => json!({ "png": base64::engine::general_purpose::STANDARD.encode(png) }),
         None => Value::Null,
     })
