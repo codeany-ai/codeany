@@ -1453,6 +1453,10 @@ impl AgentPanel {
             HubEvent::ThreadChanged(id) => {
                 if self.active == Some(*id) {
                     self.follow_to_bottom();
+                } else if self.group_follow
+                    && self.s().thread(*id).and_then(|member| member.member_of).is_some_and(|chat| self.active == Some(chat))
+                {
+                    self.group_scroll.scroll_to_bottom();
                 }
             }
             HubEvent::ThreadRemoved(id) => {
@@ -1622,12 +1626,28 @@ impl AgentPanel {
 
     /// Copy, time and token usage under a finished turn.
     fn render_turn_actions(&self, thread_id: u64, items: &[ChatItem], turn: &Turn, end: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
         let ChatItem::TurnEnd { at, usage, .. } = items[end] else { return div().into_any_element() };
         let answer = turn.copyable_answer(items);
         if answer.is_none() && usage.is_none() {
             return div().into_any_element();
         }
+        let (ix, text) = answer.unzip();
+        self.render_reply_footer((thread_id, ix.unwrap_or(end)), text, at, Some((items, end)), cx)
+    }
+
+    fn render_reply_footer(
+        &self,
+        key: (u64, usize),
+        answer: Option<String>,
+        at: Option<u64>,
+        source: Option<(&[ChatItem], usize)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let usage = source.and_then(|(items, end)| match items.get(end) {
+            Some(ChatItem::TurnEnd { usage: Some(usage), .. }) => Some((end, *usage, crate::threads::cache_miss(items, end))),
+            _ => None,
+        });
         div()
             .mt(layout::SPACE_1)
             .flex()
@@ -1635,27 +1655,28 @@ impl AgentPanel {
             .gap(layout::SPACE_2)
             .text_size(TEXT)
             .text_color(theme.muted_foreground)
-            .when_some(answer, |row, (ix, text)| {
-                let copied = self.copied == Some((thread_id, ix));
-                row.child(div()
-                    .id(("copy-answer", ix))
-                    .size(layout::CONTROL)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|this| this.bg(theme.list_hover).text_color(theme.foreground))
-                    .child(Icon::new(if copied { IconName::Check } else { IconName::Copy }).size(ICON))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        this.copied = Some((thread_id, ix));
-                        cx.notify();
-                    })))
+            .when_some(answer.filter(|text| !text.trim().is_empty()), |row, text| {
+                let copied = self.copied == Some(key);
+                row.child(
+                    Button::new(("copy-answer", key.1))
+                        .ghost()
+                        .size(layout::CONTROL)
+                        .w(layout::CONTROL)
+                        .h(layout::CONTROL)
+                        .p_0()
+                        .text_color(theme.muted_foreground)
+                        .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            this.copied = Some(key);
+                            cx.notify();
+                        }))
+                        .app_tooltip(t("Copy")),
+                )
             })
             .when_some(at, |this, at| this.child(clock_time(at)))
-            .when_some(usage, |this, usage| {
-                this.child(render_turn_usage(end, usage, crate::threads::cache_miss(items, end), cx))
+            .when_some(usage, |this, (end, usage, miss)| {
+                this.child(render_turn_usage(end, usage, miss, cx))
             })
             .into_any_element()
     }
@@ -3414,7 +3435,6 @@ impl AgentPanel {
     /// One row of the transcript: a turn, the "Working…" line, or the
     /// bottom margin.
     fn render_chat_row(&self, n: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
         let mut row = div()
             .w_full()
             .min_w_0()
@@ -3432,7 +3452,7 @@ impl AgentPanel {
                         div()
                             .mt(px(16.))
                             .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
+                            .text_color(cx.theme().muted_foreground)
                             .child(
                                 ShimmerText::new(
                                     self.s().notes
@@ -3460,6 +3480,39 @@ impl AgentPanel {
             first = false;
         }
         let live = n + 1 == self.chat_turns.len() && running && turn.end.is_none();
+        row = self.render_turn_body(row, &thread, turn, live, first, cx);
+        if let Some(end) = turn.end {
+            row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, end, cx));
+        }
+        row.into_any_element()
+    }
+
+    /// A chat owns the published reply; its member owns the tools, images
+    /// and approvals. Render those against the member's real item indices.
+    fn render_member_work(
+        &self,
+        member: &Thread,
+        range: std::ops::Range<usize>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let start = range.start;
+        let work = Turn::member_work(&member.items, range)?;
+        let key = SharedString::from(format!("member-work-{}-{start}", member.id));
+        let body = self.render_turn_body(div().w_full().min_w_0().flex().flex_col(), member, &work, live, true, cx);
+        Some(div().id(key).min_w_0().child(body).into_any_element())
+    }
+
+    fn render_turn_body(
+        &self,
+        mut row: Div,
+        thread: &Thread,
+        turn: &Turn,
+        live: bool,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme().clone();
         let has_work = turn.work.iter().any(|&ix| !is_hidden(&thread.items[ix]));
         if live || !has_work {
             // In progress: everything in order, the newest steps open.
@@ -3498,10 +3551,7 @@ impl AgentPanel {
             }
             row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, cx));
         }
-        if let Some(end) = turn.end {
-            row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, end, cx));
-        }
-        row.into_any_element()
+        row
     }
 
     /// A new thread: one heading and the composer; the project and the rest
@@ -3846,16 +3896,25 @@ impl AgentPanel {
                 let on = shared.thread(thread_id);
                 // Files on another machine are not ones to open here.
                 let remote = on.is_some_and(|t| t.machine.is_some());
+                let member_root = on.and_then(|member| {
+                    let chat = shared.thread(member.member_of?)?;
+                    match &member.project {
+                        Some(project) => Some(member.worktree.as_ref().map_or_else(|| project.clone(), |w| w.dir_for(project))),
+                        None => chat.chat_workspace(),
+                    }
+                });
                 let base = match on {
-                    Some(t) if remote => t.project.clone(),
-                    _ => self.project.clone(),
+                    Some(t) if remote => t.project.as_deref(),
+                    _ => member_root.as_deref().or(self.project.as_deref()),
                 };
-                let (icon, text) = tool_line(title, detail.as_deref(), running, base.as_deref());
+                let (icon, text) = tool_line(title, detail.as_deref(), running, base);
                 let code = code.as_ref().or_else(|| title.contains('\n').then_some(title));
                 let has_output = output.as_ref().is_some_and(|o| !o.trim().is_empty())
                     || code.is_some()
                     || !images.is_empty();
-                let path = path.clone().filter(|_| !remote);
+                let path = path.as_ref().filter(|_| !remote).map(|p| {
+                    member_root.as_ref().map_or_else(|| p.clone(), |root| root.join(p))
+                });
                 let generated = title == "Generate image";
                 let images = if generated { generated_images(item) } else { images.clone() };
                 let shots = images.len();
@@ -5323,6 +5382,46 @@ struct Turn {
 }
 
 impl Turn {
+    fn from_body(items: &[ChatItem], user: Option<usize>, body: &[usize]) -> Self {
+        let end = body.iter().find_map(|&ix| match items[ix] {
+            ChatItem::TurnEnd { ms, .. } => Some((ix, ms)),
+            _ => None,
+        });
+        // The final message is the last thing the agent said after its last tool.
+        let last_tool = body.iter().rposition(|&ix| matches!(items[ix], ChatItem::Tool { .. }));
+        let final_message = body
+            .iter()
+            .rposition(|&ix| matches!(items[ix], ChatItem::Assistant(_)))
+            .filter(|&pos| last_tool.is_none_or(|tool| pos > tool));
+        let (mut work, mut visible) = (Vec::new(), Vec::new());
+        for (pos, &ix) in body.iter().enumerate() {
+            let stays = Some(pos) == final_message
+                || matches!(
+                    items[ix],
+                    ChatItem::Error(_) | ChatItem::Plan(_) | ChatItem::Handoff { .. }
+                )
+                || matches!(items[ix], ChatItem::Approval { decision: None, .. })
+                || is_generated_image(&items[ix]);
+            if stays { visible.push(ix) } else { work.push(ix) }
+        }
+        Self {
+            user,
+            work,
+            visible,
+            ms: end.and_then(|(_, ms)| ms),
+            end: end.map(|(ix, _)| ix),
+        }
+    }
+
+    fn member_work(items: &[ChatItem], range: std::ops::Range<usize>) -> Option<Self> {
+        // A member's user message contains its private prompt. Its published
+        // answer and error are already represented by the chat message.
+        let indices: Vec<_> = (range.start..range.end.min(items.len()))
+            .filter(|&ix| !matches!(items[ix], ChatItem::User(_) | ChatItem::Assistant(_) | ChatItem::Error(_)))
+            .collect();
+        indices.iter().any(|&ix| !is_hidden(&items[ix])).then(|| Self::from_body(items, None, &indices))
+    }
+
     fn copyable_answer(&self, items: &[ChatItem]) -> Option<(usize, String)> {
         self.visible.iter().rev().find_map(|&ix| {
             let ChatItem::Assistant(text) = &items[ix] else { return None };
@@ -5459,34 +5558,7 @@ fn split_turns(items: &[ChatItem]) -> Vec<Turn> {
         if user.is_none() && body.is_empty() {
             return;
         }
-        let end = body.iter().find_map(|&ix| match items[ix] {
-            ChatItem::TurnEnd { ms, .. } => Some((ix, ms)),
-            _ => None,
-        });
-        // The final message is the last thing the agent said after its last tool.
-        let last_tool = body.iter().rposition(|&ix| matches!(items[ix], ChatItem::Tool { .. }));
-        let final_message = body
-            .iter()
-            .rposition(|&ix| matches!(items[ix], ChatItem::Assistant(_)))
-            .filter(|&pos| last_tool.is_none_or(|tool| pos > tool));
-        let (mut work, mut visible) = (Vec::new(), Vec::new());
-        for (pos, &ix) in body.iter().enumerate() {
-            let stays = Some(pos) == final_message
-                || matches!(
-                    items[ix],
-                    ChatItem::Error(_) | ChatItem::Plan(_) | ChatItem::Handoff { .. }
-                )
-                || matches!(items[ix], ChatItem::Approval { decision: None, .. })
-                || is_generated_image(&items[ix]);
-            if stays { visible.push(ix) } else { work.push(ix) }
-        }
-        turns.push(Turn {
-            user,
-            work,
-            visible,
-            ms: end.and_then(|(_, ms)| ms),
-            end: end.map(|(ix, _)| ix),
-        });
+        turns.push(Turn::from_body(items, user, body));
         body.clear();
     };
     for (ix, item) in items.iter().enumerate() {
@@ -5767,6 +5839,47 @@ mod group_tests {
     }
 
     #[test]
+    fn control_lines_accept_streamed_prefixes_and_filter_each_marker_once() {
+        use super::without_control_lines;
+        for fragment in ["<remember", "a <remember-example> tag"] {
+            assert_eq!(without_control_lines(fragment), fragment);
+        }
+        assert_eq!(without_control_lines("answer\n<remember>part of a note"), "answer");
+        assert_eq!(
+            without_control_lines("answer\n[MODE_UPDATE] yolo\n<remember scope=\"me\">private</remember>\n<new-topic/>"),
+            "answer",
+        );
+    }
+
+    #[test]
+    fn member_work_uses_absolute_indices_and_keeps_the_public_reply_separate() {
+        let mut approval = allowed();
+        if let ChatItem::Approval { decision, .. } = &mut approval { *decision = None; }
+        let mut image = tool("Generate image", ToolStatus::Done);
+        if let ChatItem::Tool { images, .. } = &mut image { images.push("picture.png".into()); }
+        let items = [
+            tool("Read", ToolStatus::Done),
+            ChatItem::User("chat prompt with history".into()),
+            ChatItem::Thinking("thinking".into()),
+            ChatItem::Assistant("<remember>private</remember>".into()),
+            tool("Run", ToolStatus::Done),
+            approval,
+            image,
+            ChatItem::Assistant("published separately".into()),
+            ChatItem::Error("reported by the chat".into()),
+            ChatItem::TurnEnd { ms: Some(42), at: None, usage: None },
+            tool("Read", ToolStatus::Done),
+        ];
+        let turn = super::Turn::member_work(&items, 1..10).unwrap();
+        assert_eq!(turn.work, [2, 4, 9]);
+        assert_eq!(turn.visible, [5, 6]);
+        assert_eq!((turn.user, turn.end, turn.ms), (None, Some(9), Some(42)));
+        assert!(turn.copyable_answer(&items).is_none());
+        assert!(super::Turn::member_work(&items, 7..10).is_none());
+        assert!(super::Turn::member_work(&[allowed()], 0..usize::MAX).is_none());
+    }
+
+    #[test]
     fn finished_turns_keep_usage_without_a_copyable_answer() {
         let usage = crate::threads::TurnUsage { output: 11, ..Default::default() };
         for item in [
@@ -5843,21 +5956,18 @@ fn worktree_label(worktree: &Worktree) -> String {
 /// An answer without the control lines some agents print as text, such as
 /// `[MODE_UPDATE] yolo` when their approval mode changes.
 fn without_control_lines(text: &str) -> std::borrow::Cow<'_, str> {
-    // What a bot asks to remember is for its memory, not the reader; it
-    // leaves the answer when the turn ends, and stays hidden till then.
-    if text.contains("<remember") {
-        let shown = crate::bots::take_memories(text).0;
-        return without_control_lines(&shown).into_owned().into();
+    use std::borrow::Cow;
+    let mut text = Cow::Borrowed(text);
+    if text.contains(crate::bots::REMEMBER_OPEN) || text.contains(crate::bots::REMEMBER_ME_OPEN) {
+        text = Cow::Owned(crate::bots::take_memories(&text).0);
     }
-    // Nor is a topic's ask for the next to start fresh.
     if text.contains(crate::bots::NEW_TOPIC) {
-        let shown = crate::bots::take_new_topic(text).0;
-        return without_control_lines(&shown).into_owned().into();
+        text = Cow::Owned(crate::bots::take_new_topic(&text).0);
     }
     const MARKERS: [&str; 1] = ["[MODE_UPDATE]"];
     let is_control = |line: &str| MARKERS.iter().any(|m| line.trim_start().starts_with(m));
     if !text.lines().any(is_control) {
-        return text.into();
+        return text;
     }
     text.lines().filter(|line| !is_control(line)).collect::<Vec<_>>().join("\n").into()
 }

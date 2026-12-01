@@ -7,6 +7,7 @@ use std::{
     cell::{Ref, RefCell, RefMut},
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
+    ops::Range,
 };
 
 use agl::protocol::{AgentEvent, AgentInfo, BackgroundTask};
@@ -137,6 +138,9 @@ pub(crate) struct Shared {
     pub store: Store,
     pub sessions: HashMap<u64, Session>,
     pub running: HashSet<u64>,
+    /// A member's started turn and the index of its first user message. Queued prompts
+    /// and background work after a turn ends never point to an earlier transcript.
+    pub member_turns: HashMap<u64, (String, usize)>,
     /// Only the first pending prompt can be submitted to agl. The others
     /// wait here so they can be removed or explicitly steered.
     pub pending_prompts: HashMap<u64, VecDeque<PendingPrompt>>,
@@ -187,6 +191,7 @@ impl Shared {
             store,
             sessions: HashMap::new(),
             running: HashSet::new(),
+            member_turns: HashMap::new(),
             pending_prompts: HashMap::new(),
             unread: HashSet::new(),
             notes: HashMap::new(),
@@ -328,6 +333,24 @@ impl Shared {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn bot_reply_turn(&self, chat: u64, message: &GroupMessage) -> Option<(u64, Range<usize>)> {
+        let member = self.thread(message.thread?)?;
+        let work = message.work.clone()?;
+        let items = member.items.get(work.clone())?;
+        (member.member_of == Some(chat) && member.bot.as_ref()? == message.from.as_ref()?
+            && matches!(items.first(), Some(ChatItem::User(_))))
+            .then_some((member.id, work))
+    }
+
+    pub fn bot_active_turn(&self, chat: u64, bot: &str) -> Option<(u64, Range<usize>)> {
+        let id = *self.thread(chat)?.group.as_ref()?.members.get(bot)?;
+        let member = self.thread(id)?;
+        let (_, start) = self.member_turns.get(&id)?;
+        (member.member_of == Some(chat) && member.bot.as_deref() == Some(bot)
+            && matches!(member.items.get(*start), Some(ChatItem::User(_))))
+            .then_some((id, *start..member.items.len()))
     }
 
     /// Whether some window shows thread `id`.
@@ -588,7 +611,7 @@ impl Engine {
         store.drop_foreign_tabs();
 
         let migrated =
-            migrate_bot_chats(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
+            migrate_bot_chats(&mut store) | link_historical_bot_work(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
         if tidy_bot_folders(&mut store) || migrated {
             store.save();
         }
@@ -1675,6 +1698,7 @@ impl Engine {
             agl_bridge::backend(session.machine.as_deref()).close(session.id);
         }
         s.running.remove(&id);
+        s.member_turns.remove(&id);
         s.remote_pending.remove(&id);
         s.remote_steer.remove(&id);
         s.recent_ends.remove(&id);
@@ -2018,7 +2042,7 @@ impl Engine {
     /// to its memory, or in a group chat to the group's (and out of the
     /// answer either way), and a topic that asked for the next to start
     /// fresh is marked so.
-    fn bot_turn_ended(&mut self, id: u64) {
+    fn bot_turn_ended(&mut self, id: u64, work_start: Option<usize>) {
         let mut s = self.sm();
         let Some(thread) = s.thread(id) else { return };
         let Some(bot) = thread.bot.clone() else { return };
@@ -2027,7 +2051,7 @@ impl Engine {
         let in_group = group_chat.is_some();
         let group = group_chat.and_then(|t| t.group.as_ref()?.group.clone());
         let Some(thread) = s.thread_mut(id) else { return };
-        let start = thread.items.iter().rposition(|i| matches!(i, ChatItem::User(_))).map_or(0, |ix| ix + 1);
+        let start = work_start.unwrap_or_else(|| thread.items.iter().rposition(|i| matches!(i, ChatItem::User(_))).map_or(0, |ix| ix + 1));
         let (mut shared, mut mine) = (Vec::new(), Vec::new());
         let mut new_topic = false;
         for item in &mut thread.items[start..] {
@@ -2062,21 +2086,16 @@ impl Engine {
 
     /// Member thread `id` finished a turn: post its answer to its group,
     /// and wake the bots it mentions.
-    fn member_turn_ended(&mut self, id: u64, cx: &mut Cx<Self>) {
-        let (group_id, bot, reply, error) = {
+    fn member_turn_ended(&mut self, id: u64, start: usize, cx: &mut Cx<Self>) {
+        let (chat, bot, message) = {
             let s = self.s();
-            let Some(thread) = s.thread(id) else { return };
-            let (Some(group_id), Some(bot)) = (thread.member_of, thread.bot.clone()) else { return };
-            let (reply, error) = turn_answer(&thread.items);
-            (group_id, bot, reply, error)
+            let Some(member) = s.thread(id) else { return };
+            let (Some(chat), Some(bot)) = (member.member_of, member.bot.as_deref()) else { return };
+            let private = s.thread(chat).is_some_and(Thread::is_bot_chat);
+            let Some(message) = member_reply(&member.items, member.id, start..member.items.len(), bot, private) else { return };
+            (chat, bot.to_owned(), message)
         };
-        let mut message = match (reply, error) {
-            (Some(text), _) if !bots::is_pass(&text) => GroupMessage::bot(&bot, text, false),
-            (Some(_), _) | (None, None) => return,
-            (None, Some(error)) => GroupMessage::bot(&bot, error, true),
-        };
-        message.thread = Some(id);
-        self.post_to_group(group_id, &bot, message, cx);
+        self.post_to_group(chat, &bot, message, cx);
     }
 
     /// A member's prompt could not be sent: say so in the group, and drop
@@ -2092,7 +2111,8 @@ impl Engine {
                 }
             }
         }
-        self.post_to_group(group_id, &bot.clone(), GroupMessage::bot(&bot, error, true), cx);
+        let message = GroupMessage::bot(&bot, error, true);
+        self.post_to_group(group_id, &bot, message, cx);
         self.dispatch_prompt(id, false, cx);
     }
 
@@ -2103,7 +2123,7 @@ impl Engine {
                 Some(group) => group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect(),
                 None => return,
             };
-            let mentioned: Vec<String> = if message.error {
+            let mentioned: Vec<String> = if message.error || message.work_only() {
                 Vec::new()
             } else {
                 bots::mentions(&message.text, &members).into_iter().filter(|b| b != bot).collect()
@@ -2611,6 +2631,7 @@ impl Engine {
         let mut foreign = None;
         let mut idle = false;
         let mut task_done = None;
+        let mut finished_work = None;
         match &event {
             AgentEvent::Status { status } => {
                 // starting, running and waiting (on an approval) are all busy.
@@ -2620,6 +2641,7 @@ impl Engine {
                         s.unread.insert(id);
                     }
                     if status == "closed" {
+                        s.member_turns.remove(&id);
                         s.sessions.remove(&id);
                         s.foreign_prompts.remove(&id);
                     }
@@ -2643,6 +2665,11 @@ impl Engine {
                 if sent.is_none() {
                     foreign = s.take_foreign_prompt(id, turn_id);
                 }
+                if (sent.is_some() || foreign.is_some())
+                    && let Some(start) = s.thread(id).filter(|t| t.member_of.is_some()).map(|t| t.items.len())
+                {
+                    s.member_turns.insert(id, (turn_id.clone(), start));
+                }
             }
             AgentEvent::Steered { turn_id, .. } => {
                 sent = s.take_pending_prompt(id, turn_id);
@@ -2664,6 +2691,12 @@ impl Engine {
                     self.member_failed(id, turn_id, error, cx);
                     cx.notify();
                     return;
+                }
+                if s.thread(id).is_some_and(|t| t.member_of.is_some()) {
+                    if !s.member_turns.get(&id).is_some_and(|(active, _)| active == turn_id) {
+                        return;
+                    }
+                    finished_work = s.member_turns.remove(&id).map(|(_, start)| start);
                 }
                 task_done = Some((turn_id.clone(), error.clone()));
             }
@@ -2717,8 +2750,12 @@ impl Engine {
             self.finish_task_run(&turn_id, error, cx);
         }
         if turn_ended {
-            self.bot_turn_ended(id);
-            self.member_turn_ended(id, cx);
+            if let Some(start) = finished_work {
+                self.bot_turn_ended(id, Some(start));
+                self.member_turn_ended(id, start, cx);
+            } else if self.s().thread(id).is_some_and(|t| t.member_of.is_none() && t.bot.is_some()) {
+                self.bot_turn_ended(id, None);
+            }
             cx.emit(HubEvent::TurnFinished);
         }
         if idle {
@@ -2926,7 +2963,7 @@ fn save_topic_transcript(store: &Store, bot: &str, group: &bots::Chat, ix: usize
     let messages = &group.messages[topic.from.min(end)..end];
     let lines: Vec<(String, String)> = messages
         .iter()
-        .filter(|m| !m.error)
+        .filter(|m| !m.error && !m.work_only())
         .map(|m| ((if m.from.is_some() { "You" } else { "User" }).to_string(), m.text.clone()))
         .collect();
     let title = messages.iter().find(|m| m.from.is_none()).map_or_else(String::new, |m| topic_title(&m.text));
@@ -3095,16 +3132,90 @@ fn chat_messages(items: &[ChatItem], bot: &str, thread: u64, updated: u64) -> Ve
         let mut user = GroupMessage::user(said.text.clone(), said.images.clone());
         user.at = at;
         messages.push(user);
-        let mut reply = match turn_answer(turn) {
-            (Some(text), _) => GroupMessage::bot(bot, text, false),
-            (None, Some(error)) => GroupMessage::bot(bot, error, true),
-            (None, None) => continue,
-        };
-        reply.at = at;
-        reply.thread = Some(thread);
-        messages.push(reply);
+        if let Some(mut reply) = member_reply(items, thread, start..start + turn.len(), bot, true) {
+            reply.at = at;
+            messages.push(reply);
+        }
     }
     messages
+}
+
+/// Build the reply from this turn only. A private tool-only turn stays available
+/// in the chat, including images saved on its tools.
+fn member_reply(transcript: &[ChatItem], member: u64, work: Range<usize>, bot: &str, private: bool) -> Option<GroupMessage> {
+    let items = transcript.get(work.clone())?;
+    let (reply, error) = turn_answer(items);
+    let mut message = match (reply, error) {
+        (Some(text), _) if !bots::is_pass(&text) => GroupMessage::bot(bot, text, false),
+        (None, Some(error)) => GroupMessage::bot(bot, error, true),
+        (None, None) if private && items.iter().any(|i| matches!(i, ChatItem::Tool { .. } | ChatItem::Plan(_) | ChatItem::Approval { .. })) => {
+            GroupMessage::bot(bot, String::new(), false)
+        }
+        _ => return None,
+    };
+    message.thread = Some(member);
+    message.work = Some(work);
+    Some(message)
+}
+
+/// Older replies have no item range. Match a recorded reply only when both
+/// the parent message and its completed member turn are unambiguous.
+fn link_historical_bot_work(store: &mut Store) -> bool {
+    let mut members: HashMap<u64, Vec<&Thread>> = HashMap::new();
+    for thread in &store.threads {
+        if let Some(parent) = thread.member_of {
+            members.entry(parent).or_default().push(thread);
+        }
+    }
+    let mut found = Vec::new();
+    for (chat_ix, chat) in store.threads.iter().enumerate() {
+        let Some(group) = &chat.group else { continue };
+        let mut wanted = HashMap::new();
+        for (ix, reply) in group.messages.iter().enumerate() {
+            let Some(bot) = reply.from.as_deref() else { continue };
+            // A pre-launch error had no member transcript.
+            if reply.work.is_some() || reply.error && reply.thread.is_none() { continue; }
+            let key = (bot, reply.thread, reply.at, reply.error, reply.text.as_str());
+            wanted.entry(key).and_modify(|row| *row = None).or_insert(Some(ix));
+        }
+        if wanted.is_empty() { continue; }
+        let mut matches = HashMap::new();
+        for member in members.get(&chat.id).into_iter().flatten() {
+            let Some(bot) = member.bot.as_deref() else { continue };
+            let mut offset = 0;
+            for segment in member.items.split_inclusive(|i| matches!(i, ChatItem::TurnEnd { .. })) {
+                let end = offset + segment.len();
+                let base = offset;
+                offset = end;
+                let Some(ChatItem::TurnEnd { at: Some(at), .. }) = segment.last() else { continue };
+                let mut users = segment.iter().enumerate().filter(|(_, i)| matches!(i, ChatItem::User(_)));
+                let Some((first, _)) = users.next() else { continue };
+                if users.next().is_some() { continue; }
+                let (text, error) = match turn_answer(&segment[first..]) {
+                    (Some(text), _) => (text, false),
+                    (None, Some(error)) => (error, true),
+                    _ => continue,
+                };
+                for thread in [Some(member.id), None] {
+                    if let Some(Some(ix)) = wanted.get(&(bot, thread, *at, error, text.as_str())) {
+                        matches.entry(*ix).and_modify(|matched| *matched = None)
+                            .or_insert(Some((member.id, base + first..end)));
+                    }
+                }
+            }
+        }
+        found.extend(matches.into_iter().filter_map(|(row, matched)| {
+            matched.map(|(member, work)| (chat_ix, row, member, work))
+        }));
+    }
+    let changed = !found.is_empty();
+    for (chat, row, member, work) in found {
+        if let Some(group) = &mut store.threads[chat].group {
+            group.messages[row].thread = Some(member);
+            group.messages[row].work = Some(work);
+        }
+    }
+    changed
 }
 
 /// A new thread for `bot` to work in.
@@ -3150,6 +3261,75 @@ fn turn_answer(items: &[ChatItem]) -> (Option<String>, Option<String>) {
 mod bot_tests {
     // Not `super::*`: gpui's `test` attribute would shadow the standard one.
     use super::{ChatItem, chat_messages, merge_folder, turn_answer};
+
+    #[test]
+    fn historical_replies_only_link_to_unambiguous_work_in_their_own_member() {
+        use super::{Bot, GroupMessage, Store, bot_chat_thread, bot_thread, link_historical_bot_work};
+        let bot = Bot::new("Ada".into(), "A".into(), "codex".into(), "ask".into());
+        let mut chat = bot_chat_thread(&bot);
+        let mut member = bot_thread(&bot, "topic".into());
+        member.member_of = Some(chat.id);
+        let mut replies = Vec::new();
+        for (at, text, error) in [(1, "same", false), (2, "same", false), (3, "repeat", false), (3, "repeat", false), (4, "failure", true)] {
+            member.items.extend([
+                ChatItem::User("work".into()),
+                if error { ChatItem::Error(text.into()) } else { ChatItem::Assistant(text.into()) },
+                ChatItem::TurnEnd { at: Some(at), ms: None, usage: None },
+            ]);
+            let mut reply = GroupMessage::bot(&bot.id, text.into(), error);
+            reply.at = at;
+            reply.thread = Some(member.id);
+            replies.push(reply);
+        }
+        let mut before_start = replies.last().unwrap().clone();
+        before_start.thread = None;
+        replies.push(before_start);
+        chat.group.as_mut().unwrap().messages = replies;
+        let mut store = Store::default();
+        store.threads.extend([chat, member]);
+        assert!(link_historical_bot_work(&mut store));
+        assert!(!link_historical_bot_work(&mut store));
+        let replies = &store.threads[0].group.as_ref().unwrap().messages;
+        let ranges: Vec<_> = replies.iter().map(|r| r.work.clone()).collect();
+        assert_eq!(ranges, [Some(0..3), Some(3..6), None, None, Some(12..15), None]);
+    }
+
+    #[test]
+    fn private_tool_only_work_survives_and_is_not_replayed_as_speech() {
+        use super::{Bot, Shared, Store, bot_chat_thread, bot_thread, member_reply};
+        use crate::{bots, threads::ToolStatus};
+        let bot = Bot::new("Ada".into(), "A".into(), "codex".into(), "ask".into());
+        let mut chat = bot_chat_thread(&bot);
+        let mut member = bot_thread(&bot, "topic".into());
+        member.member_of = Some(chat.id);
+        let (parent, id) = (chat.id, member.id);
+        chat.group.as_mut().unwrap().members.insert(bot.id.clone(), id);
+        member.items.extend([
+            ChatItem::User("draw".into()),
+            ChatItem::Tool { id: "draw".into(), title: "Draw".into(), status: ToolStatus::Done,
+                detail: None, path: None, output: None, code: None, images: vec!["result.png".into()] },
+            ChatItem::TurnEnd { at: Some(1), ms: None, usage: None },
+            ChatItem::User("next".into()),
+        ]);
+        let result = member_reply(&member.items, id, 0..3, &bot.id, true).unwrap();
+        assert!(result.work_only());
+        assert!(member_reply(&member.items, id, 0..3, &bot.id, false).is_none());
+        let migrated = chat_messages(&member.items[..3], &bot.id, id, 1);
+        assert!(migrated[1].work_only());
+        assert_eq!(migrated[1].work, Some(0..3));
+        let passed = [ChatItem::User("skip".into()), ChatItem::Assistant(bots::PASS.into())];
+        assert_eq!(chat_messages(&passed, &bot.id, id, 1).len(), 1);
+        let said = bots::GroupMessage::user("continue".into(), vec![]);
+        assert_eq!(bots::chat_prompt(&bot, std::slice::from_ref(&result), &[said], true), "continue");
+
+        let mut state = Shared::new(Store::default());
+        state.store.threads.extend([chat, member]);
+        assert_eq!(state.bot_reply_turn(parent, &result), Some((id, 0..3)));
+        assert_eq!(state.bot_reply_turn(parent + 1, &result), None);
+        assert_eq!(state.bot_active_turn(parent, &bot.id), None);
+        state.member_turns.insert(id, ("next".into(), 3));
+        assert_eq!(state.bot_active_turn(parent, &bot.id), Some((id, 3..4)));
+    }
 
     #[test]
     fn private_chat_choices_reach_existing_and_new_topics_without_changing_the_bot() {

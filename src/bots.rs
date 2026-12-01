@@ -184,6 +184,9 @@ pub struct GroupMessage {
     /// The thread the bot wrote it in, for its work to be looked at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<u64>,
+    /// Absolute item range in the member transcript when the bot performed a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<std::ops::Range<usize>>,
     /// The scheduled task that sent it, by id: a run of it, in the user's place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
@@ -191,11 +194,15 @@ pub struct GroupMessage {
 
 impl GroupMessage {
     pub fn user(text: String, images: Vec<PathBuf>) -> Self {
-        Self { from: None, text, images, at: crate::threads::now_secs(), error: false, thread: None, task: None }
+        Self { from: None, text, images, at: crate::threads::now_secs(), error: false, thread: None, work: None, task: None }
+    }
+
+    pub fn work_only(&self) -> bool {
+        self.from.is_some() && self.text.is_empty() && self.work.as_ref().is_some_and(|r| !r.is_empty())
     }
 
     pub fn bot(bot: &str, text: String, error: bool) -> Self {
-        Self { from: Some(bot.to_string()), text, images: Vec::new(), at: crate::threads::now_secs(), error, thread: None, task: None }
+        Self { from: Some(bot.to_string()), text, images: Vec::new(), at: crate::threads::now_secs(), error, thread: None, work: None, task: None }
     }
 }
 
@@ -339,7 +346,7 @@ const TOPIC_RECAP_CHARS: usize = 2_000;
 /// The last of `earlier` messages, for a new session to go on from, each
 /// as `name` calls its writer.
 fn recap(earlier: &[GroupMessage], name: impl Fn(&Option<String>) -> String) -> Vec<String> {
-    let kept: Vec<&GroupMessage> = earlier.iter().filter(|m| !m.error).collect();
+    let kept: Vec<&GroupMessage> = earlier.iter().filter(|m| !m.error && !m.work_only()).collect();
     kept[kept.len().saturating_sub(TOPIC_RECAP_MESSAGES)..]
         .iter()
         .map(|m| {

@@ -19,7 +19,7 @@ use crate::i18n::{t, tf};
 use crate::style::AppButtonStyle as _;
 use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
-use crate::threads::{ChatItem, Thread, UserMessage, clock_time, display_title};
+use crate::threads::{ChatItem, Thread, UserMessage, display_title};
 
 /// A row of the Bots section: a bot (and its conversations, the latest
 /// first) or a group chat.
@@ -560,7 +560,7 @@ impl AgentPanel {
     pub(crate) fn render_group_chat(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(thread) = self.s().thread(id).cloned() else { return div().into_any_element() };
-        let group = thread.group.clone().unwrap_or_default();
+        let Some(group) = thread.group.as_ref() else { return div().into_any_element() };
         let members: Vec<Bot> = {
             let s = self.s();
             group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect()
@@ -648,31 +648,34 @@ impl AgentPanel {
                 previous = None;
             }
             let follows = previous.is_some_and(|p| p.from == message.from && message.at.saturating_sub(p.at) < 300);
-            let gap = if follows { px(6.) } else { px(20.) };
+            let gap = if follows && message.from.is_none() { px(6.) } else { px(20.) };
             let element = match &message.from {
                 None => div()
                     .w_full()
                     .child(self.render_item(id, ix, &ChatItem::User(UserMessage { text: message.text.clone(), images: message.images.clone(), task: message.task.clone(), ..Default::default() }), cx))
                     .into_any_element(),
-                Some(bot) => self.render_bot_message(id, ix, message, members.iter().find(|b| &b.id == bot), follows, &group, cx),
+                Some(bot) => self.render_bot_message(id, ix, message, members.iter().find(|b| &b.id == bot), cx),
             };
             messages = messages.child(div().when(ix > 0, |this| this.mt(gap)).child(element));
             previous = Some(message);
         }
         for bot in busy.iter().filter_map(|b| members.iter().find(|m| &m.id == b)) {
+            let state = self.s();
+            let work = state.bot_active_turn(id, &bot.id).and_then(|(member_id, range)| {
+                self.render_member_work(state.thread(member_id)?, range, true, cx)
+            });
+            let content = work.unwrap_or_else(|| {
+                div()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(ShimmerText::new(t("Working…")).id(SharedString::from(format!("typing-{}", bot.id))))
+                    .into_any_element()
+            });
             messages = messages.child(
                 div()
+                    .id(SharedString::from(format!("group-active-{}", bot.id)))
                     .mt(px(16.))
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_2)
-                    .child(bots::avatar(&bot.avatar, &bot.id, px(28.), cx))
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(ShimmerText::new(tf("{name} is working…", &[("name", bot.name.clone())])).id(SharedString::from(format!("typing-{}", bot.id)))),
-                    ),
+                    .child(bot_reply_row(Some(bot), content, cx)),
             );
         }
 
@@ -761,99 +764,47 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_bot_message(
         &self,
-        group_id: u64,
+        chat_id: u64,
         ix: usize,
         message: &GroupMessage,
         bot: Option<&Bot>,
-        follows: bool,
-        group: &bots::Chat,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme().clone();
-        let face = px(28.);
-        let name = bot.map_or_else(|| t("Removed bot").to_string(), |b| b.name.clone());
-        let member = message.thread.or_else(|| message.from.as_ref().and_then(|b| group.members.get(b)).copied());
-        let body = if message.error {
-            div()
-                .px(layout::SPACE_3)
-                .py(layout::SPACE_2)
-                .rounded(layout::RADIUS)
-                .border_1()
-                .border_color(theme.danger.opacity(0.35))
-                .bg(theme.danger.opacity(0.06))
-                .text_size(TEXT)
-                .text_color(theme.danger)
-                .child(message.text.clone())
-                .into_any_element()
+        let state = self.s();
+        let source = state.bot_reply_turn(chat_id, message).and_then(|(id, range)| {
+            state.thread(id).map(|member| (member, range))
+        });
+        let work = source.as_ref().and_then(|(member, range)| {
+            self.render_member_work(member, range.clone(), false, cx)
+        });
+        let usage = source.and_then(|(member, range)| Some((member.items.as_slice(), range.last()?)));
+        let item = if message.error {
+            ChatItem::Error(message.text.clone())
         } else {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(TEXT)
-                .line_height(relative(1.6))
-                .child(
-                    crate::style::markdown(
-                        SharedString::from(format!("group-{group_id}-{ix}")),
-                        super::normalize_message_bold(&message.text).into_owned(),
-                        cx,
-                    )
-                    .selectable(true),
-                )
-                .into_any_element()
+            ChatItem::Assistant(message.text.clone())
         };
+        let text = if message.error {
+            super::display_error(&message.text)
+        } else {
+            super::without_control_lines(&message.text).into_owned()
+        };
+        let has_text = !text.trim().is_empty();
+        let has_work = work.is_some();
+        let content = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .when_some(work, |column, work| column.child(work))
+            .when(has_text, |column| {
+                column.child(div().when(has_work, |body| body.mt(layout::SPACE_3)).child(self.render_item(chat_id, ix, &item, cx)))
+            })
+            .child(self.render_reply_footer((chat_id, ix), has_text.then_some(text), Some(message.at), usage, cx));
         div()
             .id(("group-message", ix))
-            .group("group-message")
-            .w_full()
-            .flex()
-            .items_start()
-            .gap(layout::SPACE_3)
-            .child(match (follows, bot) {
-                (true, _) => div().w(face).flex_none().into_any_element(),
-                (false, Some(bot)) => bots::avatar(&bot.avatar, &bot.id, face, cx).into_any_element(),
-                (false, None) => bots::avatar("❔", "removed", face, cx).into_any_element(),
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .when(!follows, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(layout::SPACE_2)
-                                .text_size(TEXT)
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                                .child(div().text_color(theme.muted_foreground).child(clock_time(message.at))),
-                        )
-                    })
-                    .child(body)
-                    .when_some(member, |this, member| {
-                        this.child(
-                            div()
-                                .id(("group-message-work", ix))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(TEXT)
-                                .text_color(theme.muted_foreground)
-                                .cursor_pointer()
-                                .invisible()
-                                .group_hover("group-message", |this| this.visible())
-                                .hover(|this| this.text_color(theme.foreground))
-                                .child(Icon::new(IconName::Eye).size(ICON))
-                                .child(t("View its work"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.select_thread(member, window, cx))),
-                        )
-                    }),
-            )
+            .child(bot_reply_row(bot, content.into_any_element(), cx))
             .into_any_element()
     }
 
@@ -931,6 +882,29 @@ fn mention_query(text: &str) -> Option<String> {
     }
     let query = &text[at + 1..];
     (!query.contains(char::is_whitespace) && query.chars().count() <= 24).then(|| query.to_string())
+}
+
+/// The extra identity shown beside a reply in a bot conversation.
+fn bot_reply_row(bot: Option<&Bot>, content: AnyElement, cx: &App) -> Div {
+    let (avatar, id, name) = bot.map_or(("❔", "removed", t("Removed bot")), |b| {
+        (b.avatar.as_str(), b.id.as_str(), b.name.as_str())
+    });
+    div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(layout::SPACE_3)
+        .child(bots::avatar(avatar, id, px(28.), cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(layout::SPACE_1)
+                .child(div().text_size(TEXT).font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
+                .child(content),
+        )
 }
 
 /// A group's face: its first bots' faces, overlapping.

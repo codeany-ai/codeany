@@ -253,6 +253,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub groups: Vec<Group>,
     pub running: HashSet<u64>,
+    #[serde(default)]
+    pub member_turns: HashMap<u64, (String, usize)>,
     pub pending: HashMap<u64, VecDeque<PendingPrompt>>,
     pub notes: HashMap<u64, String>,
     pub unread: HashSet<u64>,
@@ -369,6 +371,7 @@ fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory) -> Result<
         bots: s.store.bots.clone(),
         groups: s.store.groups.clone(),
         running: s.running.clone(),
+        member_turns: s.member_turns.clone(),
         pending: s.pending_prompts.clone(),
         notes: s.notes.clone(),
         unread: s.unread.clone(),

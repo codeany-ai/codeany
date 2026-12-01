@@ -156,6 +156,7 @@ impl Hub {
         s.store.publish_project_names();
         client::reset(&s.store);
         s.running = update.running;
+        s.member_turns = update.member_turns;
         s.pending_prompts = update.pending;
         s.notes = update.notes;
         s.unread = update.unread;
