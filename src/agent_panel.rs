@@ -147,6 +147,10 @@ pub struct AgentPanel {
     ungrouped_expanded: bool,
     /// Archived threads are listed at the foot of the sidebar, folded.
     archived_expanded: bool,
+    /// The background tasks above the composer are listed one by one.
+    tasks_expanded: bool,
+    /// Redraws once a second while a shown background task runs (its time).
+    tasks_tick: Option<Task<()>>,
     all_flat_threads: bool,
     navigation_history: Vec<u64>,
     navigation_index: usize,
@@ -349,6 +353,8 @@ impl AgentPanel {
             projects_expanded: true,
             ungrouped_expanded: true,
             archived_expanded: false,
+            tasks_expanded: false,
+            tasks_tick: None,
             all_flat_threads: false,
             navigation_history: Vec::new(),
             navigation_index: 0,
@@ -2036,6 +2042,7 @@ impl AgentPanel {
         let active = self.active == Some(id);
         let menu_background = theme.sidebar.opacity(1.).blend(if active { theme.list_active } else { theme.list_hover });
         let running = self.s().running.contains(&id);
+        let background = !running && self.s().has_running_task(id);
         let settled = thread.settled;
         let open = self.is_open_in_tab(thread);
         let project = thread.project.as_ref().filter(|_| flat);
@@ -2099,13 +2106,16 @@ impl AgentPanel {
                     .h_full()
                     .flex()
                     .items_center()
-                    .when(flat && !running, |this| {
+                    .when(flat && !running && !background, |this| {
                         this.child(div().group_hover("thread", |this| this.invisible())
                             .text_size(rems(0.875)).text_color(theme.muted_foreground)
                             .child(crate::threads::relative_time(thread.updated_at)))
                     })
                     .when(running, |this| {
                         this.child(div().group_hover("thread", |this| this.invisible()).child(render_working(cx)))
+                    })
+                    .when(background, |this| {
+                        this.child(div().group_hover("thread", |this| this.invisible()).child(render_background(cx)))
                     })
                     .child({
                         let panel = cx.entity().downgrade();
@@ -2538,6 +2548,7 @@ impl AgentPanel {
     pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.report();
         self.follow_workspace_device();
+        self.ensure_tasks_tick(cx);
         if let Some(notice) = self.render_device_notice(true, cx) {
             return notice;
         }
@@ -4768,11 +4779,154 @@ impl AgentPanel {
             .min_w_0()
             .flex()
             .flex_col()
+            .when_some(thread.and_then(|t| self.render_background_tasks(t.id, cx)), |this, tasks| this.child(tasks))
             .when_some(thread.and_then(|t| self.render_pending_prompts(t.id, cx)), |this, queue| this.child(queue))
             .children(stale_notice)
             .child(input_box)
             .when(!bar_empty, |this| this.child(context_bar))
             .into_any_element()
+    }
+
+    /// While the open thread has a background task running, redraw once a
+    /// second: its time moves on.
+    fn ensure_tasks_tick(&mut self, cx: &mut Context<Self>) {
+        let running = self.active.is_some_and(|id| self.s().has_running_task(id));
+        if !running || self.tasks_tick.is_some() {
+            return;
+        }
+        self.tasks_tick = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let go_on = this
+                .update(cx, |this, cx| {
+                    let go_on = this.active.is_some_and(|id| this.s().has_running_task(id));
+                    if go_on {
+                        cx.notify();
+                    } else {
+                        this.tasks_tick = None;
+                    }
+                    go_on
+                })
+                .unwrap_or(false);
+            if !go_on {
+                break;
+            }
+        }));
+    }
+
+    /// What the thread's agent runs in the background, above the composer:
+    /// a line saying how many run (or that they ended), which opens to one
+    /// row per task. Ended ones stay until the next message.
+    fn render_background_tasks(&self, id: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tasks: Vec<agl::protocol::BackgroundTask> = self.s().shown_tasks(id).into_iter().cloned().collect();
+        if tasks.is_empty() {
+            return None;
+        }
+        let running = tasks.iter().filter(|t| t.running()).count();
+        let theme = cx.theme().clone();
+        let now = agl::protocol::now_ms();
+        let failed = tasks.iter().any(|t| t.status == "failed");
+        let summary = if running > 0 {
+            tf("{n} background tasks running", &[("n", running.to_string())])
+        } else if failed {
+            t("A background task failed").to_string()
+        } else {
+            t("Background tasks finished").to_string()
+        };
+        let expanded = self.tasks_expanded;
+        let status_icon = |task: &agl::protocol::BackgroundTask| -> AnyElement {
+            match task.status.as_str() {
+                "running" => Spinner::new().with_size(px(12.)).color(theme.primary).into_any_element(),
+                "completed" => Icon::new(IconName::CircleCheck).size(ICON).text_color(theme.success).into_any_element(),
+                "failed" => Icon::new(IconName::CircleAlert).size(ICON).text_color(theme.danger).into_any_element(),
+                _ => Icon::new(IconName::X).size(ICON).text_color(theme.muted_foreground).into_any_element(),
+            }
+        };
+        let header = div()
+            .id("background-tasks-header")
+            .flex()
+            .items_center()
+            .gap(layout::SPACE_2)
+            .px(layout::SPACE_3)
+            .py(layout::SPACE_1)
+            .cursor_pointer()
+            .text_size(TEXT)
+            .child(if running > 0 {
+                Spinner::new().with_size(px(12.)).color(theme.primary).into_any_element()
+            } else if failed {
+                Icon::new(IconName::CircleAlert).size(ICON).text_color(theme.danger).into_any_element()
+            } else {
+                Icon::new(IconName::CircleCheck).size(ICON).text_color(theme.success).into_any_element()
+            })
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(summary))
+            .child(
+                Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .size(ICON)
+                    .text_color(theme.muted_foreground),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tasks_expanded = !this.tasks_expanded;
+                cx.notify();
+            }));
+        let rows = tasks.iter().enumerate().map(|(ix, task)| {
+            let kind = match task.kind.as_str() {
+                "bash" => t("Command").to_string(),
+                "agent" => t("Subagent").to_string(),
+                other => other.to_string(),
+            };
+            let status = match task.status.as_str() {
+                "running" => format_span(now.saturating_sub(task.started_at)),
+                "completed" => t("Done").to_string(),
+                "failed" => t("Failed").to_string(),
+                _ => t("Stopped").to_string(),
+            };
+            let description = if task.description.is_empty() { task.id.clone() } else { task.description.clone() };
+            div()
+                .id(("background-task", ix))
+                .flex()
+                .flex_col()
+                .px(layout::SPACE_3)
+                .py(layout::SPACE_1)
+                .border_t_1()
+                .border_color(theme.border)
+                .text_size(TEXT)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(layout::SPACE_2)
+                        .child(div().flex_none().w(px(14.)).flex().justify_center().child(status_icon(task)))
+                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(description))
+                        .child(div().flex_none().text_color(theme.muted_foreground).child(kind))
+                        .child(div().flex_none().min_w(px(48.)).text_right().text_color(theme.muted_foreground).child(status)),
+                )
+                .when_some(task.summary.clone().filter(|_| !task.running()), |this, summary| {
+                    this.child(
+                        div()
+                            .pl(px(22.))
+                            .text_color(theme.muted_foreground)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(summary),
+                    )
+                })
+        });
+        Some(
+            div()
+                .id("background-tasks")
+                .w_full()
+                .max_h(px(200.))
+                .overflow_x_hidden()
+                .overflow_y_scroll()
+                .mb(layout::SPACE_2)
+                .rounded(layout::RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .child(header)
+                .when(expanded, |this| this.children(rows))
+                .into_any_element(),
+        )
     }
 
     fn render_pending_prompts(&self, id: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -5375,6 +5529,35 @@ fn normalize_message_bold(text: &str) -> std::borrow::Cow<'_, str> {
     }
     normalized.push_str(&text[start..]);
     normalized.into()
+}
+
+/// In place of a thread's time while a background task of its agent runs
+/// and no turn does.
+fn render_background(cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(layout::SPACE_1)
+        .text_size(TEXT)
+        .text_color(theme.muted_foreground)
+        .child(Icon::new(IconName::SquareTerminal).size(ICON))
+        .child(t("Background"))
+        .into_any_element()
+}
+
+/// How long, as "1h 2m", "3m 4s" or "5s".
+fn format_span(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 fn render_working(cx: &App) -> AnyElement {

@@ -9,7 +9,7 @@ use std::{
     rc::Rc,
 };
 
-use agl::protocol::{AgentEvent, AgentInfo};
+use agl::protocol::{AgentEvent, AgentInfo, BackgroundTask};
 use futures::StreamExt as _;
 use gpui_kit::*;
 
@@ -160,6 +160,11 @@ pub(crate) struct Shared {
     outbox: HashMap<u64, Vec<PendingPrompt>>,
     /// Another device's threads whose running turn takes more messages.
     remote_steer: HashSet<u64>,
+    /// Each thread's background tasks, as its agent last reported them
+    /// (here, or through its owner).
+    pub tasks: HashMap<u64, Vec<BackgroundTask>>,
+    /// Ended tasks are shown until the next message: when it was sent.
+    tasks_seen_at: HashMap<u64, u64>,
     /// This device's threads: the turns that ended last, for the devices
     /// that sent them.
     recent_ends: HashMap<u64, VecDeque<live::Ended>>,
@@ -219,7 +224,23 @@ impl Shared {
             steer: self.can_steer(id),
             pending: self.pending_prompts.get(&id).map(|q| q.iter().map(PendingPrompt::to_live).collect()).unwrap_or_default(),
             ended: self.recent_ends.get(&id).map(|e| e.iter().cloned().collect()).unwrap_or_default(),
+            tasks: self.tasks.get(&id).cloned().unwrap_or_default(),
         }
+    }
+
+    /// Thread `id`'s background tasks to show: those running, then those
+    /// that ended since its last message was sent here.
+    pub fn shown_tasks(&self, id: u64) -> Vec<&BackgroundTask> {
+        let since = self.tasks_seen_at.get(&id).copied().unwrap_or(0);
+        self.tasks
+            .get(&id)
+            .map(|tasks| tasks.iter().filter(|t| t.running() || t.ended_at.unwrap_or(0) > since).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether thread `id` has a background task running.
+    pub fn has_running_task(&self, id: u64) -> bool {
+        self.tasks.get(&id).is_some_and(|tasks| tasks.iter().any(BackgroundTask::running))
     }
 
     fn record_end(&mut self, id: u64, turn_id: &str, error: Option<String>) {
@@ -556,6 +577,8 @@ impl Hub {
                 remote_pending: HashMap::new(),
                 outbox: HashMap::new(),
                 remote_steer: HashSet::new(),
+                tasks: HashMap::new(),
+                tasks_seen_at: HashMap::new(),
                 recent_ends: HashMap::new(),
             })),
             publishing: false,
@@ -675,6 +698,8 @@ impl Hub {
     /// Queue `message` on thread `id` and send it when the agent can take
     /// it; the id of the turn it will be.
     pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> String {
+        // Tasks that ended before this message have been seen.
+        self.sm().tasks_seen_at.insert(id, agl::protocol::now_ms());
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
             return self.enqueue_remote(id, machine, message, cx);
@@ -1178,6 +1203,11 @@ impl Hub {
         }
         s.remote_pending.insert(id, live.pending);
         s.rebuild_pending(id);
+        if live.tasks.is_empty() {
+            s.tasks.remove(&id);
+        } else {
+            s.tasks.insert(id, live.tasks);
+        }
         let finished = was_running && !live.running;
         if (grew || finished) && !shown && !live.running {
             s.unread.insert(id);
@@ -1384,6 +1414,7 @@ impl Hub {
             s.recent_ends.remove(id);
             s.notes.remove(id);
             s.unread.remove(id);
+            s.tasks.remove(id);
             live::forget(machine, *id);
         }
         // A message still on its way there fails, rather than vanish.
@@ -1406,6 +1437,8 @@ impl Hub {
         s.remote_pending.remove(&id);
         s.remote_steer.remove(&id);
         s.recent_ends.remove(&id);
+        s.tasks.remove(&id);
+        s.tasks_seen_at.remove(&id);
         s.outbox.remove(&id);
         if let Some(prompts) = s.pending_prompts.remove(&id) {
             for prompt in prompts {
@@ -1908,6 +1941,15 @@ impl Hub {
             }
             AgentEvent::TextDelta { .. } | AgentEvent::ToolStart { .. } => {
                 s.notes.remove(&id);
+            }
+            AgentEvent::Tasks { tasks } => {
+                // One that ended while nobody looked: the thread has news.
+                let before = s.tasks.get(&id).map(|t| t.iter().filter(|t| t.running()).count()).unwrap_or(0);
+                let after = tasks.iter().filter(|t| t.running()).count();
+                if after < before && !s.is_shown(id) {
+                    s.unread.insert(id);
+                }
+                s.tasks.insert(id, tasks.clone());
             }
             _ => {}
         }

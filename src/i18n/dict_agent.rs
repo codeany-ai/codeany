@@ -246,6 +246,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("{n}m", "{n} 分钟"),
     ("{n}h", "{n} 小时"),
     ("{n}d", "{n} 天"),
+    ("Background", "后台"),
+    ("{n} background tasks running", "{n} 个后台任务运行中"),
+    ("A background task failed", "有后台任务失败"),
+    ("Background tasks finished", "后台任务已结束"),
+    ("Command", "命令"),
+    ("Subagent", "子 agent"),
+    ("Stopped", "已停止"),
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
@@ -494,6 +501,13 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("{n}m", "{n} 分鐘"),
     ("{n}h", "{n} 小時"),
     ("{n}d", "{n} 天"),
+    ("Background", "背景"),
+    ("{n} background tasks running", "{n} 個背景任務執行中"),
+    ("A background task failed", "有背景任務失敗"),
+    ("Background tasks finished", "背景任務已結束"),
+    ("Command", "命令"),
+    ("Subagent", "子 agent"),
+    ("Stopped", "已停止"),
 ];
 
 pub const JA: &[(&str, &str)] = &[
@@ -742,6 +756,13 @@ pub const JA: &[(&str, &str)] = &[
     ("{n}m", "{n} 分"),
     ("{n}h", "{n} 時間"),
     ("{n}d", "{n} 日"),
+    ("Background", "バックグラウンド"),
+    ("{n} background tasks running", "{n} 件のバックグラウンドタスクを実行中"),
+    ("A background task failed", "バックグラウンドタスクが失敗しました"),
+    ("Background tasks finished", "バックグラウンドタスクが終了しました"),
+    ("Command", "コマンド"),
+    ("Subagent", "サブエージェント"),
+    ("Stopped", "停止"),
 ];
 
 pub const KO: &[(&str, &str)] = &[
@@ -990,4 +1011,11 @@ pub const KO: &[(&str, &str)] = &[
     ("{n}m", "{n}분"),
     ("{n}h", "{n}시간"),
     ("{n}d", "{n}일"),
+    ("Background", "백그라운드"),
+    ("{n} background tasks running", "백그라운드 작업 {n}개 실행 중"),
+    ("A background task failed", "백그라운드 작업이 실패했습니다"),
+    ("Background tasks finished", "백그라운드 작업이 끝났습니다"),
+    ("Command", "명령"),
+    ("Subagent", "하위 에이전트"),
+    ("Stopped", "중지됨"),
 ];

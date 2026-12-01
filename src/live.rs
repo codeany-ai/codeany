@@ -67,6 +67,9 @@ pub struct Live {
     /// The turns that ended last, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ended: Vec<Ended>,
+    /// What its agent runs in the background, as it last said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<agl::protocol::BackgroundTask>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
