@@ -1,11 +1,18 @@
 # Install CodeAny for the current Windows user. CODEANY_VERSION pins a release.
+param(
+    [ValidateNotNullOrEmpty()][string]$Enrollment,
+    [ValidateNotNullOrEmpty()][string]$PackageCdn
+)
+
 & {
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') {
     throw 'CodeAny for Windows requires an x64 machine.'
 }
-$cdn = if ($env:CODEANY_CDN) { $env:CODEANY_CDN.TrimEnd('/') } else { 'https://cdn.codeany.ai' }
+$cdn = if ($PackageCdn) { $PackageCdn.TrimEnd('/') }
+    elseif ($env:CODEANY_CDN) { $env:CODEANY_CDN.TrimEnd('/') }
+    else { 'https://cdn.codeany.ai' }
 $dir = if ($env:CODEANY_INSTALL_DIR) { $env:CODEANY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'CodeAny\bin' }
 $dir = [IO.Path]::GetFullPath($dir)
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -60,7 +67,24 @@ try {
     if (($env:Path -split ';') -notcontains $dir) {
         Write-Output "Add $dir to your user PATH to run codeany from a new terminal."
     }
-    Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start CodeAny at login."
+    if ($Enrollment) {
+        & $destination service install
+        if ($LASTEXITCODE -ne 0) { throw 'Could not register the CodeAny service.' }
+        $ready = $false
+        for ($i = 0; $i -lt 60; $i++) {
+            & $destination service probe 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $ready) { throw 'The CodeAny service did not become ready. Check its logs and retry the connection command.' }
+        # Windows PowerShell 5.1 otherwise encodes native pipes as ASCII.
+        $OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $Enrollment | & $destination service enroll | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not connect this server. Check the error above and use a new command from Settings > Devices if the invitation expired.' }
+        Write-Output 'Connected. This server will appear in Settings > Devices in CodeAny.'
+    } else {
+        Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start CodeAny at login."
+    }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }

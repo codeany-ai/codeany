@@ -171,18 +171,22 @@ jobs:
           live=$(curl -fsS -H 'Cache-Control: no-cache' "$CDN/releases/server/latest.txt" | awk '$1 == "version" { print $2 }' || true)
           if [[ -n "$live" && "$(printf '%s\n%s\n' "$live" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
             echo "The CDN already offers $live; leaving latest.txt as it is"
-            exit 0
+          else
+            {
+              echo "version $VERSION"
+              for sum in packages/codeany-server_*.sha256; do
+                name=$(basename "$sum" .sha256)
+                target=${name#codeany-server_${VERSION}_}
+                target=${target%.tar.gz}
+                echo "${target/_/-} $CDN/releases/$VERSION/$name $(cut -d' ' -f1 "$sum")"
+              done
+            } > latest.txt
+            cat latest.txt
+            put releases/server/latest.txt latest.txt text/plain 'no-cache, max-age=0, must-revalidate'
+            put install.sh packaging/install.sh text/plain 'public, max-age=300'
+            put install.ps1 packaging/install.ps1 text/plain 'public, max-age=300'
           fi
-          {
-            echo "version $VERSION"
-            for sum in packages/codeany-server_*.sha256; do
-              name=$(basename "$sum" .sha256)
-              target=${name#codeany-server_${VERSION}_}
-              target=${target%.tar.gz}
-              echo "${target/_/-} $CDN/releases/$VERSION/$name $(cut -d' ' -f1 "$sum")"
-            done
-          } > latest.txt
-          cat latest.txt
-          put releases/server/latest.txt latest.txt text/plain 'no-cache, max-age=0, must-revalidate'
-          put install.sh packaging/install.sh text/plain 'public, max-age=300'
-          put install.ps1 packaging/install.ps1 text/plain 'public, max-age=300'
+
+          # The desktop requests an installer that understands its enrollment arguments.
+          put "releases/$VERSION/install.sh" packaging/install.sh text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/install.ps1" packaging/install.ps1 text/plain 'public, max-age=31536000, immutable'

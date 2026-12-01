@@ -682,8 +682,23 @@ pub fn share() -> Option<bool> {
     STATE.lock().unwrap().file.share
 }
 
-pub fn enable_sharing_if_unset() {
-    with_file(|file| { file.share.get_or_insert(true); });
+/// Activate an unconfigured server for account devices. Report a change so
+/// its host can publish the services on the relay without cycling a live
+/// connection on every enrollment retry.
+pub fn enable_sharing_if_unset() -> Result<bool> {
+    let mut state = STATE.lock().unwrap();
+    if state.file.strict || state.file.share == Some(false) {
+        bail!("this server's sharing settings do not allow access by account devices");
+    }
+    if state.file.share == Some(true) {
+        return Ok(false);
+    }
+    state.file.share = Some(true);
+    if let Err(err) = write_secret(&peers_path(), &state.file) {
+        state.file.share = None;
+        return Err(err);
+    }
+    Ok(true)
 }
 
 pub fn set_share(on: bool) {

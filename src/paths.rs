@@ -3,6 +3,15 @@
 
 use std::path::PathBuf;
 
+pub const DEFAULT_SERVER_CDN: &str = "https://cdn.codeany.ai";
+
+pub fn server_cdn() -> String {
+    std::env::var("CODEANY_CDN")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_SERVER_CDN.into())
+}
+
 pub fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("CODEANY_HOME") {
         return PathBuf::from(dir);

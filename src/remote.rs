@@ -303,40 +303,107 @@ pub async fn join(server: &str, code: &str, online: bool) -> Result<String> {
     Ok(format!("linked as {name} ({id})"))
 }
 
+/// Details a new device needs to join the current relay account. The relay
+/// accepts the code once and assigns the new device its own credential.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EnrollmentInvite {
+    pub server: String,
+    pub account_id: String,
+    pub code: String,
+    pub expires_at: i64,
+}
+
+pub async fn enrollment_invite() -> Result<EnrollmentInvite> {
+    let client = client().map_err(|err| anyhow!(err))?;
+    let server = client.server();
+    anyhow::ensure!(
+        server.username().is_empty() && server.password().is_none()
+            && server.query().is_none() && server.fragment().is_none(),
+        "a relay invitation needs a base URL without credentials, query, or fragment"
+    );
+    let invitation = client.create_pairing_code().await?;
+    let state = STATE.lock().unwrap();
+    if state.account.as_ref().is_none_or(|a| a.credential.device_id != client.device_id()) {
+        anyhow::bail!("the signed-in device changed while creating the invitation");
+    }
+    Ok(EnrollmentInvite {
+        server: server.as_str().into(),
+        account_id: client.credential().account_id.clone(),
+        code: invitation.code,
+        expires_at: invitation.expires_at,
+    })
+}
+
 /// Return an existing enrollment, or an error if this host would need to
 /// switch accounts or override an explicit sharing preference.
-fn ssh_enrollment(current: Option<&Account>, server: &str, account_id: &str) -> Result<Option<String>> {
+fn existing_enrollment<'a>(
+    current: Option<&'a Account>,
+    server: &str,
+    account_id: &str,
+) -> Result<Option<&'a Account>> {
     if peer::share() == Some(false) || peer::strict() {
         anyhow::bail!("this server's sharing settings do not allow access by account devices");
     }
-    if let Some(a) = current {
-        if a.server.trim_end_matches('/') != server.trim_end_matches('/') || a.credential.account_id != account_id {
-            anyhow::bail!("this server is already linked to another account");
-        }
-        return Ok(Some(a.credential.device_id.clone()));
+    if current.is_some_and(|a| a.server.trim_end_matches('/') != server.trim_end_matches('/')
+        || a.credential.account_id != account_id) {
+        anyhow::bail!("this server is already linked to another account");
     }
-    Ok(None)
+    Ok(current)
 }
 
-/// The SSH-installed binary calls this via private localhost IPC. Serialize
+fn recheck_enrollment(state: &State, server: &str, account_id: &str, previous: Option<&Account>) -> Result<()> {
+    let current = existing_enrollment(state.account.as_ref(), server, account_id)?;
+    if current.map(|a| &a.credential.device_id) != previous.map(|a| &a.credential.device_id) {
+        anyhow::bail!("the signed-in device changed while enrolling");
+    }
+    Ok(())
+}
+
+/// The server installer calls this via authenticated localhost IPC. Serialize
 /// two simultaneous invitations, and recheck after the remote claim so a
 /// concurrent sign-in or preference change wins.
-pub async fn enroll_ssh(server: &str, account_id: &str, code: &str) -> Result<String> {
+pub async fn enroll(server: &str, account_id: &str, code: &str) -> Result<String> {
     static ENROLL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = ENROLL.lock().await;
-    if let Some(id) = ssh_enrollment(STATE.lock().unwrap().account.as_ref(), server, account_id)? {
-        return Ok(id);
+    let previous = {
+        let state = STATE.lock().unwrap();
+        existing_enrollment(state.account.as_ref(), server, account_id)?.cloned()
+    };
+    if let Some(previous) = &previous {
+        let client = NexClient::new(&previous.server, previous.credential.clone())?;
+        match client.whoami().await {
+            Ok(me) => {
+                anyhow::ensure!(me.account_id == account_id && me.device_id == previous.credential.device_id,
+                    "the relay identity differs from the credentials saved on this server");
+                let restart = {
+                    let state = STATE.lock().unwrap();
+                    recheck_enrollment(&state, server, account_id, Some(previous))?;
+                    peer::enable_sharing_if_unset()? || state.host != HostStatus::On
+                };
+                if restart {
+                    restart_host();
+                }
+                return Ok(me.device_id);
+            }
+            // A fresh invitation can rejoin a device explicitly removed from
+            // this account. Leave the saved identity alone on network errors.
+            Err(err) if err.downcast_ref::<nex::ApiError>().is_some_and(|e| e.status == 401) => {}
+            Err(err) => return Err(err),
+        }
     }
-    let credential = NexClient::claim(server, code, &device_name(), Some(APP)).await?;
+    let credential = match NexClient::claim(server, code, &device_name(), Some(APP)).await {
+        Err(err) if err.downcast_ref::<nex::ApiError>().is_some_and(|e| e.status == 404) => {
+            anyhow::bail!(t("The invitation is invalid, used, or expired. Generate a new command in Settings → Devices."));
+        }
+        result => result?,
+    };
     let id = credential.device_id.clone();
     let install = || -> Result<()> {
         if credential.account_id != account_id {
             anyhow::bail!("the invitation belongs to another account");
         }
         let mut state = STATE.lock().unwrap();
-        if ssh_enrollment(state.account.as_ref(), server, account_id)?.is_some() {
-            anyhow::bail!("a device signed in while enrolling");
-        }
+        recheck_enrollment(&state, server, account_id, previous.as_ref())?;
         let account = Account {
             server: server.trim_end_matches('/').into(), credential: credential.clone(),
             host: true, account: None,
@@ -351,9 +418,10 @@ pub async fn enroll_ssh(server: &str, account_id: &str, code: &str) -> Result<St
         }
         return Err(err);
     }
-    peer::enable_sharing_if_unset();
+    let sharing = peer::enable_sharing_if_unset();
     peer::reset_tickets();
     start_host();
+    sharing?;
     Ok(id)
 }
 

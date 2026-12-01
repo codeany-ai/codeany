@@ -53,6 +53,7 @@ mod project_picker;
 mod pty_host;
 mod remote;
 mod rt;
+mod script_connect;
 mod serve;
 mod service;
 #[cfg(feature = "app")]

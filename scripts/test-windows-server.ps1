@@ -35,6 +35,13 @@ try {
     if (-not $old.WaitForExit(10000)) { throw 'Old process still holds the image.' }
     Wait-ServiceReady $exe
     if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/codeany.exe).Hash) { throw 'Upgrade failed.' }
+    # The UI passes its invitation to the downloaded script block. An invalid
+    # invitation must fail on a healthy service without claiming success.
+    $installer = [scriptblock]::Create((Get-Content -Raw packaging/install.ps1))
+    $rejected = $false
+    try { & $installer -Enrollment '{}' } catch { $rejected = $_.Exception.Message -match 'connect this server' }
+    if (-not $rejected) { throw 'An invalid script invitation was accepted.' }
+    Wait-ServiceReady $exe
     $badArchive = Get-ChildItem $release -Filter '*.tar.gz'
     [IO.File]::AppendAllText($badArchive.FullName, 'bad checksum')
     $rejected = $false

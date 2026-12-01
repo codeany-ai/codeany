@@ -35,7 +35,8 @@ pub fn run(args: &[String]) -> i32 {
         #[cfg(windows)]
         Some("remove-owned") => scheduler("remove-owned", false).map(|_| ()),
 
-        Some("enroll-ssh") => enroll_ssh(),
+        // Keep the original spelling for SSH bootstrap from older desktops.
+        Some("enroll" | "enroll-ssh") => enroll(),
         _ => {
             eprintln!("{USAGE}");
             return 2;
@@ -91,9 +92,11 @@ fn running() -> bool {
     crate::device_cli::call(None, "workspaces.list", serde_json::json!({})).is_ok()
 }
 
-fn enroll_ssh() -> Result<()> {
+fn enroll() -> Result<()> {
     use std::io::Read as _;
     let params: serde_json::Value = serde_json::from_reader(std::io::stdin().lock().take(8192))?;
+    // Existing running cores understand this method. Installing the new
+    // command can enroll one without interrupting any of its agent tasks.
     let value = crate::device_cli::desktop_call("devices.enroll_ssh", params)?;
     println!(
         "{}",

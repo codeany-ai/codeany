@@ -597,10 +597,6 @@ struct Endpoints {
 static ENDPOINTS: LazyLock<Mutex<HashMap<String, Endpoints>>> = LazyLock::new(Default::default);
 static SETTING_UP: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-fn cdn() -> String {
-    std::env::var("CODEANY_CDN").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "https://cdn.codeany.ai".into())
-}
-
 enum Setup {
     Ready(Endpoints),
     NeedUpload(String),
@@ -629,7 +625,7 @@ async fn setup(server: &Server) -> Result<Endpoints> {
     let script = include_bytes!("../packaging/ssh/serve.sh");
     let upload = format!("package-{}", uuid::Uuid::new_v4().simple());
     let version = env!("CARGO_PKG_VERSION");
-    let cdn = cdn().replace('\'', "'\\''");
+    let cdn = crate::paths::server_cdn().replace('\'', "'\\''");
     let command = format!("sh -s -- '{version}' '{cdn}' '{upload}'");
     let start = async || parse_setup(&run(server, &command, script.to_vec(), SETUP_TIMEOUT).await?);
     let target = match start().await? {
@@ -657,7 +653,7 @@ async fn download_core(target: &str) -> Result<Vec<u8>> {
         return std::fs::read(&path).with_context(|| format!("cannot read {path}"));
     }
     let version = env!("CARGO_PKG_VERSION");
-    let url = format!("{}/releases/{version}/codeany-server_{version}_{target}.tar.gz", cdn());
+    let url = format!("{}/releases/{version}/codeany-server_{version}_{target}.tar.gz", crate::paths::server_cdn());
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(SETUP_TIMEOUT).build()?;
     let get = async |url: &str| client.get(url).send().await?.error_for_status()?.bytes().await;
     let want = get(&format!("{url}.sha256")).await.with_context(|| format!("no CodeAny for servers at {url}"))?;
@@ -790,18 +786,12 @@ pub async fn share_with_account(id: &str) -> Result<String> {
     if server_of(&machine).is_none_or(|s| !s.same_connection(&server)) {
         bail!("the SSH server changed during setup");
     }
-    let client = remote::client().map_err(|err| anyhow!(err))?;
-    let invitation = client.create_pairing_code().await?;
-    let request = json!({
-        "server": client.server().as_str(),
-        "account_id": client.credential().account_id,
-        "code": invitation.code,
-    });
+    let invitation = remote::enrollment_invite().await?;
     let command = r#"export CODEANY_HOME="$HOME/.codeany"
 bin="$CODEANY_HOME/remote/codeany"
 if [ ! -x "$bin" ]; then bin=$(command -v codeany || echo /Applications/CodeAny.app/Contents/MacOS/codeany); fi
 exec "$bin" service enroll-ssh"#;
-    run(&server, command, serde_json::to_vec(&request)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
+    run(&server, command, serde_json::to_vec(&invitation)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
 }
 
 // ---- What CodeAny on a device would do --------------------------------------

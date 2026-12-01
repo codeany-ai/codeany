@@ -101,6 +101,11 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
         "devices.sign_out" => remote::sign_out().await?,
         "devices.revoke" => remote::revoke(arg("id")?.into()).await?,
         "devices.invite" => return Ok(json!(peer::new_invite())),
+        "devices.script_command" => {
+            let platform = serde_json::from_value(params["platform"].clone())?;
+            let invite = remote::enrollment_invite().await?;
+            return Ok(serde_json::to_value(crate::script_connect::command(platform, &invite)?)?);
+        }
         "devices.accept" => {
             if peer::accept(arg("key")?).is_none() {
                 bail!("this pairing request is no longer pending");
@@ -127,7 +132,9 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
             let _ = crate::agl_bridge::backend(Some(&server.machine()));
         }
         "devices.ssh_share" => return Ok(json!(ssh::share_with_account(arg("id")?).await?)),
-        "devices.enroll_ssh" => return Ok(json!(remote::enroll_ssh(arg("server")?, arg("account_id")?, arg("code")?).await?)),
+        "devices.enroll_ssh" => {
+            return Ok(json!(remote::enroll(arg("server")?, arg("account_id")?, arg("code")?).await?));
+        }
         "devices.ssh_remove" => ssh::remove(arg("id")?)?,
         "devices.ssh_test" => return Ok(json!(ssh::test(serde_json::from_value(params)?).await?)),
         _ => bail!("unknown device administration method '{method}'"),

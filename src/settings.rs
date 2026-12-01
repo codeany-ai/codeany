@@ -36,6 +36,8 @@ use crate::i18n::{t, tf};
 mod tasks_pane;
 #[path = "settings_ssh.rs"]
 mod ssh_pane;
+#[path = "settings_script.rs"]
+mod script_pane;
 #[path = "settings_workspaces.rs"]
 mod workspaces_pane;
 
@@ -78,16 +80,18 @@ enum DeviceTab {
     Clients,
     /// Servers reached over SSH.
     Ssh,
+    Script,
 }
 
 impl DeviceTab {
-    const ALL: [DeviceTab; 3] = [DeviceTab::ThisDevice, DeviceTab::Clients, DeviceTab::Ssh];
+    const ALL: [DeviceTab; 4] = [DeviceTab::ThisDevice, DeviceTab::Clients, DeviceTab::Ssh, DeviceTab::Script];
 
     fn label(self) -> &'static str {
         match self {
             DeviceTab::ThisDevice => "This device",
             DeviceTab::Clients => "Shared devices",
             DeviceTab::Ssh => "SSH servers",
+            DeviceTab::Script => "Script connection",
         }
     }
 }
@@ -255,6 +259,7 @@ pub struct Settings {
     /// Why a server could not be removed.
     ssh_error: Option<String>,
     ssh_shares: HashMap<String, ssh_pane::Share>,
+    script_copy: Option<script_pane::CopyState>,
     /// Enter in each input does what its button does.
     _input_subscriptions: Vec<Subscription>,
     /// The device being renamed.
@@ -351,6 +356,7 @@ impl Settings {
             ssh_form: None,
             ssh_error: None,
             ssh_shares: HashMap::new(),
+            script_copy: None,
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
@@ -2467,7 +2473,11 @@ impl Settings {
                     }
                     match state {
                         Ok(state) => {
-                            let signed_in = this.device_state.as_ref().is_some_and(|last| last.account.is_none()) && state.account.is_some();
+                            let previous = this.device_state.as_ref().and_then(|s| s.account.as_ref());
+                            let signed_in = previous.is_none() && state.account.is_some();
+                            if previous.map(|s| &s.device_id) != state.account.as_ref().map(|s| &s.device_id) {
+                                this.script_copy = None;
+                            }
                             this.device_state = Some(state);
                             if signed_in { this.after_account_change(cx); }
                         }
@@ -2816,6 +2826,7 @@ impl Settings {
             DeviceTab::ThisDevice => page.child(self.render_this_device(window, cx)),
             DeviceTab::Clients => page.child(self.render_other_devices(window, cx)),
             DeviceTab::Ssh => page.child(self.render_ssh_servers(window, cx)),
+            DeviceTab::Script => page.child(self.render_script_connection(cx)),
         }
         .into_any_element()
     }
@@ -3217,7 +3228,7 @@ impl Settings {
         let measuring = self.measuring;
         // The toolbar is a row of its own; the list goes under it.
         let card = div().child(Self::tab_toolbar(
-            t("Other devices connected by scanning the QR code or entering the authorization code.").into(),
+            t("Devices connected through your account or paired with an authorization code.").into(),
             Button::new("refresh-devices")
                 .outline()
                 .app_icon(IconName::RefreshCw)

@@ -31,6 +31,8 @@ Run Claude Code, Codex, Gemini, OpenCode, Kimi, Cursor, and other agents from on
 
 Build the standalone binary from this checkout with `cargo build --release --locked --no-default-features`. Server releases include a checksum-verified installer for Linux and macOS at `https://cdn.codeany.ai/install.sh`, and one for Windows x64 at `https://cdn.codeany.ai/install.ps1`. The coding agent must be installed and signed in on the computer doing the work.
 
+To connect a server through the cloud relay, sign in on the desktop and open **Settings → Devices → Script connection**, next to **SSH servers**. Copy the command for the server's operating system and run it in that user's terminal before the displayed expiry time. It installs CodeAny, starts the background service and links the server to your account. Each command can register one server. Find it under **Shared devices**, then select it when adding a workspace or pass its name to `codeany run --device`. The server only needs an outbound connection to the relay.
+
 ```sh
 codeany service install
 codeany pair '<authorization code from Settings → Devices>'
