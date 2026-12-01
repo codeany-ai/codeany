@@ -11,8 +11,8 @@ use std::{
 
 use agl::protocol::{AgentEvent, AgentInfo, BackgroundTask};
 use futures::StreamExt as _;
-use gpui_kit::*;
 
+use crate::rt::{self, Cx, Task};
 use crate::{
     agl_bridge::{self, SessionOptions},
     git,
@@ -103,8 +103,8 @@ impl PendingPrompt {
 /// What a window shows, for the others to know.
 #[derive(Clone)]
 pub(crate) struct View {
-    pub window: AnyWindowHandle,
-    pub panel: WeakEntity<crate::agent_panel::AgentPanel>,
+    /// The window and its panel, as the app knows them (the engine does not).
+    pub handle: Rc<dyn std::any::Any>,
     pub workspace: Option<String>,
     pub active: Option<u64>,
     /// The order windows opened in, to open them again in it.
@@ -112,10 +112,10 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub fn new(window: AnyWindowHandle, panel: WeakEntity<crate::agent_panel::AgentPanel>, workspace: Option<String>) -> Self {
+    pub fn new(handle: Rc<dyn std::any::Any>, workspace: Option<String>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let order = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { window, panel, workspace, active: None, order }
+        Self { handle, workspace, active: None, order }
     }
 }
 
@@ -143,7 +143,8 @@ pub(crate) struct Shared {
     pub agents_cache: HashMap<Option<String>, Result<Vec<AgentInfo>, String>>,
     detecting: HashSet<Option<String>>,
     /// Each window's agent panel and what it shows.
-    pub views: HashMap<EntityId, View>,
+    /// By the panel's entity id.
+    pub views: HashMap<u64, View>,
     /// The turns scheduled tasks are waiting on, by turn id: the task and
     /// the thread it runs in.
     task_runs: HashMap<String, (String, u64)>,
@@ -262,7 +263,7 @@ impl Shared {
     }
 
     /// The window showing workspace `id`, other than panel `except`'s.
-    pub fn view_of(&self, workspace: &str, except: EntityId) -> Option<View> {
+    pub fn view_of(&self, workspace: &str, except: u64) -> Option<View> {
         self.views
             .iter()
             .find(|(panel, v)| **panel != except && v.workspace.as_deref() == Some(workspace))
@@ -311,10 +312,9 @@ impl Shared {
 
     /// Forget the panels of windows that closed (an editor window can keep
     /// its main window's panel alive).
-    pub fn prune(&mut self, cx: &App) {
-        let alive: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+    pub fn prune(&mut self, alive: impl Fn(&View) -> bool) {
         let before = self.views.len();
-        self.views.retain(|_, v| alive.contains(&v.window.window_id()));
+        self.views.retain(|_, v| alive(v));
         if self.views.len() != before {
             self.save_windows();
         }
@@ -410,34 +410,41 @@ pub enum HubEvent {
     TasksChanged,
 }
 
-impl Hub {
+impl Engine {
     /// Tell every window.
-    pub fn announce(&mut self, event: HubEvent, cx: &mut Context<Self>) {
+    pub fn announce(&mut self, event: HubEvent, cx: &mut Cx<Self>) {
         cx.emit(event);
         cx.notify();
     }
 }
 
-pub struct Hub {
+/// What runs the threads: one per process, with or without a window
+/// (see [`crate::rt`]). The app shows it through [`crate::hub_view::Hub`].
+pub struct Engine {
     shared: Rc<RefCell<Shared>>,
     /// A publish to the other devices is due shortly.
     publishing: bool,
 }
 
-impl EventEmitter<HubEvent> for Hub {}
-
-struct GlobalHub(Entity<Hub>);
-impl Global for GlobalHub {}
-
-/// The app's hub, made (and the sync started) on first use.
-pub fn hub(cx: &mut App) -> Entity<Hub> {
-    if let Some(hub) = cx.try_global::<GlobalHub>() {
-        return hub.0.clone();
-    }
-    let hub = cx.new(Hub::new);
-    cx.set_global(GlobalHub(hub.clone()));
-    hub
+impl rt::Entity for Engine {
+    type Event = HubEvent;
 }
+
+/// Start the engine: `spawner` runs its tasks on this thread, `sink` hears
+/// what it says.
+pub fn start(spawner: rt::Spawner, sink: impl Fn(rt::Signal<HubEvent>) + 'static) -> rt::Model<Engine> {
+    let model = rt::Model::new(spawner, sink, Engine::new);
+    // The other devices see this one's threads as they change, and as they
+    // are now from the start.
+    model.after_notify(|this, cx| this.schedule_publish(cx));
+    model.update(|this, cx| {
+        crate::sync::saved_workspaces(&this.s().store.workspaces);
+        this.schedule_publish(cx);
+    });
+    model
+}
+
+pub use crate::hub_view::{Hub, hub};
 
 /// The biggest file sent along with a message to another device.
 const MAX_UPLOAD: u64 = 25 * 1024 * 1024;
@@ -490,8 +497,8 @@ pub fn delete_pasted_images(images: &[std::path::PathBuf]) {
     }
 }
 
-impl Hub {
-    fn new(cx: &mut Context<Self>) -> Self {
+impl Engine {
+    fn new(cx: &mut Cx<Self>) -> Self {
         let mut store = Store::load();
         // Everything from before workspaces lands in one.
         store.ensure_workspaces(&remote::this_name());
@@ -503,9 +510,6 @@ impl Hub {
         }
         // And tabs that strayed into another workspace's row go too.
         store.drop_foreign_tabs();
-
-        // The other devices see this one's threads as they change.
-        cx.observe_self(|this, cx| this.schedule_publish(cx)).detach();
 
         // Threads written here by other devices, and theirs to mirror.
         let mut inbox = crate::sync::start(&store.threads);
@@ -535,7 +539,7 @@ impl Hub {
         }
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(TASKS_INTERVAL).await;
+                rt::sleep(TASKS_INTERVAL).await;
                 if this.update(cx, |this, cx| this.run_due_tasks(cx)).is_err() {
                     break;
                 }
@@ -554,7 +558,7 @@ impl Hub {
                 if alive.is_err() {
                     break;
                 }
-                cx.background_executor().timer(HOSTS_INTERVAL).await;
+                rt::sleep(HOSTS_INTERVAL).await;
             }
         })
         .detach();
@@ -601,7 +605,7 @@ impl Hub {
 
     // ---- Machines -----------------------------------------------------------
 
-    fn set_hosts(&mut self, hosts: Vec<remote::Device>, cx: &mut Context<Self>) {
+    fn set_hosts(&mut self, hosts: Vec<remote::Device>, cx: &mut Cx<Self>) {
         let hosts: Vec<_> = hosts.into_iter().filter(|d| !d.is_self && d.shares).collect();
         let ids = |list: &[remote::Device]| list.iter().map(|h| (h.id.clone(), h.name.clone(), h.usable())).collect::<Vec<_>>();
         if ids(&hosts) == ids(&self.s().hosts) {
@@ -630,7 +634,7 @@ impl Hub {
     /// never lists; those go, and then the workspaces made to show them.
     /// Only unpaired links: a paired one may be the only way in while the
     /// relay is down, and an account device may just be away.
-    fn sweep_unpaired_routes(&mut self, cx: &mut Context<Self>) {
+    fn sweep_unpaired_routes(&mut self, cx: &mut Cx<Self>) {
         let paired: HashSet<String> = crate::peer::peers().iter().map(|p| p.id()).collect();
         let gone = |machine: &str| {
             machine.starts_with("peer:") && !paired.contains(machine) && !agl_bridge::is_connected(machine)
@@ -663,7 +667,7 @@ impl Hub {
     }
 
     /// Look the account's machines up now, e.g. right after signing in.
-    pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_hosts(&mut self, cx: &mut Cx<Self>) {
         cx.spawn(async move |this, cx| {
             let hosts = other_machines().await;
             this.update(cx, |this, cx| this.set_hosts(hosts, cx)).ok();
@@ -672,7 +676,7 @@ impl Hub {
     }
 
     /// Detect `machine`'s agents (again); `AgentsDetected` tells when done.
-    pub fn detect_agents(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+    pub fn detect_agents(&mut self, machine: Option<String>, cx: &mut Cx<Self>) {
         if !self.sm().detecting.insert(machine.clone()) {
             return;
         }
@@ -697,7 +701,7 @@ impl Hub {
 
     /// Queue `message` on thread `id` and send it when the agent can take
     /// it; the id of the turn it will be.
-    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> String {
+    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Cx<Self>) -> String {
         // Tasks that ended before this message have been seen.
         self.sm().tasks_seen_at.insert(id, agl::protocol::now_ms());
         let owner = self.s().remote_owner(id);
@@ -713,7 +717,7 @@ impl Hub {
     }
 
     /// Open the thread's agl session and subscribe to it; the session id.
-    fn open_session(&mut self, id: u64, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+    fn open_session(&mut self, id: u64, cx: &mut Cx<Self>) -> Task<Result<String, String>> {
         let s = self.s();
         let Some(thread) = s.thread(id) else {
             return Task::ready(Err("thread is gone".into()));
@@ -765,16 +769,15 @@ impl Hub {
                     let worktree = worktree.clone();
                     let branch = branch.clone();
                     let project = project.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Some(worktree) = worktree {
-                                worktree.prepare(branch.as_deref())?;
-                            } else if let Some(branch) = branch {
-                                git::switch_branch(&project, &branch)?;
-                            }
-                            Ok::<_, String>(())
-                        })
-                        .await?;
+                    rt::blocking(move || {
+                        if let Some(worktree) = worktree {
+                            worktree.prepare(branch.as_deref())?;
+                        } else if let Some(branch) = branch {
+                            git::switch_branch(&project, &branch)?;
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .await?;
                 }
                 let exists = this.update(cx, |this, cx| {
                     let mut state = this.sm();
@@ -795,7 +798,7 @@ impl Hub {
                         if let Some(machine) = machine.as_deref() {
                             crate::sync::deleted(machine, id, Some((project, worktree)));
                         } else {
-                            cx.background_executor().spawn(async move { worktree.cleanup() }).detach();
+                            drop(rt::blocking(move || worktree.cleanup()));
                         }
                     }
                     return Err("thread is gone".into());
@@ -833,7 +836,7 @@ impl Hub {
         })
     }
 
-    pub fn dispatch_prompt(&mut self, id: u64, steer: bool, cx: &mut Context<Self>) {
+    pub fn dispatch_prompt(&mut self, id: u64, steer: bool, cx: &mut Cx<Self>) {
         // Its owner sends what waits there; steering is asked of it.
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
@@ -913,7 +916,7 @@ impl Hub {
 
     /// Queue `message` on thread `id`, which `machine` keeps: it is sent
     /// there, and shows here as that device has it.
-    fn enqueue_remote(&mut self, id: u64, machine: String, message: UserMessage, cx: &mut Context<Self>) -> String {
+    fn enqueue_remote(&mut self, id: u64, machine: String, message: UserMessage, cx: &mut Cx<Self>) -> String {
         let pending = PendingPrompt::new(message);
         let turn_id = pending.turn_id.clone();
         {
@@ -927,7 +930,7 @@ impl Hub {
     }
 
     /// Send the message `turn_id` waiting here to `machine`.
-    fn send_remote(&mut self, id: u64, machine: String, turn_id: String, cx: &mut Context<Self>) {
+    fn send_remote(&mut self, id: u64, machine: String, turn_id: String, cx: &mut Cx<Self>) {
         let (thread, message) = {
             let mut s = self.sm();
             let Some(mut thread) = s.thread(id).map(Thread::meta_clone) else { return };
@@ -992,13 +995,13 @@ impl Hub {
 
     /// Publish this device's threads to the others shortly, once however
     /// often it changes meanwhile.
-    fn schedule_publish(&mut self, cx: &mut Context<Self>) {
+    fn schedule_publish(&mut self, cx: &mut Cx<Self>) {
         if self.publishing {
             return;
         }
         self.publishing = true;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PUBLISH_DELAY).await;
+            rt::sleep(PUBLISH_DELAY).await;
             this.update(cx, |this, _| {
                 this.publishing = false;
                 let s = this.s();
@@ -1012,7 +1015,7 @@ impl Hub {
     }
 
     /// Another device asks to act on a thread that runs here.
-    fn command(&mut self, method: &str, params: serde_json::Value, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
+    fn command(&mut self, method: &str, params: serde_json::Value, cx: &mut Cx<Self>) -> Result<serde_json::Value, String> {
         let id = params["id"].as_u64().or_else(|| params["thread"]["id"].as_u64()).ok_or("id is required")?;
         let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none());
         let ok = serde_json::json!({ "ok": true });
@@ -1069,7 +1072,7 @@ impl Hub {
     }
 
     /// What another device changed on thread `id`, which runs here.
-    fn patch(&mut self, id: u64, params: &serde_json::Value, cx: &mut Context<Self>) -> Result<(), String> {
+    fn patch(&mut self, id: u64, params: &serde_json::Value, cx: &mut Cx<Self>) -> Result<(), String> {
         let patch: live::Patch = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
         let mut s = self.sm();
         let workspace_here = patch
@@ -1118,7 +1121,7 @@ impl Hub {
     }
 
     /// What `machine` says about one of its threads shown here.
-    fn apply_update(&mut self, machine: String, update: live::Update, cx: &mut Context<Self>) {
+    fn apply_update(&mut self, machine: String, update: live::Update, cx: &mut Cx<Self>) {
         let id = update.id;
         if update.deleted {
             let theirs = self.s().thread(id).is_some_and(|t| t.machine.as_deref() == Some(machine.as_str()));
@@ -1241,7 +1244,7 @@ impl Hub {
     }
 
     /// Every thread `machine` has: those shown here that it lacks are gone.
-    fn apply_listed(&mut self, machine: String, listed: Vec<live::Listed>, cx: &mut Context<Self>) {
+    fn apply_listed(&mut self, machine: String, listed: Vec<live::Listed>, cx: &mut Cx<Self>) {
         let ids: HashSet<u64> = listed.iter().map(|l| l.id).collect();
         let gone: Vec<u64> = {
             let s = self.s();
@@ -1262,7 +1265,7 @@ impl Hub {
         cx.notify();
     }
 
-    pub fn remove_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
+    pub fn remove_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Cx<Self>) {
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
             let mut s = self.sm();
@@ -1300,7 +1303,7 @@ impl Hub {
         cx.notify();
     }
 
-    pub fn retry_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
+    pub fn retry_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Cx<Self>) {
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
             let failed_here = self.s().outbox.get(&id).is_some_and(|o| {
@@ -1327,7 +1330,7 @@ impl Hub {
         }
     }
 
-    pub fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub fn stop(&mut self, id: u64, cx: &mut Cx<Self>) {
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
             ask_owner(machine, "threads.stop", serde_json::json!({ "id": id }));
@@ -1339,7 +1342,7 @@ impl Hub {
         cx.notify();
     }
 
-    pub fn answer(&mut self, id: u64, request_id: String, decision: &str, cx: &mut Context<Self>) {
+    pub fn answer(&mut self, id: u64, request_id: String, decision: &str, cx: &mut Cx<Self>) {
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
             ask_owner(
@@ -1357,7 +1360,7 @@ impl Hub {
 
     /// Delete workspace `id` here (one of another device's is only removed
     /// from here); the windows showing it move on.
-    pub fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn delete_workspace(&mut self, id: &str, cx: &mut Cx<Self>) {
         let id = &id.to_string();
         if !crate::threads::Workspace::deletable(&self.s().store.workspaces, id) {
             return;
@@ -1400,7 +1403,7 @@ impl Hub {
     /// them stays here (they come back, as it has them, when it does). Its
     /// workspaces stay listed, to show it as unavailable. Tabs and tasks
     /// that point at its threads are kept for then.
-    fn unload_machine(&mut self, machine: &str, cx: &mut Context<Self>) {
+    fn unload_machine(&mut self, machine: &str, cx: &mut Cx<Self>) {
         let mut s = self.sm();
         let ids: Vec<u64> =
             s.store.threads.iter().filter(|t| t.machine.as_deref() == Some(machine)).map(|t| t.id).collect();
@@ -1428,7 +1431,7 @@ impl Hub {
     }
 
     /// Drop a thread; `propagate` also deletes it on the device it runs on.
-    pub fn remove_thread(&mut self, id: u64, propagate: bool, cx: &mut Context<Self>) {
+    pub fn remove_thread(&mut self, id: u64, propagate: bool, cx: &mut Cx<Self>) {
         let mut s = self.sm();
         if let Some(session) = s.sessions.remove(&id) {
             agl_bridge::backend(session.machine.as_deref()).close(session.id);
@@ -1452,9 +1455,7 @@ impl Hub {
             delete_thread_files(thread);
             // Another machine's worktree is that machine's to remove.
             if let Some(worktree) = thread.worktree.clone().filter(|_| thread.machine.is_none()) {
-                cx.background_executor()
-                    .spawn(async move { worktree.cleanup() })
-                    .detach();
+                drop(rt::blocking(move || worktree.cleanup()));
             }
         }
         s.store.threads.retain(|t| t.id != id);
@@ -1491,7 +1492,7 @@ impl Hub {
 
     /// Add a task, or replace the one with its id. Its next run is worked
     /// out again unless neither its schedule nor its switch changed.
-    pub fn save_task(&mut self, mut task: ScheduledTask, cx: &mut Context<Self>) {
+    pub fn save_task(&mut self, mut task: ScheduledTask, cx: &mut Cx<Self>) {
         {
             let mut s = self.sm();
             let existing = s.store.tasks.iter().position(|t| t.id == task.id);
@@ -1510,7 +1511,7 @@ impl Hub {
         self.announce(HubEvent::TasksChanged, cx);
     }
 
-    pub fn delete_task(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn delete_task(&mut self, id: &str, cx: &mut Cx<Self>) {
         {
             let mut s = self.sm();
             s.store.tasks.retain(|task| task.id != id);
@@ -1523,7 +1524,7 @@ impl Hub {
     }
 
     /// Pause a task or let it run again, from now.
-    pub fn set_task_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+    pub fn set_task_enabled(&mut self, id: &str, enabled: bool, cx: &mut Cx<Self>) {
         {
             let mut s = self.sm();
             let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == id) else { return };
@@ -1535,12 +1536,12 @@ impl Hub {
     }
 
     /// Run a task now, whatever its schedule says; that stays as it is.
-    pub fn run_task_now(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn run_task_now(&mut self, id: &str, cx: &mut Cx<Self>) {
         self.start_task_run(id, None, cx);
     }
 
     /// Start every task whose time has come.
-    fn run_due_tasks(&mut self, cx: &mut Context<Self>) {
+    fn run_due_tasks(&mut self, cx: &mut Cx<Self>) {
         let now = chrono::Local::now();
         let mut to_run = Vec::new();
         let mut changed = false;
@@ -1593,7 +1594,7 @@ impl Hub {
 
     /// Send a task's prompt. `due_at`: this is the run its schedule called
     /// for at that time, so the next one is set; `None` is a run by hand.
-    fn start_task_run(&mut self, task_id: &str, due_at: Option<i64>, cx: &mut Context<Self>) {
+    fn start_task_run(&mut self, task_id: &str, due_at: Option<i64>, cx: &mut Cx<Self>) {
         let now = chrono::Local::now();
         let scheduled = due_at.is_some();
         let task = {
@@ -1656,7 +1657,7 @@ impl Hub {
                             .await
                             .map_err(|err| format!("{err:#}"))
                             .map(|reply| serde_json::from_value::<Option<git::ProjectGit>>(reply).ok().flatten()),
-                        None => Ok(cx.background_executor().spawn(async move { git::ProjectGit::read(&project) }).await),
+                        None => Ok(rt::blocking(move || git::ProjectGit::read(&project)).await),
                     };
                     this.update(cx, |this, cx| match git {
                         Ok(Some(git)) => this.start_task_thread(&task, Some(git), cx),
@@ -1671,7 +1672,7 @@ impl Hub {
     }
 
     /// Start a thread for one run of `task`, as the composer would.
-    fn start_task_thread(&mut self, task: &ScheduledTask, git: Option<git::ProjectGit>, cx: &mut Context<Self>) {
+    fn start_task_thread(&mut self, task: &ScheduledTask, git: Option<git::ProjectGit>, cx: &mut Cx<Self>) {
         let context = &task.context;
         let mut thread = Thread::new(context.project.clone(), context.agent.clone(), context.access.clone());
         let id = {
@@ -1698,7 +1699,7 @@ impl Hub {
         self.send_task_prompt(task, id, cx);
     }
 
-    fn send_task_prompt(&mut self, task: &ScheduledTask, thread: u64, cx: &mut Context<Self>) {
+    fn send_task_prompt(&mut self, task: &ScheduledTask, thread: u64, cx: &mut Cx<Self>) {
         let turn_id = self.enqueue(thread, task.prompt.clone().into(), cx);
         {
             let mut s = self.sm();
@@ -1713,7 +1714,7 @@ impl Hub {
     }
 
     /// A run that never reached an agent.
-    fn fail_task(&mut self, task_id: &str, error: String, cx: &mut Context<Self>) {
+    fn fail_task(&mut self, task_id: &str, error: String, cx: &mut Cx<Self>) {
         {
             let mut s = self.sm();
             let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == task_id) else { return };
@@ -1726,7 +1727,7 @@ impl Hub {
     }
 
     /// Turn `turn_id` ended; when a task was waiting on it, record how.
-    fn finish_task_run(&mut self, turn_id: &str, error: Option<String>, cx: &mut Context<Self>) {
+    fn finish_task_run(&mut self, turn_id: &str, error: Option<String>, cx: &mut Cx<Self>) {
         {
             let mut s = self.sm();
             let Some((task_id, _)) = s.task_runs.remove(turn_id) else { return };
@@ -1742,7 +1743,7 @@ impl Hub {
     // ---- What arrives -------------------------------------------------------
 
     /// A thread another device wrote, deleted or has newer.
-    fn apply_incoming(&mut self, incoming: crate::sync::Incoming, cx: &mut Context<Self>) {
+    fn apply_incoming(&mut self, incoming: crate::sync::Incoming, cx: &mut Cx<Self>) {
         use crate::sync::Incoming;
         match incoming {
             // An older CodeAny wrote back a thread that runs here.
@@ -1872,7 +1873,7 @@ impl Hub {
         }
     }
 
-    fn apply_event(&mut self, id: u64, event: AgentEvent, cx: &mut Context<Self>) {
+    fn apply_event(&mut self, id: u64, event: AgentEvent, cx: &mut Cx<Self>) {
         let mut s = self.sm();
         let mut sent = None;
         let mut foreign = None;

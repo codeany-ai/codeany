@@ -13,6 +13,7 @@ mod file_tree;
 mod git;
 mod git_panel;
 mod hub;
+mod hub_view;
 mod i18n;
 mod icons;
 mod keymap;
@@ -28,6 +29,8 @@ mod project_filter;
 mod project_picker;
 mod pty_host;
 mod remote;
+mod rt;
+mod serve;
 mod search_palette;
 mod style;
 mod surface_host;
@@ -37,6 +40,7 @@ mod surfaces;
 mod tasks;
 mod terminal;
 mod themes;
+mod thread_cli;
 mod threads;
 #[cfg(target_os = "macos")]
 mod updater;
@@ -171,10 +175,26 @@ fn main() {
     if args.first().is_some_and(|a| device_cli::is_command(a)) {
         std::process::exit(device_cli::run_cli(&args));
     }
-    if matches!(args.first().map(String::as_str), Some("serve" | "link")) {
+    // `codeany threads|run|…`: threads here or on another device.
+    if args.first().is_some_and(|a| thread_cli::is_command(a)) {
+        std::process::exit(thread_cli::run(&args));
+    }
+    // `codeany serve`: the engine without a window.
+    if args.first().map(String::as_str) == Some("serve") {
+        std::process::exit(serve::run());
+    }
+    if args.first().map(String::as_str) == Some("link") {
         agl_bridge::set_home();
         std::process::exit(remote::serve_cli(&args));
     }
+    // The app runs the engine: no `codeany serve` may run beside it.
+    let _engine_lock = match serve::lock() {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("codeany: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let initial_root = std::env::args_os()
         .nth(1)

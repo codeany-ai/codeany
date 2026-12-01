@@ -370,7 +370,9 @@ async fn serve(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
     }
 }
 
-async fn answer(method: String, params: Value) -> Result<Value> {
+/// One request to this device's `codeany` service, as another device (or the
+/// command, for this one) sends it.
+pub async fn answer(method: String, params: Value) -> Result<Value> {
     if crate::live::serves(&method) {
         crate::live::serve(method, params).await
     } else if method == "projects.logo" {

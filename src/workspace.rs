@@ -84,17 +84,17 @@ pub fn open_main_window(root: Option<PathBuf>, workspace: Option<String>, cx: &m
 pub fn open_new_window(cx: &mut App) {
     let hub = crate::hub::hub(cx);
     let shared = hub.read(cx).shared();
-    shared.borrow_mut().prune(cx);
+    crate::hub_view::prune(&mut shared.borrow_mut(), cx);
     let free = shared.borrow().free_workspace();
     match free {
         Some(id) => open_main_window(None, Some(id), cx),
         None => {
             let last = {
                 let s = shared.borrow();
-                s.store.active_workspace.as_deref().and_then(|id| s.view_of(id, EntityId::from(u64::MAX)))
+                s.store.active_workspace.as_deref().and_then(|id| s.view_of(id, u64::MAX))
             };
             if let Some(view) = last {
-                view.window.update(cx, |_, window, _| window.activate_window()).ok();
+                crate::hub_view::WindowRef::of(&view).window.update(cx, |_, window, _| window.activate_window()).ok();
             }
         }
     }

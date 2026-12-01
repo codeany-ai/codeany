@@ -277,12 +277,12 @@ impl AgentPanel {
             let shared = shared.clone();
             move |this, _| {
                 let mut s = shared.borrow_mut();
-                s.views.remove(&this.entity_id);
+                s.views.remove(&this.entity_id.as_u64());
                 s.save_windows();
             }
         })
         .detach();
-        shared.borrow_mut().prune(cx);
+        crate::hub_view::prune(&mut shared.borrow_mut(), cx);
         let borrowed = shared.borrow();
         let store = &borrowed.store;
         crate::style::set_typography(store.typography.clone(), cx);
@@ -323,7 +323,7 @@ impl AgentPanel {
         let entity_id = cx.entity_id();
         {
             let mut s = shared.borrow_mut();
-            s.views.insert(entity_id, crate::hub::View::new(window_handle, cx.weak_entity(), workspace.clone()));
+            s.views.insert(entity_id.as_u64(), crate::hub_view::WindowRef::view(window_handle, cx.weak_entity(), workspace.clone()));
             s.save_windows();
         }
         Self {
@@ -470,7 +470,7 @@ impl AgentPanel {
     /// Tell the other windows what this one shows.
     fn report(&self) {
         let mut s = self.sm();
-        let Some(view) = s.views.get_mut(&self.entity_id) else { return };
+        let Some(view) = s.views.get_mut(&self.entity_id.as_u64()) else { return };
         view.active = self.active;
         if view.workspace != self.workspace {
             view.workspace = self.workspace.clone();
@@ -748,15 +748,18 @@ impl AgentPanel {
         f: impl FnOnce(&mut AgentPanel, &mut Window, &mut Context<AgentPanel>) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sm().prune(cx);
-        let Some(view) = self.s().view_of(workspace, self.entity_id) else {
+        crate::hub_view::prune(&mut self.sm(), cx);
+        let Some(view) = self.s().view_of(workspace, self.entity_id.as_u64()) else {
             return false;
         };
         cx.defer(move |cx| {
-            view.window
+            let target = crate::hub_view::WindowRef::of(&view);
+            let panel = target.panel.clone();
+            target
+                .window
                 .update(cx, |_, window, cx| {
                     window.activate_window();
-                    view.panel.update(cx, |panel, cx| f(panel, window, cx)).ok();
+                    panel.update(cx, |panel, cx| f(panel, window, cx)).ok();
                 })
                 .ok();
         });
@@ -2500,13 +2503,13 @@ impl AgentPanel {
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 this.workspace_menu_open = *open;
                 if *open {
-                    this.sm().prune(cx);
+                    crate::hub_view::prune(&mut this.sm(), cx);
                     let (workspaces, active, devices) = (this.s().store.workspaces.clone(), this.workspace.clone(), this.menu_devices());
                     let elsewhere: Vec<String> = this
                         .s()
                         .views
                         .iter()
-                        .filter(|(panel, _)| **panel != this.entity_id)
+                        .filter(|(panel, _)| **panel != this.entity_id.as_u64())
                         .filter_map(|(_, v)| v.workspace.clone())
                         .collect();
                     this.workspace_menu.update(cx, |menu, cx| menu.open(workspaces, active, elsewhere, devices, cx));

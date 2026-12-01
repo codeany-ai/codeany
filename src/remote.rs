@@ -363,6 +363,11 @@ pub fn restart_host() {
     }
 }
 
+/// Stop sharing this machine, as `codeany serve` ends.
+pub fn stop_hosting() {
+    stop_host();
+}
+
 fn stop_host() {
     let mut state = STATE.lock().unwrap();
     if let Some(cancel) = state.host_cancel.take() {
@@ -789,9 +794,8 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
     Ok(Box::new(ws))
 }
 
-/// `codeany serve`: share this machine's agents without opening a window,
-/// for a machine that sits in a closet. `codeany link <server> <code>` links
-/// it first.
+/// `codeany link <server> <code>`: link this machine to the account, for
+/// `codeany serve` ([`crate::serve`]) to share it.
 pub fn serve_cli(args: &[String]) -> i32 {
     let rt = agl_bridge::runtime();
     match args.first().map(String::as_str) {
@@ -812,37 +816,6 @@ pub fn serve_cli(args: &[String]) -> i32 {
                     1
                 }
             }
-        }
-        Some("serve") => {
-            init();
-            if account().is_none() && peer::peers().is_empty() {
-                eprintln!("codeany: not linked; run `codeany link <relay url> <pairing code>` first");
-                return 1;
-            }
-            if let Err(err) = set_hosting(true) {
-                eprintln!("codeany: {err:#}");
-                return 1;
-            }
-            match account() {
-                Some((server, id)) => println!("codeany: sharing this machine's agents through {server} as {id}; Ctrl-C stops"),
-                None => println!("codeany: sharing this machine's agents with paired devices; Ctrl-C stops"),
-            }
-            rt.block_on(async {
-                loop {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                            if let HostStatus::Failed(message) = host_status() {
-                                eprintln!("codeany: {message}");
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-            stop_host();
-            agl_bridge::shutdown();
-            0
         }
         _ => 2,
     }

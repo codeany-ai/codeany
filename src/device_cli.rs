@@ -28,7 +28,7 @@ use futures::{
 };
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
 use crate::{
@@ -55,6 +55,15 @@ struct Request {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
     Devices,
+    /// A request to a device's `codeany` service (`None`: this one's),
+    /// answered with its JSON result. What `codeany threads|run|…` use.
+    Call {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
     /// `local` is absolute; `remote` is absolute or starts with `~/`.
     Send { device: String, local: PathBuf, remote: String },
     Fetch { device: String, remote: String, local: PathBuf },
@@ -141,11 +150,18 @@ fn cli(args: &[String]) -> Result<String> {
         }
         _ => bail!("{USAGE}"),
     };
+    request(thread, command)
+}
+
+/// Send `command` to the CodeAny running here (the app, or `codeany
+/// serve`); its answer.
+fn request(thread: Option<u64>, command: Command) -> Result<String> {
+    let not_running = || anyhow!("CodeAny is not running here; open the app, or run `codeany serve`");
     let socket: Socket = std::fs::read(socket_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(|| anyhow!("CodeAny is not running"))?;
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", socket.port)).map_err(|_| anyhow!("CodeAny is not running"))?;
+        .ok_or_else(not_running)?;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", socket.port)).map_err(|_| not_running())?;
     let request = Request { token: socket.token, thread, command };
     let mut line = serde_json::to_vec(&request)?;
     line.push(b'\n');
@@ -154,6 +170,13 @@ fn cli(args: &[String]) -> Result<String> {
     BufReader::new(stream).read_line(&mut reply)?;
     let reply: Reply = serde_json::from_str(&reply).map_err(|_| anyhow!("CodeAny closed the connection"))?;
     if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
+}
+
+/// Ask `device`'s `codeany` service (`None`: this one's) through the
+/// CodeAny running here; the JSON it answers.
+pub(crate) fn call(device: Option<&str>, method: &str, params: Value) -> Result<Value> {
+    let text = request(None, Command::Call { device: device.map(str::to_string), method: method.into(), params })?;
+    Ok(serde_json::from_str(&text)?)
 }
 
 fn absolute(cwd: &Path, path: &str) -> PathBuf {
@@ -205,21 +228,49 @@ static ALWAYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 /// Listen for the command; call once the app runs.
 pub fn start(cx: &mut App) {
-    let (tx, mut rx) = mpsc::unbounded::<Ask>();
-    if ASKS.set(tx).is_err() {
-        return;
-    }
+    let Some(mut asks) = listen() else { return };
     cx.spawn(async move |cx| {
-        while let Some(ask) = rx.next().await {
+        while let Some(ask) = asks.next().await {
             cx.update(|cx| authorize(ask, cx));
         }
     })
     .detach();
+}
+
+/// Listen for the command with no window to ask the person: a file moves
+/// when the thread asking may change files (Full access, Auto edit), and
+/// is refused otherwise. For `codeany serve`; run on the engine's thread.
+pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
+    let Some(mut asks) = listen() else { return };
+    tokio::task::spawn_local(async move {
+        while let Some(ask) = asks.next().await {
+            let access = engine.read(|e| {
+                let shared = e.shared();
+                let s = shared.borrow();
+                ask.thread.and_then(|id| s.thread(id).map(|t| t.access.clone()))
+            });
+            let answer = match access.as_deref() {
+                Some("full" | "edit") => Ok(()),
+                _ => Err("no one is here to allow it: only a thread with Full access or Auto edit may move files on a device without a window".to_string()),
+            };
+            let _ = ask.reply.send(answer);
+        }
+    });
+}
+
+/// Serve the command; the person's say on moving files comes through the
+/// receiver.
+fn listen() -> Option<mpsc::UnboundedReceiver<Ask>> {
+    let (tx, rx) = mpsc::unbounded::<Ask>();
+    if ASKS.set(tx).is_err() {
+        return None;
+    }
     agl_bridge::runtime().spawn(async {
         if let Err(err) = serve().await {
             eprintln!("codeany: the device command is unavailable: {err:#}");
         }
     });
+    Some(rx)
 }
 
 async fn serve() -> Result<()> {
@@ -271,6 +322,20 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
         remote::devices().await.unwrap_or_else(|_| remote::cached_devices()).into_iter().filter(|d| !d.is_self).collect();
     let (device, device_id) = match &command {
         Command::Devices => return Ok(list(&devices).await),
+        // The service, here or on another device: what it answers.
+        Command::Call { device, method, params } => {
+            let reply = match device {
+                None => crate::sync::answer(method.clone(), params.clone()).await?,
+                Some(query) => {
+                    let d = find(&devices, query)?;
+                    if !d.usable() {
+                        bail!("{} cannot be reached now", d.name);
+                    }
+                    agl_bridge::backend_for(Some(&d.id), crate::sync::SERVICE).call(method, params.clone()).await?
+                }
+            };
+            return Ok(serde_json::to_string(&reply)?);
+        }
         Command::Send { device, .. } | Command::Fetch { device, .. } => {
             let d = find(&devices, device)?;
             if !d.usable() {
@@ -313,7 +378,7 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
             tokio::fs::write(&local, &bytes).await.with_context(|| format!("cannot write {}", local.display()))?;
             Ok(format!("Fetched {remote} from {device} ({}) to {}", human_size(bytes.len()), local.display()))
         }
-        Command::Devices => unreachable!(),
+        Command::Devices | Command::Call { .. } => unreachable!(),
     }
 }
 
@@ -426,7 +491,7 @@ fn authorize(ask: Ask, cx: &mut App) {
                 ("device", ask.device.clone()),
             ]),
         ),
-        Command::Devices => unreachable!(),
+        Command::Devices | Command::Call { .. } => unreachable!(),
     };
     let detail = match &thread {
         Some((_, _, title)) => format!("{detail}\n{}", tf("Thread: {title}", &[("title", crate::threads::display_title(title))])),
