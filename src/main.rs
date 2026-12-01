@@ -17,6 +17,7 @@ mod hub_view;
 mod i18n;
 mod icons;
 mod keymap;
+mod mcp;
 mod model_picker;
 mod settings;
 mod ssh;
@@ -178,6 +179,10 @@ fn main() {
     // `codeany threads|run|…`: threads here or on another device.
     if args.first().is_some_and(|a| thread_cli::is_command(a)) {
         std::process::exit(thread_cli::run(&args));
+    }
+    // `codeany mcp`: those commands as tools, for another agent.
+    if args.first().map(String::as_str) == Some("mcp") {
+        std::process::exit(mcp::run());
     }
     // `codeany serve`: the engine without a window.
     if args.first().map(String::as_str) == Some("serve") {

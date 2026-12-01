@@ -172,6 +172,11 @@ fn request(thread: Option<u64>, command: Command) -> Result<String> {
     if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
 }
 
+/// The devices, as `codeany devices` lists them.
+pub(crate) fn devices() -> Result<String> {
+    request(None, Command::Devices)
+}
+
 /// Ask `device`'s `codeany` service (`None`: this one's) through the
 /// CodeAny running here; the JSON it answers.
 pub(crate) fn call(device: Option<&str>, method: &str, params: Value) -> Result<Value> {
