@@ -11,6 +11,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish
+        required: false
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,6 +39,19 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out release source
+        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main
+          git switch --detach "refs/tags/$TAG"
+          [[ "v$(cargo pkgid --locked | sed 's/.*[#@]//')" == "$TAG" ]]
       - name: System libraries
         if: runner.os == 'Linux'
         run: |
@@ -68,7 +86,7 @@ jobs:
           path: target/packages/*
 
   sign-macos:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
     needs: build
     strategy:
       matrix:
@@ -96,9 +114,11 @@ jobs:
           umask 077
           password=$(openssl rand -hex 32)
           printf '%s' "$CERTIFICATE" | base64 -D > "$work/cert.p12"
-          printf '%s' "$NOTARY_KEY" > "$work/notary.p8"
+          printf '%s\n' "$NOTARY_KEY" > "$work/notary.p8"
           security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
           security import "$work/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
           tar -xzf "${archive[0]}" -C "$work" codeany
@@ -118,7 +138,7 @@ jobs:
           path: packages/*
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
     needs: sign-macos
     runs-on: ubuntu-latest
     # For the Cloudflare secrets of the codeany-desktop R2 bucket.
@@ -127,6 +147,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: packages
@@ -135,7 +157,7 @@ jobs:
       - name: Attach to the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "CodeAny ${TAG#v}" --notes ""
@@ -147,7 +169,7 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
