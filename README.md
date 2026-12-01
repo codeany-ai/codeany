@@ -42,6 +42,10 @@ the error and keeps the running app. Ctrl-C stops both.
 | ⌘J or ⌃\`     | Toggle terminal     |
 | ⌘C / ⌘V / ⌘K  | Terminal copy / paste / clear |
 
+## Artifacts
+
+Install the [Open Artifact CLI](https://github.com/jimliu/open-artifact/blob/main/docs/integrating.md#level-0-the-skill-and-the-command-line) on your PATH. In a local project, submit `/artifacts` in the composer or choose **Artifacts** from the panel picker. The panel lists the project's registered Open Artifact items. Clicking one opens its editor in CodeAny's Browser panel. Use Open Artifact's agent plugin or skill and `/open-artifact` to create artifacts.
+
 ## Devices
 
 Settings → Devices connects your machines, like Termany's device management:

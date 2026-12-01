@@ -1033,6 +1033,9 @@ impl Workspace {
                 }
             }
             AgentPanelEvent::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+            AgentPanelEvent::OpenArtifacts => {
+                self.surfaces.update(cx, |surfaces, cx| surfaces.open("artifacts", window, cx));
+            }
             AgentPanelEvent::TurnFinished => {
                 self.file_tree.update(cx, |tree, cx| tree.refresh(cx));
                 self.surfaces.update(cx, |surfaces, cx| surfaces.refresh(window, cx));
