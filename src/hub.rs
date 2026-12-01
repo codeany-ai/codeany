@@ -3128,7 +3128,7 @@ mod bot_tests {
         let items = vec![
             ChatItem::User("hi".into()),
             ChatItem::Assistant("hello".into()),
-            ChatItem::TurnEnd { ms: None, at: Some(5) },
+            ChatItem::TurnEnd { ms: None, at: Some(5), usage: None },
             ChatItem::User("and?".into()),
             ChatItem::Error("no credit".into()),
         ];
@@ -3166,7 +3166,7 @@ mod bot_tests {
             tool.clone(),
             ChatItem::Assistant("Found it".into()),
             ChatItem::Assistant("twice".into()),
-            ChatItem::TurnEnd { ms: None, at: None },
+            ChatItem::TurnEnd { ms: None, at: None, usage: None },
         ];
         assert_eq!(turn_answer(&items), (Some("Found it\n\ntwice".into()), None));
         let items = vec![ChatItem::User("q".into()), ChatItem::Assistant("thinking aloud".into()), tool];
