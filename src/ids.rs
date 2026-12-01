@@ -6,6 +6,7 @@
 //!
 //! Ids made before carry other forms; nothing reads meaning into an id.
 
+pub const AGENT: &str = "agt";
 pub const BOT: &str = "bot";
 pub const GROUP: &str = "grp";
 pub const WORKTREE: &str = "wt";

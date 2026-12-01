@@ -166,6 +166,9 @@ impl Hub {
         self.revision = update.revision;
         drop(s);
         for event in update.events {
+            if matches!(&event, HubEvent::AgentsDetected(None)) {
+                crate::agl_bridge::invalidate_agent_copies();
+            }
             cx.emit(event);
         }
         cx.notify();

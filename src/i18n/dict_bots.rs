@@ -3,6 +3,8 @@
 //! Bots: making them, their chats and group chats.
 
 pub const ZH_CN: &[(&str, &str)] = &[
+    ("Model", "模型"),
+    ("What it runs on unless a chat picks another.", "Bot 默认使用这个 Agent 和模型，可在对话里另选。"),
     ("Description", "描述"),
     ("Rules", "群规"),
     ("Told to each of its bots at the start of its sessions in the group.", "群里每个 Bot 开始会话时都会收到。"),
@@ -53,6 +55,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
+    ("Model", "模型"),
+    ("What it runs on unless a chat picks another.", "Bot 預設使用這個 Agent 和模型，可在對話裡另選。"),
     ("Description", "描述"),
     ("Rules", "群規"),
     ("Told to each of its bots at the start of its sessions in the group.", "群裡每個 Bot 開始會話時都會收到。"),
@@ -103,6 +107,8 @@ pub const ZH_TW: &[(&str, &str)] = &[
 ];
 
 pub const JA: &[(&str, &str)] = &[
+    ("Model", "モデル"),
+    ("What it runs on unless a chat picks another.", "Bot が標準で使う Agent とモデルです。チャットで別のものも選べます。"),
     ("Description", "説明"),
     ("Rules", "ルール"),
     ("Told to each of its bots at the start of its sessions in the group.", "グループ内の各 Bot がセッション開始時に受け取ります。"),
@@ -153,6 +159,8 @@ pub const JA: &[(&str, &str)] = &[
 ];
 
 pub const KO: &[(&str, &str)] = &[
+    ("Model", "모델"),
+    ("What it runs on unless a chat picks another.", "봇이 기본으로 쓰는 Agent와 모델입니다. 대화에서 다른 것을 고를 수 있습니다."),
     ("Description", "설명"),
     ("Rules", "규칙"),
     ("Told to each of its bots at the start of its sessions in the group.", "그룹의 각 봇이 세션을 시작할 때 전달됩니다."),

@@ -66,6 +66,65 @@ pub struct SessionOptions {
     pub extra_args: Vec<String>,
 }
 
+/// The agent each copy made in Settings → Agents is a copy of, by the
+/// copy's id: kept beside agl's configuration, as a copy's id (`agt_…`)
+/// says nothing of it. Loaded on first use.
+static AGENT_COPIES: std::sync::RwLock<Option<HashMap<String, String>>> = std::sync::RwLock::new(None);
+
+fn agent_copies_file() -> std::path::PathBuf {
+    crate::paths::home().join("agent-copies.json")
+}
+
+fn load_agent_copies() -> Result<HashMap<String, String>> {
+    match std::fs::read(agent_copies_file()) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Called under CONFIG_WRITE after the corresponding agent configuration is saved.
+fn update_agent_copy(agent: &str, source: Option<&str>) -> Result<()> {
+    let mut copies = load_agent_copies()?;
+    match source {
+        Some(source) => {
+            let base = base_among(&copies, source);
+            copies.insert(agent.to_owned(), base);
+        }
+        None if copies.remove(agent).is_none() => return Ok(()),
+        None => {}
+    }
+    crate::peer::write_secret(&agent_copies_file(), &copies)?;
+    *AGENT_COPIES.write().unwrap() = Some(copies);
+    Ok(())
+}
+
+/// Refresh the icon lookup when the service reports a new local agent list.
+pub(crate) fn invalidate_agent_copies() {
+    *AGENT_COPIES.write().unwrap() = None;
+}
+
+/// Resolve the built-in logo and launch defaults of a locally copied agent.
+pub fn agent_base(agent: &str) -> String {
+    if !agent.starts_with("agt_") {
+        return agent.split_once("-profile-").map_or(agent, |(base, _)| base).to_owned();
+    }
+    if let Some(copies) = AGENT_COPIES.read().unwrap().as_ref() {
+        return base_among(copies, agent);
+    }
+    let mut copies = AGENT_COPIES.write().unwrap();
+    base_among(copies.get_or_insert_with(|| load_agent_copies().unwrap_or_default()), agent)
+}
+
+/// [`agent_base`] with `copies` noted: a copy noted there, or one named as
+/// copies were before (`<agent>-profile-<uuid>`), else the agent itself.
+fn base_among(copies: &HashMap<String, String>, agent: &str) -> String {
+    if let Some((base, _)) = agent.split_once("-profile-") {
+        return base.to_string();
+    }
+    copies.get(agent).cloned().unwrap_or_else(|| agent.to_string())
+}
+
 /// The executable chosen for an agent on this machine, if any. It is kept
 /// as agl's `custom_agents` entry of the same id: the built-in definition
 /// (arguments, environment, protocol) with only its command replaced. An
@@ -81,8 +140,7 @@ pub fn agent_command(agent: &str) -> Option<String> {
 pub fn agent_env(agent: &str) -> Vec<(String, String)> {
     let Ok(cfg) = agl::config::Config::load() else { return Vec::new() };
     let Some(entry) = cfg.custom_agents.iter().find(|c| c.id == agent) else { return Vec::new() };
-    let base = agent.split_once("-profile-").map_or(agent, |(base, _)| base);
-    let builtin = builtin_agent(base).map(|d| d.env).unwrap_or_default();
+    let builtin = builtin_agent(&agent_base(agent)).map(|d| d.env).unwrap_or_default();
     let mut env: Vec<(String, String)> = entry
         .env
         .iter()
@@ -171,7 +229,7 @@ pub fn set_agent_launch(
             if let Some(protocol) = new_protocol {
                 let command = command.ok_or_else(|| anyhow!("an executable is required"))?;
                 store_agent_entry(&mut cfg, agl::config::CustomAgent {
-                    id: agent,
+                    id: agent.clone(),
                     name: Some(name),
                     command,
                     args: Vec::new(),
@@ -180,9 +238,12 @@ pub fn set_agent_launch(
                     icon: None,
                 });
             } else {
-                update_agent_launch(&mut cfg, agent, source.as_deref(), name, command, env)?;
+                update_agent_launch(&mut cfg, agent.clone(), source.as_deref(), name, command, env)?;
             }
             cfg.save()?;
+            if let Some(source) = &source {
+                update_agent_copy(&agent, Some(source))?;
+            }
         }
         backend(None).call("env.reload", json!({})).await?;
         Ok(())
@@ -199,6 +260,7 @@ pub fn delete_agent(agent: String) -> impl Future<Output = Result<()>> + Send + 
             let mut cfg = agl::config::Config::load()?;
             cfg.custom_agents.retain(|entry| entry.id != agent);
             cfg.save()?;
+            update_agent_copy(&agent, None)?;
         }
         backend(None).call("env.reload", json!({})).await?;
         Ok(())
@@ -223,8 +285,7 @@ fn update_agent_launch(
     let builtin = builtin_agent(base_id);
     let def = agl::agents::find_def(cfg, base_id).ok_or_else(|| anyhow!("unknown agent {base_id}"))?;
     let default_def = builtin.as_ref().unwrap_or(&def);
-    let base = base_id.split_once("-profile-").map_or(base_id, |(base, _)| base);
-    let default_env = builtin_agent(base).map(|def| def.env).unwrap_or_default();
+    let default_env = builtin_agent(&agent_base(base_id)).map(|def| def.env).unwrap_or_default();
     let icon = cfg.custom_agents.iter().find(|c| c.id == base_id).and_then(|c| c.icon.clone());
     let command_override = command.is_some();
     let needs_entry = source.is_some() || builtin.is_none() || command_override
@@ -261,6 +322,18 @@ fn store_agent_entry(cfg: &mut agl::config::Config, entry: agl::config::CustomAg
     } else {
         cfg.custom_agents.insert(0, entry);
     }
+}
+
+#[test]
+fn a_copy_is_of_the_agent_noted_or_named() {
+    let copies: HashMap<String, String> = [("agt_1".to_string(), "claude".to_string())].into();
+    // Noted when it was saved.
+    assert_eq!(base_among(&copies, "agt_1"), "claude");
+    // Named so, as copies were before.
+    assert_eq!(base_among(&copies, "codex-profile-3f2a"), "codex");
+    // An agent of its own, added or built in.
+    assert_eq!(base_among(&copies, "agt_2"), "agt_2");
+    assert_eq!(base_among(&copies, "gemini"), "gemini");
 }
 
 #[test]

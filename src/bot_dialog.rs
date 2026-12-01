@@ -6,16 +6,19 @@ use crate::style::AppButtonStyle as _;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
+use agl::protocol::AgentInfo;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::DropdownMenu as _,
+    popover::Popover,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agl_bridge::{self, ModelInfo};
+use crate::agl_bridge::ModelInfo;
+use crate::model_picker::{ModelPicker, ModelPickerEvent};
 use crate::bots::{self, Bot, GROUP_MAX, GROUP_MIN};
 use crate::i18n::{t, tf};
 use crate::style::layout;
@@ -27,13 +30,13 @@ pub const WIDTH: f32 = 520.;
 pub enum BotDialogEvent {
     /// When memory was edited, compare the original with the service before saving.
     Save(Bot, Option<(String, String)>),
+    /// Star or unstar a model in the picker, for every picker.
+    ToggleFavorite { agent: String, model: String },
+    /// Open Settings → Agents, from the picker.
+    OpenAgentSettings,
+    /// Sign in to an agent, by its command run in a terminal.
+    SignIn(String),
     Cancel,
-}
-
-enum Models {
-    Loading,
-    Ready(Vec<ModelInfo>),
-    Failed,
 }
 
 pub struct BotDialog {
@@ -45,9 +48,11 @@ pub struct BotDialog {
     instructions: Entity<TextareaState>,
     /// What it remembers, while editing a bot.
     memory: Option<(String, Entity<TextareaState>)>,
-    /// The agents to run it on, as (id, name).
-    agents: Vec<(String, String)>,
-    models: Models,
+    /// The agents to run it on.
+    agents: Vec<AgentInfo>,
+    /// Its agent, model and effort, picked as a conversation's are.
+    picker: Entity<ModelPicker>,
+    picker_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -55,11 +60,14 @@ impl EventEmitter<BotDialogEvent> for BotDialog {}
 
 impl BotDialog {
     /// A dialog editing `bot`, or making a new one when `None`, on one of
-    /// `agents` (the first, unless `default_agent` is one of them).
+    /// `agents`: the composer's agent, model and effort (`default`) when it
+    /// is one of them, else the first. `favorites`: the models starred.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         bot: Option<Bot>,
-        agents: Vec<(String, String)>,
-        default_agent: Option<String>,
+        agents: Vec<AgentInfo>,
+        favorites: Vec<(String, String)>,
+        default: (Option<String>, Option<String>, Option<String>),
         default_access: String,
         memory: Option<String>,
         window: &mut Window,
@@ -77,12 +85,25 @@ impl BotDialog {
             (text, editor)
         });
         let bot = bot.unwrap_or_else(|| {
-            let agent = default_agent
-                .filter(|a| agents.iter().any(|(id, _)| id == a))
-                .or_else(|| agents.first().map(|(id, _)| id.clone()))
-                .unwrap_or_default();
+            let (default_agent, default_model, default_effort) = default;
+            let known = default_agent.as_ref().filter(|a| agents.iter().any(|info| &info.id == *a)).cloned();
+            let agent = known.clone().or_else(|| agents.first().map(|info| info.id.clone())).unwrap_or_default();
             let avatar = bots::AVATARS[(crate::threads::now_secs() as usize) % bots::AVATARS.len()];
-            Bot::new(String::new(), avatar.into(), agent, default_access)
+            let mut bot = Bot::new(String::new(), avatar.into(), agent, default_access);
+            // The composer's model goes with its agent.
+            if known.is_some() {
+                bot.model = default_model;
+                bot.effort = default_effort;
+            }
+            bot
+        });
+        let picker = cx.new(|cx| {
+            let mut picker = ModelPicker::new(window, cx);
+            picker.set_agents(&agents, cx);
+            if !bot.agent.is_empty() {
+                picker.ensure_models(&bot.agent, cx);
+            }
+            picker
         });
         let input = |value: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = SharedString::from(placeholder.to_string());
@@ -103,65 +124,62 @@ impl BotDialog {
             input
         });
         let _subscriptions = vec![
-            cx.subscribe(&name, |_: &mut Self, _, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    cx.notify();
-                }
+            cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit(cx),
+                _ => {}
             }),
+            cx.subscribe(&picker, Self::on_picker),
+            // Model names and efforts arrive as the picker loads them.
+            cx.observe(&picker, |_, _, cx| cx.notify()),
         ];
-        let mut this = Self {
-            bot,
-            editing,
-            name,
-            description,
-            instructions,
-            memory,
-            agents,
-            models: Models::Loading,
-            _subscriptions,
-        };
-        this.load_models(cx);
-        this
+        let mut dialog = Self { bot, editing, name, description, instructions, memory, agents, picker, picker_open: false, _subscriptions };
+        dialog.set_favorites(favorites, cx);
+        dialog
+    }
+
+    fn on_picker(&mut self, _: Entity<ModelPicker>, event: &ModelPickerEvent, cx: &mut Context<Self>) {
+        match event {
+            ModelPickerEvent::Select { agent, model, effort, done } => {
+                if *agent != self.bot.agent {
+                    // Efforts belong to a model family.
+                    self.bot.effort = None;
+                }
+                self.bot.agent = agent.clone();
+                self.bot.model = model.clone().filter(|m| m != "default");
+                if let Some(effort) = effort {
+                    self.bot.effort = effort.clone();
+                }
+                if *done {
+                    self.picker_open = false;
+                }
+            }
+            ModelPickerEvent::ToggleFavorite { agent, model } => {
+                cx.emit(BotDialogEvent::ToggleFavorite { agent: agent.clone(), model: model.clone() });
+            }
+            ModelPickerEvent::OpenAgentSettings => cx.emit(BotDialogEvent::OpenAgentSettings),
+            ModelPickerEvent::SignIn { command } => cx.emit(BotDialogEvent::SignIn(command.clone())),
+        }
+        cx.notify();
+    }
+
+    /// The models starred, as they change.
+    pub fn set_favorites(&mut self, mut favorites: Vec<(String, String)>, cx: &mut Context<Self>) {
+        favorites.retain(|(agent, _)| self.agents.iter().any(|info| info.id == *agent));
+        self.picker.update(cx, |picker, cx| picker.set_favorites(favorites, cx));
+    }
+
+    fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_open = open;
+        if open {
+            let (agent, model, effort) = (self.bot.agent.clone(), self.bot.model.clone(), self.bot.effort.clone());
+            self.picker.update(cx, |picker, cx| picker.open(agent, model, effort, window, cx));
+        }
+        cx.notify();
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name.update(cx, |input, cx| input.focus(window, cx));
-    }
-
-    fn load_models(&mut self, cx: &mut Context<Self>) {
-        self.models = Models::Loading;
-        if self.bot.agent.is_empty() {
-            self.models = Models::Failed;
-            return;
-        }
-        let agent = self.bot.agent.clone();
-        let models = agl_bridge::backend(None).list_models(&agent);
-        cx.spawn(async move |this, cx| {
-            let result = models.await;
-            this.update(cx, |this, cx| {
-                if this.bot.agent != agent {
-                    return;
-                }
-                this.models = match result {
-                    Ok(models) => Models::Ready(models),
-                    Err(_) => Models::Failed,
-                };
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn set_agent(&mut self, agent: String, cx: &mut Context<Self>) {
-        if agent == self.bot.agent {
-            return;
-        }
-        self.bot.agent = agent;
-        self.bot.model = None;
-        self.bot.effort = None;
-        self.load_models(cx);
-        cx.notify();
     }
 
     fn ready(&self, cx: &App) -> bool {
@@ -203,32 +221,67 @@ impl BotDialog {
         .detach();
     }
 
-    fn model_label(&self) -> String {
-        let models = match &self.models {
-            Models::Ready(models) => models.as_slice(),
-            _ => &[],
-        };
-        match &self.bot.model {
-            Some(id) => models
-                .iter()
-                .find(|m| &m.id == id)
-                .map(|m| crate::model_picker::model_display_name(&self.bot.agent, m))
-                .unwrap_or_else(|| id.clone()),
-            None => match models.iter().find(|m| m.default) {
-                Some(m) => tf("Default ({model})", &[("model", crate::model_picker::model_display_name(&self.bot.agent, m))]),
-                None => t("Default").to_string(),
-            },
-        }
-    }
-
-    fn efforts(&self) -> Vec<String> {
-        let Models::Ready(models) = &self.models else { return Vec::new() };
+    /// Its model as the picker names it: the one picked, else the agent's default.
+    fn model(&self, cx: &App) -> Option<ModelInfo> {
+        let models = self.picker.read(cx).models(&self.bot.agent).unwrap_or_default();
         match &self.bot.model {
             Some(id) => models.iter().find(|m| &m.id == id),
             None => models.iter().find(|m| m.default).or_else(|| models.first()),
         }
-        .map(|m| m.efforts.clone())
-        .unwrap_or_default()
+        .cloned()
+    }
+
+    /// "Codex · GPT-5 · Medium": its agent, model and (where the model
+    /// offers a choice) effort, as the composer shows them.
+    fn render_model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        if self.agents.is_empty() {
+            return div().text_size(TEXT).text_color(theme.muted_foreground).child(t("No agent enabled")).into_any_element();
+        }
+        let agent_name = self
+            .agents
+            .iter()
+            .find(|a| a.id == self.bot.agent)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| crate::threads::agent_name(&self.bot.agent));
+        let model = self.model(cx);
+        let model_name = match (&model, &self.bot.model) {
+            (Some(info), _) => crate::model_picker::model_display_name(&self.bot.agent, info),
+            (None, Some(id)) => id.clone(),
+            (None, None) => t("Default").to_string(),
+        };
+        let effort = model
+            .filter(|m| !m.efforts.is_empty())
+            .map(|_| crate::model_picker::effort_label(self.bot.effort.as_deref()));
+        let picker = self.picker.clone();
+        Popover::new("bot-model-picker")
+            .anchor(Anchor::TopLeft)
+            .open(self.picker_open)
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| this.set_picker_open(*open, window, cx)))
+            .p_0()
+            .trigger(
+                Button::new("bot-model")
+                    .ghost()
+                    .small()
+                    .h(layout::CONTROL)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_2)
+                            .text_size(TEXT)
+                            .child(crate::agent_icons::agent_icon(&self.bot.agent, crate::style::size::icon_pixels(cx), cx))
+                            .child(div().text_color(theme.muted_foreground).child(agent_name))
+                            .child(div().text_color(theme.muted_foreground).child("·"))
+                            .child(model_name)
+                            .when_some(effort, |this, effort| {
+                                this.child(div().text_color(theme.muted_foreground).child("·")).child(effort)
+                            })
+                            .child(Icon::new(IconName::ChevronDown).size(ICON).text_color(theme.muted_foreground)),
+                    ),
+            )
+            .content(move |_, _, _| picker.clone())
+            .into_any_element()
     }
 }
 
@@ -251,13 +304,34 @@ impl Render for BotDialog {
         let me = cx.entity().downgrade();
         let ready = self.ready(cx);
 
+        // Its face, with a mark that it can be changed.
+        let face = px(76.);
         let avatar_picker = Button::new("bot-avatar")
             .ghost()
-            .h(px(56.))
-            .w(px(56.))
+            .h(face + px(4.))
+            .w(face + px(4.))
             .p_0()
             .rounded_full()
-            .child(bots::avatar(&self.bot.avatar, &self.bot.id, px(52.), cx))
+            .child(
+                div()
+                    .relative()
+                    .child(bots::avatar(&self.bot.avatar, &self.bot.id, face, cx))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-2.))
+                            .bottom(px(-2.))
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .child(Icon::new(IconName::ChevronDown).size(ICON).text_color(theme.muted_foreground)),
+                    ),
+            )
             .dropdown_menu({
                 let me = me.clone();
                 move |menu, _, _| {
@@ -274,115 +348,7 @@ impl Render for BotDialog {
                 }
             });
 
-        let agent_name = self
-            .agents
-            .iter()
-            .find(|(id, _)| id == &self.bot.agent)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| crate::threads::agent_name(&self.bot.agent));
-        let agent_menu = Button::new("bot-agent")
-            .outline()
-            .disabled(self.agents.is_empty())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_2)
-                    .text_size(TEXT)
-                    .when(!self.bot.agent.is_empty(), |this| {
-                        this.child(crate::agent_icons::agent_icon(&self.bot.agent, crate::style::size::icon_pixels(cx), cx))
-                    })
-                    .child(if self.agents.is_empty() { t("No agent enabled").to_string() } else { agent_name }),
-            )
-            .dropdown_caret(true)
-            .dropdown_menu({
-                let me = me.clone();
-                let agents = self.agents.clone();
-                let current = self.bot.agent.clone();
-                move |menu, _, _| {
-                    agents.iter().fold(menu, |menu, (id, name)| {
-                        let me = me.clone();
-                        let id = id.clone();
-                        menu.item(crate::style::menu_item(name.clone()).checked(id == current).on_click(move |_, _, cx| {
-                            me.update(cx, |this, cx| this.set_agent(id.clone(), cx)).ok();
-                        }))
-                    })
-                }
-            });
-
-        let model_menu = Button::new("bot-model")
-            .outline()
-            .disabled(!matches!(self.models, Models::Ready(_)))
-            .app_label(match self.models {
-                Models::Loading => t("Loading models…").to_string(),
-                _ => self.model_label(),
-            })
-            .dropdown_caret(true)
-            .dropdown_menu({
-                let me = me.clone();
-                let models: Vec<(String, String)> = match &self.models {
-                    Models::Ready(models) => models
-                        .iter()
-                        .map(|m| (m.id.clone(), crate::model_picker::model_display_name(&self.bot.agent, m)))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let current = self.bot.model.clone();
-                move |menu, _, _| {
-                    let default = {
-                        let me = me.clone();
-                        crate::style::menu_item(t("Default")).checked(current.is_none()).on_click(move |_, _, cx| {
-                            me.update(cx, |this, cx| {
-                                this.bot.model = None;
-                                this.bot.effort = None;
-                                cx.notify();
-                            })
-                            .ok();
-                        })
-                    };
-                    models.iter().fold(menu.item(default), |menu, (id, name)| {
-                        let me = me.clone();
-                        let pick = id.clone();
-                        menu.item(crate::style::menu_item(name.clone()).checked(current.as_ref() == Some(id)).on_click(
-                            move |_, _, cx| {
-                                me.update(cx, |this, cx| {
-                                    this.bot.model = Some(pick.clone());
-                                    this.bot.effort = None;
-                                    cx.notify();
-                                })
-                                .ok();
-                            },
-                        ))
-                    })
-                }
-            });
-
-        let efforts = self.efforts();
-        let effort_menu = (!efforts.is_empty()).then(|| {
-            Button::new("bot-effort")
-                .outline()
-                .app_label(crate::model_picker::effort_label(self.bot.effort.as_deref()))
-                .dropdown_caret(true)
-                .dropdown_menu({
-                    let me = me.clone();
-                    let current = self.bot.effort.clone();
-                    move |menu, _, _| {
-                        let options = std::iter::once(None).chain(efforts.iter().cloned().map(Some));
-                        options.fold(menu, |menu, effort| {
-                            let me = me.clone();
-                            let label = crate::model_picker::effort_label(effort.as_deref());
-                            let checked = effort == current;
-                            menu.item(crate::style::menu_item(label).checked(checked).on_click(move |_, _, cx| {
-                                me.update(cx, |this, cx| {
-                                    this.bot.effort = effort.clone();
-                                    cx.notify();
-                                })
-                                .ok();
-                            }))
-                        })
-                    }
-                })
-        });
+        let model_picker = self.render_model_picker(cx);
 
         let access_menu = Button::new("bot-access")
             .outline()
@@ -454,15 +420,18 @@ impl Render for BotDialog {
                     .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
             );
 
+        // A new bot asks only for a face, a name and its model; the rest is
+        // there when it is edited.
+        let editing = self.editing;
         div()
             .flex()
             .flex_col()
-            .gap(layout::SPACE_3)
+            .gap(layout::SPACE_4)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(layout::SPACE_3)
+                    .gap(layout::SPACE_4)
                     .child(avatar_picker)
                     .child(
                         div()
@@ -471,35 +440,48 @@ impl Render for BotDialog {
                             .flex()
                             .flex_col()
                             .gap(layout::SPACE_2)
+                            .when(!editing, |this| {
+                                this.child(div().text_size(TEXT).text_color(theme.muted_foreground).child(t("Name")))
+                            })
                             .child(Input::new(&self.name).text_size(TEXT))
-                            .child(Input::new(&self.description).text_size(TEXT)),
+                            .when(editing, |this| this.child(Input::new(&self.description).text_size(TEXT))),
                     ),
             )
-            .child(field(
-                "Instructions",
-                Some("Sent at the start of each of its conversations."),
-                div()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.input)
-                    .child(Textarea::new(&self.instructions).text_size(TEXT).appearance(false).bordered(false)),
-                cx,
-            ))
-            .child(field(
-                "Agent and model",
-                None,
+            .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(layout::SPACE_2)
-                    .child(agent_menu)
-                    .child(model_menu)
-                    .children(effort_menu)
-                    .child(access_menu),
-                cx,
-            ))
-            .child(field("Working folder", None, folder, cx))
+                    .flex_col()
+                    .gap(layout::SPACE_1)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(layout::SPACE_3)
+                            .child(div().w(px(56.)).flex_none().text_size(TEXT).text_color(theme.muted_foreground).child(t("Model")))
+                            .child(model_picker)
+                            .when(editing, |this| this.child(div().flex_1()).child(access_menu)),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("What it runs on unless a chat picks another.")),
+                    ),
+            )
+            .when(editing, |this| {
+                this.child(field(
+                    "Instructions",
+                    Some("Sent at the start of each of its conversations."),
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.input)
+                        .child(Textarea::new(&self.instructions).text_size(TEXT).appearance(false).bordered(false)),
+                    cx,
+                ))
+                .child(field("Working folder", None, folder, cx))
+            })
             .when_some(self.memory.as_ref().map(|(_, editor)| editor.clone()), |this, memory| {
                 this.child(field(
                     "Memory",

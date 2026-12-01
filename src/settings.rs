@@ -1025,7 +1025,7 @@ impl Settings {
     }
 
     fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = format!("custom-{}", uuid::Uuid::new_v4());
+        let id = crate::ids::new(crate::ids::AGENT);
         self.open_agent_editor(&id, "", None, window, cx);
         if let Some(editor) = &mut self.agent_editor {
             editor.new_protocol = Some(agl::agents::Protocol::Acp);
@@ -1039,8 +1039,8 @@ impl Settings {
             return;
         }
         let source = editor.id.clone();
-        let base = source.split_once("-profile-").map_or(source.as_str(), |(base, _)| base);
-        editor.id = format!("{base}-profile-{}", uuid::Uuid::new_v4());
+        // What it copies is noted when it is saved, not in its id.
+        editor.id = crate::ids::new(crate::ids::AGENT);
         editor.source = Some(source.clone());
         let title = tf("{name} (copy)", &[("name", editor.name.read(cx).value().trim().to_string())]);
         editor.name.update(cx, |input, cx| {
