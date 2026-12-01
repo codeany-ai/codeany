@@ -855,16 +855,16 @@ impl Engine {
                     opts.cwd = reply["path"].as_str().map(std::path::PathBuf::from);
                 }
             }
-            let meta = agl_bridge::backend(machine.as_deref())
-                .open_session(name, opts)
+            let backend = agl_bridge::backend(machine.as_deref());
+            let meta = backend.open_session(name, opts)
                 .await
                 .map_err(|err| format!("{err:#}"))?;
+            let mut events = backend.subscribe(meta.id.clone()).await.map_err(|err| format!("{err:#}"))?;
             this.update(cx, |this, cx| {
                 if this.s().thread(id).is_none() {
-                    agl_bridge::backend(machine.as_deref()).close(meta.id);
+                    backend.close(meta.id);
                     return Err("thread is gone".into());
                 }
-                let mut events = agl_bridge::backend(machine.as_deref()).subscribe(meta.id.clone());
                 let task = cx.spawn(async move |this, cx| {
                     while let Some(event) = events.next().await {
                         if this.update(cx, |this, cx| this.apply_event(id, event, cx)).is_err() {

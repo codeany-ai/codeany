@@ -268,7 +268,10 @@ impl Worktree {
         // Join with the separator of the device that owns the checkout.
         let separator = git.path_separator.to_string();
         let repo = git.repo.to_string_lossy();
-        let folder = repo.trim_end_matches(git.path_separator).rsplit(git.path_separator).next().filter(|f| !f.is_empty()).unwrap_or("repo");
+        // Git for Windows can return forward slashes in its repository path.
+        let separator_on_owner = |c| c == git.path_separator || (git.path_separator == '\\' && c == '/');
+        let folder = repo.trim_end_matches(separator_on_owner).rsplit(separator_on_owner)
+            .next().filter(|f| !f.is_empty()).unwrap_or("repo");
         let mut path = git.shared_worktrees.as_ref().unwrap_or(&git.worktrees).clone().into_os_string();
         path.push(&separator);
         if by_thread {
@@ -1796,6 +1799,22 @@ mod handoff_tests {
 #[cfg(test)]
 mod worktree_plan_tests {
     use super::*;
+
+    #[test]
+    fn uses_the_remote_windows_repository_name_with_either_separator() {
+        for repo in [r"C:\dev\project", "C:/dev/project"] {
+            let git = crate::git::ProjectGit {
+                repo: repo.into(),
+                worktrees: r"C:\cache\worktrees\project".into(),
+                shared_worktrees: Some(r"C:\cache\worktrees".into()),
+                path_separator: '\\',
+                branch: None,
+                branches: Vec::new(),
+            };
+            let worktree = Worktree::from_project(&git, 23, "fix");
+            assert_eq!(worktree.path.to_string_lossy(), format!(r"C:\cache\worktrees\{}\project", worktree.id));
+        }
+    }
 
     #[test]
     fn names_the_branch_after_the_title() {

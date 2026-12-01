@@ -313,7 +313,13 @@ pub fn test_agent(agent: String, extra_args: Vec<String>) -> impl Future<Output 
                 },
             )
             .await?;
-        let mut events = local.subscribe(meta.id.clone());
+        let mut events = match local.subscribe(meta.id.clone()).await {
+            Ok(events) => events,
+            Err(err) => {
+                local.close(meta.id);
+                return Err(err);
+            }
+        };
         let turn = uuid::Uuid::new_v4().to_string();
         let sent = local.prompt(&meta.id, &turn, TEST_PROMPT.into(), "queue").await;
         let answer = match sent {
@@ -638,8 +644,28 @@ pub enum ConnState {
 
 struct Sub {
     senders: Vec<mpsc::UnboundedSender<AgentEvent>>,
-    /// The newest event seen, to fill in what a dropped connection missed.
+    /// All listeners wait for the first wire subscription before submitting a prompt.
+    ready: Arc<tokio::sync::OnceCell<()>>,
     last_seq: u64,
+    /// Live events may arrive before history while a dropped connection catches up.
+    replay: Option<Vec<EventEnvelope>>,
+}
+
+impl Sub {
+    fn deliver(&mut self, envelope: &EventEnvelope) {
+        if envelope.seq > self.last_seq {
+            self.last_seq = envelope.seq;
+            self.senders.retain(|tx| tx.unbounded_send(envelope.event.clone()).is_ok());
+        }
+    }
+
+    fn caught_up(&mut self, mut history: Vec<EventEnvelope>) {
+        history.extend(self.replay.take().unwrap_or_default());
+        history.sort_by_key(|envelope| envelope.seq);
+        for envelope in history {
+            self.deliver(&envelope);
+        }
+    }
 }
 
 type Pending = HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>>;
@@ -937,24 +963,25 @@ impl Backend {
     }
 
     /// Every event of one session, from now on, across reconnects.
-    pub fn subscribe(&self, session_id: String) -> mpsc::UnboundedReceiver<AgentEvent> {
-        let (tx, rx) = mpsc::unbounded();
-        let first = {
-            let mut subs = self.shared.subs.lock().unwrap();
-            let sub = subs.entry(session_id.clone()).or_insert_with(|| Sub {
-                senders: Vec::new(),
-                last_seq: 0,
-            });
-            sub.senders.push(tx);
-            sub.senders.len() == 1
-        };
-        if first {
-            let shared = self.shared.clone();
-            runtime().spawn(async move {
-                let _ = shared.subscribe(&session_id, false).await;
-            });
-        }
-        rx
+    pub fn subscribe(&self, session_id: String) -> impl Future<Output = Result<mpsc::UnboundedReceiver<AgentEvent>>> + Send + 'static {
+        let shared = self.shared.clone();
+        spawn(async move {
+            let (tx, rx) = mpsc::unbounded();
+            let ready = {
+                let mut subs = shared.subs.lock().unwrap();
+                let sub = subs.entry(session_id.clone()).or_insert_with(|| Sub {
+                    senders: Vec::new(),
+                    ready: Arc::new(tokio::sync::OnceCell::new()),
+                    last_seq: 0,
+                    replay: None,
+                });
+                sub.senders.retain(|tx| !tx.is_closed());
+                sub.senders.push(tx);
+                sub.ready.clone()
+            };
+            ready.get_or_try_init(|| shared.follow(&session_id, None)).await?;
+            Ok(rx)
+        })
     }
 
     /// mode: `queue`, or `steer` to inject into the running turn.
@@ -1061,14 +1088,25 @@ impl Shared {
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         *self.out.lock().unwrap() = Some(out_tx);
+        let followed: Vec<_> = self.subs.lock().unwrap().iter_mut()
+            .filter(|(_, sub)| sub.ready.initialized())
+            .map(|(id, sub)| {
+                sub.replay = Some(Vec::new());
+                (id.clone(), sub.last_seq)
+            })
+            .collect();
         self.state.send_replace(ConnState::Connected);
-
-        // Sessions followed before the drop: subscribe again, catch up.
-        let followed: Vec<String> = self.subs.lock().unwrap().keys().cloned().collect();
-        for session_id in followed {
+        // The reader must keep polling to answer the subscription and history RPCs.
+        let mut restoring = tokio::task::JoinSet::new();
+        for (id, after) in followed {
             let shared = self.clone();
-            tokio::spawn(async move {
-                let _ = shared.subscribe(&session_id, true).await;
+            restoring.spawn(async move {
+                if let Err(err) = shared.follow(&id, Some(after)).await {
+                    if let Some(sub) = shared.subs.lock().unwrap().get_mut(&id) {
+                        sub.caught_up(Vec::new());
+                    }
+                    eprintln!("codeany: could not restore session events: {err:#}");
+                }
             });
         }
 
@@ -1116,39 +1154,30 @@ impl Shared {
     fn deliver(&self, envelope: EventEnvelope) {
         let mut subs = self.subs.lock().unwrap();
         let Some(sub) = subs.get_mut(&envelope.session_id) else { return };
-        if envelope.seq <= sub.last_seq {
-            return;
-        }
-        sub.last_seq = envelope.seq;
-        sub.senders
-            .retain(|tx| tx.unbounded_send(envelope.event.clone()).is_ok());
-        if sub.senders.is_empty() {
-            subs.remove(&envelope.session_id);
+        if let Some(replay) = &mut sub.replay {
+            replay.push(envelope);
+        } else {
+            sub.deliver(&envelope);
+            if sub.senders.is_empty() {
+                subs.remove(&envelope.session_id);
+            }
         }
     }
 
-    /// Follow a session's events. `catch_up` replays what happened since the
-    /// last event seen; otherwise only newer events count.
-    async fn subscribe(&self, session_id: &str, catch_up: bool) -> Result<()> {
+    /// Start following at the current position, or replay since a previous connection.
+    async fn follow(&self, session_id: &str, after: Option<u64>) -> Result<()> {
         self.call("subscribe", json!({ "session_id": session_id })).await?;
-        let after = match self.subs.lock().unwrap().get(session_id) {
-            Some(sub) => sub.last_seq,
-            None => return Ok(()),
+        let params = match after {
+            Some(seq) => json!({ "session_id": session_id, "after_seq": seq }),
+            None => json!({ "session_id": session_id, "limit": 1 }),
         };
-        let params = if catch_up && after > 0 {
-            json!({ "session_id": session_id, "after_seq": after })
-        } else {
-            json!({ "session_id": session_id, "limit": 1 })
-        };
-        let missed: Vec<EventEnvelope> =
+        let history: Vec<EventEnvelope> =
             serde_json::from_value(self.call("session.history", params).await?)?;
-        if catch_up && after > 0 {
-            for envelope in missed {
-                self.deliver(envelope);
-            }
-        } else if let Some(newest) = missed.last() {
-            let mut subs = self.subs.lock().unwrap();
-            if let Some(sub) = subs.get_mut(session_id) {
+        let mut subs = self.subs.lock().unwrap();
+        if let Some(sub) = subs.get_mut(session_id) {
+            if after.is_some() {
+                sub.caught_up(history);
+            } else if let Some(newest) = history.last() {
                 sub.last_seq = sub.last_seq.max(newest.seq);
             }
         }
@@ -1213,6 +1242,31 @@ impl Shared {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reconnect_delivers_history_and_concurrent_live_events_once_in_order() {
+    let event = |seq: u64| EventEnvelope {
+        session_id: "session".into(),
+        seq,
+        ts: 0,
+        event: AgentEvent::Status { status: seq.to_string() },
+    };
+    let (tx, mut rx) = mpsc::unbounded();
+    let mut sub = Sub {
+        senders: vec![tx],
+        ready: Default::default(),
+        last_seq: 1,
+        replay: Some(vec![event(3), event(4)]),
+    };
+    sub.caught_up(vec![event(2), event(3)]);
+    sub.deliver(&event(4));
+    sub.deliver(&event(5));
+    for expected in 2..=5 {
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Status {status}) if status == expected.to_string()));
+    }
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(test)]
@@ -1300,7 +1354,7 @@ mod live_tests {
             },
         ))
         .unwrap();
-        let mut events = agl.subscribe(meta.id.clone());
+        let mut events = block_on(agl.subscribe(meta.id.clone())).unwrap();
         for prompt in [
             "Run `ls` with your shell tool, then reply with exactly: DONE",
             "What file did you see? Reply with just the file name.",
