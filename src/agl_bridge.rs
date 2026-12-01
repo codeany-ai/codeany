@@ -990,6 +990,20 @@ impl Backend {
         }
     }
 
+    /// Finish closing the predecessor of a fresh session. Repeating a close
+    /// whose reply was lost succeeds when the session is already gone.
+    pub async fn close_for_reset(&self, id: &str) -> Result<()> {
+        let sessions: Vec<SessionMeta> = serde_json::from_value(self.call("session.list", json!({})).await?)?;
+        if let Some(session) = sessions.iter().find(|s| s.id == id) {
+            if session.tasks.iter().any(|task| task.running()) || matches!(session.status.as_str(), "starting" | "running" | "waiting") {
+                bail!("the previous session still has work running");
+            }
+            self.call("session.close", json!({ "session_id": id })).await?;
+        }
+        self.shared.subs.lock().unwrap().remove(id);
+        Ok(())
+    }
+
     /// Open the session called `name`, creating it on first use. `resume`
     /// attaches a new session to an existing native conversation.
     pub fn open_session(

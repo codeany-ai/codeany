@@ -760,14 +760,15 @@ impl Engine {
     }
 
     /// Open the thread's agl session and subscribe to it; the session id.
-    fn open_session(&mut self, id: u64, cx: &mut Cx<Self>) -> Task<Result<String, String>> {
+    fn open_session(&mut self, id: u64, fresh: Option<String>, cx: &mut Cx<Self>) -> Task<Result<String, String>> {
         let s = self.s();
         let Some(thread) = s.thread(id) else {
             return Task::ready(Err("thread is gone".into()));
         };
         let machine = thread.machine.clone();
         let agent = thread.agent.clone();
-        let name = thread.session_name();
+        let name = thread.session_name(fresh.as_deref());
+        let previous = fresh.as_ref().and_then(|_| s.sessions.get(&id)).map(|s| (s.id.clone(), s.machine.clone()));
         // Another device's thread with no project works in a folder of its own
         // there, as one here does; a device too old to make one uses its home.
         let remote_dir = thread.machine.clone().filter(|_| thread.project.is_none()).map(|machine| {
@@ -785,7 +786,7 @@ impl Engine {
             model: thread.model.clone(),
             effort: thread.effort.clone(),
             access: thread.access.clone(),
-            resume: thread.native_ids.get(&thread.agent).cloned(),
+            resume: if fresh.is_some() { None } else { thread.native_ids.get(&thread.agent).cloned() },
             // Only this machine's agents take the arguments set here.
             extra_args: if thread.machine.is_none() {
                 s.store.agent_args.get(&thread.agent).cloned().unwrap_or_default()
@@ -858,6 +859,9 @@ impl Engine {
                 }
             }
             let backend = agl_bridge::backend(machine.as_deref());
+            if let Some((id, previous_machine)) = previous {
+                agl_bridge::backend(previous_machine.as_deref()).close_for_reset(&id).await.map_err(|err| format!("{err:#}"))?;
+            }
             let meta = backend.open_session(name, opts)
                 .await
                 .map_err(|err| format!("{err:#}"))?;
@@ -867,9 +871,26 @@ impl Engine {
                     backend.close(meta.id);
                     return Err("thread is gone".into());
                 }
+                if let Some(epoch) = fresh {
+                    let mut s = this.sm();
+                    let thread = s.thread_mut(id).expect("thread checked above");
+                    thread.session_epoch = Some(epoch);
+                    thread.native_ids.clear();
+                    let seen = thread.items.len();
+                    thread.seen.values_mut().for_each(|n| *n = seen);
+                    thread.seen.insert(thread.agent.clone(), seen);
+                    thread.context = None;
+                    s.store.save();
+                }
+                let source = meta.id.clone();
                 let task = cx.spawn(async move |this, cx| {
                     while let Some(event) = events.next().await {
-                        if this.update(cx, |this, cx| this.apply_event(id, event, cx)).is_err() {
+                        let current = this.update(cx, |this, cx| {
+                            if !this.s().sessions.get(&id).is_some_and(|session| session.id == source) { return false; }
+                            this.apply_event(id, event, cx);
+                            true
+                        });
+                        if !current.unwrap_or(false) {
                             break;
                         }
                     }
@@ -902,29 +923,16 @@ impl Engine {
         // the agent leaves the thread so far behind, which stays shown.
         let fresh = !running
             && s.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(|p| matches!(p.state, PromptState::Waiting) && p.message.fresh);
-        if fresh {
-            // A fresh session closes the old one. Its background work can
-            // still be running after the turn that started it returned.
-            if s.has_running_task(id) { return; }
-            if let Some(session) = s.sessions.remove(&id) {
-                agl_bridge::backend(session.machine.as_deref()).close(session.id);
-            }
-            if let Some(thread) = s.thread_mut(id) {
-                thread.native_ids.clear();
-                let seen = thread.items.len();
-                let agent = thread.agent.clone();
-                thread.seen.values_mut().for_each(|n| *n = seen);
-                thread.seen.insert(agent, seen);
-                thread.context = None;
-            }
+        if fresh && s.has_running_task(id) {
+            return;
         }
         let context = match s.thread(id) {
-            Some(thread) if !running => thread.handoff_context().unwrap_or_default(),
+            Some(thread) if !fresh && !running => thread.handoff_context().unwrap_or_default(),
             Some(_) => String::new(),
             None => return,
         };
         let machine = s.thread(id).and_then(|t| t.machine.clone());
-        let session = s.live_agl_session(id).map(|s| s.id.clone());
+        let session = s.live_agl_session(id).filter(|_| !fresh).map(|s| s.id.clone());
         // A new session here learns about the other devices and the command
         // that reaches them.
         let briefing = if machine.is_none() && session.is_none() && !running {
@@ -959,7 +967,7 @@ impl Engine {
         let prefix = briefing + &persona + &context;
         pending.state = PromptState::Sending;
         drop(s);
-        let open = session.map_or_else(|| self.open_session(id, cx), |session| Task::ready(Ok(session)));
+        let open = session.map_or_else(|| self.open_session(id, fresh.then(|| turn_id.clone()), cx), |session| Task::ready(Ok(session)));
         let mode = if running { "steer" } else { "queue" };
         cx.spawn(async move |this, cx| {
             // An agent on another device cannot open files from this one:
@@ -1148,6 +1156,7 @@ impl Engine {
                 thread.machine_name = None;
                 thread.items.clear();
                 thread.native_ids.clear();
+                thread.session_epoch = None;
                 thread.seen.clear();
                 thread.context = None;
                 let mut s = self.sm();

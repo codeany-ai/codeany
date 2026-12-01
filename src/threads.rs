@@ -394,6 +394,10 @@ pub struct Thread {
     /// Each agent's own conversation id, to resume it in a fresh agl session.
     #[serde(default)]
     pub native_ids: HashMap<String, String>,
+    /// The prompt that reset this thread. Its agents open new SDK sessions
+    /// without disturbing any others that still have background work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_epoch: Option<String>,
     /// How many items each agent has seen; a handoff sends it the rest.
     #[serde(default)]
     pub seen: HashMap<String, usize>,
@@ -639,6 +643,7 @@ impl Thread {
             model: None,
             effort: None,
             native_ids: HashMap::new(),
+            session_epoch: None,
             seen: HashMap::new(),
             worktree: None,
             start_branch: None,
@@ -750,6 +755,7 @@ impl Thread {
             model: self.model.clone(),
             effort: self.effort.clone(),
             native_ids: self.native_ids.clone(),
+            session_epoch: self.session_epoch.clone(),
             seen: self.seen.clone(),
             worktree: self.worktree.clone(),
             start_branch: self.start_branch.clone(),
@@ -764,8 +770,11 @@ impl Thread {
         }
     }
 
-    pub fn session_name(&self) -> String {
-        format!("codeany:{}:{}", self.id, self.agent)
+    pub fn session_name(&self, fresh_turn: Option<&str>) -> String {
+        match fresh_turn.or(self.session_epoch.as_deref()) {
+            Some(epoch) => format!("codeany:{}:{}:{}", self.id, self.agent, epoch),
+            None => format!("codeany:{}:{}", self.id, self.agent),
+        }
     }
 
     /// Switch to another agent or model, marking the point in the transcript.
@@ -794,9 +803,11 @@ impl Thread {
     /// The part of the conversation the current agent has not seen, as a
     /// transcript to prepend to its next prompt.
     pub fn handoff_context(&self) -> Option<String> {
-        let start = self.seen.get(&self.agent).copied().unwrap_or(0);
+        let seen = self.seen.get(&self.agent).copied().unwrap_or(0).min(self.items.len());
+        let unseen = &self.items[seen..];
+        let start = unseen.iter().rposition(|item| matches!(item, ChatItem::User(message) if message.fresh)).unwrap_or(0);
         let mut lines = Vec::new();
-        for item in self.items.iter().skip(start) {
+        for item in &unseen[start..] {
             match item {
                 ChatItem::User(message) => lines.push(format!("User: {}", message.prompt())),
                 ChatItem::Assistant(text) => lines.push(format!("Assistant: {text}")),
@@ -1942,6 +1953,24 @@ mod handoff_tests {
         let context = thread.handoff_context().unwrap();
         assert!(!context.contains("User: hi"), "codex already saw the first turn");
         assert!(context.contains("hello from claude"));
+    }
+
+    #[test]
+    fn a_fresh_prompt_starts_new_named_sessions_for_every_agent() {
+        let mut thread = Thread::new(None, "codex".into(), "full".into());
+        let original = thread.session_name(None);
+        turn(&mut thread, "obsolete request", "obsolete answer");
+        let fresh = thread.session_name(Some("scheduled-1"));
+        assert_ne!(fresh, original);
+        thread.session_epoch = Some("scheduled-1".into());
+        thread.items.push(ChatItem::User(UserMessage { text: "new task".into(), fresh: true, ..Default::default() }));
+        let mut restored: Thread = serde_json::from_value(serde_json::to_value(&thread).unwrap()).unwrap();
+        assert_eq!(restored.session_name(None), fresh);
+        restored.switch("new agent".into(), None, "Codex".into(), "New".into());
+        let context = restored.handoff_context().unwrap();
+        assert!(context.contains("new task") && !context.contains("obsolete"));
+        restored.switch("codex".into(), None, "New".into(), "Codex".into());
+        assert_eq!(restored.session_name(None), fresh);
     }
 
 }
