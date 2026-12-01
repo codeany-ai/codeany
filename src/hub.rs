@@ -221,10 +221,30 @@ impl Shared {
         self.sessions.get(&id).filter(|s| s.agent == thread.agent && s.machine == thread.machine)
     }
 
+    /// A private chat owns the choices shown in its composer. Its current
+    /// topic may still be finishing a turn with the previous choices.
+    fn changed_private_chat(&self, id: u64) -> Option<&Thread> {
+        let topic = self.thread(id)?;
+        let chat = self.thread(topic.member_of?).filter(|chat| chat.is_bot_chat() && chat.bot == topic.bot)?;
+        (topic.agent != chat.agent || topic.model != chat.model || topic.effort != chat.effort || topic.access != chat.access)
+            .then_some(chat)
+    }
+
+    fn sync_private_topic(&mut self, id: u64) -> bool {
+        let Some(chat) = self.changed_private_chat(id) else { return false };
+        let (agent, model, effort, access) = (chat.agent.clone(), chat.model.clone(), chat.effort.clone(), chat.access.clone());
+        let topic = self.thread_mut(id).expect("the topic was found");
+        set_bot_model(topic, &agent, &model);
+        topic.effort = effort;
+        topic.access = access;
+        true
+    }
+
     pub fn can_steer(&self, id: u64) -> bool {
         self.running.contains(&id)
             // A scheduled prompt requesting a fresh session waits until the current turn is idle.
             && self.pending_prompts.get(&id).and_then(VecDeque::front).is_none_or(|p| !p.message.fresh)
+            && self.changed_private_chat(id).is_none()
             && (self.remote_steer.contains(&id)
                 || self.live_agl_session(id).is_some_and(|s| s.features.iter().any(|f| f == "steer")))
     }
@@ -921,11 +941,15 @@ impl Engine {
         }
         // A message that starts a new session (a scheduled run's, so set):
         // the agent leaves the thread so far behind, which stays shown.
-        let fresh = !running
-            && s.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(|p| matches!(p.state, PromptState::Waiting) && p.message.fresh);
+        let Some(pending) = s.pending_prompts.get(&id).and_then(VecDeque::front) else { return };
+        if !matches!(pending.state, PromptState::Waiting) {
+            return;
+        }
+        let fresh = !running && pending.message.fresh;
         if fresh && s.has_running_task(id) {
             return;
         }
+        let changed_settings = !running && s.sync_private_topic(id);
         let context = match s.thread(id) {
             Some(thread) if !fresh && !running => thread.handoff_context().unwrap_or_default(),
             Some(_) => String::new(),
@@ -933,6 +957,11 @@ impl Engine {
         };
         let machine = s.thread(id).and_then(|t| t.machine.clone());
         let session = s.live_agl_session(id).filter(|_| !fresh).map(|s| s.id.clone());
+        // Reopen the same named session and await its configuration before
+        // sending. A failed reopen must take that path again on retry.
+        if changed_settings && !fresh {
+            s.sessions.remove(&id);
+        }
         // A new session here learns about the other devices and the command
         // that reaches them.
         let briefing = if machine.is_none() && session.is_none() && !running {
@@ -956,18 +985,13 @@ impl Engine {
             }
             _ => String::new(),
         };
-        let Some(pending) = s.pending_prompts.get_mut(&id).and_then(VecDeque::front_mut) else {
-            return;
-        };
-        if !matches!(pending.state, PromptState::Waiting) {
-            return;
-        }
+        let pending = s.pending_prompts.get_mut(&id).and_then(VecDeque::front_mut).expect("waiting prompt checked above");
         let turn_id = pending.turn_id.clone();
         let mut message = pending.message.clone();
         let prefix = briefing + &persona + &context;
         pending.state = PromptState::Sending;
         drop(s);
-        let open = session.map_or_else(|| self.open_session(id, fresh.then(|| turn_id.clone()), cx), |session| Task::ready(Ok(session)));
+        let open = session.filter(|_| !changed_settings).map_or_else(|| self.open_session(id, fresh.then(|| turn_id.clone()), cx), |session| Task::ready(Ok(session)));
         let mode = if running { "steer" } else { "queue" };
         cx.spawn(async move |this, cx| {
             // An agent on another device cannot open files from this one:
@@ -1213,15 +1237,6 @@ impl Engine {
             .is_none_or(|w| s.store.workspaces.iter().any(|ws| &ws.id == w && Some(&ws.device) == s.thread(id).map(|t| &t.machine)));
         let session = s.live_agl_session(id).map(|session| (session.id.clone(), session.machine.clone()));
         let Some(thread) = s.thread_mut(id) else { return Err("thread is gone".into()) };
-        // The private chat's composer changes the bot's settings for
-        // future topics. Carry only fields this edit actually changed.
-        let bot_edits = thread.bot.as_ref().filter(|_| thread.is_bot_chat()).map(|id| (
-            id.clone(),
-            (thread.agent != patch.agent).then(|| patch.agent.clone()),
-            (thread.model != patch.model).then(|| patch.model.clone()),
-            (thread.effort != patch.effort).then(|| patch.effort.clone()),
-            (thread.access != patch.access).then(|| patch.access.clone()),
-        ));
         let mut configure = (None, None, None);
         if patch.agent != thread.agent || patch.model != thread.model {
             let from_label = params["from_label"].as_str().map(str::to_string).unwrap_or_else(|| {
@@ -1248,14 +1263,6 @@ impl Engine {
         thread.settled = patch.settled;
         if workspace_here {
             thread.workspace = patch.workspace;
-        }
-        if let Some((id, agent, model, effort, access)) = bot_edits
-            && let Some(bot) = s.store.bots.iter_mut().find(|bot| bot.id == id)
-        {
-            if let Some(value) = agent { bot.agent = value; }
-            if let Some(value) = model { bot.model = value; }
-            if let Some(value) = effort { bot.effort = value; }
-            if let Some(value) = access { bot.access = value; }
         }
         s.store.save();
         drop(s);
@@ -1733,18 +1740,15 @@ impl Engine {
     pub fn save_bot(&mut self, bot: Bot, cx: &mut Cx<Self>) {
         let mut s = self.sm();
         bots::write_profile(&bot);
-        let (persona_changed, folder_changed) = match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
-            Some(old) => {
-                let changed = bots::persona(old, "", bots::Setting::Private) != bots::persona(&bot, "", bots::Setting::Private);
-                let moved = old.folder != bot.folder;
-                *old = bot.clone();
-                (changed, moved)
-            }
+        let previous = match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
+            Some(old) => Some(std::mem::replace(old, bot.clone())),
             None => {
                 s.store.bots.insert(0, bot.clone());
-                (false, false)
+                None
             }
         };
+        let persona_changed = previous.as_ref().is_some_and(|old| bots::persona(old, "", bots::Setting::Private) != bots::persona(&bot, "", bots::Setting::Private));
+        let folder_changed = previous.as_ref().is_some_and(|old| old.folder != bot.folder);
         let ids: Vec<u64> = s.store.threads.iter().filter(|t| t.bot.as_deref() == Some(&bot.id)).map(|t| t.id).collect();
         for id in ids {
             cx.emit(HubEvent::ThreadChanged(id));
@@ -1756,6 +1760,8 @@ impl Engine {
                 if let Some(group) = &mut thread.group {
                     group.folder = bot.folder.clone();
                 }
+                update_private_chat_defaults(thread, previous.as_ref(), &bot);
+                continue;
             }
             let private = thread.member_of;
             if busy {
@@ -1763,18 +1769,18 @@ impl Engine {
             }
             // New instructions take a new session, which starts with them,
             // and a new folder one there; the agent resumes its conversation.
-            let moved = folder_changed && private.and_then(|c| s.thread(c)).is_some_and(|t| t.is_bot_chat());
+            let private_topic = private.and_then(|c| s.thread(c)).is_some_and(|t| t.is_bot_chat());
+            let moved = folder_changed && private_topic;
             if (persona_changed || moved) && let Some(session) = s.sessions.remove(&id) {
                 agl_bridge::backend(session.machine.as_deref()).close(session.id);
             }
+            if private_topic {
+                // Let the next turn compare this topic with its private chat
+                // and reconfigure its existing named session when necessary.
+                continue;
+            }
             let Some(thread) = s.thread_mut(id) else { continue };
-            let from = crate::threads::agent_name(&thread.agent);
-            let to = crate::threads::agent_name(&bot.agent);
-            let (from, to) = (
-                thread.model.clone().map_or(from.clone(), |m| format!("{from} · {m}")),
-                bot.model.clone().map_or(to.clone(), |m| format!("{to} · {m}")),
-            );
-            thread.switch(bot.agent.clone(), bot.model.clone(), from, to);
+            set_bot_model(thread, &bot.agent, &bot.model);
             thread.effort = bot.effort.clone();
             thread.access = bot.access.clone();
         }
@@ -2953,6 +2959,10 @@ fn next_topic(s: &mut Shared, chat: u64, me: &Bot, from: usize) -> (u64, String)
         None => {
             let title = group.messages.get(from).map(|m| topic_title(&m.text)).unwrap_or_default();
             let mut topic = bot_thread(me, format!("{} · {title}", me.name));
+            topic.agent.clone_from(&thread.agent);
+            topic.model.clone_from(&thread.model);
+            topic.effort.clone_from(&thread.effort);
+            topic.access.clone_from(&thread.access);
             // It works in its chat's workspace.
             topic.project = None;
             topic.member_of = Some(chat);
@@ -2982,6 +2992,30 @@ fn bot_chat_thread(bot: &Bot) -> Thread {
     thread.project = None;
     thread.group = Some(bots::Chat { bots: vec![bot.id.clone()], folder: bot.folder.clone(), ..Default::default() });
     thread
+}
+
+fn set_bot_model(thread: &mut Thread, agent: &str, model: &Option<String>) {
+    if thread.agent == agent && thread.model == *model {
+        return;
+    }
+    let label = |id: &str, model: Option<&str>| {
+        let name = crate::threads::agent_name(id);
+        model.map_or_else(|| name.clone(), |m| format!("{name} · {m}"))
+    };
+    let from = label(&thread.agent, thread.model.as_deref());
+    thread.switch(agent.to_owned(), model.clone(), from, label(agent, model.as_deref()));
+}
+
+/// A model choice (including its effort) and an access choice follow the
+/// bot's edited defaults independently until customized in this chat.
+fn update_private_chat_defaults(thread: &mut Thread, previous: Option<&Bot>, bot: &Bot) {
+    if previous.is_none_or(|old| old.agent == thread.agent && old.model == thread.model && old.effort == thread.effort) {
+        set_bot_model(thread, &bot.agent, &bot.model);
+        thread.effort.clone_from(&bot.effort);
+    }
+    if previous.is_none_or(|old| old.access == thread.access) {
+        thread.access.clone_from(&bot.access);
+    }
 }
 
 /// Turn bots' private chats from before topics, each a thread of its own,
@@ -3116,6 +3150,80 @@ fn turn_answer(items: &[ChatItem]) -> (Option<String>, Option<String>) {
 mod bot_tests {
     // Not `super::*`: gpui's `test` attribute would shadow the standard one.
     use super::{ChatItem, chat_messages, merge_folder, turn_answer};
+
+    #[test]
+    fn private_chat_choices_reach_existing_and_new_topics_without_changing_the_bot() {
+        use super::{Bot, Engine, Shared, Store, bot_chat_thread, bot_thread, next_topic};
+        use crate::{live, rt};
+        use std::{cell::RefCell, rc::Rc};
+
+        let _feed = live::lock_test_feed();
+        let bot = Bot::new("Ada".into(), "A".into(), "codex".into(), "ask".into());
+        let chat = bot_chat_thread(&bot);
+        let id = chat.id;
+        let mut group = bot_chat_thread(&bot);
+        group.bot = None;
+        let mut member = bot_thread(&bot, "A group topic".into());
+        member.member_of = Some(group.id);
+        let group_member = member.id;
+        let mut state = Shared::new(Store::default());
+        state.store.bots.push(bot.clone());
+        state.store.threads.extend([chat, group, member]);
+        let (topic, _) = next_topic(&mut state, id, &bot, 0);
+        state.thread_mut(topic).unwrap().items.push(ChatItem::User("previous turn".into()));
+        let shared = Rc::new(RefCell::new(state));
+        let engine = rt::Model::new(Rc::new(|_| {}), |_| {}, |_| Engine {
+            shared: shared.clone(), publishing: false, migrating_servers: Default::default(),
+        });
+        let mut patch = live::Patch::of(shared.borrow().thread(id).unwrap());
+        patch.agent = "claude".into();
+        patch.model = Some("sonnet".into());
+        patch.effort = Some("high".into());
+        patch.access = "read_only".into();
+        engine.update(|engine, cx| engine.patch(id, &serde_json::to_value(patch).unwrap(), cx).unwrap());
+
+        let mut s = shared.borrow_mut();
+        assert_eq!(s.store.bot(&bot.id).unwrap().access, "ask");
+        assert_eq!(s.store.bot(&bot.id).unwrap().agent, "codex");
+        assert!(!s.sync_private_topic(group_member));
+        s.running.insert(topic);
+        s.remote_steer.insert(topic);
+        assert!(!s.can_steer(topic), "a queued message must wait for its new access level");
+        s.running.remove(&topic);
+        assert!(s.sync_private_topic(topic));
+        assert!(!s.sync_private_topic(topic));
+        assert!(s.thread(topic).unwrap().handoff_context().unwrap().contains("previous turn"));
+        s.thread_mut(id).unwrap().group.as_mut().unwrap().new_topic = true;
+        let (next, _) = next_topic(&mut s, id, &bot, 0);
+        assert_ne!(topic, next);
+        for id in [topic, next] {
+            let t = s.thread(id).unwrap();
+            assert_eq!((t.agent.as_str(), t.model.as_deref(), t.effort.as_deref(), t.access.as_str()),
+                ("claude", Some("sonnet"), Some("high"), "read_only"));
+        }
+    }
+
+    #[test]
+    fn edited_bot_defaults_preserve_custom_private_chat_choices() {
+        use super::{Bot, bot_chat_thread, update_private_chat_defaults};
+        let old = Bot::new("Ada".into(), "A".into(), "codex".into(), "ask".into());
+        let mut new = old.clone();
+        new.agent = "claude".into();
+        new.model = Some("sonnet".into());
+        new.effort = Some("high".into());
+        new.access = "edit".into();
+
+        let mut chat = bot_chat_thread(&old);
+        chat.access = "read_only".into();
+        update_private_chat_defaults(&mut chat, Some(&old), &new);
+        assert_eq!(chat.access, "read_only");
+        assert_eq!((chat.agent, chat.model, chat.effort), (new.agent.clone(), new.model.clone(), new.effort.clone()));
+
+        let mut chat = bot_chat_thread(&old);
+        chat.model = Some("private".into());
+        update_private_chat_defaults(&mut chat, Some(&old), &new);
+        assert_eq!((chat.agent.as_str(), chat.model.as_deref(), chat.effort, chat.access), ("codex", Some("private"), None, new.access));
+    }
 
     #[test]
     fn a_fresh_queued_prompt_cannot_steer_the_current_session() {

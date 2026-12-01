@@ -1276,6 +1276,10 @@ impl AgentPanel {
     fn sync_machine(&mut self, cx: &mut Context<Self>) {
         let machine = self.context_machine();
         if self.agents_machine == machine {
+            // A different chat on the same device can have a different agent.
+            if self.agents.is_some() {
+                self.show_agents(cx);
+            }
             return;
         }
         self.agents_machine = machine.clone();
@@ -1412,7 +1416,7 @@ impl AgentPanel {
                 picker.set_agents(&offered, cx);
                 picker.set_favorites(favorites, cx);
                 // Load the agent's models for its label and efforts.
-                if let Some(agent) = agent {
+                if let Some(agent) = agent.filter(|id| !id.is_empty()) {
                     picker.ensure_models(&agent, cx);
                 }
             });
@@ -1468,10 +1472,7 @@ impl AgentPanel {
     ) {
         match event {
             ModelPickerEvent::Select { agent, model, effort, done } => {
-                self.choose_model(agent.clone(), model.clone(), cx);
-                if let Some(effort) = effort {
-                    self.set_effort(effort.clone(), cx);
-                }
+                self.choose_model(agent.clone(), model.clone(), effort.clone(), cx);
                 // Picking a model leaves the picker open for its effort;
                 // picking the effort (or a model without any) closes it.
                 if *done {
@@ -1530,12 +1531,13 @@ impl AgentPanel {
 
     /// Pick the agent and model: for the open thread (a handoff when the
     /// agent changes), or for the next new one.
-    fn choose_model(&mut self, agent: String, model: Option<String>, cx: &mut Context<Self>) {
+    fn choose_model(&mut self, agent: String, model: Option<String>, effort: Option<Option<String>>, cx: &mut Context<Self>) {
         // The default model is the one with no explicit choice.
         let model = model.filter(|m| m != "default");
+        let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
         let active = {
             let s = self.s();
-            self.active.filter(|id| s.thread(*id).is_some_and(|t| !t.items.is_empty() || s.pending_prompts.contains_key(id)))
+            self.active.filter(|id| private_chat || s.thread(*id).is_some_and(|t| !t.items.is_empty() || s.pending_prompts.contains_key(id)))
         };
         if let Some(id) = active {
             let Some((from_agent, from_model)) = self.s().thread(id).map(|t| (t.agent.clone(), t.model.clone())) else {
@@ -1548,23 +1550,22 @@ impl AgentPanel {
             }
             self.follow_to_bottom();
         }
-        self.agent = Some(agent.clone());
-        self.model = model.clone();
-        self.sm().store.agent = Some(agent.clone());
-        self.sm().store.model = model;
-        self.picker.update(cx, |picker, cx| picker.ensure_models(&agent, cx));
-        self.s().store.save();
-        cx.notify();
-    }
-
-    fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
-        self.effort = effort.clone();
-        self.sm().store.effort = effort.clone();
-        if let Some(id) = self.active {
-            if let Some(mut thread) = self.thread_mut(id) {
-                thread.effort = effort.clone();
+        if let Some(effort) = &effort
+            && let Some(mut thread) = self.active.and_then(|id| self.thread_mut(id))
+        {
+            thread.effort = effort.clone();
+        }
+        if !private_chat {
+            self.agent = Some(agent.clone());
+            self.model = model.clone();
+            self.sm().store.agent = Some(agent.clone());
+            self.sm().store.model = model;
+            if let Some(effort) = effort {
+                self.effort = effort.clone();
+                self.sm().store.effort = effort;
             }
         }
+        self.picker.update(cx, |picker, cx| picker.ensure_models(&agent, cx));
         self.s().store.save();
         cx.notify();
     }
@@ -1585,8 +1586,10 @@ impl AgentPanel {
     }
 
     fn set_access(&mut self, access: &str, cx: &mut Context<Self>) {
-        self.access = access.to_string();
-        self.sm().store.access = access.to_string();
+        if !self.active_thread().is_some_and(|thread| thread.is_bot_chat()) {
+            self.access = access.to_string();
+            self.sm().store.access = access.to_string();
+        }
         // The open thread changes too; agl keeps the conversation.
         if let Some(id) = self.active {
             if let Some(mut thread) = self.thread_mut(id) {
@@ -4498,6 +4501,7 @@ impl AgentPanel {
         // A group chat runs no agent of its own: its bots work, each in its
         // own thread, and anything written goes to all of them.
         let group = thread.filter(|t| t.group.is_some());
+        let show_agent_controls = !thread.is_some_and(Thread::is_group_chat);
         let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
         let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
         let composer = self.composer.read(cx).value();
@@ -4514,7 +4518,7 @@ impl AgentPanel {
             None => (self.agent.clone(), self.model.clone(), self.effort.clone()),
         };
         let agent_picker = match (&self.agents, agent) {
-            _ if group.is_some() => div().into_any_element(),
+            _ if !show_agent_controls => div().into_any_element(),
             (None, _) => div()
                 .px_2()
                 .text_size(TEXT)
@@ -4653,7 +4657,7 @@ impl AgentPanel {
         let branch = has_project.then(|| self.render_branch_picker(cx)).flatten();
         let bar_empty = offline_device.is_none() && project_picker.is_none();
 
-        let access = self.access.clone();
+        let access = thread.map_or(&self.access, |t| &t.access).clone();
         let access_picker = Button::new("access-picker")
             .ghost()
             .small().h(layout::CONTROL)
@@ -4932,7 +4936,7 @@ impl AgentPanel {
                                 )
                             })
                     })
-                    .when(group.is_none(), |this| this.child(access_picker))
+                    .when(show_agent_controls, |this| this.child(access_picker))
                     .child(div().flex_1())
                     .when(will_queue && can_send, |this| {
                         this.child(

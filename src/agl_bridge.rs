@@ -1038,8 +1038,10 @@ impl Backend {
                         json!({
                             "session_id": meta.id,
                             "access": opts.access,
-                            "model": opts.model,
-                            "effort": opts.effort,
+                            // In session.configure, null keeps the current option
+                            // and an empty string restores the agent's default.
+                            "model": opts.model.unwrap_or_default(),
+                            "effort": opts.effort.unwrap_or_default(),
                         }),
                     )
                     .await?;
