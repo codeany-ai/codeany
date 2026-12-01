@@ -35,20 +35,32 @@ impl AgentPanel {
 
     /// The agents a bot can run on: this device's, turned on and installed
     /// (bots run here).
-    fn bot_agents(&self) -> Vec<agl::protocol::AgentInfo> {
+    fn bot_agents(&self) -> Option<Result<Vec<agl::protocol::AgentInfo>, String>> {
         let enabled = self.s().store.enabled_agents.clone();
-        self.local_agents()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|a| a.available && enabled.contains(&a.id))
-            .collect()
+        self.local_agents_result().map(|result| {
+            result.map(|agents| agents.into_iter().filter(|a| a.available && enabled.contains(&a.id)).collect())
+        })
+    }
+
+    pub(super) fn refresh_bot_agents(&self, cx: &mut Context<Self>) {
+        if let Some((dialog, _)) = &self.bot_dialog {
+            let agents = self.bot_agents();
+            let favorites = self.s().store.favorites.clone();
+            dialog.update(cx, |dialog, cx| dialog.set_agents(agents, favorites, cx));
+        }
     }
 
     /// Make a bot, or edit bot `id`.
     pub(crate) fn open_bot_dialog(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let bot = id.and_then(|id| self.s().store.bot(&id).cloned());
         let editing = bot.is_some();
-        let agents = self.bot_agents();
+        let agents = match self.bot_agents() {
+            detected @ Some(Ok(_)) => detected,
+            _ => {
+                self.detect_agents(None, cx);
+                None
+            }
+        };
         let favorites = self.s().store.favorites.clone();
         // A new bot starts on what the composer runs on.
         let default = (self.agent.clone(), self.model.clone(), self.effort.clone());

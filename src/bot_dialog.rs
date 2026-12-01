@@ -50,10 +50,59 @@ pub struct BotDialog {
     memory: Option<(String, Entity<TextareaState>)>,
     /// The agents to run it on.
     agents: Vec<AgentInfo>,
+    agent_notice: Option<String>,
+    composer_default: (Option<String>, Option<String>, Option<String>),
     /// Its agent, model and effort, picked as a conversation's are.
     picker: Entity<ModelPicker>,
     picker_open: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+fn select_initial_agent(
+    bot: &mut Bot,
+    agents: &[AgentInfo],
+    default: &(Option<String>, Option<String>, Option<String>),
+) {
+    if !bot.agent.is_empty() {
+        return;
+    }
+    if let Some(preferred) = &default.0
+        && agents.iter().any(|info| &info.id == preferred)
+    {
+        bot.agent.clone_from(preferred);
+        bot.model.clone_from(&default.1);
+        bot.effort.clone_from(&default.2);
+    } else if let Some(first) = agents.first() {
+        bot.agent.clone_from(&first.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentInfo, Bot, select_initial_agent};
+
+    #[test]
+    fn delayed_agent_detection_initializes_a_new_bot_once() {
+        let agent = |id| -> AgentInfo {
+            serde_json::from_value(serde_json::json!({ "id": id, "available": true })).unwrap()
+        };
+        let agents = [agent("codex"), agent("claude")];
+        let default = (Some("claude".into()), Some("opus".into()), Some("high".into()));
+        let mut bot = Bot::new("Reviewer".into(), String::new(), String::new(), "ask".into());
+        select_initial_agent(&mut bot, &[], &default);
+        assert!(bot.agent.is_empty());
+        select_initial_agent(&mut bot, &agents, &default);
+        assert_eq!((&*bot.agent, bot.model.as_deref(), bot.effort.as_deref()), ("claude", Some("opus"), Some("high")));
+
+        bot.agent = "codex".into();
+        bot.model = Some("my-choice".into());
+        select_initial_agent(&mut bot, &agents, &default);
+        assert_eq!((&*bot.agent, bot.model.as_deref()), ("codex", Some("my-choice")));
+
+        let mut bot = Bot::new("Reviewer".into(), String::new(), String::new(), "ask".into());
+        select_initial_agent(&mut bot, &agents[..1], &default);
+        assert_eq!((&*bot.agent, bot.model, bot.effort), ("codex", None, None));
+    }
 }
 
 impl EventEmitter<BotDialogEvent> for BotDialog {}
@@ -65,7 +114,7 @@ impl BotDialog {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         bot: Option<Bot>,
-        agents: Vec<AgentInfo>,
+        agents: Option<Result<Vec<AgentInfo>, String>>,
         favorites: Vec<(String, String)>,
         default: (Option<String>, Option<String>, Option<String>),
         default_access: String,
@@ -85,26 +134,10 @@ impl BotDialog {
             (text, editor)
         });
         let bot = bot.unwrap_or_else(|| {
-            let (default_agent, default_model, default_effort) = default;
-            let known = default_agent.as_ref().filter(|a| agents.iter().any(|info| &info.id == *a)).cloned();
-            let agent = known.clone().or_else(|| agents.first().map(|info| info.id.clone())).unwrap_or_default();
             let avatar = bots::AVATARS[(crate::threads::now_secs() as usize) % bots::AVATARS.len()];
-            let mut bot = Bot::new(String::new(), avatar.into(), agent, default_access);
-            // The composer's model goes with its agent.
-            if known.is_some() {
-                bot.model = default_model;
-                bot.effort = default_effort;
-            }
-            bot
+            Bot::new(String::new(), avatar.into(), String::new(), default_access)
         });
-        let picker = cx.new(|cx| {
-            let mut picker = ModelPicker::new(window, cx);
-            picker.set_agents(&agents, cx);
-            if !bot.agent.is_empty() {
-                picker.ensure_models(&bot.agent, cx);
-            }
-            picker
-        });
+        let picker = cx.new(|cx| ModelPicker::new(window, cx));
         let input = |value: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = SharedString::from(placeholder.to_string());
             let value = value.to_string();
@@ -133,8 +166,12 @@ impl BotDialog {
             // Model names and efforts arrive as the picker loads them.
             cx.observe(&picker, |_, _, cx| cx.notify()),
         ];
-        let mut dialog = Self { bot, editing, name, description, instructions, memory, agents, picker, picker_open: false, _subscriptions };
-        dialog.set_favorites(favorites, cx);
+        let mut dialog = Self {
+            bot, editing, name, description, instructions, memory,
+            agents: Vec::new(), agent_notice: None, composer_default: default, picker,
+            picker_open: false, _subscriptions,
+        };
+        dialog.set_agents(agents, favorites, cx);
         dialog
     }
 
@@ -160,6 +197,30 @@ impl BotDialog {
             ModelPickerEvent::OpenAgentSettings => cx.emit(BotDialogEvent::OpenAgentSettings),
             ModelPickerEvent::SignIn { command } => cx.emit(BotDialogEvent::SignIn(command.clone())),
         }
+        cx.notify();
+    }
+
+    pub fn set_agents(
+        &mut self,
+        result: Option<Result<Vec<AgentInfo>, String>>,
+        favorites: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.agents, self.agent_notice) = match result {
+            Some(Ok(agents)) => (agents, None),
+            Some(Err(err)) => (Vec::new(), Some(err)),
+            None => (Vec::new(), Some(t("Detecting agents…").to_owned())),
+        };
+        if !self.editing {
+            select_initial_agent(&mut self.bot, &self.agents, &self.composer_default);
+        }
+        self.picker.update(cx, |picker, cx| {
+            picker.set_agents(&self.agents, cx);
+            if !self.bot.agent.is_empty() {
+                picker.ensure_models(&self.bot.agent, cx);
+            }
+        });
+        self.set_favorites(favorites, cx);
         cx.notify();
     }
 
@@ -236,7 +297,8 @@ impl BotDialog {
     fn render_model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         if self.agents.is_empty() {
-            return div().text_size(TEXT).text_color(theme.muted_foreground).child(t("No agent enabled")).into_any_element();
+            let notice = self.agent_notice.clone().unwrap_or_else(|| t("No agent enabled").into());
+            return div().text_size(TEXT).text_color(theme.muted_foreground).child(notice).into_any_element();
         }
         let agent_name = self
             .agents

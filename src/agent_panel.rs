@@ -1445,6 +1445,9 @@ impl AgentPanel {
                 }
             }
             HubEvent::AgentsDetected(machine) => {
+                if machine.is_none() {
+                    self.refresh_bot_agents(cx);
+                }
                 if &self.agents_machine == machine {
                     self.show_agents(cx);
                 }
