@@ -501,10 +501,6 @@ pub fn read_memory_at(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-pub fn write_memory(bot: &str, text: &str) {
-    write_memory_at(&memory_path(bot), text);
-}
-
 fn write_memory_at(path: &std::path::Path, text: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

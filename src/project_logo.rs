@@ -238,4 +238,3 @@ pub fn logo_candidates(project: &Path) -> Vec<(PathBuf, LogoFormat)> {
         .map(|(_, _, path, format)| (path, format))
         .collect()
 }
-
