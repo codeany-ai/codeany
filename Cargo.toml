@@ -1,6 +1,6 @@
 [package]
 name = "codeany"
-version = "0.1.22"
+version = "0.1.23"
 edition = "2024"
 description = "A local-first coding agent"
 license = "MIT"
