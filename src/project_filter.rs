@@ -22,7 +22,6 @@ pub enum ProjectSelection {
     #[default]
     All,
     Project(PathBuf),
-    ChatsOnly,
 }
 
 impl ProjectSelection {
@@ -30,7 +29,6 @@ impl ProjectSelection {
         match self {
             Self::All => true,
             Self::Project(path) => project == Some(path.as_path()),
-            Self::ChatsOnly => project.is_none(),
         }
     }
 }
@@ -67,8 +65,6 @@ impl ProjectFilter {
             InputEvent::PressEnter { .. } => {
                 if let Some(first) = this.matches(cx).into_iter().next() {
                     cx.emit(ProjectFilterEvent::Pick(ProjectSelection::Project(first)));
-                } else if this.matches_chats_only(cx) {
-                    cx.emit(ProjectFilterEvent::Pick(ProjectSelection::ChatsOnly));
                 }
             }
             _ => {}
@@ -97,11 +93,6 @@ impl ProjectFilter {
             input.focus(window, cx);
         });
         cx.notify();
-    }
-
-    fn matches_chats_only(&self, cx: &App) -> bool {
-        let query = self.input.read(cx).value().trim().to_lowercase();
-        t("Chats only").to_lowercase().contains(&query)
     }
 
     fn matches(&self, cx: &App) -> Vec<PathBuf> {
@@ -150,8 +141,7 @@ impl Render for ProjectFilter {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectFilterEvent::Pick(ProjectSelection::All)))),
             );
         }
-        let show_chats_only = self.matches_chats_only(cx);
-        if matches.is_empty() && !show_chats_only {
+        if matches.is_empty() {
             list = list.child(
                 div()
                     .px(layout::SPACE_2)
@@ -179,17 +169,6 @@ impl Render for ProjectFilter {
                     )
                     .child(check(selected))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(ProjectFilterEvent::Pick(ProjectSelection::Project(pick.clone()))))),
-            );
-        }
-
-        if show_chats_only {
-            let selected = self.selected == ProjectSelection::ChatsOnly;
-            list = list.child(
-                row("chats-only".into(), selected)
-                    .child(Icon::new(IconName::MessageCircle).size(ICON).text_color(theme.muted_foreground))
-                    .child(div().flex_1().child(t("Chats only")))
-                    .child(check(selected))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectFilterEvent::Pick(ProjectSelection::ChatsOnly)))),
             );
         }
 

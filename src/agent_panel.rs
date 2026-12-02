@@ -76,6 +76,32 @@ fn capitalize(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Which section the Agent sidebar currently shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarTab {
+    Projects,
+    Chats,
+    Bots,
+}
+
+impl SidebarTab {
+    fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("chats" | "chat") => Self::Chats,
+            Some("bots") => Self::Bots,
+            _ => Self::Projects,
+        }
+    }
+
+    fn as_setting(self) -> &'static str {
+        match self {
+            Self::Projects => "projects",
+            Self::Chats => "chats",
+            Self::Bots => "bots",
+        }
+    }
+}
+
 /// What a tab in the header shows.
 pub struct ChatTab {
     /// The thread it shows; `None` for a new thread.
@@ -197,8 +223,7 @@ pub struct AgentPanel {
     closed_tabs: Vec<u64>,
     /// Threads whose expired-cache warning was set aside.
     stale_dismissed: HashSet<u64>,
-    projects_expanded: bool,
-    ungrouped_expanded: bool,
+    sidebar_tab: SidebarTab,
     /// Archived threads are listed at the foot of the sidebar, folded.
     archived_expanded: bool,
     /// The background tasks above the composer are listed one by one.
@@ -246,8 +271,6 @@ pub struct AgentPanel {
     /// Whether the transcript is wide enough for the question rail beside
     /// its text (as last laid out).
     rail_fits: bool,
-    /// The Bots section of the sidebar is open.
-    bots_expanded: bool,
     /// The dialog making or editing a bot, while it is up.
     bot_dialog: Option<(Entity<crate::bot_dialog::BotDialog>, Subscription)>,
     /// The dialog starting or editing a group chat, while it is up.
@@ -283,13 +306,8 @@ impl AgentPanel {
                     ProjectFilterEvent::Pick(selection) => {
                         this.shown_project = selection.clone();
                         this.all_flat_threads = false;
-                        match selection {
-                            ProjectSelection::Project(project) => {
-                                this.projects_expanded = true;
-                                this.expanded_projects.insert(project.clone());
-                            }
-                            ProjectSelection::ChatsOnly => this.ungrouped_expanded = true,
-                            ProjectSelection::All => {}
+                        if let ProjectSelection::Project(project) = selection {
+                            this.expanded_projects.insert(project.clone());
                         }
                         this.project_filter_open = false;
                     }
@@ -385,6 +403,7 @@ impl AgentPanel {
         };
         let machine = store.workspaces.iter().find(|w| Some(&w.id) == workspace.as_ref()).and_then(|w| w.device.clone());
         let (agent, model, effort, access) = (store.agent.clone(), store.model.clone(), store.effort.clone(), store.access.clone());
+        let sidebar_tab = SidebarTab::from_setting(store.tab.as_deref());
         drop(borrowed);
         let entity_id = cx.entity_id();
         {
@@ -417,8 +436,7 @@ impl AgentPanel {
             picker_open: false,
             closed_tabs: Vec::new(),
             stale_dismissed: HashSet::new(),
-            projects_expanded: true,
-            ungrouped_expanded: true,
+            sidebar_tab,
             archived_expanded: false,
             tasks_expanded: false,
             tasks_tick: None,
@@ -450,7 +468,6 @@ impl AgentPanel {
             chat_top: 0,
             rail_hover: None,
             rail_fits: false,
-            bots_expanded: true,
             bot_dialog: None,
             group_dialog: None,
             group_scroll: ScrollHandle::new(),
@@ -2149,7 +2166,7 @@ impl AgentPanel {
         let id = self.workspace.clone();
         self.name_project(id, &dir, &name, cx);
         self.s().store.save();
-        self.projects_expanded = true;
+        self.set_sidebar_tab(SidebarTab::Projects, cx);
         self.expanded_projects.insert(dir.clone());
         self.new_thread_in_project(Some(dir), window, cx);
         cx.refresh_windows();
@@ -2740,6 +2757,56 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    pub(crate) fn sidebar_tab(&self) -> SidebarTab {
+        if self.sidebar_tab == SidebarTab::Bots && !self.workspace_has_bots() {
+            SidebarTab::Projects
+        } else {
+            self.sidebar_tab
+        }
+    }
+
+    pub(crate) fn set_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        let tab = if tab == SidebarTab::Bots && !self.workspace_has_bots() {
+            SidebarTab::Projects
+        } else {
+            tab
+        };
+        if self.sidebar_tab != tab {
+            self.sidebar_tab = tab;
+            self.project_filter_open = false;
+            self.sm().store.tab = Some(tab.as_setting().into());
+            self.s().store.save();
+            cx.notify();
+        }
+    }
+
+    /// `(running, unread)` state for a sidebar tab in the active workspace.
+    pub(crate) fn sidebar_tab_badge(&self, tab: SidebarTab) -> (bool, bool) {
+        if self.device_reach().is_some_and(|(_, r)| r != crate::live::Reach::Connected) {
+            return (false, false);
+        }
+        match tab {
+            SidebarTab::Bots => self.bots_tab_badge(),
+            SidebarTab::Projects | SidebarTab::Chats => {
+                let want_project = tab == SidebarTab::Projects;
+                let s = self.s();
+                let mut running = false;
+                let mut unread = false;
+                for t in s.store.threads.iter().filter(|t| {
+                    !t.settled
+                        && !t.is_bot_space()
+                        && t.project.is_some() == want_project
+                        && s.is_visible_thread(t)
+                        && self.in_active_workspace(t)
+                }) {
+                    running |= s.running.contains(&t.id);
+                    unread |= s.unread.contains(&t.id);
+                }
+                (running, unread)
+            }
+        }
+    }
+
     pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.report();
         self.follow_workspace_device();
@@ -2748,6 +2815,7 @@ impl AgentPanel {
             return notice;
         }
         let theme = cx.theme().clone();
+        let tab = self.sidebar_tab();
 
         // Threads, as one list per project.
         enum Entry<'a> {
@@ -2760,7 +2828,7 @@ impl AgentPanel {
                 }
             }
         }
-        // One workspace at a time, picked at the top: its projects and chats.
+        // One workspace at a time, picked at the top: its projects, chats, or bots.
         let shared = self.shared.clone();
         let shared = shared.borrow();
         let active_threads = || {
@@ -2778,9 +2846,12 @@ impl AgentPanel {
 
         // One project picked in the filter menu: only it, opened.
         let selection = &self.shown_project;
-        let chats_only = *selection == ProjectSelection::ChatsOnly;
         let mut list = div()
-            .id("project-list")
+            .id(match tab {
+                SidebarTab::Projects => "project-list",
+                SidebarTab::Chats => "chat-list",
+                SidebarTab::Bots => "bot-list",
+            })
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -2840,34 +2911,19 @@ impl AgentPanel {
             list
         };
 
-        let section_header = |projects: bool, cx: &Context<Self>| {
-            let (id, label, expanded) = if projects {
-                ("projects-section", "Projects", self.projects_expanded)
-            } else {
-                ("chats-section", "Chats", self.ungrouped_expanded)
-            };
+        let section_header = |id: &'static str, label: &'static str| {
             div().flex_none().h(layout::SIDEBAR_NAV_ROW).flex().items_center()
                 .px(layout::SIDEBAR_ROW_INSET)
                 .child(
-                    div().id(id).flex_1().h_full().flex().items_center().gap(layout::SPACE_1)
+                    div().id(id).flex_1().h_full().flex().items_center()
                         .text_size(TEXT).text_color(theme.muted_foreground)
-                        .cursor_pointer().hover(|this| this.text_color(theme.foreground))
-                        .child(t(label))
-                        .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let expanded = if projects {
-                                &mut this.projects_expanded
-                            } else {
-                                &mut this.ungrouped_expanded
-                            };
-                            *expanded = !*expanded;
-                            cx.notify();
-                        })),
+                        .child(t(label)),
                 )
         };
 
+        if tab == SidebarTab::Projects {
         list = list.child(
-            section_header(true, cx)
+            section_header("projects-section", "Projects")
                 .child(self.render_project_filter(cx))
                 .child(
                     icon_button("add-project", IconName::FolderPlus)
@@ -2876,7 +2932,7 @@ impl AgentPanel {
                 ),
         );
 
-        if self.projects_expanded && !chats_only && shared.store.flat_project_threads {
+        if shared.store.flat_project_threads {
             let workspace = shared.store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref());
             let mut entries: Vec<_> = active_threads()
                 .filter(|thread| thread.project.as_ref().is_some_and(|path| {
@@ -2891,7 +2947,7 @@ impl AgentPanel {
                     .text_color(theme.muted_foreground).child(t(label)));
             }
             list = push_entries(self, list, None, &entries, false, true, cx);
-        } else if self.projects_expanded && !chats_only {
+        } else {
             // Ordered, so equal timestamps never reshuffle from one frame to the next.
             let mut groups: std::collections::BTreeMap<Option<PathBuf>, Vec<Entry>> = Default::default();
             for thread in active_threads() {
@@ -3074,61 +3130,68 @@ impl AgentPanel {
                 );
             }
         }
-
-        if selection.includes(None) {
+        } else if tab == SidebarTab::Chats {
             list = list.child(
-                section_header(false, cx)
+                section_header("chats-section", "Chats")
                     .id("chats-section-row")
-                    .group("chats-section")
-                    .mt(layout::SPACE_3)
                     .child(
-                        div()
-                            .id("chats-section-actions")
-                            .flex_none()
-                            .invisible()
-                            .group_hover("chats-section", |this| this.visible())
-                            .child(
-                                icon_button("new-unprojected-thread", IconName::SquarePen)
-                                    .accessibility_label(t("New Thread"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.ungrouped_expanded = true;
-                                        this.new_thread_in_project(None, window, cx);
-                                    }))
-                                    .app_tooltip(t("New Thread")),
-                            ),
+                        icon_button("new-unprojected-thread", IconName::SquarePen)
+                            .accessibility_label(t("New Thread"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_thread_in_project(None, window, cx);
+                            }))
+                            .app_tooltip(t("New Thread")),
                     ),
             );
-            if self.ungrouped_expanded {
-                let mut chats: Vec<_> = active_threads().filter(|thread| thread.project.is_none()).collect();
-                chats.sort_by_key(|thread| (std::cmp::Reverse(thread.updated_at), thread.id));
-                let chats: Vec<_> = chats.into_iter().map(Entry::Thread).collect();
-                if chats.is_empty() {
-                    list = list.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
-                        .text_color(theme.muted_foreground).child(t("No chats yet")));
-                } else {
-                    list = push_entries(self, list, None, &chats, false, false, cx);
-                }
+            let mut chats: Vec<_> = active_threads().filter(|thread| thread.project.is_none()).collect();
+            chats.sort_by_key(|thread| (std::cmp::Reverse(thread.updated_at), thread.id));
+            let chats: Vec<_> = chats.into_iter().map(Entry::Thread).collect();
+            if chats.is_empty() {
+                list = list.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
+                    .text_color(theme.muted_foreground).child(t("No chats yet")));
+            } else {
+                list = push_entries(self, list, None, &chats, false, false, cx);
             }
+        } else {
+            // ---- Bots: their private chats and group chats.
+            list = self.render_bots_section(list, cx);
         }
 
-        // ---- Bots: their private chats and group chats.
-        list = self.render_bots_section(list, cx);
-
         // ---- Archived threads: out of the lists above, kept until deleted.
-        let mut archived: Vec<Entry> =
-            shared.store
+        let mut archived: Vec<Entry> = match tab {
+            SidebarTab::Projects => shared
+                .store
                 .threads
                 .iter()
                 .filter(|t| {
                     t.settled
                         && t.member_of.is_none()
                         && t.group.is_none()
+                        && !t.is_bot_space()
+                        && t.project.is_some()
+                        && selection.includes(t.project.as_deref())
                         && shared.is_visible_thread(t)
                         && self.in_active_workspace(t)
                 })
-                .filter(|t| t.is_bot_chat() || selection.includes(t.project.as_deref()))
                 .map(Entry::Thread)
-                .collect();
+                .collect(),
+            SidebarTab::Chats => shared
+                .store
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.settled
+                        && t.member_of.is_none()
+                        && t.group.is_none()
+                        && !t.is_bot_space()
+                        && t.project.is_none()
+                        && shared.is_visible_thread(t)
+                        && self.in_active_workspace(t)
+                })
+                .map(Entry::Thread)
+                .collect(),
+            SidebarTab::Bots => Vec::new(),
+        };
         if !archived.is_empty() {
             archived.sort_by(|a, b| b.updated().cmp(&a.updated()));
             list = list.child(

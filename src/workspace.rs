@@ -8,9 +8,9 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, kbd::Kbd,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, kbd::Kbd,
     popover::Popover,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::ContextMenuExt as _,
     notification::{Notification, NotificationType},
@@ -26,7 +26,7 @@ use crate::{
     CloseTab, NewTab, NewThread, NextTab, OpenFolder, PrevTab, ReopenTab, SelectLastTab,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, OpenSettings, OpenSurface, RefreshProject, Save, Search,
     OpenEditor, ToggleGitPanel, ToggleSidebar, ToggleTerminal,
-    agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon},
+    agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon, SidebarTab},
     search_palette::{self, SearchPalette, SearchPaletteEvent, Target},
     file_tree::{FileTree, FileTreeEvent},
     git::{self, RepoSnapshot},
@@ -1643,52 +1643,125 @@ impl Workspace {
         sidebar.when(self.mode == Mode::Agent, |this| this.child(self.render_sidebar_footer(cx)))
     }
 
-    /// Settings and the optional app update in the sidebar footer.
+    /// Bottom pill navigation in the Agent sidebar: Projects / Chats / Bots
+    /// on the left, Settings (and the optional app update) on the right.
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let panel = self.agent_panel.read(cx);
+        let current = panel.sidebar_tab();
+        let has_bots = panel.workspace_has_bots();
+        let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
+        let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
+        let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
         let update = cx
             .try_global::<crate::updater::AvailableUpdate>()
             .and_then(|update| update.0.clone())
             .filter(|_| self.mode == Mode::Agent);
+
+        let pill = || {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.sidebar_border)
+                .bg(theme.foreground.opacity(0.035))
+        };
+
+        let tab = |id: &'static str, title: &'static str, icon: Icon, target: SidebarTab, (running, unread): (bool, bool)| {
+            let selected = current == target;
+            let icon_el = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon.size(ICON))
+                .when(!selected && (running || unread), |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(-2.))
+                            .right(px(-4.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if running { theme.success } else { theme.primary }),
+                    )
+                });
+            div().flex_1().min_w_0().child(
+                chrome_button(id)
+                    .w_full()
+                    .rounded(layout::CONTROL)
+                    .child(icon_el)
+                    .text_color(theme.muted_foreground)
+                    .when(selected, |button| {
+                        button
+                            .custom(ButtonCustomVariant::new(cx).active(theme.list_active))
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_color(theme.foreground)
+                    })
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(t(title))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_panel.update(cx, |panel, cx| panel.set_sidebar_tab(target, cx));
+                        cx.notify();
+                    }))
+                    .app_tooltip(t(title)),
+            )
+        };
+
         div()
-            .h(px(52.))
+            .h(px(60.))
             .flex_none()
-            .px(layout::SIDEBAR_INSET)
+            .px(layout::SPACE_3)
             .flex()
             .items_center()
             .gap(layout::SPACE_2)
             .child(
-                Button::new("open-settings")
-                    .ghost()
-                    .h(layout::CONTROL)
-                    .px_2()
-                    .gap_2()
-                    .text_color(theme.muted_foreground)
-                    .app_icon(IconName::Settings)
-                    .app_label(t("Settings"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)))
-                    .app_tooltip(t("Settings (⌘,)")),
+                pill()
+                    .flex_1()
+                    .min_w_0()
+                    .child(tab("sidebar-projects", "Projects", Icon::new(IconName::LayoutGrid), SidebarTab::Projects, projects_badge))
+                    .child(tab("sidebar-chats", "Chats", Icon::new(IconName::MessageSquare), SidebarTab::Chats, chats_badge))
+                    .when(has_bots, |this| {
+                        this.child(tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
+                    }),
             )
-            .child(div().flex_1())
-            .when_some(update, |this, version| {
-                // The settings icon's size, filled so a waiting update is noticed.
-                let size = crate::style::size::icon_pixels(cx);
-                this.child(
-                    chrome_button("install-update")
-                        .child(
-                            div()
-                                .size(size)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(theme.foreground)
-                                .child(Icon::new(IconName::Download).size(size * 0.62).text_color(theme.background)),
+            .child(
+                pill()
+                    .flex_none()
+                    .when_some(update, |this, version| {
+                        let size = crate::style::size::icon_pixels(cx);
+                        this.child(
+                            chrome_button("install-update")
+                                .rounded(layout::CONTROL)
+                                .child(
+                                    div()
+                                        .size(size)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(theme.foreground)
+                                        .child(Icon::new(IconName::Download).size(size * 0.62).text_color(theme.background)),
+                                )
+                                .on_click(|_, _, cx| crate::updater::check(cx))
+                                .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)])),
                         )
-                        .on_click(|_, _, _| crate::updater::check())
-                        .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)])),
-                )
-            })
+                    })
+                    .child(
+                        chrome_button("open-settings")
+                            .rounded(layout::CONTROL)
+                            .text_color(theme.muted_foreground)
+                            .app_icon(IconName::Settings)
+                            .accessibility_label(t("Settings"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)))
+                            .app_tooltip(t("Settings (⌘,)")),
+                    ),
+            )
     }
 
     /// The agent window's tabs, one per open thread, drawn like a browser's:

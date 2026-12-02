@@ -73,7 +73,7 @@ impl AgentPanel {
                 }) else { return };
                 created = Some(id);
             }
-            self.bots_expanded = true;
+            self.set_sidebar_tab(super::SidebarTab::Bots, cx);
         }
         window.close_dialog(cx);
         self.bot_dialog = None;
@@ -121,7 +121,7 @@ impl AgentPanel {
         window.close_dialog(cx);
         self.group_dialog = None;
         if let Some(chat) = chat.filter(|_| id.is_none()) {
-            self.bots_expanded = true;
+            self.set_sidebar_tab(super::SidebarTab::Bots, cx);
             self.select_thread(chat, window, cx);
         } else if matches!(event, GroupDialogEvent::NewBot) {
             self.open_bot_dialog(None, window, cx);
@@ -177,7 +177,7 @@ impl AgentPanel {
 
     /// Whether the workspace shown supports bots: this device's workspaces,
     /// or another device's workspace whose CodeAny mirrors its own bots.
-    fn workspace_has_bots(&self) -> bool {
+    pub(crate) fn workspace_has_bots(&self) -> bool {
         let s = self.s();
         let Some(ws) = s.store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()) else {
             return false;
@@ -190,6 +190,35 @@ impl AgentPanel {
                     && crate::desktop_core::client::supports_bots(machine)
             }
         }
+    }
+
+    /// `(running, unread)` state for the Bots tab badge in the active workspace.
+    pub(crate) fn bots_tab_badge(&self) -> (bool, bool) {
+        if !self.workspace_has_bots() {
+            return (false, false);
+        }
+        let bots = self.workspace_bots();
+        let s = self.s();
+        let mut running = false;
+        let mut unread = false;
+        for bot in &bots {
+            if let Some(chat) = s.store.threads.iter().find(|t| {
+                t.machine == bot.device
+                    && t.is_bot_chat()
+                    && t.group.is_some()
+                    && t.bot.as_deref() == Some(&bot.id)
+            }) {
+                running |= !s.group_busy(chat.id).is_empty();
+                unread |= s.unread.contains(&chat.id);
+            }
+        }
+        if cfg!(feature = "bot-groups") {
+            for thread in s.store.threads.iter().filter(|t| t.is_group_chat() && !t.settled && self.in_active_workspace(t)) {
+                running |= !s.group_busy(thread.id).is_empty();
+                unread |= s.unread.contains(&thread.id);
+            }
+        }
+        (running, unread)
     }
 
     fn bot_entries(&self) -> Vec<BotEntry> {
@@ -224,20 +253,17 @@ impl AgentPanel {
         entries
     }
 
-    /// The Bots section of the sidebar, under Chats.
+    /// The Bots tab of the sidebar.
     pub(crate) fn render_bots_section(&self, list: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         if !self.workspace_has_bots() {
             return list;
         }
         let theme = cx.theme().clone();
-        let expanded = self.bots_expanded;
         let icon_button = |id: &'static str, icon: IconName| {
             crate::style::chrome_button(id).child(Icon::new(icon).size(ICON)).text_color(theme.muted_foreground)
         };
         let header = div()
             .id("bots-section-row")
-            .group("bots-section")
-            .mt(layout::SPACE_3)
             .flex_none()
             .h(layout::SIDEBAR_NAV_ROW)
             .flex()
@@ -250,17 +276,9 @@ impl AgentPanel {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(layout::SPACE_1)
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
-                    .cursor_pointer()
-                    .hover(|this| this.text_color(theme.foreground))
-                    .child(t("Bots"))
-                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.bots_expanded = !this.bots_expanded;
-                        cx.notify();
-                    })),
+                    .child(t("Bots")),
             )
             .child(
                 div()
@@ -268,8 +286,6 @@ impl AgentPanel {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .invisible()
-                    .group_hover("bots-section", |this| this.visible())
                     .when(cfg!(feature = "bot-groups"), |actions| {
                         actions.child(
                             icon_button("new-group-chat", IconName::Users)
@@ -286,9 +302,6 @@ impl AgentPanel {
                     ),
             );
         let mut list = list.child(header);
-        if !expanded {
-            return list;
-        }
         let entries = self.bot_entries();
         if entries.is_empty() {
             return list.child(
