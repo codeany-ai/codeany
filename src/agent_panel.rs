@@ -729,6 +729,10 @@ impl AgentPanel {
         Ref::map(self.s(), |s| s.store.threads.as_slice())
     }
 
+    pub(crate) fn is_visible_thread(&self, thread: &Thread) -> bool {
+        self.s().is_visible_thread(thread)
+    }
+
     /// Projects opened, most recent first.
     pub fn recent_projects(&self) -> Ref<'_, [PathBuf]> {
         Ref::map(self.s(), |s| s.store.projects.as_slice())
@@ -2453,7 +2457,12 @@ impl AgentPanel {
         let mut latest: HashMap<PathBuf, u64> = HashMap::new();
         let shared = self.shared.clone();
         let shared = shared.borrow();
-        for thread in shared.store.threads.iter().filter(|t| !t.settled && !t.is_bot_space() && self.in_active_workspace(t)) {
+        for thread in shared
+            .store
+            .threads
+            .iter()
+            .filter(|t| !t.settled && !t.is_bot_space() && shared.is_visible_thread(t) && self.in_active_workspace(t))
+        {
             if let Some(project) = &thread.project {
                 let at = latest.entry(project.clone()).or_default();
                 *at = (*at).max(thread.updated_at);
@@ -2587,7 +2596,11 @@ impl AgentPanel {
     /// How many conversations are in workspace `id`.
     pub(crate) fn workspace_thread_count(&self, id: &str) -> usize {
         let s = self.s();
-        s.store.threads.iter().filter(|t| s.store.workspace_of(t).is_some_and(|w| w.id == id)).count()
+        s.store
+            .threads
+            .iter()
+            .filter(|t| s.is_visible_thread(t) && s.store.workspace_of(t).is_some_and(|w| w.id == id))
+            .count()
     }
 
     /// Make a workspace, here or on another device (`device`: its id and
@@ -2751,7 +2764,11 @@ impl AgentPanel {
         let shared = self.shared.clone();
         let shared = shared.borrow();
         let active_threads = || {
-            shared.store.threads.iter().filter(|t| !t.settled && !t.is_bot_space() && self.in_active_workspace(t))
+            shared
+                .store
+                .threads
+                .iter()
+                .filter(|t| !t.settled && !t.is_bot_space() && shared.is_visible_thread(t) && self.in_active_workspace(t))
         };
         let icon_button = |id: &'static str, icon: IconName| {
             crate::style::chrome_button(id)
@@ -3102,7 +3119,13 @@ impl AgentPanel {
             shared.store
                 .threads
                 .iter()
-                .filter(|t| t.settled && t.member_of.is_none() && t.group.is_none() && self.in_active_workspace(t))
+                .filter(|t| {
+                    t.settled
+                        && t.member_of.is_none()
+                        && t.group.is_none()
+                        && shared.is_visible_thread(t)
+                        && self.in_active_workspace(t)
+                })
                 .filter(|t| t.is_bot_chat() || selection.includes(t.project.as_deref()))
                 .map(Entry::Thread)
                 .collect();

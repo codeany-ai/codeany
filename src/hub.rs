@@ -286,6 +286,17 @@ impl Shared {
         self.unloaded_remote.contains_key(&id)
     }
 
+    /// Whether a thread has content to show in lists, matching [`crate::live`]'s
+    /// cross-device visibility rule: bot chats, threads with transcript items,
+    /// active/pending turns, or unloaded remote transcripts.
+    pub fn is_visible_thread(&self, thread: &Thread) -> bool {
+        thread.is_bot_space()
+            || !thread.items.is_empty()
+            || self.running.contains(&thread.id)
+            || self.pending_prompts.contains_key(&thread.id)
+            || self.is_remote_unloaded(thread.id)
+    }
+
     fn is_current_tab(&self, id: u64) -> bool {
         self.store.tabs.iter().any(|set| set.current() == Some(id))
     }
@@ -725,6 +736,7 @@ pub fn delete_pasted_images(images: &[std::path::PathBuf]) {
 impl Engine {
     fn new(cx: &mut Cx<Self>) -> Self {
         let mut store = Store::load();
+        let dropped_empty = store.drop_empty_threads();
         // Everything from before workspaces lands in one.
         store.ensure_workspaces(&remote::this_name());
         store.machine = store.active_workspace().and_then(|w| w.device.clone());
@@ -738,7 +750,7 @@ impl Engine {
 
         let migrated =
             migrate_bot_chats(&mut store) | link_historical_bot_work(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
-        if tidy_bot_folders(&mut store) || migrated {
+        if tidy_bot_folders(&mut store) || migrated || dropped_empty {
             store.save();
         }
 
@@ -4011,5 +4023,46 @@ mod bot_tests {
                 assert!(!s.is_remote_unloaded(gone.id));
             });
         });
+    }
+
+    #[test]
+    fn is_visible_thread_matches_cross_device_visibility() {
+        use super::{PendingPrompt, PromptState, RemoteTranscript, Shared};
+        use crate::threads::{Store, Thread, UserMessage};
+        use std::collections::VecDeque;
+
+        let mut shared = Shared::new(Store::default());
+        let mut empty = Thread::new(None, "antigravity".into(), "full".into());
+        empty.id = 91_001;
+        empty.title = "failed first turn".into();
+        assert!(!shared.is_visible_thread(&empty));
+
+        // Visible while a first prompt is queued or failed (retryable).
+        shared.pending_prompts.insert(
+            empty.id,
+            VecDeque::from([PendingPrompt {
+                turn_id: "t1".into(),
+                message: UserMessage::from("hello"),
+                state: PromptState::Failed("boom".into()),
+            }]),
+        );
+        assert!(shared.is_visible_thread(&empty));
+        shared.pending_prompts.remove(&empty.id);
+        assert!(!shared.is_visible_thread(&empty));
+
+        // Visible while running or when remote transcript is unloaded.
+        shared.running.insert(empty.id);
+        assert!(shared.is_visible_thread(&empty));
+        shared.running.remove(&empty.id);
+
+        shared.unloaded_remote.insert(empty.id, RemoteTranscript { len: 3, content: 99 });
+        assert!(shared.is_visible_thread(&empty));
+        shared.unloaded_remote.remove(&empty.id);
+
+        // Bot chats stay visible even before messages.
+        let mut bot = Thread::new(None, "claude".into(), "full".into());
+        bot.id = 91_002;
+        bot.bot = Some("bot_1".into());
+        assert!(shared.is_visible_thread(&bot));
     }
 }

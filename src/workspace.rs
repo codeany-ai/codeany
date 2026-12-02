@@ -1306,7 +1306,7 @@ impl Workspace {
         let others = threads
             .iter()
             // A bot's work in a chat is opened from the chat.
-            .filter(|thread| thread.member_of.is_none() && !thread.is_group_chat())
+            .filter(|thread| thread.member_of.is_none() && !thread.is_group_chat() && panel.is_visible_thread(thread))
             .map(|thread| {
                 let device = match thread.machine.as_deref() {
                     Some(id) => panel.machine_name(id, thread.machine_name.as_deref()),

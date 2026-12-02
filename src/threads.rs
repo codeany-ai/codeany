@@ -1669,6 +1669,14 @@ impl Store {
         self.workspaces.retain(|w| kept_here(w.device.as_deref()));
     }
 
+    /// Drop ordinary threads that have no transcript items (e.g. left over
+    /// after a first turn failed before starting and the service restarted).
+    pub(crate) fn drop_empty_threads(&mut self) -> bool {
+        let before = self.threads.len();
+        self.threads.retain(|t| t.is_bot_space() || !t.items.is_empty());
+        self.threads.len() != before
+    }
+
     /// Tell [`project_label`] what the projects are called. This device's
     /// names win where a folder of the same path is named elsewhere too.
     pub fn publish_project_names(&self) {
@@ -1774,8 +1782,15 @@ impl Store {
             eprintln!("codeany: saving scheduled tasks failed: {err}");
         }
         // A copy is cheap next to serializing every item to see what changed;
-        // that happens on the writer's thread.
-        let threads: Vec<Thread> = self.threads.iter().filter(|t| kept_here(t.machine.as_deref())).cloned().collect();
+        // that happens on the writer's thread. Ordinary threads with no items
+        // stay in memory only while their first prompt is in flight so a failed
+        // launch never leaves an empty ghost thread across restarts.
+        let threads: Vec<Thread> = self
+            .threads
+            .iter()
+            .filter(|t| kept_here(t.machine.as_deref()) && (t.is_bot_space() || !t.items.is_empty()))
+            .cloned()
+            .collect();
         if !crate::db::save_in_background(threads.clone()) {
             if let Err(err) = db.save_threads(&threads) {
                 eprintln!("codeany: saving threads failed: {err}");
@@ -2479,6 +2494,47 @@ mod other_devices_tests {
         let workspaces: Vec<Workspace> = db.setting("workspaces").unwrap();
         assert!(workspaces.iter().all(|w| w.device.as_deref() != Some("dev_mini")));
         assert_eq!(workspaces.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_ordinary_threads_are_not_persisted_and_are_dropped_on_load() {
+        let _turn = crate::live::lock_test_feed();
+        let path = std::env::temp_dir().join(format!("codeany-empty-threads-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let mut real = Thread::new(None, "claude".into(), "full".into());
+        real.id = 101;
+        real.items.push(ChatItem::User("hello".into()));
+
+        let mut ghost = Thread::new(None, "antigravity".into(), "full".into());
+        ghost.id = 102;
+        ghost.title = "failed first turn".into();
+
+        let mut bot_chat = Thread::new(None, "claude".into(), "full".into());
+        bot_chat.id = 103;
+        bot_chat.bot = Some("bot_1".into());
+        bot_chat.group = Some(crate::bots::Chat::default());
+
+        // Legacy DB already has an empty ordinary thread row.
+        let db = Db::open(&path).unwrap();
+        db.save_threads(&[real.clone(), ghost.clone(), bot_chat.clone()]).unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        let mut store = Store { threads: db.load_threads(), db: Some(db), ..Default::default() };
+        assert!(store.drop_empty_threads());
+        assert!(!store.drop_empty_threads());
+        let ids: Vec<u64> = store.threads.iter().map(|t| t.id).collect();
+        assert!(ids.contains(&real.id) && ids.contains(&bot_chat.id) && !ids.contains(&ghost.id));
+
+        // Even if an empty ordinary thread is in memory (e.g. pending first turn),
+        // Store::save() does not write it to SQLite.
+        store.threads.push(ghost.clone());
+        store.save();
+        let db = Db::open(&path).unwrap();
+        let saved: Vec<u64> = db.load_threads().iter().map(|t| t.id).collect();
+        assert!(saved.contains(&real.id) && saved.contains(&bot_chat.id) && !saved.contains(&ghost.id));
         let _ = std::fs::remove_file(&path);
     }
 }
