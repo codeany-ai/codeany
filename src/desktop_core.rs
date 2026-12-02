@@ -118,6 +118,7 @@ pub enum Action {
     EnableTask(String, bool),
     RunTask(String),
     Read(u64),
+    LoadThread(u64),
     CreateBot {
         profile: BotProfile,
         preferred_agent: Option<String>,
@@ -274,6 +275,9 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::Read(id) => {
             e.shared().borrow_mut().unread.remove(&id);
         }
+        Action::LoadThread(id) => {
+            e.load_remote_thread(id, cx);
+        }
     }
     cx.notify();
     Ok(json!({"revision":*CLOCK.borrow(),"instance":*INSTANCE,"result":result}))
@@ -312,6 +316,12 @@ pub struct Snapshot {
         Result<Vec<agl::protocol::AgentInfo>, String>,
     )>,
     pub reach: HashMap<String, Reach>,
+    #[serde(default)]
+    pub unloaded_remote: HashSet<u64>,
+    #[serde(default)]
+    pub loading_remote: HashSet<u64>,
+    #[serde(default)]
+    pub load_errors: HashMap<u64, String>,
 }
 
 #[derive(Default)]
@@ -435,6 +445,9 @@ fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory) -> Result<
             .map(|(m, a)| (m.clone(), a.clone()))
             .collect(),
         reach,
+        unloaded_remote: s.unloaded_remote.keys().copied().collect(),
+        loading_remote: s.loading_remote.clone(),
+        load_errors: s.load_errors.clone(),
     })?)
 }
 

@@ -161,10 +161,24 @@ impl Hub {
         s.pending_prompts = update.pending;
         s.notes = update.notes;
         s.unread = update.unread;
+        s.unloaded_remote = update
+            .unloaded_remote
+            .into_iter()
+            .map(|id| (id, crate::hub::RemoteTranscript { len: 1, content: 0 }))
+            .collect();
+        s.loading_remote = update.loading_remote;
+        s.load_errors = update.load_errors;
         let visible: Vec<_> = s.views.values().filter_map(|v| v.active).collect();
         for id in visible {
             if s.unread.remove(&id) {
                 let _ = client::action(Action::Read(id));
+            }
+            if s.unloaded_remote.contains_key(&id)
+                && !s.loading_remote.contains(&id)
+                && !s.load_errors.contains_key(&id)
+            {
+                s.loading_remote.insert(id);
+                let _ = client::action(Action::LoadThread(id));
             }
         }
         s.remote_steer = update.steer;
@@ -323,6 +337,9 @@ impl Hub {
     }
     pub fn run_task_now(&mut self, id: &str, cx: &mut Context<Self>) {
         self.ask(Action::RunTask(id.into()), cx);
+    }
+    pub fn load_remote_thread(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.ask(Action::LoadThread(id), cx);
     }
 }
 

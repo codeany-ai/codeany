@@ -268,6 +268,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Decline", "拒绝"),
     ("Verify", "验证"),
     ("Loading…", "正在加载…"),
+    ("Could not load conversation", "无法加载对话"),
+    ("Retry", "重试"),
     (
         "No other devices yet. Sign in to the same account on another machine, or click Connect a device and paste its authorization code.",
         "还没有其他设备。在另一台电脑上登录同一账号，或点击“连接设备”并粘贴其授权码。",
@@ -695,6 +697,8 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("Decline", "拒絕"),
     ("Verify", "驗證"),
     ("Loading…", "正在載入…"),
+    ("Could not load conversation", "無法載入對話"),
+    ("Retry", "重試"),
     (
         "No other devices yet. Sign in to the same account on another machine, or click Connect a device and paste its authorization code.",
         "還沒有其他裝置。在另一部電腦上登入同一個帳號，或按一下「連線裝置」並貼上其授權碼。",
@@ -1122,6 +1126,8 @@ pub const JA: &[(&str, &str)] = &[
     ("Decline", "拒否"),
     ("Verify", "確認"),
     ("Loading…", "読み込み中…"),
+    ("Could not load conversation", "会話を読み込めませんでした"),
+    ("Retry", "再試行"),
     (
         "No other devices yet. Sign in to the same account on another machine, or click Connect a device and paste its authorization code.",
         "ほかのデバイスはまだありません。別のコンピュータで同じアカウントにサインインするか、「デバイスを接続」をクリックして認証コードをペーストしてください。",
@@ -1549,6 +1555,8 @@ pub const KO: &[(&str, &str)] = &[
     ("Decline", "거절"),
     ("Verify", "확인"),
     ("Loading…", "불러오는 중…"),
+    ("Could not load conversation", "대화를 불러올 수 없습니다"),
+    ("Retry", "다시 시도"),
     (
         "No other devices yet. Sign in to the same account on another machine, or click Connect a device and paste its authorization code.",
         "아직 다른 기기가 없습니다. 다른 컴퓨터에서 같은 계정에 로그인하거나, ‘기기 연결’을 클릭하고 인증 코드를 붙여넣으십시오.",

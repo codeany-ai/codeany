@@ -490,6 +490,11 @@ impl AgentPanel {
         // Each project has its own tabs; show the one last active there.
         let current = self.tab_set_mut().current();
         self.active = current;
+        if let Some(id) = current
+            && self.s().thread(id).is_some_and(|t| t.machine.is_some())
+        {
+            self.request_remote_thread(id, true);
+        }
         self.sync_machine(cx);
         cx.notify();
     }
@@ -783,6 +788,9 @@ impl AgentPanel {
         self.active = Some(id);
         if self.sm().unread.remove(&id) {
             let _ = crate::desktop_core::client::action(crate::desktop_core::Action::Read(id));
+        }
+        if remote {
+            self.request_remote_thread(id, true);
         }
         // A folder on another machine is not one to open here.
         if !remote && project != self.project {
@@ -1588,7 +1596,12 @@ impl AgentPanel {
         let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
         let active = {
             let s = self.s();
-            self.active.filter(|id| private_chat || s.thread(*id).is_some_and(|t| !t.items.is_empty() || s.pending_prompts.contains_key(id)))
+            self.active.filter(|id| {
+                private_chat
+                    || s.thread(*id).is_some_and(|t| {
+                        !t.items.is_empty() || s.pending_prompts.contains_key(id) || s.is_remote_unloaded(*id)
+                    })
+            })
         };
         if let Some(id) = active {
             let Some((from_agent, from_model)) = self.s().thread(id).map(|t| (t.agent.clone(), t.model.clone())) else {
@@ -2513,6 +2526,11 @@ impl AgentPanel {
         self.sm().store.drop_foreign_tabs();
         let current = self.tab_set_mut().current();
         self.active = current;
+        if let Some(id) = current
+            && self.s().thread(id).is_some_and(|t| t.machine.is_some())
+        {
+            self.request_remote_thread(id, true);
+        }
         if self.active_thread().is_some_and(|t| !self.in_active_workspace(&t)) {
             self.new_thread(window, cx);
         }
@@ -3153,6 +3171,23 @@ impl AgentPanel {
                 .filter(|t| !t.items.is_empty() || self.s().pending_prompts.contains_key(&t.id));
             (thread.as_ref().map(|t| t.id), self.project_target(thread.as_deref()))
         };
+        if let Some(active_id) = self.active {
+            let (unloaded, loading, error) = {
+                let s = self.s();
+                (
+                    s.is_remote_unloaded(active_id),
+                    s.loading_remote.contains(&active_id),
+                    s.load_errors.get(&active_id).cloned(),
+                )
+            };
+            if unloaded {
+                self.poll_project_git(target, cx);
+                if !loading && error.is_none() {
+                    self.request_remote_thread(active_id, false);
+                }
+                return self.render_remote_loading(active_id, error, cx);
+            }
+        }
         self.poll_project_git(target, cx);
         let theme = cx.theme().clone();
         let Some(id) = id else {
@@ -3591,6 +3626,73 @@ impl AgentPanel {
             row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, cx));
         }
         row
+    }
+
+    fn request_remote_thread(&self, id: u64, force_touch: bool) {
+        let should_call = {
+            let mut s = self.sm();
+            if s.is_remote_unloaded(id) {
+                if s.loading_remote.contains(&id) {
+                    false
+                } else if force_touch || !s.load_errors.contains_key(&id) {
+                    s.load_errors.remove(&id);
+                    s.loading_remote.insert(id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                force_touch && s.thread(id).is_some_and(|t| t.machine.is_some())
+            }
+        };
+        if should_call {
+            let _ = crate::desktop_core::client::action(crate::desktop_core::Action::LoadThread(id));
+        }
+    }
+
+    fn render_remote_loading(&self, id: u64, error: Option<String>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (icon, title, detail) = match error {
+            Some(err) => (IconName::TriangleAlert, t("Could not load conversation").to_string(), Some(err)),
+            None => (IconName::Loader, t("Loading…").to_string(), None),
+        };
+        let has_error = detail.is_some();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pb(px(64.))
+            .px_6()
+            .gap(layout::SPACE_2)
+            .bg(theme.background)
+            .text_center()
+            .child(Icon::new(icon).size(px(28.)).text_color(theme.muted_foreground))
+            .child(div().text_size(rems(1.1)).font_weight(FontWeight::MEDIUM).child(title))
+            .when_some(detail, |this, detail| {
+                this.child(
+                    div()
+                        .max_w(px(420.))
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(detail),
+                )
+            })
+            .when(has_error, |this| {
+                this.child(
+                    div().pt(layout::SPACE_2).child(
+                        Button::new("retry-remote-load")
+                            .primary()
+                            .small()
+                            .app_label(t("Retry"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.hub.update(cx, |hub, cx| hub.load_remote_thread(id, cx));
+                            })),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 
     /// A new thread: one heading and the composer; the project and the rest

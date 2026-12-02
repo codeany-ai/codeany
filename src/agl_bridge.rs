@@ -1217,11 +1217,15 @@ impl Shared {
             }
         };
         let reader = async {
-            while let Some(Ok(msg)) = stream.next().await {
-                match msg {
-                    Message::Text(text) => self.handle(&text),
-                    Message::Close(_) => break,
-                    _ => {}
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(Message::Text(text)) => self.handle(&text),
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("codeany: {} ({}) stream closed: {err}", self.label(), self.service);
+                        break;
+                    }
                 }
             }
         };

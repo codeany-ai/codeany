@@ -134,6 +134,57 @@ pub fn showing() {
     QUITTING.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Maximum number of remote thread transcripts kept loaded in memory at once.
+const REMOTE_CACHE_MAX_THREADS: usize = 20;
+/// Maximum approximate bytes of remote thread transcripts kept in memory.
+const REMOTE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Expected remote transcript metadata for a thread owned by another device
+/// whose `items` have not been loaded yet (or were evicted to cap memory).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTranscript {
+    pub len: usize,
+    pub content: u64,
+}
+
+fn estimate_items_bytes(items: &[crate::threads::ChatItem]) -> usize {
+    use crate::threads::ChatItem;
+    items
+        .iter()
+        .map(|item| {
+            64 + match item {
+                ChatItem::User(m) => {
+                    m.text.len() + m.images.iter().map(|p| p.as_os_str().len()).sum::<usize>()
+                }
+                ChatItem::Assistant(s) | ChatItem::Thinking(s) | ChatItem::Error(s) => s.len(),
+                ChatItem::Tool { id, title, detail, path, output, code, images, .. } => {
+                    id.len()
+                        + title.len()
+                        + detail.as_ref().map_or(0, String::len)
+                        + path.as_ref().map_or(0, |p| p.as_os_str().len())
+                        + output.as_ref().map_or(0, String::len)
+                        + code.as_ref().map_or(0, String::len)
+                        + images.iter().map(|p| p.as_os_str().len()).sum::<usize>()
+                }
+                ChatItem::Approval { request_id, title, detail, options, decision } => {
+                    request_id.len()
+                        + title.len()
+                        + detail.as_ref().map_or(0, String::len)
+                        + options.iter().map(String::len).sum::<usize>()
+                        + decision.as_ref().map_or(0, String::len)
+                }
+                ChatItem::Plan(entries) => {
+                    entries.iter().map(|e| e.content.len() + e.status.len() + 16).sum()
+                }
+                ChatItem::Handoff { from_agent, from_label, to_agent, to_label } => {
+                    from_agent.len() + from_label.len() + to_agent.len() + to_label.len()
+                }
+                ChatItem::TurnEnd { .. } => 0,
+            }
+        })
+        .sum()
+}
+
 pub(crate) struct Shared {
     pub store: Store,
     pub sessions: HashMap<u64, Session>,
@@ -183,6 +234,18 @@ pub(crate) struct Shared {
     /// How many more replies the bots of each group chat may set off in one
     /// another before the user writes again, by group thread.
     group_hops: HashMap<u64, u32>,
+    /// Remote threads whose metadata is in memory but whose transcript `items`
+    /// have not been fetched yet (or were evicted to cap memory).
+    pub unloaded_remote: HashMap<u64, RemoteTranscript>,
+    /// Remote threads currently fetching their transcript on demand.
+    pub loading_remote: HashSet<u64>,
+    /// Remote threads whose last on-demand transcript fetch failed after retries.
+    pub load_errors: HashMap<u64, String>,
+    /// Loaded remote transcripts: `(access_tick, approx_bytes)` for LRU eviction.
+    remote_lru: HashMap<u64, (u64, usize)>,
+    lru_tick: u64,
+    /// The remote thread most recently opened/requested by a desktop view.
+    last_requested_remote: Option<u64>,
 }
 
 impl Shared {
@@ -209,7 +272,67 @@ impl Shared {
             tasks_seen_at: HashMap::new(),
             recent_ends: HashMap::new(),
             group_hops: HashMap::new(),
+            unloaded_remote: HashMap::new(),
+            loading_remote: HashSet::new(),
+            load_errors: HashMap::new(),
+            remote_lru: HashMap::new(),
+            lru_tick: 0,
+            last_requested_remote: None,
         }
+    }
+
+    /// Whether remote thread `id` has metadata in memory without its transcript loaded.
+    pub fn is_remote_unloaded(&self, id: u64) -> bool {
+        self.unloaded_remote.contains_key(&id)
+    }
+
+    fn is_current_tab(&self, id: u64) -> bool {
+        self.store.tabs.iter().any(|set| set.current() == Some(id))
+    }
+
+    fn touch_remote_lru(&mut self, id: u64, approx_bytes: usize) {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
+        self.remote_lru.insert(id, (tick, approx_bytes));
+    }
+
+    /// Evict the least-recently-used remote transcripts (clearing `items` while
+    /// keeping metadata) until both thread count and byte budget fit within limits.
+    fn evict_remote_transcripts(&mut self, max_threads: usize, max_bytes: usize) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        loop {
+            let total_threads = self.remote_lru.len();
+            let total_bytes: usize = self.remote_lru.values().map(|(_, b)| *b).sum();
+            if total_threads <= max_threads && total_bytes <= max_bytes {
+                break;
+            }
+            let victim = self
+                .remote_lru
+                .iter()
+                .filter(|(id, _)| {
+                    !self.running.contains(*id)
+                        && !self.loading_remote.contains(*id)
+                        && !self.outbox.contains_key(*id)
+                        && !self.is_shown(**id)
+                        && !self.is_current_tab(**id)
+                        && self.last_requested_remote != Some(**id)
+                })
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(id, _)| *id);
+            let Some(id) = victim else { break };
+            self.remote_lru.remove(&id);
+            if let Some(thread) = self.thread_mut(id) {
+                let len = thread.items.len();
+                if len > 0 {
+                    let content = crate::sync::content_hash(&thread.items);
+                    thread.items.clear();
+                    thread.items.shrink_to_fit();
+                    self.unloaded_remote.insert(id, RemoteTranscript { len, content });
+                    evicted.push(id);
+                }
+            }
+        }
+        evicted
     }
 
     pub fn thread(&self, id: u64) -> Option<&Thread> {
@@ -1308,6 +1431,43 @@ impl Engine {
         Ok(())
     }
 
+    /// Load an unloaded remote thread's transcript on demand, or touch its LRU
+    /// entry if already loaded in memory.
+    pub fn load_remote_thread(&mut self, id: u64, cx: &mut Cx<Self>) {
+        let mut s = self.sm();
+        let Some(machine) = s.remote_owner(id) else { return };
+        s.last_requested_remote = Some(id);
+        if !s.unloaded_remote.contains_key(&id) {
+            if let Some(bytes) = s.thread(id).filter(|t| !t.items.is_empty()).map(|t| estimate_items_bytes(&t.items)) {
+                s.touch_remote_lru(id, bytes);
+            }
+            return;
+        }
+        let cleared_err = s.load_errors.remove(&id).is_some();
+        let started = s.loading_remote.insert(id);
+        drop(s);
+        live::refetch(machine, id);
+        if started || cleared_err {
+            cx.emit(HubEvent::ThreadChanged(id));
+            cx.notify();
+        }
+    }
+
+    fn apply_fetch_failed(&mut self, machine: String, id: u64, error: String, cx: &mut Cx<Self>) {
+        let mut s = self.sm();
+        if !s.thread(id).is_some_and(|t| t.machine.as_deref() == Some(machine.as_str())) {
+            s.loading_remote.remove(&id);
+            return;
+        }
+        s.loading_remote.remove(&id);
+        if s.unloaded_remote.contains_key(&id) {
+            s.load_errors.insert(id, error);
+        }
+        drop(s);
+        cx.emit(HubEvent::ThreadChanged(id));
+        cx.notify();
+    }
+
     /// What `machine` says about one of its threads shown here.
     fn apply_update(&mut self, machine: String, update: live::Update, cx: &mut Cx<Self>) {
         let id = update.id;
@@ -1333,45 +1493,142 @@ impl Engine {
         }
         let name = s.machine_name(&machine, None);
         let shown = s.is_shown(id);
-        let (before, grew, intact) = match s.thread_mut(id) {
+        let wants_transcript = shown
+            || s.is_current_tab(id)
+            || s.last_requested_remote == Some(id)
+            || s.loading_remote.contains(&id);
+        let was_unloaded = s.unloaded_remote.get(&id).cloned();
+        let is_full = update.from == 0
+            && update.items.len() == update.len
+            && (update.len == 0 || crate::sync::content_hash(&update.items) == update.content.max(1));
+        let update_len = update.len;
+        let update_content = update.content;
+        let update_running = update.live.running;
+
+        let mut loaded_bytes: Option<usize> = None;
+        let mut mark_unloaded: Option<RemoteTranscript> = None;
+        let mut clear_unloaded = false;
+        let mut need_fetch = false;
+        let mut items_changed = false;
+
+        let grew = match s.thread_mut(id) {
             // Another thread that happens to share the id: leave it.
             Some(existing) if existing.machine.as_deref() != Some(machine.as_str()) => return,
             Some(existing) => {
-                let before = existing.items.len();
-                let intact = update.from <= existing.items.len();
-                if intact {
-                    existing.items.truncate(update.from);
-                    existing.items.extend(update.items);
+                if let Some(prev) = was_unloaded {
+                    if is_full {
+                        existing.items = update.items;
+                        if let Some(mut meta) = update.meta {
+                            meta.items = std::mem::take(&mut existing.items);
+                            meta.machine = Some(machine.clone());
+                            meta.machine_name = existing.machine_name.take().or(Some(name));
+                            *existing = meta;
+                        }
+                        clear_unloaded = true;
+                        items_changed = true;
+                        if !existing.items.is_empty() {
+                            loaded_bytes = Some(estimate_items_bytes(&existing.items));
+                        }
+                        update_len > prev.len
+                    } else {
+                        if let Some(mut meta) = update.meta {
+                            meta.items = Vec::new();
+                            meta.machine = Some(machine.clone());
+                            meta.machine_name = existing.machine_name.take().or(Some(name));
+                            *existing = meta;
+                        }
+                        if update_len == 0 {
+                            clear_unloaded = true;
+                        } else {
+                            mark_unloaded = Some(RemoteTranscript { len: update_len, content: update_content });
+                            need_fetch = wants_transcript;
+                        }
+                        update_len > prev.len
+                    }
+                } else {
+                    let before = existing.items.len();
+                    let prefix_ok = update.from <= existing.items.len();
+                    if prefix_ok {
+                        existing.items.truncate(update.from);
+                        existing.items.extend(update.items);
+                    }
+                    if let Some(mut meta) = update.meta {
+                        meta.items = std::mem::take(&mut existing.items);
+                        meta.machine = Some(machine.clone());
+                        meta.machine_name = existing.machine_name.take().or(Some(name));
+                        *existing = meta;
+                    }
+                    let intact = prefix_ok
+                        && existing.items.len() == update_len
+                        && (update_len == 0 || crate::sync::content_hash(&existing.items) == update_content.max(1));
+                    items_changed = existing.items.len() != before;
+                    if intact {
+                        clear_unloaded = true;
+                        if !existing.items.is_empty() {
+                            loaded_bytes = Some(estimate_items_bytes(&existing.items));
+                        }
+                    } else if wants_transcript || update_running {
+                        need_fetch = true;
+                    } else {
+                        // A background thread drifted while nobody looked: drop
+                        // its stale items and load fresh on demand when opened.
+                        existing.items.clear();
+                        existing.items.shrink_to_fit();
+                        mark_unloaded = Some(RemoteTranscript { len: update_len, content: update_content });
+                        items_changed = true;
+                    }
+                    update_len > before
                 }
-                if let Some(mut meta) = update.meta {
-                    meta.items = std::mem::take(&mut existing.items);
-                    meta.machine = Some(machine.clone());
-                    meta.machine_name = existing.machine_name.take().or(Some(name));
-                    *existing = meta;
-                }
-                let intact = intact
-                    && existing.items.len() == update.len
-                    && crate::sync::content_hash(&existing.items) == update.content.max(1);
-                (before, existing.items.len() > before, intact)
             }
             None => {
-                let Some(mut thread) = update.meta.filter(|_| update.from == 0) else {
+                let Some(mut thread) = update.meta else {
                     drop(s);
                     live::refetch(machine, id);
                     return;
                 };
-                thread.items = update.items;
                 thread.machine = Some(machine.clone());
                 thread.machine_name = Some(name);
-                let intact = thread.items.len() == update.len && crate::sync::content_hash(&thread.items) == update.content.max(1);
-                let grew = !thread.items.is_empty();
+                let grew = if is_full {
+                    thread.items = update.items;
+                    clear_unloaded = true;
+                    items_changed = !thread.items.is_empty();
+                    if !thread.items.is_empty() {
+                        loaded_bytes = Some(estimate_items_bytes(&thread.items));
+                    }
+                    !thread.items.is_empty()
+                } else {
+                    // Keep metadata in memory right away so the sidebar matches
+                    // the owner; fetch the transcript on demand when opened.
+                    thread.items.clear();
+                    mark_unloaded = Some(RemoteTranscript { len: update_len, content: update_content });
+                    need_fetch = wants_transcript;
+                    false
+                };
                 s.store.threads.push(thread);
-                (0, grew, intact)
+                grew
             }
         };
-        if !intact {
+
+        if clear_unloaded {
+            s.unloaded_remote.remove(&id);
+            s.loading_remote.remove(&id);
+            s.load_errors.remove(&id);
+            if let Some(bytes) = loaded_bytes {
+                s.touch_remote_lru(id, bytes);
+            } else {
+                s.remote_lru.remove(&id);
+            }
+        } else if let Some(remote) = mark_unloaded {
+            s.remote_lru.remove(&id);
+            s.unloaded_remote.insert(id, remote);
+        }
+
+        if need_fetch {
+            s.load_errors.remove(&id);
+            s.loading_remote.insert(id);
             live::refetch(machine.clone(), id);
         }
+
         // What the owner is doing with it.
         let live = update.live;
         let was_running = s.running.contains(&id);
@@ -1413,9 +1670,11 @@ impl Engine {
         if let Some(thread) = s.thread(id) {
             live::applied(&machine, thread);
         }
-        // Saved once it settles or grows, not with every streamed word.
-        if s.thread(id).is_some_and(|t| t.items.len() != before) || !live.running {
-            s.store.ensure_workspaces(&remote::this_name());
+        let evicted = s.evict_remote_transcripts(REMOTE_CACHE_MAX_THREADS, REMOTE_CACHE_MAX_BYTES);
+        // Saved once it settles or grows (or workspaces change), not with every streamed word.
+        let ws_before = s.store.workspaces.len();
+        s.store.ensure_workspaces(&remote::this_name());
+        if items_changed || s.store.workspaces.len() != ws_before {
             s.store.save();
         }
         drop(s);
@@ -1428,11 +1687,15 @@ impl Engine {
         if finished {
             cx.emit(HubEvent::TurnFinished);
         }
+        for evicted_id in evicted {
+            cx.emit(HubEvent::ThreadChanged(evicted_id));
+        }
         cx.emit(HubEvent::ThreadChanged(id));
         cx.notify();
     }
 
-    /// Every thread `machine` has: those shown here that it lacks are gone.
+    /// Every thread `machine` has: those shown here that it lacks are gone,
+    /// and any missing or drifted records are reconciled.
     fn apply_listed(&mut self, machine: String, listed: Vec<live::Listed>, cx: &mut Cx<Self>) {
         let ids: HashSet<u64> = listed.iter().map(|l| l.id).collect();
         let gone: Vec<u64> = {
@@ -1442,13 +1705,70 @@ impl Engine {
                 .iter()
                 .filter(|t| t.machine.as_deref() == Some(machine.as_str()) && !ids.contains(&t.id))
                 // One made here whose first message is still on its way.
-                .filter(|t| !t.items.is_empty() && !s.outbox.contains_key(&t.id))
+                .filter(|t| (!t.items.is_empty() || s.unloaded_remote.contains_key(&t.id)) && !s.outbox.contains_key(&t.id))
                 .map(|t| t.id)
                 .collect()
         };
         for id in gone {
             live::forget(&machine, id);
             self.remove_thread(id, false, cx);
+        }
+        let mut to_fetch = Vec::new();
+        let mut changed = Vec::new();
+        {
+            let mut s = self.sm();
+            for item in &listed {
+                let wants = s.is_shown(item.id)
+                    || s.is_current_tab(item.id)
+                    || s.last_requested_remote == Some(item.id);
+                let running = s.running.contains(&item.id);
+                match s.thread(item.id).map(|t| (t.machine.as_deref() == Some(machine.as_str()), t.items.len(), crate::sync::content_hash(&t.items))) {
+                    None => {
+                        // Owner has a thread whose metadata did not arrive yet.
+                        to_fetch.push(item.id);
+                    }
+                    Some((false, _, _)) => {}
+                    Some((true, _, _)) if s.unloaded_remote.contains_key(&item.id) => {
+                        if item.len == 0 {
+                            s.unloaded_remote.remove(&item.id);
+                            s.loading_remote.remove(&item.id);
+                            s.load_errors.remove(&item.id);
+                            changed.push(item.id);
+                        } else {
+                            s.unloaded_remote.insert(item.id, RemoteTranscript { len: item.len, content: item.content });
+                            if wants {
+                                s.load_errors.remove(&item.id);
+                                s.loading_remote.insert(item.id);
+                                to_fetch.push(item.id);
+                                changed.push(item.id);
+                            }
+                        }
+                    }
+                    Some((true, len, hash)) => {
+                        let intact = len == item.len && (item.len == 0 || hash == item.content.max(1));
+                        if !intact {
+                            if wants || running {
+                                s.load_errors.remove(&item.id);
+                                s.loading_remote.insert(item.id);
+                                to_fetch.push(item.id);
+                                changed.push(item.id);
+                            } else if let Some(thread) = s.thread_mut(item.id) {
+                                thread.items.clear();
+                                thread.items.shrink_to_fit();
+                                s.remote_lru.remove(&item.id);
+                                s.unloaded_remote.insert(item.id, RemoteTranscript { len: item.len, content: item.content });
+                                changed.push(item.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for id in to_fetch {
+            live::refetch(machine.clone(), id);
+        }
+        for id in changed {
+            cx.emit(HubEvent::ThreadChanged(id));
         }
         // Connected now: the workspace shows its threads, even none.
         cx.notify();
@@ -1663,6 +1983,13 @@ impl Engine {
             s.notes.remove(id);
             s.unread.remove(id);
             s.tasks.remove(id);
+            s.unloaded_remote.remove(id);
+            s.loading_remote.remove(id);
+            s.load_errors.remove(id);
+            s.remote_lru.remove(id);
+            if s.last_requested_remote == Some(*id) {
+                s.last_requested_remote = None;
+            }
             live::forget(machine, *id);
         }
         // A message still on its way there fails, rather than vanish.
@@ -1714,6 +2041,13 @@ impl Engine {
         s.tasks.remove(&id);
         s.tasks_seen_at.remove(&id);
         s.outbox.remove(&id);
+        s.unloaded_remote.remove(&id);
+        s.loading_remote.remove(&id);
+        s.load_errors.remove(&id);
+        s.remote_lru.remove(&id);
+        if s.last_requested_remote == Some(id) {
+            s.last_requested_remote = None;
+        }
         if let Some(prompts) = s.pending_prompts.remove(&id) {
             for prompt in prompts {
                 delete_pasted_images(&prompt.message.images);
@@ -2646,6 +2980,7 @@ impl Engine {
             }
             Incoming::Live(live::Arrived::Update { machine, update }) => self.apply_update(machine, *update, cx),
             Incoming::Live(live::Arrived::Listed { machine, listed }) => self.apply_listed(machine, listed, cx),
+            Incoming::Live(live::Arrived::FetchFailed { machine, id, error }) => self.apply_fetch_failed(machine, id, error, cx),
             Incoming::Live(live::Arrived::Away { machine }) => self.unload_machine(&machine, cx),
             Incoming::MoveToServer { machine } => self.move_to_server(machine, cx),
         }
@@ -3515,5 +3850,166 @@ mod bot_tests {
         assert_eq!(turn_answer(&items).0.as_deref(), Some("thinking aloud"));
         let items = vec![ChatItem::User("q".into()), ChatItem::Error("no credit".into())];
         assert_eq!(turn_answer(&items), (None, Some("no credit".into())));
+    }
+
+    #[test]
+    fn remote_lru_evicts_oldest_idle_transcripts_and_keeps_metadata() {
+        use super::{Shared, estimate_items_bytes};
+        use crate::threads::{Store, Thread};
+        let mut store = Store::default();
+        let make = |id: u64, payload: &str| {
+            let mut t = Thread::new(None, "codex".into(), "full".into());
+            t.id = id;
+            t.machine = Some("mini".into());
+            t.items = vec![ChatItem::Assistant(payload.into())];
+            t
+        };
+        store.threads.push(make(1, &"a".repeat(200)));
+        store.threads.push(make(2, &"b".repeat(200)));
+        store.threads.push(make(3, &"c".repeat(200)));
+        store.threads.push(make(4, &"d".repeat(200)));
+
+        let mut shared = Shared::new(store);
+        for id in [1u64, 2, 3, 4] {
+            let bytes = estimate_items_bytes(&shared.thread(id).unwrap().items);
+            shared.touch_remote_lru(id, bytes);
+        }
+        // Protect oldest thread (1) as running, and thread (2) as last requested.
+        shared.running.insert(1);
+        shared.last_requested_remote = Some(2);
+
+        let evicted = shared.evict_remote_transcripts(3, usize::MAX);
+        assert_eq!(evicted, vec![3]);
+        // Metadata stays in store.threads, items cleared, unloaded_remote recorded.
+        let t3 = shared.thread(3).expect("metadata must remain");
+        assert!(t3.items.is_empty());
+        assert_eq!(shared.unloaded_remote.get(&3).map(|r| r.len), Some(1));
+        assert!(!shared.thread(1).unwrap().items.is_empty());
+        assert!(!shared.thread(2).unwrap().items.is_empty());
+        assert!(!shared.thread(4).unwrap().items.is_empty());
+
+        // Byte budget evicts thread 4 next, leaving protected 1 and 2 intact.
+        let evicted = shared.evict_remote_transcripts(20, 400);
+        assert_eq!(evicted, vec![4]);
+        assert!(shared.is_remote_unloaded(4));
+        assert!(!shared.thread(1).unwrap().items.is_empty());
+        assert!(!shared.thread(2).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn remote_reset_metadata_stays_in_memory_until_loaded_and_cleans_up_when_gone() {
+        use super::{Engine, Shared};
+        use crate::{live, rt, threads::{Store, Thread}};
+        use std::{cell::RefCell, collections::HashSet, rc::Rc};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let mut store = Store::default();
+            store.ensure_workspaces("mbp");
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(Shared::new(store))),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            let mut remote = Thread::new(None, "codex".into(), "full".into());
+            remote.id = 88_001;
+            remote.title = "remote history".into();
+            let items = vec![
+                ChatItem::User("hello".into()),
+                ChatItem::Assistant("world".into()),
+            ];
+            let hash = crate::sync::content_hash(&items);
+
+            // 1. Metadata-only reset update (`from = 2`, `items = []`) keeps thread in memory without marking unread.
+            engine.update(|e, cx| {
+                e.apply_update(
+                    "mini".into(),
+                    live::Update {
+                        id: remote.id,
+                        deleted: false,
+                        meta: Some(remote.meta_clone()),
+                        from: 2,
+                        items: Vec::new(),
+                        len: 2,
+                        content: hash,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                let t = s.thread(remote.id).expect("metadata must be kept in memory");
+                assert_eq!(t.title, "remote history");
+                assert!(t.items.is_empty());
+                assert!(s.is_remote_unloaded(remote.id));
+                assert!(!s.loading_remote.contains(&remote.id));
+                assert!(!s.unread.contains(&remote.id));
+            });
+
+            // 2. Full fetched transcript populates items without marking existing history unread.
+            engine.update(|e, cx| {
+                e.apply_update(
+                    "mini".into(),
+                    live::Update {
+                        id: remote.id,
+                        deleted: false,
+                        meta: Some(remote.meta_clone()),
+                        from: 0,
+                        items: items.clone(),
+                        len: 2,
+                        content: hash,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                let t = s.thread(remote.id).unwrap();
+                assert_eq!(t.items.len(), 2);
+                assert!(!s.is_remote_unloaded(remote.id));
+                assert!(!s.unread.contains(&remote.id));
+                assert!(s.remote_lru.contains_key(&remote.id));
+            });
+
+            // 3. Another unloaded thread deleted on owner is removed by apply_listed.
+            let mut gone = Thread::new(None, "codex".into(), "full".into());
+            gone.id = 88_002;
+            engine.update(|e, cx| {
+                e.apply_update(
+                    "mini".into(),
+                    live::Update {
+                        id: gone.id,
+                        deleted: false,
+                        meta: Some(gone.meta_clone()),
+                        from: 1,
+                        items: Vec::new(),
+                        len: 1,
+                        content: 42,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+                e.apply_listed(
+                    "mini".into(),
+                    vec![live::Listed { id: remote.id, len: 2, content: hash }],
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                assert!(s.thread(remote.id).is_some());
+                assert!(s.thread(gone.id).is_none());
+                assert!(!s.is_remote_unloaded(gone.id));
+            });
+        });
     }
 }

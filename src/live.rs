@@ -41,6 +41,14 @@ use crate::{
 
 /// How long a `threads.changes` waits for something to change.
 const WAIT: Duration = Duration::from_secs(20);
+/// Target maximum serialized payload size for one `threads.fetch` chunk.
+/// Kept well below common relay WebSocket frame limits (e.g. 1 MiB).
+pub(crate) const FETCH_CHUNK_BYTES: usize = 256 * 1024;
+/// How many remote transcript fetches may run at once so one burst never
+/// saturates a connection.
+const MAX_CONCURRENT_FETCHES: usize = 2;
+/// Retry attempts for a remote transcript fetch before reporting failure.
+const MAX_FETCH_ATTEMPTS: u32 = 5;
 /// Changes remembered per thread, to send only the items that changed.
 const KEPT_CHANGES: usize = 64;
 /// Deletions remembered, to tell devices that were away.
@@ -112,6 +120,9 @@ pub struct Update {
     pub content: u64,
     #[serde(default)]
     pub live: Live,
+    /// Set by chunked `threads.fetch` when more items follow `from + items.len()`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 /// A thread's size and hash, in a reset.
@@ -167,6 +178,8 @@ struct Entry {
     thread: Arc<Thread>,
     /// Each item's hash, to find the first that changed.
     hashes: Vec<u64>,
+    /// Each item's serialized byte size, for chunked `threads.fetch`.
+    sizes: Vec<usize>,
     meta: String,
     live: Live,
     /// What last changed cheaply: (updated_at, items, last item's weight).
@@ -207,8 +220,13 @@ fn hash_text(text: &str) -> u64 {
     hash
 }
 
+fn item_hash_and_size(item: &ChatItem) -> (u64, usize) {
+    let encoded = serde_json::to_string(item).unwrap_or_default();
+    (hash_text(&encoded), encoded.len())
+}
+
 pub(crate) fn item_hash(item: &ChatItem) -> u64 {
-    hash_text(&serde_json::to_string(item).unwrap_or_default())
+    item_hash_and_size(item).0
 }
 
 /// Whether a thread of this device is worth telling others about: one
@@ -246,15 +264,21 @@ pub fn publish<'a>(threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
         if !items_changed && !meta_changed && !live_changed {
             continue;
         }
-        let (hashes, from) = if items_changed {
-            let hashes: Vec<u64> = thread.items.iter().map(item_hash).collect();
+        let (hashes, sizes, from) = if items_changed {
+            let mut hashes = Vec::with_capacity(thread.items.len());
+            let mut sizes = Vec::with_capacity(thread.items.len());
+            for item in &thread.items {
+                let (h, sz) = item_hash_and_size(item);
+                hashes.push(h);
+                sizes.push(sz);
+            }
             let old = entry.map(|e| e.hashes.as_slice()).unwrap_or(&[]);
             let same = old.iter().zip(&hashes).take_while(|(a, b)| a == b).count();
             let from = if same == old.len() && same == hashes.len() { hashes.len() } else { same };
-            (hashes, from)
+            (hashes, sizes, from)
         } else {
             let e = entry.unwrap();
-            (e.hashes.clone(), e.hashes.len())
+            (e.hashes.clone(), e.sizes.clone(), e.hashes.len())
         };
         let content = if items_changed { crate::sync::content_hash(&thread.items) } else { entry.unwrap().content };
         let snapshot = if items_changed || meta_changed { Arc::new(thread.clone()) } else { entry.unwrap().thread.clone() };
@@ -267,7 +291,7 @@ pub fn publish<'a>(threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
         }
         feed.entries.insert(
             thread.id,
-            Entry { thread: snapshot, hashes, meta, live, quick, content, seq, changes },
+            Entry { thread: snapshot, hashes, sizes, meta, live, quick, content, seq, changes },
         );
     }
     let gone: Vec<u64> = feed.entries.keys().filter(|id| !present.contains(id)).copied().collect();
@@ -294,6 +318,39 @@ pub fn publish_saved(threads: &[Thread]) {
     publish(threads.iter().map(|t| (t, None)));
 }
 
+fn fetch_slice(entry: &Entry, from: usize, max_bytes: Option<usize>) -> Update {
+    let total = entry.thread.items.len();
+    let start = from.min(total);
+    let end = match max_bytes.filter(|b| *b > 0) {
+        Some(budget) if start < total => {
+            let mut used = 0usize;
+            let mut end = start;
+            while end < total {
+                let sz = entry.sizes.get(end).copied().unwrap_or(0);
+                // Always send at least one item so a single oversized item still progresses.
+                if end > start && used.saturating_add(sz) > budget {
+                    break;
+                }
+                used = used.saturating_add(sz);
+                end += 1;
+            }
+            end
+        }
+        _ => total,
+    };
+    Update {
+        id: entry.thread.id,
+        deleted: false,
+        meta: (start == 0).then(|| entry.thread.meta_clone()),
+        from: start,
+        items: entry.thread.items[start..end].to_vec(),
+        len: total,
+        content: entry.content,
+        live: entry.live.clone(),
+        more: end < total,
+    }
+}
+
 fn update_of(entry: &Entry, from: usize) -> Update {
     let from = from.min(entry.thread.items.len());
     Update {
@@ -305,6 +362,7 @@ fn update_of(entry: &Entry, from: usize) -> Update {
         len: entry.thread.items.len(),
         content: entry.content,
         live: entry.live.clone(),
+        more: false,
     }
 }
 
@@ -351,6 +409,7 @@ async fn changes(params: Value) -> Result<Value> {
                 len: 0,
                 content: 0,
                 live: Live::default(),
+                more: false,
             });
         }
     }
@@ -381,9 +440,11 @@ pub async fn serve(method: String, params: Value) -> Result<Value> {
         "threads.changes" => changes(params).await,
         "threads.fetch" => {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
+            let from = params["from"].as_u64().unwrap_or(0) as usize;
+            let max_bytes = params["max_bytes"].as_u64().map(|n| n as usize);
             let feed = FEED.lock().unwrap();
             Ok(match feed.entries.get(&id) {
-                Some(entry) => serde_json::to_value(update_of(entry, 0))?,
+                Some(entry) => serde_json::to_value(fetch_slice(entry, from, max_bytes))?,
                 None => Value::Null,
             })
         }
@@ -408,6 +469,8 @@ struct Following {
     running: HashSet<String>,
     /// Owners too old to keep the record: shown as needing an update.
     outdated: HashSet<String>,
+    /// Remote transcripts currently being fetched, to avoid duplicate RPCs.
+    fetching: HashSet<(String, u64)>,
     /// What each owner's threads last said about the fields this device may
     /// change: a change here differs from it and is sent.
     known: HashMap<(String, u64), Patch>,
@@ -416,6 +479,8 @@ struct Following {
 }
 
 static FOLLOWING: LazyLock<Mutex<Following>> = LazyLock::new(|| Mutex::new(Following::default()));
+static FETCH_LIMIT: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES));
 
 /// How another device's workspaces can be shown now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +514,8 @@ pub enum Arrived {
     Update { machine: String, update: Box<Update> },
     /// Every thread `machine` has (after a reset).
     Listed { machine: String, listed: Vec<Listed> },
+    /// Fetching a remote thread's transcript failed after retries.
+    FetchFailed { machine: String, id: u64, error: String },
     /// `machine` is out of reach: nothing of it runs as far as this device
     /// can tell, until it says so again.
     Away { machine: String },
@@ -505,14 +572,17 @@ async fn run(machine: &str) {
                     return;
                 }
                 // An SSH host remains configured while it is offline. Drop
-                // its displayed records and reset the cursor for reconnect.
+                // its displayed records on error.
                 if crate::ssh::is_ssh(machine) {
                     if FOLLOWING.lock().unwrap().live.remove(machine) {
                         crate::sync::arrived(Arrived::Away { machine: machine.to_string() });
                     }
-                    epoch.clear();
-                    cursor = 0;
                 }
+                // Reconcile metadata on reconnect: a reset carries only
+                // metadata + live state (not transcripts), so re-syncing from
+                // cursor 0 is cheap and recovers any thread missed across drops.
+                epoch.clear();
+                cursor = 0;
                 failures += 1;
                 tokio::time::sleep(Duration::from_secs(u64::from(failures.min(10)))).await;
                 continue;
@@ -536,13 +606,157 @@ async fn run(machine: &str) {
     }
 }
 
-/// Fetch thread `id` from `machine` in full (a copy here went astray).
+/// Fetch a full thread transcript in byte-capped chunks, remaining compatible
+/// with older servers that ignore `from`/`max_bytes` and return the full thread.
+async fn fetch_all_chunks<F, Fut>(id: u64, max_bytes: usize, mut fetch_chunk: F) -> Result<Option<Update>>
+where
+    F: FnMut(usize, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Update>>>,
+{
+    let mut from = 0usize;
+    let mut meta: Option<Thread> = None;
+    let mut items: Vec<ChatItem> = Vec::new();
+    loop {
+        let Some(chunk) = fetch_chunk(from, max_bytes).await? else {
+            return Ok(None);
+        };
+        if chunk.from == 0 {
+            if let Some(m) = chunk.meta {
+                meta = Some(m);
+            }
+            items = chunk.items;
+        } else if chunk.from == items.len() {
+            if meta.is_none() {
+                meta = chunk.meta;
+            }
+            items.extend(chunk.items);
+        } else {
+            anyhow::bail!("unexpected chunk offset {} (expected {}) for thread {id}", chunk.from, items.len());
+        }
+        let live = chunk.live;
+        let done = !chunk.more || items.len() >= chunk.len;
+        if done {
+            if items.len() != chunk.len {
+                anyhow::bail!(
+                    "transcript length changed during fetch for thread {id} (got {}, expected {})",
+                    items.len(),
+                    chunk.len
+                );
+            }
+            if chunk.len > 0 && crate::sync::content_hash(&items) != chunk.content.max(1) {
+                anyhow::bail!("transcript content changed during fetch for thread {id}");
+            }
+            return Ok(Some(Update {
+                id,
+                deleted: false,
+                meta,
+                from: 0,
+                items,
+                len: chunk.len,
+                content: chunk.content,
+                live,
+                more: false,
+            }));
+        }
+        if items.len() == from {
+            anyhow::bail!("chunked fetch made no progress at item {from} for thread {id}");
+        }
+        from = items.len();
+    }
+}
+
+struct FetchGuard {
+    key: (String, u64),
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        FOLLOWING.lock().unwrap().fetching.remove(&self.key);
+    }
+}
+
+/// Fetch thread `id` from `machine` in byte-capped chunks with deduplication,
+/// bounded concurrency, and retry with backoff.
 pub fn refetch(machine: String, id: u64) {
+    let key = (machine.clone(), id);
+    if !FOLLOWING.lock().unwrap().fetching.insert(key.clone()) {
+        return;
+    }
     agl_bridge::runtime().spawn(async move {
+        let _guard = FetchGuard { key };
+        let Ok(_permit) = FETCH_LIMIT.acquire().await else {
+            return;
+        };
         let backend = agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE);
-        let Ok(value) = backend.call("threads.fetch", json!({ "id": id })).await else { return };
-        let Ok(Some(update)) = serde_json::from_value::<Option<Update>>(value) else { return };
-        crate::sync::arrived(Arrived::Update { machine, update: Box::new(update) });
+        for attempt in 1..=MAX_FETCH_ATTEMPTS {
+            if !reachable(&machine) {
+                crate::sync::arrived(Arrived::FetchFailed {
+                    machine,
+                    id,
+                    error: "device is offline".into(),
+                });
+                return;
+            }
+            let result = fetch_all_chunks(id, FETCH_CHUNK_BYTES, |from, max_bytes| {
+                let backend = backend.clone();
+                async move {
+                    let value = backend
+                        .call(
+                            "threads.fetch",
+                            json!({ "id": id, "from": from, "max_bytes": max_bytes }),
+                        )
+                        .await?;
+                    if value.is_null() {
+                        return Ok(None);
+                    }
+                    Ok(serde_json::from_value::<Option<Update>>(value)?)
+                }
+            })
+            .await;
+            match result {
+                Ok(Some(update)) => {
+                    crate::sync::arrived(Arrived::Update {
+                        machine,
+                        update: Box::new(update),
+                    });
+                    return;
+                }
+                Ok(None) => {
+                    crate::sync::arrived(Arrived::Update {
+                        machine,
+                        update: Box::new(Update {
+                            id,
+                            deleted: true,
+                            meta: None,
+                            from: 0,
+                            items: Vec::new(),
+                            len: 0,
+                            content: 0,
+                            live: Live::default(),
+                            more: false,
+                        }),
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    eprintln!(
+                        "codeany: fetch thread {id} from {machine} failed (attempt {attempt}/{MAX_FETCH_ATTEMPTS}): {message}"
+                    );
+                    if attempt < MAX_FETCH_ATTEMPTS && reachable(&machine) {
+                        let delay = 1u64 << (attempt - 1).min(3);
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                    } else {
+                        crate::sync::arrived(Arrived::FetchFailed {
+                            machine,
+                            id,
+                            error: message,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -757,5 +971,92 @@ mod tests {
         let changes = take(0);
         assert!(changes.reset);
         assert!(changes.listed.iter().any(|l| l.id == id && l.len == 1));
+    }
+
+    #[test]
+    fn chunked_fetch_splits_large_threads_and_reassembles_intact() {
+        let _turn = lock_test_feed();
+        let id = 9_000_051;
+        let big = "x".repeat(400);
+        let t = thread(id, &["first", "second", &big, "fourth", "fifth"]);
+        publish(std::iter::once((&t, Some(Live { running: true, ..Default::default() }))));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut calls = 0usize;
+        let assembled = rt
+            .block_on(fetch_all_chunks(id, 120, |from, max_bytes| {
+                calls += 1;
+                async move {
+                    let value = serve(
+                        "threads.fetch".into(),
+                        json!({ "id": id, "from": from, "max_bytes": max_bytes }),
+                    )
+                    .await?;
+                    Ok(serde_json::from_value::<Option<Update>>(value)?)
+                }
+            }))
+            .unwrap()
+            .expect("thread should be fetched");
+        assert!(calls >= 3, "expected multiple chunks, got {calls}");
+        assert_eq!(assembled.from, 0);
+        assert!(!assembled.more);
+        assert_eq!(assembled.items.len(), 5);
+        assert_eq!(assembled.len, 5);
+        assert_eq!(assembled.meta.as_ref().map(|m| m.id), Some(id));
+        assert!(assembled.live.running);
+        assert_eq!(crate::sync::content_hash(&assembled.items), crate::sync::content_hash(&t.items));
+        publish(std::iter::empty());
+    }
+
+    #[test]
+    fn chunked_fetch_stays_compatible_with_legacy_full_responses() {
+        let _turn = lock_test_feed();
+        let id = 9_000_052;
+        let t = thread(id, &["one", "two", "three"]);
+        publish(std::iter::once((&t, None)));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut calls = 0usize;
+        let assembled = rt
+            .block_on(fetch_all_chunks(id, 10, |_from, _max_bytes| {
+                calls += 1;
+                async move {
+                    // Simulate an older server that ignores `from` and `max_bytes`.
+                    let value = serve("threads.fetch".into(), json!({ "id": id })).await?;
+                    Ok(serde_json::from_value::<Option<Update>>(value)?)
+                }
+            }))
+            .unwrap()
+            .expect("legacy response should assemble");
+        assert_eq!(calls, 1);
+        assert_eq!(assembled.items.len(), 3);
+        publish(std::iter::empty());
+    }
+
+    #[test]
+    fn chunked_fetch_errors_when_transcript_mutates_mid_transfer() {
+        let _turn = lock_test_feed();
+        let id = 9_000_053;
+        let mut t = thread(id, &["a".repeat(80).as_str(), "b".repeat(80).as_str(), "c".repeat(80).as_str()]);
+        publish(std::iter::once((&t, None)));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut step = 0usize;
+        let result = rt.block_on(fetch_all_chunks(id, 90, |from, max_bytes| {
+            step += 1;
+            if step == 2 {
+                // Rewrite an earlier item that was already transferred in chunk 1.
+                t.items[0] = ChatItem::Assistant("mutated-first-item-with-different-weight".into());
+                t.updated_at += 1;
+                publish(std::iter::once((&t, None)));
+            }
+            async move {
+                let value = serve(
+                    "threads.fetch".into(),
+                    json!({ "id": id, "from": from, "max_bytes": max_bytes }),
+                )
+                .await?;
+                Ok(serde_json::from_value::<Option<Update>>(value)?)
+            }
+        }));
+        assert!(result.is_err(), "hash mismatch after mid-transfer rewrite must fail so retry restarts");
+        publish(std::iter::empty());
     }
 }
