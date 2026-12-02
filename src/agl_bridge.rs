@@ -202,6 +202,14 @@ fn builtin_agent(agent: &str) -> Option<agl::agents::AgentDef> {
     agl::agents::registry(&agl::config::Config::default()).into_iter().find(|d| d.id == agent)
 }
 
+/// The protocol an agent runs on this machine (built-in, copied, or custom).
+pub fn agent_protocol(agent: &str) -> Option<agl::agents::Protocol> {
+    let cfg = agl::config::Config::load().unwrap_or_default();
+    agl::agents::find_def(&cfg, agent)
+        .or_else(|| builtin_agent(&agent_base(agent)))
+        .map(|def| def.protocol)
+}
+
 static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Choose an agent's executable (`None` or blank: look it up on the PATH)

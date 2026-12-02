@@ -9,11 +9,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    menu::DropdownMenu as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::bot_avatars::{self, AvatarShape, AvatarStyle, ThemeColor};
 use crate::bots::{self, Bot, GROUP_MAX, GROUP_MIN};
 use crate::desktop_core::BotProfile;
 use crate::i18n::{t, tf};
@@ -21,6 +21,7 @@ use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
 
 pub const WIDTH: f32 = 520.;
+pub const BOT_WIDTH: f32 = 440.;
 
 pub enum BotDialogEvent {
     Save(BotProfile),
@@ -29,40 +30,46 @@ pub enum BotDialogEvent {
 
 pub struct BotDialog {
     bot_id: Option<String>,
-    avatar: String,
+    shape: Option<&'static AvatarShape>,
+    color: &'static ThemeColor,
+    legacy_avatar: Option<String>,
+    description: String,
     name: Entity<InputState>,
-    description: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    _subscription: Subscription,
 }
 
 impl EventEmitter<BotDialogEvent> for BotDialog {}
 
 impl BotDialog {
     pub fn new(bot: Option<Bot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (bot_id, avatar, name, description) = match bot {
-            Some(bot) => (Some(bot.id), bot.avatar, bot.name, bot.description),
+        let (bot_id, shape, color, legacy_avatar, name, description) = match bot {
+            Some(bot) => match bot_avatars::parse(&bot.avatar) {
+                Some((shape, color)) => (Some(bot.id), Some(shape), color, None, bot.name, bot.description),
+                None => (
+                    Some(bot.id),
+                    None,
+                    bot_avatars::default_color(),
+                    Some(bot.avatar),
+                    bot.name,
+                    bot.description,
+                ),
+            },
             None => {
-                let avatar = bots::AVATARS[crate::threads::now_secs() as usize % bots::AVATARS.len()];
-                (None, avatar.to_string(), String::new(), String::new())
+                let (shape, color) = bot_avatars::pick_default(crate::threads::now_secs() as usize);
+                (None, Some(shape), color, None, String::new(), String::new())
             }
         };
-        let mut input = |value: String, placeholder| {
-            cx.new(|cx| {
-                let mut input = InputState::new(window, cx).placeholder(t(placeholder));
-                input.set_value(value, window, cx);
-                input
-            })
-        };
-        let name = input(name, "e.g. Code Reviewer");
-        let description = input(description, "What it is for, in one line");
-        let _subscriptions = [&name, &description].map(|input| {
-            cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.submit(cx),
-                _ => {}
-            })
+        let name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(t("Name your Bot"));
+            input.set_value(name, window, cx);
+            input
         });
-        Self { bot_id, avatar, name, description, _subscriptions }
+        let _subscription = cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => this.submit(cx),
+            _ => {}
+        });
+        Self { bot_id, shape, color, legacy_avatar, description, name, _subscription }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -71,7 +78,9 @@ impl BotDialog {
 
     fn name(&self, cx: &App) -> String {
         // Mentions supply their own leading @.
-        self.name.read(cx).value()
+        self.name
+            .read(cx)
+            .value()
             .trim_end()
             .trim_start_matches(|ch: char| ch == '@' || ch.is_whitespace())
             .chars()
@@ -79,13 +88,38 @@ impl BotDialog {
             .collect()
     }
 
+    fn encoded_avatar(&self) -> String {
+        if let Some(shape) = self.shape {
+            bot_avatars::encode(shape.id, self.color.id)
+        } else {
+            self.legacy_avatar
+                .clone()
+                .unwrap_or_else(|| bot_avatars::encode(bot_avatars::default_shape().id, self.color.id))
+        }
+    }
+
+    fn pick_shape(&mut self, shape: &'static AvatarShape, cx: &mut Context<Self>) {
+        self.shape = Some(shape);
+        self.legacy_avatar = None;
+        cx.notify();
+    }
+
+    fn pick_color(&mut self, color: &'static ThemeColor, cx: &mut Context<Self>) {
+        self.color = color;
+        if self.shape.is_none() {
+            self.shape = Some(bot_avatars::default_shape());
+            self.legacy_avatar = None;
+        }
+        cx.notify();
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
         let name = self.name(cx);
         if !name.is_empty() {
             cx.emit(BotDialogEvent::Save(BotProfile {
                 name,
-                avatar: self.avatar.clone(),
-                description: self.description.read(cx).value().trim().to_string(),
+                avatar: self.encoded_avatar(),
+                description: self.description.clone(),
             }));
         }
     }
@@ -107,91 +141,139 @@ fn field(label: &'static str, hint: Option<&'static str>, content: impl IntoElem
 impl Render for BotDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let me = cx.entity().downgrade();
+        let dark = theme.is_dark();
         let ready = !self.name(cx).is_empty();
+        let ring_color = theme.background.blend(theme.foreground.opacity(0.28));
+        let bg_hex = bot_avatars::hsla_to_hex(theme.background);
+        let ring_hex = bot_avatars::hsla_to_hex(ring_color);
 
-        // Its face, with a mark that it can be changed.
-        let face = px(76.);
-        let avatar_picker = Button::new("bot-avatar")
-            .ghost()
-            .h(face + px(4.))
-            .w(face + px(4.))
-            .p_0()
-            .rounded_full()
-            .child(
+        let preview: AnyElement = if let Some(shape) = self.shape {
+            let image = bot_avatars::image(shape, self.color, AvatarStyle::Compact { dark });
+            div()
+                .size(px(96.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image).size(px(96.)).object_fit(ObjectFit::Contain))
+                .into_any_element()
+        } else {
+            let face = self.legacy_avatar.as_deref().unwrap_or("🤖");
+            bots::avatar(face, self.bot_id.as_deref().unwrap_or(face), px(88.), cx).into_any_element()
+        };
+
+        let shape_grid = div()
+            .mt(px(18.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .children(bot_avatars::SHAPE_ROWS.iter().enumerate().map(|(row_ix, range)| {
                 div()
-                    .relative()
-                    .child(bots::avatar(&self.avatar, self.bot_id.as_deref().unwrap_or(&self.avatar), face, cx))
-                    .child(
+                    .id(("bot-avatar-row", row_ix))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .children(range.clone().map(|ix| {
+                        let shape = &bot_avatars::SHAPES[ix];
+                        let selected = self.shape.is_some_and(|s| s.id == shape.id);
+                        let style = if selected {
+                            AvatarStyle::PickerSelected {
+                                bg: bg_hex.clone(),
+                                border: ring_hex.clone(),
+                                dark,
+                            }
+                        } else {
+                            AvatarStyle::Picker { dark }
+                        };
+                        let image = bot_avatars::image(shape, self.color, style);
                         div()
-                            .absolute()
-                            .right(px(-2.))
-                            .bottom(px(-2.))
-                            .size(px(26.))
+                            .id(SharedString::from(format!("bot-shape-{}", shape.id)))
+                            .size(px(48.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .when(!selected, |this| this.hover(|this| this.opacity(0.82)))
+                            .child(img(image).size(px(46.)).object_fit(ObjectFit::Contain))
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_shape(shape, cx)))
+                    }))
+            }));
+
+        let color_grid = div()
+            .mt(px(18.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .children(bot_avatars::COLOR_ROWS.iter().enumerate().map(|(row_ix, range)| {
+                div()
+                    .id(("bot-color-row", row_ix))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .children(range.clone().map(|ix| {
+                        let color = &bot_avatars::COLORS[ix];
+                        let selected = self.shape.is_some() && self.color.id == color.id;
+                        div()
+                            .id(SharedString::from(format!("bot-color-{}", color.id)))
+                            .size(px(32.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .child(Icon::new(IconName::ChevronDown).size(ICON).text_color(theme.muted_foreground)),
-                    ),
-            )
-            .dropdown_menu({
-                let me = me.clone();
-                move |menu, _, _| {
-                    bots::AVATARS.into_iter().fold(menu, |menu, emoji| {
-                        let me = me.clone();
-                        menu.item(crate::style::menu_item(emoji).on_click(move |_, _, cx| {
-                            me.update(cx, |this, cx| {
-                                this.avatar = emoji.to_string();
-                                cx.notify();
-                            })
-                            .ok();
-                        }))
-                    })
-                }
-            });
+                            .cursor_pointer()
+                            .when(selected, |this| this.border_1().border_color(ring_color))
+                            .when(!selected, |this| this.hover(|this| this.opacity(0.82)))
+                            .child(
+                                div()
+                                    .size(px(24.))
+                                    .rounded_full()
+                                    .bg(rgb(color.rgb))
+                                    .when(dark && color.id == "ink", |this| {
+                                        this.border_1().border_color(theme.border)
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_color(color, cx)))
+                    }))
+            }));
 
         div()
             .flex()
             .flex_col()
-            .gap(layout::SPACE_4)
+            .child(div().pt(px(8.)).pb(px(14.)).flex().justify_center().child(preview))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_4)
-                    .child(avatar_picker)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(layout::SPACE_2)
-                            .child(field("Name", None, Input::new(&self.name).text_size(TEXT), cx))
-                            .child(field("Description", None, Input::new(&self.description).text_size(TEXT), cx)),
-                    ),
+                Input::new(&self.name)
+                    .large()
+                    .text_size(TEXT)
+                    .text_align(TextAlign::Center)
+                    .rounded(px(10.)),
             )
+            .child(shape_grid)
+            .child(color_grid)
             .child(
                 div()
-                    .mt(layout::SPACE_2)
+                    .mt(px(20.))
                     .flex()
                     .justify_end()
                     .gap(layout::SPACE_2)
                     .child(
                         Button::new("bot-dialog-cancel")
-                            .ghost()
+                            .outline()
+                            .rounded_full()
+                            .px_4()
                             .app_label(t("Cancel"))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BotDialogEvent::Cancel))),
                     )
                     .child(
                         Button::new("bot-dialog-submit")
                             .primary()
+                            .rounded_full()
+                            .px_4()
                             .disabled(!ready)
-                            .app_label(t(if self.bot_id.is_some() { "Save" } else { "Create bot" }))
+                            .app_label(t(if self.bot_id.is_some() { "Save" } else { "Create" }))
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     ),
             )

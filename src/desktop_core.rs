@@ -296,7 +296,7 @@ async fn act_remote_bot(engine: rt::Model<Engine>, machine: String, action: Acti
                     .filter(|t| {
                         t.machine.as_deref() == Some(machine.as_str())
                             && t.is_bot_chat()
-                            && t.group.is_some()
+                            && t.group.as_ref().is_some_and(|g| !g.messages.is_empty())
                             && t.bot.as_deref() == Some(id.as_str())
                     })
                     .max_by_key(|t| (!t.settled, t.updated_at, t.id))

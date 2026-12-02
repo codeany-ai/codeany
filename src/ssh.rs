@@ -343,6 +343,8 @@ pub fn devices() -> Vec<remote::Device> {
             relay_rtt: None,
             last_seen_at: None,
             ssh: true,
+            version: None,
+            self_update: false,
         })
         .collect()
 }

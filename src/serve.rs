@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use crate::{agl_bridge, db, device_cli, hub, i18n, paths, remote, rt};
+use crate::{agl_bridge, db, device_cli, hub, i18n, paths, remote, rt, server_updater};
 
 /// One engine per data folder: two would each take the threads for theirs.
 /// Held while the process runs; `Err` when another holds it.
@@ -67,6 +67,10 @@ pub fn run() -> i32 {
         }
         remote::init();
         device_cli::start_headless(engine.clone());
+        {
+            let engine = engine.clone();
+            server_updater::start_background(move || engine.update(|e, _| e.shared().borrow().is_idle()));
+        }
         println!("CodeAny is running. Ctrl-C stops the service.");
         #[cfg(unix)]
         let terminate = async {
@@ -87,6 +91,7 @@ pub fn run() -> i32 {
                 }
             } => 0,
             _ = device_cli::yielded() => 0,
+            _ = server_updater::restart_requested() => 0,
         }
     }));
     hub::quitting();
@@ -94,5 +99,12 @@ pub fn run() -> i32 {
     remote::stop_hosting();
     agl_bridge::shutdown();
     crate::sync::remove_core_file();
+    drop(_lock);
+    if server_updater::is_restarting() {
+        #[cfg(unix)]
+        server_updater::exec_self();
+        #[cfg(windows)]
+        server_updater::finish_windows_restart();
+    }
     code
 }

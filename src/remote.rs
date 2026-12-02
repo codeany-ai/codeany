@@ -655,6 +655,12 @@ pub struct Device {
     pub last_seen_at: Option<i64>,
     /// A server reached over SSH (see [`crate::ssh`]), not a CodeAny.
     pub ssh: bool,
+    /// The CodeAny version reported by `machine.info`, when known.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Whether this device is a standalone server that supports `core.update`.
+    #[serde(default)]
+    pub self_update: bool,
 }
 
 impl Device {
@@ -797,6 +803,11 @@ pub async fn devices() -> Result<Vec<Device>> {
                         .or_else(|| peer::alias(&info.id))
                         .unwrap_or_else(|| info.name.clone())
                 };
+                let (version, self_update) = if info.is_self {
+                    (Some(env!("CARGO_PKG_VERSION").into()), crate::server_updater::can_self_update())
+                } else {
+                    crate::sync::device_meta(&info.id).unwrap_or((None, false))
+                };
                 out.push(Device {
                     requires_pairing: info.online && shares && !has_service(&info, SERVICE) && !paired && !info.is_self,
                     direct,
@@ -811,6 +822,8 @@ pub async fn devices() -> Result<Vec<Device>> {
                     peer,
                     last_seen_at: info.last_seen_at,
                     ssh: false,
+                    version,
+                    self_update,
                 });
             }
         }
@@ -832,12 +845,16 @@ pub async fn devices() -> Result<Vec<Device>> {
             relay_rtt: None,
             last_seen_at: None,
             ssh: false,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            self_update: crate::server_updater::can_self_update(),
         });
     }
     for p in peers.into_iter().filter(|p| !matched.contains(&p.public_key)) {
         let direct = peer::direct_status(&p.public_key);
+        let id = p.id();
+        let (version, self_update) = crate::sync::device_meta(&id).unwrap_or((None, false));
         out.push(Device {
-            id: p.id(),
+            id,
             name: p.display_name(),
             app: Some(APP.into()),
             is_self: false,
@@ -850,6 +867,8 @@ pub async fn devices() -> Result<Vec<Device>> {
             last_seen_at: None,
             ssh: false,
             peer: Some(p),
+            version,
+            self_update,
         });
     }
     *DEVICES.lock().unwrap() = out.clone();
@@ -1192,4 +1211,318 @@ async fn respond(socket: &mut tokio::net::TcpStream, status: u16, message: &str)
     socket.write_all(head.as_bytes()).await?;
     socket.write_all(body.as_bytes()).await?;
     socket.shutdown().await
+}
+
+/// Complete an OAuth codeany.ai login on this running core (used by `codeany login`).
+pub async fn complete_login(code: &str, state: &str, host: bool, force: bool) -> Result<Status> {
+    let (server, credential, account) = exchange(code, state).await?;
+    if !force && STATE.lock().unwrap().account.is_some() {
+        anyhow::bail!(t("already signed in; sign out first"));
+    }
+    if force && let Ok(old) = client() {
+        let old_id = old.device_id().to_string();
+        let _ = agl_bridge::spawn(async move { old.revoke(&old_id).await }).await;
+    }
+    link(server, credential, account, host)?;
+    if host {
+        peer::enable_sharing_if_unset()?;
+    }
+    status().ok_or_else(|| anyhow!("failed to save account"))
+}
+
+/// Extract an OAuth `code` from either a pasted callback URL, query string, or raw code.
+pub fn parse_oauth_input(input: &str, expected_state: &str) -> Result<Option<String>> {
+    let trimmed = input
+        .trim()
+        .trim_matches(|c| matches!(c, '\'' | '"' | '<' | '>'))
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        url::Url::parse(trimmed).ok()
+    } else if trimmed.starts_with('/') {
+        url::Url::parse(&format!("http://127.0.0.1{trimmed}")).ok()
+    } else if trimmed.contains("code=") {
+        url::Url::parse(&format!("http://127.0.0.1/?{}", trimmed.trim_start_matches('?'))).ok()
+    } else {
+        None
+    };
+    if let Some(url) = parsed {
+        let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        if let Some(state) = params.get("state").filter(|s| !s.is_empty())
+            && state != expected_state
+        {
+            anyhow::bail!("The pasted URL belongs to a different sign-in session. Please paste the URL from this session.");
+        }
+        if let Some(code) = params.get("code").filter(|c| !c.is_empty()) {
+            return Ok(Some(code.clone()));
+        }
+        anyhow::bail!("No authorization code found in the pasted URL.");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("Please paste the redirected callback URL or authorization code.");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn try_open_browser_cli(url: &str) {
+    // Only auto-open on local desktop sessions, never over SSH or headless Linux.
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::command("cmd").args(["/C", "start", "", url]).spawn();
+    }
+}
+
+fn spawn_terminal_line_reader() -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        #[cfg(unix)]
+        let tty = std::fs::File::open("/dev/tty").ok();
+        #[cfg(not(unix))]
+        let tty: Option<std::fs::File> = None;
+
+        if let Some(file) = tty {
+            let mut reader = std::io::BufReader::new(file);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// `codeany login [--force]`: sign this machine in with a codeany.ai account
+/// through OAuth, supporting both local browser loopback and remote terminal paste.
+pub fn login_cli(args: &[String]) -> i32 {
+    let mut force = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            "-h" | "--help" => {
+                println!("usage: codeany login [--force]\n\nSign in with your codeany.ai account to connect this machine.");
+                return 0;
+            }
+            other => {
+                eprintln!("codeany: unknown option '{other}'\nusage: codeany login [--force]");
+                return 2;
+            }
+        }
+    }
+    match agl_bridge::runtime().block_on(run_login_cli(force)) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("codeany: {}", describe_error(&err));
+            1
+        }
+    }
+}
+
+async fn finish_cli_login(code: &str, state: &str, force: bool, daemon_running: bool) -> Result<Option<String>> {
+    if daemon_running {
+        let value = crate::device_cli::desktop_call(
+            "devices.complete_login",
+            serde_json::json!({ "code": code, "state": state, "host": true, "force": force }),
+        )?;
+        let status: Status = serde_json::from_value(value)?;
+        return Ok(status.account);
+    }
+    let (server, credential, account) = exchange(code, state).await?;
+    let email = account.clone();
+    save(&Account {
+        server: server.trim().trim_end_matches('/').to_string(),
+        credential,
+        host: true,
+        account,
+    })?;
+    peer::enable_sharing_if_unset()?;
+    Ok(email)
+}
+
+async fn run_login_cli(force: bool) -> Result<()> {
+    let lock = crate::serve::lock().ok();
+    let daemon_running = lock.is_none();
+
+    if !force {
+        if daemon_running {
+            if let Ok(state_val) = crate::device_cli::desktop_call("devices.state", serde_json::Value::Null)
+                && let Ok(state) = serde_json::from_value::<crate::desktop_devices::State>(state_val)
+                && let Some(status) = state.account
+            {
+                let who = status.account.as_deref().unwrap_or(&status.device_id);
+                println!("Already signed in to codeany.ai ({who}). Use `codeany login --force` to sign in again.");
+                return Ok(());
+            }
+        } else if let Ok(text) = std::fs::read_to_string(path())
+            && let Ok(saved) = serde_json::from_str::<Account>(&text)
+            && let Ok(client) = NexClient::new(&saved.server, saved.credential.clone())
+            && client.whoami().await.is_ok()
+        {
+            let who = saved.account.as_deref().unwrap_or(&saved.credential.device_id);
+            println!("Already signed in to codeany.ai ({who}). Use `codeany login --force` to sign in again.");
+            return Ok(());
+        }
+    }
+
+    let state = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let name = device_name();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let mut url = url::Url::parse(&format!("{}/connect/codeany", site_url()))?;
+    url.query_pairs_mut()
+        .append_pair("callback", &format!("http://127.0.0.1:{port}{CALLBACK_PATH}"))
+        .append_pair("state", &state)
+        .append_pair("device", &name);
+    let auth_url = url.to_string();
+
+    println!("\nOpen this URL in your browser to sign in with codeany.ai:\n\n  {auth_url}\n");
+    println!("Sign in with the same codeany.ai account used on your desktop app.");
+    println!("If this is a remote server without a local browser, approve access in your");
+    println!("computer's browser, then paste the redirected URL (or code) here and press Enter:");
+    use std::io::Write as _;
+    print!("> ");
+    let _ = std::io::stdout().flush();
+
+    try_open_browser_cli(&auth_url);
+
+    let mut lines = Some(spawn_terminal_line_reader());
+    let deadline = tokio::time::Instant::now() + LOGIN_TTL;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                anyhow::bail!("Sign-in timed out. Run `codeany login` to try again.");
+            }
+            accepted = listener.accept() => {
+                let Ok((mut socket, _)) = accepted else { continue };
+                let Some(target) = read_request_target(&mut socket).await else { continue };
+                let Ok(cb_url) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                    let _ = respond(&mut socket, 400, "Bad request").await;
+                    continue;
+                };
+                if cb_url.path() != CALLBACK_PATH {
+                    let _ = respond(&mut socket, 404, "Not found").await;
+                    continue;
+                }
+                let params: HashMap<String, String> = cb_url.query_pairs().into_owned().collect();
+                if params.get("state").map(String::as_str).unwrap_or("") != state {
+                    let _ = respond(&mut socket, 400, "This sign-in link is unknown or expired.").await;
+                    continue;
+                }
+                let code = params.get("code").map(String::as_str).unwrap_or("");
+                if code.is_empty() {
+                    let _ = respond(&mut socket, 400, "Sign-in was not approved.").await;
+                    anyhow::bail!("sign-in was not approved");
+                }
+                match finish_cli_login(code, &state, force, daemon_running).await {
+                    Ok(email) => {
+                        let page = format!("Signed in as {}. You can return to CodeAny.", device_name_or(&name));
+                        let _ = respond(&mut socket, 200, &page).await;
+                        let who = email.map(|e| format!(" ({e})")).unwrap_or_default();
+                        println!("\nSigned in to codeany.ai{who} as {name}.");
+                        println!("This machine will appear in Settings → Devices in CodeAny.");
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        let _ = respond(&mut socket, 500, &format!("Sign-in failed: {err:#}")).await;
+                        return Err(err);
+                    }
+                }
+            }
+            line = async { lines.as_mut().unwrap().recv().await }, if lines.is_some() => {
+                let Some(line) = line else {
+                    // No interactive terminal available; keep waiting for loopback callback.
+                    lines = None;
+                    continue;
+                };
+                match parse_oauth_input(&line, &state) {
+                    Ok(None) => {
+                        print!("> ");
+                        let _ = std::io::stdout().flush();
+                    }
+                    Ok(Some(code)) => {
+                        let email = finish_cli_login(&code, &state, force, daemon_running).await?;
+                        let who = email.map(|e| format!(" ({e})")).unwrap_or_default();
+                        println!("Signed in to codeany.ai{who} as {name}.");
+                        println!("This machine will appear in Settings → Devices in CodeAny.");
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        eprintln!("codeany: {err:#}");
+                        print!("> ");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::parse_oauth_input;
+
+    #[test]
+    fn parses_callback_url_query_and_raw_code() {
+        let state = "abc123";
+        assert_eq!(
+            parse_oauth_input(
+                "http://127.0.0.1:41234/api/nex/login/callback?code=CODE_1&state=abc123",
+                state,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("CODE_1")
+        );
+        assert_eq!(
+            parse_oauth_input("?code=CODE_2&state=abc123", state).unwrap().as_deref(),
+            Some("CODE_2")
+        );
+        assert_eq!(
+            parse_oauth_input("  CODE_3  ", state).unwrap().as_deref(),
+            Some("CODE_3")
+        );
+        assert_eq!(parse_oauth_input("   ", state).unwrap(), None);
+        assert!(parse_oauth_input(
+            "http://127.0.0.1:41234/api/nex/login/callback?code=CODE_1&state=wrong",
+            state,
+        )
+        .is_err());
+    }
 }

@@ -443,6 +443,11 @@ pub fn serves(method: &str) -> bool {
             | "bots.send"
             | "bots.stop"
             | "groups.save"
+            | "tasks.list"
+            | "tasks.create"
+            | "tasks.update"
+            | "tasks.delete"
+            | "tasks.run"
     )
 }
 

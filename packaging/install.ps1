@@ -1,5 +1,6 @@
 # Install CodeAny for the current Windows user. CODEANY_VERSION pins a release.
 param(
+    [switch]$Login,
     [ValidateNotNullOrEmpty()][string]$Enrollment,
     [ValidateNotNullOrEmpty()][string]$PackageCdn
 )
@@ -67,7 +68,7 @@ try {
     if (($env:Path -split ';') -notcontains $dir) {
         Write-Output "Add $dir to your user PATH to run codeany from a new terminal."
     }
-    if ($Enrollment) {
+    if ($Login -or $Enrollment) {
         & $destination service install
         if ($LASTEXITCODE -ne 0) { throw 'Could not register the CodeAny service.' }
         $ready = $false
@@ -76,14 +77,19 @@ try {
             if ($LASTEXITCODE -eq 0) { $ready = $true; break }
             Start-Sleep -Seconds 1
         }
-        if (-not $ready) { throw 'The CodeAny service did not become ready. Check its logs and retry the connection command.' }
-        # Windows PowerShell 5.1 otherwise encodes native pipes as ASCII.
-        $OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $Enrollment | & $destination service enroll | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Could not connect this server. Check the error above and use a new command from Settings > Devices if the invitation expired.' }
-        Write-Output 'Connected. This server will appear in Settings > Devices in CodeAny.'
+        if (-not $ready) { throw 'The CodeAny service did not become ready. Check its logs and retry.' }
+        if ($Login) {
+            & $destination login
+            if ($LASTEXITCODE -ne 0) { throw 'Sign-in did not complete. Run codeany login to try again.' }
+        } else {
+            # Windows PowerShell 5.1 otherwise encodes native pipes as ASCII.
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $Enrollment | & $destination service enroll | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not connect this server. Check the error above and retry.' }
+            Write-Output 'Connected. This server will appear in Settings > Devices in CodeAny.'
+        }
     } else {
-        Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start CodeAny at login."
+        Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start CodeAny at login, then & '$($destination.Replace("'", "''"))' login to sign in with codeany.ai."
     }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force

@@ -457,6 +457,14 @@ impl Shared {
             || self.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(PendingPrompt::is_submitted)
     }
 
+    /// Whether no local agent turn, queued prompt, bot reply, or scheduled task is currently active.
+    pub fn is_idle(&self) -> bool {
+        self.running.is_empty()
+            && self.pending_prompts.is_empty()
+            && self.member_turns.is_empty()
+            && self.task_runs.is_empty()
+    }
+
     /// The bots of group chat `id` at work on an answer, by bot id.
     pub fn group_busy(&self, id: u64) -> Vec<String> {
         self.thread(id)
@@ -759,7 +767,7 @@ impl Engine {
         store.drop_foreign_tabs();
 
         let migrated =
-            migrate_bot_chats(&mut store) | link_historical_bot_work(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
+            migrate_bot_chats(&mut store) | ensure_bot_greetings(&mut store) | link_historical_bot_work(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
         if tidy_bot_folders(&mut store) || migrated || dropped_empty {
             store.save();
         }
@@ -986,7 +994,13 @@ impl Engine {
             resume: if fresh.is_some() { None } else { thread.native_ids.get(&thread.agent).cloned() },
             // Only this machine's agents take the arguments set here.
             extra_args: if thread.machine.is_none() {
-                s.store.agent_args.get(&thread.agent).cloned().unwrap_or_default()
+                let mut args = agl_bridge::agent_protocol(&thread.agent)
+                    .and_then(|protocol| crate::mcp::session_extra_args(protocol, id, &thread.access))
+                    .unwrap_or_default();
+                if let Some(user_args) = s.store.agent_args.get(&thread.agent) {
+                    args.extend(user_args.iter().cloned());
+                }
+                args
             } else {
                 Vec::new()
             },
@@ -1139,12 +1153,18 @@ impl Engine {
         if changed_settings && !fresh {
             s.sessions.remove(&id);
         }
-        // A new session here learns about the other devices and the command
-        // that reaches them.
+        // A new session here learns about the other devices and built-in
+        // scheduled tasks.
         let briefing = if machine.is_none() && session.is_none() && !running {
             // The command reaches CodeAny on a device, which a server has not.
             let names: Vec<String> = s.hosts.iter().filter(|h| !h.ssh).map(|h| h.name.clone()).collect();
-            crate::device_cli::briefing(id, &names).unwrap_or_default()
+            let devices = crate::device_cli::briefing(id, &names).unwrap_or_default();
+            let has_mcp = s
+                .thread(id)
+                .and_then(|t| agl_bridge::agent_protocol(&t.agent))
+                .is_some_and(crate::mcp::supports_auto_inject);
+            let tasks = crate::task_cli::briefing(id, has_mcp).unwrap_or_default();
+            devices + &tasks
         } else {
             String::new()
         };
@@ -1451,6 +1471,9 @@ impl Engine {
             let chat_id = self.save_group(group, workspace, cx);
             let thread = self.s().thread(chat_id).map(Thread::meta_clone);
             return Ok(serde_json::json!({ "id": chat_id, "group": saved_group, "thread": thread }));
+        }
+        if method.starts_with("tasks.") {
+            return self.task_command(method, params, cx);
         }
         let id = params["id"].as_u64().or_else(|| params["thread"]["id"].as_u64()).ok_or("id is required")?;
         if params["thread"]["id"].as_u64().is_some_and(|sent| sent != id) {
@@ -2406,11 +2429,28 @@ impl Engine {
             .max_by_key(|t| (!t.settled, t.updated_at, t.id))
             .map(|t| t.id);
         if let Some(id) = existing {
+            let seeded = {
+                let mut s = self.sm();
+                let bot = s.store.bot(bot).filter(|b| b.device.is_none()).cloned();
+                let seeded = bot
+                    .as_ref()
+                    .and_then(|bot| s.thread_mut(id).map(|thread| ensure_bot_greeting(thread, bot)))
+                    .unwrap_or(false);
+                if seeded {
+                    s.store.save();
+                }
+                seeded
+            };
+            if seeded {
+                cx.emit(HubEvent::ThreadChanged(id));
+                cx.notify();
+            }
             return Some(id);
         }
         let mut s = self.sm();
         let bot = s.store.bot(bot).filter(|b| b.device.is_none())?.clone();
         let mut thread = bot_chat_thread(&bot);
+        ensure_bot_greeting(&mut thread, &bot);
         // In the bot's workspace, as its chats belong there.
         thread.workspace = s.store.bot_workspace(&bot).map(|w| w.id.clone());
         let id = thread.id;
@@ -2840,6 +2880,187 @@ impl Engine {
     /// Run a task now, whatever its schedule says; that stays as it is.
     pub fn run_task_now(&mut self, id: &str, cx: &mut Cx<Self>) {
         self.start_task_run(id, None, cx);
+    }
+
+    /// Handle `tasks.list|create|update|delete|run` from the CLI, MCP, or another device.
+    fn task_command(&mut self, method: &str, params: serde_json::Value, cx: &mut Cx<Self>) -> Result<serde_json::Value, String> {
+        let thread_id = params["thread"].as_u64();
+        let check_writable = |s: &Shared| -> Result<(), String> {
+            if let Some(tid) = thread_id
+                && s.thread(tid).is_some_and(|t| t.access == "read_only")
+            {
+                return Err("this thread is read only".into());
+            }
+            Ok(())
+        };
+        match method {
+            "tasks.list" => {
+                let all = params["all"].as_bool().unwrap_or(false);
+                let s = self.s();
+                let scope = thread_id.and_then(|tid| {
+                    let t = s.thread(tid)?;
+                    t.member_of.and_then(|parent| s.thread(parent)).or(Some(t))
+                });
+                let list: Vec<serde_json::Value> = s
+                    .store
+                    .tasks
+                    .iter()
+                    .filter(|task| all || scope.is_none_or(|t| task.concerns(t)))
+                    .map(ScheduledTask::view)
+                    .collect();
+                Ok(serde_json::Value::Array(list))
+            }
+            "tasks.create" => {
+                let (task, id) = {
+                    let s = self.s();
+                    check_writable(&s)?;
+                    let title = params["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("title is required")?
+                        .to_string();
+                    let prompt = params["prompt"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("prompt is required")?
+                        .to_string();
+                    let schedule = parse_schedule_param(&params, None)?;
+                    let explicit_target = if params.get("target").is_some_and(|v| !v.is_null()) {
+                        Some(serde_json::from_value::<Target>(params["target"].clone()).map_err(|e| format!("invalid target: {e}"))?)
+                    } else {
+                        None
+                    };
+                    let (target, owner, context) = resolve_task_binding(&s, thread_id, explicit_target, &params)?;
+                    let mut task = ScheduledTask::new(title, prompt, schedule, target, context);
+                    task.owner = owner;
+                    if let Some(enabled) = params["enabled"].as_bool() {
+                        task.enabled = enabled;
+                        task.reschedule(chrono::Local::now().timestamp());
+                    }
+                    if let Some(fresh) = params["fresh"].as_bool() {
+                        task.fresh = fresh;
+                    }
+                    if let Some(missed) = params.get("missed").filter(|v| !v.is_null()) {
+                        task.missed = serde_json::from_value(missed.clone()).map_err(|e| format!("invalid missed policy: {e}"))?;
+                    }
+                    let id = task.id.clone();
+                    (task, id)
+                };
+                self.save_task(task, cx);
+                let saved = self
+                    .s()
+                    .store
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(ScheduledTask::view)
+                    .ok_or("failed to save scheduled task")?;
+                Ok(saved)
+            }
+            "tasks.update" => {
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("id is required")?
+                    .to_string();
+                let mut task = {
+                    let s = self.s();
+                    check_writable(&s)?;
+                    s.store
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .cloned()
+                        .ok_or_else(|| format!("scheduled task {id} not found"))?
+                };
+                if let Some(title) = params.get("title").filter(|v| !v.is_null()) {
+                    let title = title
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("title cannot be empty")?;
+                    task.title = title.to_string();
+                }
+                if let Some(prompt) = params.get("prompt").filter(|v| !v.is_null()) {
+                    let prompt = prompt
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("prompt cannot be empty")?;
+                    task.prompt = prompt.to_string();
+                }
+                let has_schedule_change = ["schedule", "schedule_kind", "kind", "schedule_expr", "expr", "timezone"]
+                    .iter()
+                    .any(|k| params.get(*k).is_some_and(|v| !v.is_null()));
+                if has_schedule_change {
+                    let new_schedule = parse_schedule_param(&params, Some(&task.schedule))?;
+                    if new_schedule.kind != task.schedule.kind && params.get("missed").is_none_or(serde_json::Value::is_null) {
+                        task.missed = tasks::Missed::default_for(&new_schedule);
+                    }
+                    task.schedule = new_schedule;
+                }
+                if let Some(enabled) = params["enabled"].as_bool() {
+                    task.enabled = enabled;
+                }
+                if let Some(fresh) = params["fresh"].as_bool() {
+                    task.fresh = fresh;
+                }
+                if let Some(missed) = params.get("missed").filter(|v| !v.is_null()) {
+                    task.missed = serde_json::from_value(missed.clone()).map_err(|e| format!("invalid missed policy: {e}"))?;
+                }
+                self.save_task(task, cx);
+                let saved = self
+                    .s()
+                    .store
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(ScheduledTask::view)
+                    .ok_or_else(|| format!("scheduled task {id} not found"))?;
+                Ok(saved)
+            }
+            "tasks.delete" => {
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("id is required")?
+                    .to_string();
+                {
+                    let s = self.s();
+                    check_writable(&s)?;
+                    if !s.store.tasks.iter().any(|t| t.id == id) {
+                        return Err(format!("scheduled task {id} not found"));
+                    }
+                }
+                self.delete_task(&id, cx);
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            "tasks.run" => {
+                let id = params["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("id is required")?
+                    .to_string();
+                {
+                    let s = self.s();
+                    check_writable(&s)?;
+                    let Some(task) = s.store.tasks.iter().find(|t| t.id == id) else {
+                        return Err(format!("scheduled task {id} not found"));
+                    };
+                    if task.last_status == RunStatus::Running {
+                        return Err(format!("scheduled task {id} is already running"));
+                    }
+                }
+                self.run_task_now(&id, cx);
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            other => Err(format!("unknown task method {other}")),
+        }
     }
 
     /// Start every task whose time has come.
@@ -3480,6 +3701,140 @@ fn save_group_transcript(s: &Shared, id: u64) {
     }
 }
 
+fn parse_schedule_param(
+    params: &serde_json::Value,
+    existing: Option<&tasks::Schedule>,
+) -> Result<tasks::Schedule, String> {
+    let source = params.get("schedule").filter(|v| v.is_object()).unwrap_or(params);
+    let kind = match source.get("schedule_kind").or_else(|| source.get("kind")).and_then(serde_json::Value::as_str) {
+        Some("every") => tasks::Kind::Every,
+        Some("cron") => tasks::Kind::Cron,
+        Some("at") => tasks::Kind::At,
+        Some(other) => return Err(format!("invalid schedule kind '{other}' (expected every, cron, or at)")),
+        None => existing.map(|s| s.kind).ok_or("schedule kind is required (every, cron, or at)")?,
+    };
+    let expr = source
+        .get("schedule_expr")
+        .or_else(|| source.get("expr"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| existing.map(|s| s.expr.as_str()))
+        .ok_or("schedule expression is required")?;
+    let timezone = source
+        .get("timezone")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| existing.filter(|s| s.kind == kind && !s.timezone.is_empty()).map(|s| s.timezone.as_str()));
+    tasks::Schedule::parse(kind, expr, timezone)
+}
+
+fn new_thread_task_context(s: &Shared, thread: Option<&Thread>, params: &serde_json::Value) -> tasks::RunContext {
+    let text = |key: &str| params[key].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let default_agent = thread
+        .map(|t| t.agent.clone())
+        .filter(|a| !a.is_empty())
+        .or_else(|| s.store.enabled_agents.first().cloned())
+        .unwrap_or_else(|| "claude".into());
+    tasks::RunContext {
+        machine: None,
+        machine_name: None,
+        project: text("project").map(std::path::PathBuf::from).or_else(|| thread.and_then(|t| t.project.clone())),
+        workspace: text("workspace").or_else(|| thread.and_then(|t| t.workspace.clone())),
+        agent: text("agent").unwrap_or(default_agent),
+        access: text("access").unwrap_or_else(|| thread.map(|t| t.access.clone()).unwrap_or_else(|| "full".into())),
+        model: text("model").or_else(|| thread.and_then(|t| t.model.clone())),
+        effort: text("effort").or_else(|| thread.and_then(|t| t.effort.clone())),
+        worktree: false,
+        reuse_worktree: None,
+        start_branch: None,
+    }
+}
+
+fn resolve_task_binding(
+    s: &Shared,
+    thread_id: Option<u64>,
+    explicit_target: Option<Target>,
+    params: &serde_json::Value,
+) -> Result<(Target, tasks::Owner, tasks::RunContext), String> {
+    let caller_thread = match thread_id {
+        Some(id) => Some(s.thread(id).ok_or_else(|| format!("thread {id} not found"))?),
+        None => None,
+    };
+    if let Some(target) = explicit_target {
+        let context = match &target {
+            Target::Thread(id) => {
+                let t = s.thread(*id).ok_or_else(|| format!("thread {id} not found"))?;
+                if t.machine.is_some() {
+                    return Err("cannot bind a local task to a remote thread".into());
+                }
+                tasks::RunContext::of_thread(t)
+            }
+            Target::Bot(bot_id) => {
+                let bot = s.store.bot(bot_id).filter(|b| b.device.is_none()).ok_or_else(|| format!("bot {bot_id} not found"))?;
+                tasks::RunContext {
+                    project: bot.folder.clone(),
+                    workspace: bot.workspace.clone(),
+                    agent: bot.agent.clone(),
+                    access: bot.access.clone(),
+                    model: bot.model.clone(),
+                    effort: bot.effort.clone(),
+                    ..Default::default()
+                }
+            }
+            Target::Group(group_id) => {
+                if !s.store.groups.iter().any(|g| g.id == *group_id && g.device.is_none()) {
+                    return Err(format!("group {group_id} not found"));
+                }
+                tasks::RunContext::default()
+            }
+            Target::NewThread => new_thread_task_context(s, caller_thread, params),
+        };
+        let owner = match (&target, caller_thread.and_then(|t| t.bot.as_ref())) {
+            (Target::Bot(bot_id), Some(caller_bot)) if bot_id == caller_bot => tasks::Owner::Bot(bot_id.clone()),
+            _ => tasks::Owner::User,
+        };
+        return Ok((target, owner, context));
+    }
+    if let Some(thread) = caller_thread {
+        let parent = thread.member_of.and_then(|parent_id| s.thread(parent_id));
+        if let Some(parent) = parent {
+            if parent.is_bot_chat()
+                && let Some(bot_id) = &parent.bot
+            {
+                let mut ctx = tasks::RunContext::of_thread(thread);
+                ctx.machine = None;
+                ctx.machine_name = None;
+                return Ok((Target::Bot(bot_id.clone()), tasks::Owner::Bot(bot_id.clone()), ctx));
+            }
+            if parent.is_group_chat()
+                && let Some(group_id) = parent.group.as_ref().and_then(|c| c.group.as_ref())
+            {
+                let mut ctx = tasks::RunContext::of_thread(thread);
+                ctx.machine = None;
+                ctx.machine_name = None;
+                let owner = thread.bot.as_ref().map(|b| tasks::Owner::Bot(b.clone())).unwrap_or(tasks::Owner::User);
+                return Ok((Target::Group(group_id.clone()), owner, ctx));
+            }
+        }
+        if thread.is_bot_chat()
+            && let Some(bot_id) = &thread.bot
+        {
+            let mut ctx = tasks::RunContext::of_thread(thread);
+            ctx.machine = None;
+            ctx.machine_name = None;
+            return Ok((Target::Bot(bot_id.clone()), tasks::Owner::Bot(bot_id.clone()), ctx));
+        }
+        if thread.is_group_chat()
+            && let Some(group_id) = thread.group.as_ref().and_then(|c| c.group.as_ref())
+        {
+            let mut ctx = tasks::RunContext::of_thread(thread);
+            ctx.machine = None;
+            ctx.machine_name = None;
+            return Ok((Target::Group(group_id.clone()), tasks::Owner::User, ctx));
+        }
+        return Ok((Target::Thread(thread.id), tasks::Owner::User, tasks::RunContext::of_thread(thread)));
+    }
+    Ok((Target::NewThread, tasks::Owner::User, new_thread_task_context(s, None, params)))
+}
+
 /// Put what bots worked on where it is kept now, once: a private chat's
 /// files from before topics (under `threads`, then under the bot's
 /// `threads`) into the bot's workspace, and a group chat's from `threads`
@@ -3679,7 +4034,13 @@ fn next_topic(s: &mut Shared, chat: u64, me: &Bot, from: usize) -> (u64, String)
     let (member, fresh) = match keep {
         Some(member) => (member, false),
         None => {
-            let title = group.messages.get(from).map(|m| topic_title(&m.text)).unwrap_or_default();
+            let title = group
+                .messages
+                .get(from..)
+                .and_then(|slice| slice.iter().find(|m| m.from.is_none()))
+                .or_else(|| group.messages.get(from))
+                .map(|m| topic_title(&m.text))
+                .unwrap_or_default();
             let mut topic = bot_thread(me, format!("{} · {title}", me.name));
             topic.agent.clone_from(&thread.agent);
             topic.model.clone_from(&thread.model);
@@ -3714,6 +4075,36 @@ fn bot_chat_thread(bot: &Bot) -> Thread {
     thread.project = None;
     thread.group = Some(bots::Chat { bots: vec![bot.id.clone()], folder: bot.folder.clone(), ..Default::default() });
     thread
+}
+
+/// Seed a private bot chat with its opening greeting when nothing has been said yet.
+fn ensure_bot_greeting(thread: &mut Thread, bot: &Bot) -> bool {
+    let Some(group) = &mut thread.group else { return false };
+    if !group.messages.is_empty() {
+        return false;
+    }
+    group.messages.push(GroupMessage::bot(&bot.id, bots::greeting(bot), false));
+    true
+}
+
+/// Seed any existing empty local private bot chats with their opening greeting.
+fn ensure_bot_greetings(store: &mut Store) -> bool {
+    let bots: HashMap<String, Bot> = store
+        .bots
+        .iter()
+        .filter(|b| b.device.is_none())
+        .map(|b| (b.id.clone(), b.clone()))
+        .collect();
+    let mut changed = false;
+    for thread in &mut store.threads {
+        if thread.machine.is_none()
+            && thread.is_bot_chat()
+            && let Some(bot) = thread.bot.as_deref().and_then(|id| bots.get(id))
+        {
+            changed |= ensure_bot_greeting(thread, bot);
+        }
+    }
+    changed
 }
 
 fn set_bot_model(thread: &mut Thread, agent: &str, model: &Option<String>) {
@@ -4561,11 +4952,181 @@ mod bot_tests {
                     .command("bots.chat", serde_json::json!({ "id": created_id }), cx)
                     .unwrap();
                 let chat_id = chat["id"].as_u64().unwrap();
-                assert!(e.s().thread(chat_id).is_some_and(|t| t.is_bot_chat()));
+                assert!(e.s().thread(chat_id).is_some_and(|t| {
+                    t.is_bot_chat()
+                        && t.group.as_ref().is_some_and(|g| {
+                            g.messages.len() == 1
+                                && g.messages[0].from.as_deref() == Some(created_id.as_str())
+                                && g.messages[0].text.contains("Ops2")
+                                && g.messages[0].text.contains("Updated")
+                        })
+                }));
+                // Opening again does not duplicate the greeting.
+                let again = e
+                    .command("bots.chat", serde_json::json!({ "id": created_id }), cx)
+                    .unwrap();
+                assert_eq!(again["id"].as_u64().unwrap(), chat_id);
+                assert_eq!(e.s().thread(chat_id).unwrap().group.as_ref().unwrap().messages.len(), 1);
 
                 e.command("bots.delete", serde_json::json!({ "id": created_id }), cx).unwrap();
                 assert!(e.s().store.bot(&created_id).is_none());
                 assert!(e.s().thread(chat_id).is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn private_bot_greeting_seeds_empty_chats_and_keeps_first_topic_clean() {
+        use super::{Bot, GroupMessage, Shared, Store, bot_chat_thread, ensure_bot_greetings, next_topic};
+
+        let mut bot = Bot::new("喝水提醒".into(), "🐝".into(), "claude".into(), "edit".into());
+        bot.description = "提醒喝水".into();
+        let chat = bot_chat_thread(&bot);
+        let chat_id = chat.id;
+        let mut store = Store::default();
+        store.bots.push(bot.clone());
+        store.threads.push(chat);
+
+        assert!(ensure_bot_greetings(&mut store));
+        assert!(!ensure_bot_greetings(&mut store));
+        {
+            let messages = &store.threads[0].group.as_ref().unwrap().messages;
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].from.as_deref(), Some(bot.id.as_str()));
+            assert!(messages[0].text.contains("喝水提醒"));
+            assert!(messages[0].text.contains("提醒喝水"));
+        }
+
+        store.threads[0]
+            .group
+            .as_mut()
+            .unwrap()
+            .messages
+            .push(GroupMessage::user("每小时提醒我喝水".into(), Vec::new()));
+        let mut state = Shared::new(store);
+        let (topic_id, prompt) = next_topic(&mut state, chat_id, &bot, 0);
+        assert_eq!(prompt, "每小时提醒我喝水");
+        assert_eq!(state.thread(topic_id).unwrap().title, "喝水提醒 · 每小时提醒我喝水");
+        assert_eq!(state.thread(chat_id).unwrap().group.as_ref().unwrap().topics[0].from, 0);
+    }
+
+    #[test]
+    fn task_commands_crud_and_bind_to_bot_topic_thread() {
+        let _turn = crate::live::lock_test_feed();
+        use super::{Bot, Engine, Shared, Store, bot_chat_thread, next_topic};
+        use crate::rt;
+        use crate::tasks::{Owner, Target};
+        use std::{cell::RefCell, collections::HashSet, rc::Rc};
+
+        let mut bot = Bot::new("喝水提醒".into(), "🐝".into(), "claude".into(), "edit".into());
+        bot.description = "提醒喝水".into();
+        let chat = bot_chat_thread(&bot);
+        let chat_id = chat.id;
+        let mut ro_thread = crate::threads::Thread::new(None, "claude".into(), "read_only".into());
+        ro_thread.id = chat_id + 100;
+        let ro_id = ro_thread.id;
+
+        let mut store = Store::default();
+        store.bots.push(bot.clone());
+        store.threads.push(chat);
+        store.threads.push(ro_thread);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(Shared::new(store))),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+            let topic_id = engine.update(|e, _| {
+                let mut s = e.sm();
+                next_topic(&mut s, chat_id, &bot, 0).0
+            });
+
+            let created = engine.update(|e, cx| {
+                e.command(
+                    "tasks.create",
+                    serde_json::json!({
+                        "thread": topic_id,
+                        "title": "喝水提醒",
+                        "prompt": "提醒用户喝水",
+                        "schedule_kind": "every",
+                        "schedule_expr": "5m",
+                    }),
+                    cx,
+                )
+                .unwrap()
+            });
+            let task_id = created["id"].as_str().unwrap().to_string();
+            assert_eq!(created["title"], "喝水提醒");
+            assert_eq!(created["enabled"], true);
+            assert!(created["next_run_at"].as_i64().is_some());
+            assert_eq!(
+                serde_json::from_value::<Target>(created["target"].clone()).unwrap(),
+                Target::Bot(bot.id.clone())
+            );
+            assert_eq!(
+                serde_json::from_value::<Owner>(created["owner"].clone()).unwrap(),
+                Owner::Bot(bot.id.clone())
+            );
+
+            // Scoped list from the bot's topic thread returns this task; another thread's scoped list does not.
+            engine.update(|e, cx| {
+                let bot_tasks = e
+                    .command("tasks.list", serde_json::json!({ "thread": topic_id }), cx)
+                    .unwrap();
+                assert_eq!(bot_tasks.as_array().unwrap().len(), 1);
+                let ro_tasks = e
+                    .command("tasks.list", serde_json::json!({ "thread": ro_id }), cx)
+                    .unwrap();
+                assert_eq!(ro_tasks.as_array().unwrap().len(), 0);
+                let all_tasks = e
+                    .command("tasks.list", serde_json::json!({ "thread": ro_id, "all": true }), cx)
+                    .unwrap();
+                assert_eq!(all_tasks.as_array().unwrap().len(), 1);
+
+                // Read-only thread cannot mutate tasks.
+                let denied = e.command(
+                    "tasks.create",
+                    serde_json::json!({
+                        "thread": ro_id,
+                        "title": "blocked",
+                        "prompt": "nope",
+                        "schedule_kind": "every",
+                        "schedule_expr": "10m",
+                    }),
+                    cx,
+                );
+                assert!(denied.is_err());
+
+                // Update schedule and pause.
+                let updated = e
+                    .command(
+                        "tasks.update",
+                        serde_json::json!({
+                            "thread": topic_id,
+                            "id": task_id,
+                            "schedule_expr": "15m",
+                            "enabled": false,
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                assert_eq!(updated["schedule"]["expr"], "15m");
+                assert_eq!(updated["enabled"], false);
+                assert!(updated["next_run_at"].is_null());
+
+                // Delete.
+                e.command("tasks.delete", serde_json::json!({ "thread": topic_id, "id": task_id }), cx)
+                    .unwrap();
+                let after = e
+                    .command("tasks.list", serde_json::json!({ "all": true }), cx)
+                    .unwrap();
+                assert!(after.as_array().unwrap().is_empty());
             });
         });
     }

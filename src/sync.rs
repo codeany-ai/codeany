@@ -166,6 +166,8 @@ struct State {
     groups: Vec<Group>,
     /// Devices whose CodeAny answered `unknown method` to `bots.list`.
     bots_unsupported: HashSet<String>,
+    /// Version and self-update capability reported by remote devices' `machine.info`.
+    device_meta: HashMap<String, (Option<String>, bool)>,
     /// Ids deleted here that their device should drop.
     deletes: Vec<(String, u64, Option<WorktreeCheckout>)>,
     inbox: Option<mpsc::UnboundedSender<Incoming>>,
@@ -181,6 +183,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         bots: Vec::new(),
         groups: Vec::new(),
         bots_unsupported: HashSet::new(),
+        device_meta: HashMap::new(),
         deletes: Vec::new(),
         inbox: None,
         url: None,
@@ -256,6 +259,11 @@ pub fn saved_bots(bots: &[Bot], groups: &[Group]) {
 /// Devices whose CodeAny does not yet serve `bots.list`.
 pub fn bots_unsupported() -> HashSet<String> {
     STATE.lock().unwrap().bots_unsupported.clone()
+}
+
+/// Version and self-update capability reported by `machine`'s `machine.info`.
+pub fn device_meta(machine: &str) -> Option<(Option<String>, bool)> {
+    STATE.lock().unwrap().device_meta.get(machine).cloned()
 }
 
 /// Make a workspace on the device it lives on (it keeps the record).
@@ -445,6 +453,8 @@ async fn serve(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
 pub async fn answer(method: String, params: Value) -> Result<Value> {
     if crate::live::serves(&method) {
         crate::live::serve(method, params).await
+    } else if method == "core.update" {
+        Ok(serde_json::to_value(crate::server_updater::trigger_update().await?)?)
     } else if method == "projects.logo" {
         // It walks the project's folder: off the socket's thread.
         tokio::task::spawn_blocking(move || project_logo(params))
@@ -599,7 +609,12 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             };
             Ok(json!({ "cwd": cwd }))
         }
-        "machine.info" => Ok(json!({ "name": crate::remote::this_name(), "threads": 2 })),
+        "machine.info" => Ok(json!({
+            "name": crate::remote::this_name(),
+            "threads": 2,
+            "version": env!("CARGO_PKG_VERSION"),
+            "self_update": crate::server_updater::can_self_update(),
+        })),
         // The folder of a thread with no project, as this device gives its own.
         "threads.dir" => {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
@@ -633,6 +648,14 @@ async fn poll_bots(machine: &str, backend: &agl_bridge::Backend) {
             STATE.lock().unwrap().bots_unsupported.insert(machine.to_string());
         }
         Err(_) => {}
+    }
+}
+
+async fn poll_machine_info(machine: &str, backend: &agl_bridge::Backend) {
+    if let Ok(info) = backend.call("machine.info", json!({})).await {
+        let version = info["version"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+        let self_update = info["self_update"].as_bool().unwrap_or(false);
+        STATE.lock().unwrap().device_meta.insert(machine.to_string(), (version, self_update));
     }
 }
 
@@ -670,6 +693,7 @@ async fn poll() {
                         send(Incoming::Workspaces { machine: machine.clone(), name: server.name, list });
                     }
                     poll_bots(&machine, &backend).await;
+                    poll_machine_info(&machine, &backend).await;
                 }
             }
             PROBING.lock().unwrap().remove(&machine);
@@ -699,6 +723,7 @@ async fn poll() {
             }
         }
         poll_bots(&machine, &backend).await;
+        poll_machine_info(&machine, &backend).await;
         // Its threads arrive as they change. One too old to keep their
         // record shows as needing an update, not as copies.
         crate::live::follow(machine);

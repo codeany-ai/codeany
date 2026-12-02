@@ -97,14 +97,35 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
             ));
         }
         "devices.login" => return Ok(json!(remote::start_login(true).await?)),
+        "devices.complete_login" => {
+            let code = arg("code")?;
+            let state = arg("state")?;
+            let host = params["host"].as_bool().unwrap_or(true);
+            let force = params["force"].as_bool().unwrap_or(false);
+            return Ok(serde_json::to_value(
+                remote::complete_login(code, state, host, force).await?,
+            )?);
+        }
         "devices.cancel_login" => remote::cancel_login(),
         "devices.sign_out" => remote::sign_out().await?,
         "devices.revoke" => remote::revoke(arg("id")?.into()).await?,
         "devices.invite" => return Ok(json!(peer::new_invite())),
         "devices.script_command" => {
             let platform = serde_json::from_value(params["platform"].clone())?;
-            let invite = remote::enrollment_invite().await?;
-            return Ok(serde_json::to_value(crate::script_connect::command(platform, &invite)?)?);
+            return Ok(serde_json::to_value(crate::script_connect::command(platform)?)?);
+        }
+        "devices.latest_server_version" => {
+            return Ok(json!(crate::server_updater::cached_latest_version().await));
+        }
+        "devices.update_self" => {
+            return Ok(serde_json::to_value(crate::server_updater::trigger_update().await?)?);
+        }
+        "devices.update_remote" => {
+            let id = arg("id")?;
+            let reply = crate::agl_bridge::backend_for(Some(id), crate::sync::SERVICE)
+                .call("core.update", json!({}))
+                .await?;
+            return Ok(reply);
         }
         "devices.accept" => {
             if peer::accept(arg("key")?).is_none() {

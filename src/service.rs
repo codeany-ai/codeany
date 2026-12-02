@@ -33,6 +33,8 @@ pub fn run(args: &[String]) -> i32 {
             Err(error) => Err(error),
         },
         #[cfg(windows)]
+        Some("apply-update") => windows_apply_update(&args[2..]),
+        #[cfg(windows)]
         Some("remove-owned") => scheduler("remove-owned", false).map(|_| ()),
 
         // Keep the original spelling for SSH bootstrap from older desktops.
@@ -434,6 +436,42 @@ fn windows_stop_owner(target: Option<PathBuf>) -> Result<bool> {
         "CodeAny is still using its installed executable"
     );
     Ok(true)
+}
+
+#[cfg(windows)]
+fn windows_apply_update(args: &[String]) -> Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let [pid, target, staged, forward @ ..] = args else {
+        bail!("usage: codeany service apply-update <pid> <target> <staged> [args...]");
+    };
+    let pid: u32 = pid.parse().context("invalid PID")?;
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if !handle.is_null() {
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), 30_000) };
+        anyhow::ensure!(status == WAIT_OBJECT_0, "CodeAny did not exit in time for update");
+    }
+    let target_path = PathBuf::from(target);
+    let staged_path = PathBuf::from(staged);
+    let backup = target_path.with_extension("exe.old");
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(&target_path, &backup).context("cannot move previous executable aside")?;
+    if let Err(err) = std::fs::copy(&staged_path, &target_path) {
+        let _ = std::fs::rename(&backup, &target_path);
+        return Err(err).context("cannot install updated executable");
+    }
+    let _ = std::fs::remove_file(&backup);
+    if !forward.is_empty() {
+        crate::command(&target_path)
+            .args(forward)
+            .spawn()
+            .context("cannot restart updated CodeAny")?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

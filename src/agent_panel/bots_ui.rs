@@ -1,11 +1,10 @@
 //! Bots in the agent panel: the Bots section of the sidebar, the dialogs
-//! that make bots and group chats, a bot's private chat when empty, and
-//! the group chat view.
+//! that make bots and group chats, and the bot/group chat view.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, WindowExt as _,
-    button::ButtonVariants as _,
+    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu},
     shimmer::ShimmerText,
 };
@@ -19,15 +18,15 @@ use crate::i18n::{t, tf};
 use crate::style::AppButtonStyle as _;
 use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
-use crate::threads::{ChatItem, Thread, UserMessage, display_title};
+use crate::threads::{ChatItem, Thread, ToolStatus, UserMessage, clock_time, display_title};
 
 /// A row of the Bots section: a bot (and its conversations, the latest
 /// first) or a group chat.
 enum BotEntry {
-    /// A bot, its chat (made when first opened), and when that was last
-    /// updated: one chat per bot.
-    Bot(Bot, Option<u64>, u64),
-    Group(u64, String, Vec<Bot>, u64),
+    /// A bot, its chat (made when first opened), its latest preview line, and
+    /// when that was last updated: one chat per bot.
+    Bot(Bot, Option<u64>, Option<String>, u64),
+    Group(u64, String, Vec<Bot>, Option<String>, u64),
 }
 
 impl AgentPanel {
@@ -51,9 +50,9 @@ impl AgentPanel {
         let content = dialog.clone();
         window.open_dialog(cx, move |popup, _, _| {
             popup
-                .w(px(crate::bot_dialog::WIDTH))
+                .w(px(crate::bot_dialog::BOT_WIDTH))
                 .centered()
-                .title(t(if editing { "Edit bot" } else { "Create bot" }))
+                .title(t(if editing { "Edit bot" } else { "Create new Bot" }))
                 .on_ok(|_, _, _| false)
                 .child(content.clone())
         });
@@ -232,21 +231,29 @@ impl AgentPanel {
                     && t.group.is_some()
                     && t.bot.as_deref() == Some(&bot.id)
             });
+            let preview = chat
+                .and_then(|t| t.group.as_ref())
+                .and_then(|g| last_chat_preview(g, &[], false))
+                .or_else(|| {
+                    let desc = bot.description.trim();
+                    (!desc.is_empty()).then(|| desc.to_string())
+                });
             let updated = chat.map_or(bot.created_at, |t| t.updated_at.max(bot.created_at));
-            entries.push(BotEntry::Bot(bot.clone(), chat.map(|t| t.id), updated));
+            entries.push(BotEntry::Bot(bot.clone(), chat.map(|t| t.id), preview, updated));
         }
         if cfg!(feature = "bot-groups") {
             for thread in s.store.threads.iter().filter(|t| t.is_group_chat() && !t.settled && self.in_active_workspace(t)) {
                 let group = thread.group.as_ref().expect("a group");
-                let members = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
-                entries.push(BotEntry::Group(thread.id, thread.title.clone(), members, thread.updated_at));
+                let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                let preview = last_chat_preview(group, &members, true);
+                entries.push(BotEntry::Group(thread.id, thread.title.clone(), members, preview, thread.updated_at));
             }
         }
         // Like a messenger: the latest conversation first.
         entries.sort_by_key(|e| {
             let (updated, key) = match e {
-                BotEntry::Bot(bot, _, updated) => (*updated, bot.id.clone()),
-                BotEntry::Group(id, _, _, updated) => (*updated, id.to_string()),
+                BotEntry::Bot(bot, _, _, updated) => (*updated, bot.id.clone()),
+                BotEntry::Group(id, _, _, _, updated) => (*updated, id.to_string()),
             };
             (std::cmp::Reverse(updated), key)
         });
@@ -339,7 +346,7 @@ impl AgentPanel {
         for entry in entries {
             rows.push(self.render_bot_row(entry, cx));
         }
-        list = list.child(div().flex_none().flex().flex_col().gap(px(1.)).children(rows));
+        list = list.child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows));
         list
     }
 
@@ -351,20 +358,20 @@ impl AgentPanel {
         let shown = self.active.and_then(|id| s.thread(id)).map(|t| t.member_of.unwrap_or(t.id));
         let (key, face, title, subtitle, active, busy, unread): (SharedString, AnyElement, String, Option<String>, bool, bool, bool) =
             match &entry {
-                BotEntry::Bot(bot, chat, _) => (
+                BotEntry::Bot(bot, chat, preview, _) => (
                     format!("bot-{}", bot.id).into(),
-                    bots::avatar(&bot.avatar, &bot.id, px(22.), cx).into_any_element(),
+                    bots::avatar(&bot.avatar, &bot.id, px(36.), cx).into_any_element(),
                     bot.name.clone(),
-                    None,
+                    preview.clone(),
                     chat.is_some() && shown == *chat,
                     chat.is_some_and(|c| !self.hub.read(cx).group_busy(c).is_empty()),
                     chat.is_some_and(|c| s.unread.contains(&c)),
                 ),
-                BotEntry::Group(id, title, members, _) => (
+                BotEntry::Group(id, title, members, preview, _) => (
                     format!("group-{id}").into(),
-                    stacked_avatars(members, px(22.), cx),
+                    stacked_avatars(members, px(36.), cx),
                     title.clone(),
-                    None,
+                    preview.clone(),
                     shown == Some(*id),
                     !self.hub.read(cx).group_busy(*id).is_empty(),
                     s.unread.contains(id),
@@ -372,13 +379,13 @@ impl AgentPanel {
             };
         drop(s);
         let menu: Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu> = match &entry {
-            BotEntry::Bot(bot, _, _) => Box::new(bot_menu(panel.clone(), bot.id.clone())),
-            BotEntry::Group(id, _, _, _) => Box::new(group_menu(panel.clone(), *id)),
+            BotEntry::Bot(bot, _, _, _) => Box::new(bot_menu(panel.clone(), bot.id.clone())),
+            BotEntry::Group(id, _, _, _, _) => Box::new(group_menu(panel.clone(), *id)),
         };
         let menu = std::rc::Rc::new(menu);
         let target = match &entry {
-            BotEntry::Bot(bot, _, _) => Ok(bot.id.clone()),
-            BotEntry::Group(id, _, _, _) => Err(*id),
+            BotEntry::Bot(bot, _, _, _) => Ok(bot.id.clone()),
+            BotEntry::Group(id, _, _, _, _) => Err(*id),
         };
         let open = cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| match &target {
             Ok(bot) => this.open_bot(bot, window, cx),
@@ -390,14 +397,14 @@ impl AgentPanel {
             .id(key)
             .group("bot-row")
             .flex_none()
-            .h(layout::SIDEBAR_ROW + px(4.))
-            .px(layout::SIDEBAR_ROW_INSET)
+            .min_h(px(56.))
+            .py(px(9.))
+            .px(px(10.))
             .flex()
             .items_center()
-            .gap(layout::SPACE_2)
-            .rounded(px(10.))
+            .gap(px(10.))
+            .rounded(px(12.))
             .cursor_pointer()
-            .text_size(TEXT)
             .when(active, |this| this.bg(theme.list_active))
             .when(!active, |this| this.hover(|this| this.bg(theme.list_hover)))
             .child(face)
@@ -405,18 +412,36 @@ impl AgentPanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(if active { theme.foreground } else { theme.foreground.opacity(0.85) })
-                    .when(unread, |this| this.font_weight(FontWeight::SEMIBOLD))
-                    .child(display_title(&title))
-                    .children(subtitle),
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TEXT)
+                            .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(theme.foreground)
+                            .child(display_title(&title)),
+                    )
+                    .when_some(subtitle, |this, preview| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(0.86))
+                                .text_color(theme.muted_foreground)
+                                .child(preview),
+                        )
+                    }),
             )
             .child(
                 div()
                     .flex_none()
                     .relative()
-                    .min_w(layout::CONTROL)
-                    .h_full()
+                    .min_w(px(24.))
+                    .h(px(36.))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -427,7 +452,7 @@ impl AgentPanel {
                                 if busy {
                                     this.child(super::render_working(cx))
                                 } else if unread {
-                                    this.child(div().size(px(7.)).rounded_full().bg(theme.primary))
+                                    this.child(div().size(px(8.)).rounded_full().bg(theme.primary))
                                 } else {
                                     this
                                 }
@@ -467,74 +492,6 @@ impl AgentPanel {
 
     // ---- Conversation -------------------------------------------------------
 
-    /// A bot's private chat before anything is said: who it is, and the composer.
-    pub(crate) fn render_bot_intro(&mut self, thread_id: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme().clone();
-        let (thread, bot) = {
-            let s = self.s();
-            let thread = s.thread(thread_id)?.clone();
-            let bot = s.store.bot(thread.bot.as_deref()?)?.clone();
-            (thread, bot)
-        };
-        Some(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .px_6()
-                .pb(px(64.))
-                .bg(theme.background)
-                .child(bots::avatar(&bot.avatar, &bot.id, px(72.), cx))
-                .child(
-                    div()
-                        .mt(layout::SPACE_3)
-                        .text_size(rems(1.75))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_center()
-                        .child(bot.name.clone()),
-                )
-                .when(!bot.description.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .mt(layout::SPACE_1)
-                            .max_w(px(520.))
-                            .text_size(TEXT)
-                            .text_center()
-                            .text_color(theme.muted_foreground)
-                            .child(bot.description.clone()),
-                    )
-                })
-                .child(
-                    div()
-                        .id("edit-bot")
-                        .mt(layout::SPACE_2)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .cursor_pointer()
-                        .hover(|this| this.text_color(theme.foreground))
-                        .child(Icon::new(IconName::Pencil).size(ICON))
-                        .child(t("Edit"))
-                        .on_click({
-                            let id = bot.id.clone();
-                            cx.listener(move |this, _, window, cx| this.open_bot_dialog(Some(id.clone()), window, cx))
-                        }),
-                )
-                .child(
-                    div()
-                        .mt(px(28.))
-                        .w_full()
-                        .max_w(layout::NEW_CHAT_COMPOSER_MAX)
-                        .child(self.render_composer(Some(&thread), cx)),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// A group chat: its members, what was said, who is answering, and the composer.
     pub(crate) fn render_group_chat(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
@@ -546,8 +503,26 @@ impl AgentPanel {
         };
         let busy = self.hub.read(cx).group_busy(id);
 
-        // Keep to the newest message, unless scrolled up to read.
-        let shape = (id, group.messages.len(), busy.len());
+        // Keep to the newest message or live streaming bubble, unless scrolled up.
+        let live_progress: usize = {
+            let s = self.s();
+            busy.iter()
+                .filter_map(|b| s.bot_active_turn(id, b))
+                .filter_map(|(member_id, range)| s.thread(member_id)?.items.get(range))
+                .map(|slice| {
+                    slice.len() * 1024
+                        + slice
+                            .iter()
+                            .map(|item| match item {
+                                ChatItem::Assistant(text) => text.len(),
+                                ChatItem::Tool { title, .. } => title.len(),
+                                _ => 0,
+                            })
+                            .sum::<usize>()
+                })
+                .sum()
+        };
+        let shape = (id, group.messages.len(), busy.len().wrapping_mul(1_000_003).wrapping_add(live_progress));
         if self.group_shown != Some(shape) {
             if self.group_shown.is_none_or(|(shown, _, _)| shown != id) {
                 self.group_follow = true;
@@ -559,7 +534,11 @@ impl AgentPanel {
             }
         }
 
-        let group_header = thread.is_group_chat().then(|| {
+        let is_group = thread.is_group_chat();
+        let private_bot = (!is_group).then(|| members.first()).flatten();
+        let (user_bg, user_fg) = user_bubble_palette(private_bot, theme.is_dark());
+
+        let group_header = is_group.then(|| {
             div()
                 .flex_none()
                 .w_full()
@@ -604,7 +583,7 @@ impl AgentPanel {
             .py(layout::SPACE_6)
             .flex()
             .flex_col();
-        if group.messages.is_empty() && thread.is_group_chat() {
+        if group.messages.is_empty() && is_group {
             let description = self.s().store.group_of(&thread).map(|g| g.description.clone()).unwrap_or_default();
             messages = messages.child(self.render_group_intro(&thread.title, &description, &members, cx));
         }
@@ -614,7 +593,7 @@ impl AgentPanel {
             if ix > 0 && group.topics.iter().skip(1).any(|topic| topic.from == ix) {
                 messages = messages.child(
                     div()
-                        .mt(px(24.))
+                        .mt(px(22.))
                         .flex()
                         .items_center()
                         .gap(layout::SPACE_3)
@@ -627,36 +606,50 @@ impl AgentPanel {
                 previous = None;
             }
             let follows = previous.is_some_and(|p| p.from == message.from && message.at.saturating_sub(p.at) < 300);
-            let gap = if follows && message.from.is_none() { px(6.) } else { px(20.) };
+            let gap = if follows { px(8.) } else { px(18.) };
             let element = match &message.from {
-                None => div()
-                    .w_full()
-                    .child(self.render_item(id, ix, &ChatItem::User(UserMessage { text: message.text.clone(), images: message.images.clone(), task: message.task.clone(), ..Default::default() }), cx))
-                    .into_any_element(),
-                Some(bot) => self.render_bot_message(id, ix, message, members.iter().find(|b| &b.id == bot), cx),
+                None => self.render_bot_user_message(id, ix, message, user_bg, user_fg, cx),
+                Some(bot) => self.render_bot_message(
+                    id,
+                    ix,
+                    message,
+                    members.iter().find(|b| &b.id == bot),
+                    is_group && !follows,
+                    cx,
+                ),
             };
             messages = messages.child(div().when(ix > 0, |this| this.mt(gap)).child(element));
             previous = Some(message);
         }
         for bot in busy.iter().filter_map(|b| members.iter().find(|m| &m.id == b)) {
-            let state = self.s();
-            let work = state.bot_active_turn(id, &bot.id).and_then(|(member_id, range)| {
-                self.render_member_work(state.thread(member_id)?, range, true, cx)
-            });
-            let content = work.unwrap_or_else(|| {
-                div()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(ShimmerText::new(t("Working…")).id(SharedString::from(format!("typing-{}", bot.id))))
-                    .into_any_element()
-            });
-            messages = messages.child(
-                div()
-                    .id(SharedString::from(format!("group-active-{}", bot.id)))
-                    .mt(px(16.))
-                    .child(bot_reply_row(Some(bot), content, cx)),
-            );
+            messages = messages.child(self.render_bot_working(id, bot, is_group, cx));
         }
+
+        let scroll_to_bottom = (!self.group_follow).then(|| {
+            div()
+                .absolute()
+                .bottom(px(12.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    Button::new("bot-scroll-bottom")
+                        .outline()
+                        .rounded_full()
+                        .w(px(34.))
+                        .h(px(34.))
+                        .p_0()
+                        .bg(theme.background)
+                        .shadow_sm()
+                        .child(Icon::new(IconName::ArrowDown).size(ICON).text_color(theme.foreground))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.group_follow = true;
+                            this.group_scroll.scroll_to_bottom();
+                            cx.notify();
+                        })),
+                )
+        });
 
         div()
             .size_full()
@@ -668,22 +661,29 @@ impl AgentPanel {
             .children(group_header)
             .child(
                 div()
-                    .id("group-messages")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.group_scroll)
-                    .on_scroll(cx.listener(|this, _, _, cx| {
-                        // Reading back stops following; reaching the end resumes it.
-                        let offset = this.group_scroll.offset().y;
-                        let max = this.group_scroll.max_offset().y;
-                        let follow = -offset >= max - px(24.);
-                        if follow != this.group_follow {
-                            this.group_follow = follow;
-                            cx.notify();
-                        }
-                    }))
-                    .child(messages),
+                    .w_full()
+                    .child(
+                        div()
+                            .id("group-messages")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.group_scroll)
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                // Reading back stops following; reaching the end resumes it.
+                                let offset = this.group_scroll.offset().y;
+                                let max = this.group_scroll.max_offset().y;
+                                let follow = -offset >= max - px(24.);
+                                if follow != this.group_follow {
+                                    this.group_follow = follow;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(messages),
+                    )
+                    .children(scroll_to_bottom),
             )
             .child(
                 div()
@@ -743,47 +743,489 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// Live in-progress state for a bot: streams any emitted assistant content
+    /// immediately as bubbles, and keeps `[avatar] + shimmer step` directly
+    /// beneath the latest bubble until the turn completes.
+    fn render_bot_working(
+        &self,
+        chat_id: u64,
+        bot: &Bot,
+        is_group: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let state = self.s();
+        let active = state
+            .bot_active_turn(chat_id, &bot.id)
+            .and_then(|(member_id, range)| state.thread(member_id).map(|member| (member, range)));
+
+        let mut step_label = t("Working…").to_string();
+        let mut live_bubbles: Vec<String> = Vec::new();
+        let mut approvals: Vec<AnyElement> = Vec::new();
+
+        if let Some((member, range)) = active
+            && let Some(slice) = member.items.get(range.clone())
+        {
+            for (offset, item) in slice.iter().enumerate() {
+                if matches!(item, ChatItem::Approval { decision: None, .. }) {
+                    approvals.push(self.render_item(member.id, range.start + offset, item, cx));
+                }
+            }
+            live_bubbles = turn_bubbles(slice);
+            step_label = live_bot_step_label(slice);
+        }
+        drop(state);
+
+        div()
+            .id(SharedString::from(format!("group-active-{}", bot.id)))
+            .mt(px(14.))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .when(is_group && !live_bubbles.is_empty(), |this| {
+                this.child(bot_sender_header(Some(bot), cx))
+            })
+            .when(!live_bubbles.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .children(live_bubbles.into_iter().enumerate().map(|(seg_ix, segment)| {
+                            render_markdown_bubble(
+                                SharedString::from(format!("bot-live-{}-{seg_ix}", bot.id)),
+                                &segment,
+                                false,
+                                cx,
+                            )
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .max_w(relative(0.84))
+                    .py(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(bots::working_avatar(
+                        &bot.avatar,
+                        &bot.id,
+                        px(24.),
+                        SharedString::from(format!("working-avatar-{}", bot.id)),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                ShimmerText::new(step_label)
+                                    .id(SharedString::from(format!("typing-{}", bot.id))),
+                            ),
+                    ),
+            )
+            .when(!approvals.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .max_w(relative(0.84))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(approvals),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_bot_user_message(
+        &self,
+        chat_id: u64,
+        ix: usize,
+        message: &GroupMessage,
+        bubble_bg: Hsla,
+        bubble_fg: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let copy_key = (chat_id, ix);
+        let copied = self.copied == Some(copy_key);
+        let text = message.text.clone();
+        let images = message.images.clone();
+        let task = message.task.clone();
+        let row_group = SharedString::from(format!("bot-user-row-{ix}"));
+
+        let hover_actions = (!text.is_empty() || !images.is_empty()).then(|| {
+            let resend_text = text.clone();
+            let resend_images = images.clone();
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .invisible()
+                .group_hover(row_group.clone(), |this| this.visible())
+                .when(!text.is_empty(), |this| {
+                    let copy_text = text.clone();
+                    this.child(
+                        Button::new(("copy-bot-user-message", ix))
+                            .ghost()
+                            .small()
+                            .text_color(theme.muted_foreground)
+                            .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                this.copied = Some(copy_key);
+                                cx.notify();
+                            }))
+                            .app_tooltip(t("Copy")),
+                    )
+                })
+                .child(
+                    Button::new(("resend-bot-user-message", ix))
+                        .ghost()
+                        .small()
+                        .text_color(theme.muted_foreground)
+                        .app_icon(IconName::RotateCcw)
+                        .accessibility_label(t("Resend"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.attachments.clone_from(&resend_images);
+                            this.composer.update(cx, |composer, cx| {
+                                composer.set_value(resend_text.clone(), window, cx);
+                                composer.focus(window, cx);
+                            });
+                            cx.notify();
+                        }))
+                        .app_tooltip(t("Resend")),
+                )
+        });
+
+        div()
+            .id(("bot-user-message", ix))
+            .group(row_group)
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(layout::SPACE_2)
+            .when_some(task, |this, task_id| {
+                let title = self.s().store.tasks.iter().find(|t| t.id == task_id).map(|t| t.title.clone());
+                this.child(
+                    div()
+                        .id(("bot-user-task", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .hover(|this| this.text_color(theme.foreground))
+                        .child(Icon::new(IconName::CalendarClock).size(ICON))
+                        .child(match title {
+                            Some(title) => tf("Scheduled task · {title}", &[("title", title)]),
+                            None => t("Scheduled task (deleted)").to_string(),
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(super::AgentPanelEvent::OpenTask(task_id.clone())))),
+                )
+            })
+            .when(!images.is_empty(), |this| {
+                this.child(
+                    div()
+                        .max_w(relative(0.80))
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(layout::SPACE_2)
+                        .children(images.iter().enumerate().map(|(n, path)| {
+                            let open_path = path.clone();
+                            div()
+                                .id(("bot-user-image", ix * 64 + n))
+                                .rounded(layout::RADIUS)
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .map(|this| {
+                                    if super::is_image_path(path) {
+                                        this.child(img(path.clone()).max_w(px(240.)).max_h(px(180.)))
+                                    } else {
+                                        this.h(px(32.))
+                                            .max_w(px(260.))
+                                            .px(px(10.))
+                                            .bg(theme.secondary)
+                                            .child(super::file_label(path, &theme))
+                                    }
+                                })
+                                .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                        })),
+                )
+            })
+            .when(!text.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .children(hover_actions)
+                        .child(
+                            div()
+                                .max_w(relative(0.80))
+                                .px(px(16.))
+                                .py(px(9.))
+                                .rounded(px(18.))
+                                .bg(bubble_bg)
+                                .text_color(bubble_fg)
+                                .text_size(TEXT)
+                                .line_height(relative(1.55))
+                                .child(gpui_kit::base::SelectableText::new(("bot-user-text", ix), text.clone())),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_bot_message(
         &self,
         chat_id: u64,
         ix: usize,
         message: &GroupMessage,
         bot: Option<&Bot>,
+        show_sender: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let panel = cx.entity().downgrade();
         let state = self.s();
         let source = state.bot_reply_turn(chat_id, message).and_then(|(id, range)| {
             state.thread(id).map(|member| (member, range))
         });
-        let work = source.as_ref().and_then(|(member, range)| {
-            self.render_member_work(member, range.clone(), false, cx)
+        let (tool_images, duration_ms) = source
+            .as_ref()
+            .and_then(|(member, range)| member.items.get(range.clone()))
+            .map(|slice| {
+                let mut imgs = Vec::new();
+                let mut ms = None;
+                for item in slice {
+                    match item {
+                        ChatItem::Tool { title, images, .. } => {
+                            if title == "Generate image" {
+                                imgs.extend(super::generated_images(item));
+                            } else {
+                                imgs.extend(images.iter().cloned());
+                            }
+                        }
+                        ChatItem::TurnEnd { ms: turn_ms, .. } => ms = *turn_ms,
+                        _ => {}
+                    }
+                }
+                (imgs, ms)
+            })
+            .unwrap_or_default();
+
+        let is_error = message.error || crate::threads::provider_error(&message.text).is_some();
+        let (bubbles, full_copy_text) = if is_error {
+            let err = if message.error {
+                super::display_error(&message.text)
+            } else {
+                crate::threads::provider_error(&message.text).unwrap_or_default()
+            };
+            let trimmed = err.trim().to_string();
+            let list = if trimmed.is_empty() { Vec::new() } else { vec![trimmed.clone()] };
+            (list, trimmed)
+        } else {
+            let from_turn = source
+                .as_ref()
+                .and_then(|(member, range)| member.items.get(range.clone()))
+                .map(turn_bubbles)
+                .filter(|parts| !parts.is_empty());
+            match from_turn {
+                Some(parts) => {
+                    let clean = parts.join("\n\n");
+                    (parts, clean)
+                }
+                None => {
+                    let raw = super::without_control_lines_for_bubbles(&message.text);
+                    let bubbles = bots::split_bubbles(&raw);
+                    let clean = bots::strip_bubble_tags(&raw);
+                    (bubbles, clean)
+                }
+            }
+        };
+        let has_text = !bubbles.is_empty();
+        // Only fall back to the full work fold when a private turn produced
+        // neither reply text nor tool images, so tool-only turns never vanish.
+        let fallback_work = (!has_text && tool_images.is_empty())
+            .then(|| {
+                source.as_ref().and_then(|(member, range)| {
+                    self.render_member_work(member, range.clone(), false, cx)
+                })
+            })
+            .flatten();
+        drop(state);
+
+        let total_bubbles = bubbles.len();
+        let timestamp_label = clock_time(message.at);
+        let meta_label = match duration_ms {
+            Some(ms) if ms >= 1000 => format!("{} · {}", timestamp_label, super::worked_for(Some(ms))),
+            _ => timestamp_label,
+        };
+
+        let image_strip = (!tool_images.is_empty()).then(|| {
+            div()
+                .max_w(relative(0.80))
+                .flex()
+                .flex_wrap()
+                .gap(layout::SPACE_2)
+                .children(tool_images.iter().enumerate().map(|(n, path)| {
+                    let open_path = path.clone();
+                    div()
+                        .id(("bot-tool-image", ix * 64 + n))
+                        .rounded(px(12.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .child(img(path.clone()).max_w(px(280.)).max_h(px(220.)))
+                        .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                }))
         });
-        let usage = source.and_then(|(member, range)| Some((member.items.as_slice(), range.last()?)));
-        let item = if message.error {
-            ChatItem::Error(message.text.clone())
-        } else {
-            ChatItem::Assistant(message.text.clone())
-        };
-        let text = if message.error {
-            super::display_error(&message.text)
-        } else {
-            super::without_control_lines(&message.text).into_owned()
-        };
-        let has_text = !text.trim().is_empty();
-        let has_work = work.is_some();
-        let content = div()
+
+        let bubble_stack = has_text.then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.))
+                .children(bubbles.into_iter().enumerate().map(|(seg_ix, segment)| {
+                    let row_group = SharedString::from(format!("bot-b-{ix}-{seg_ix}"));
+                    let copy_key = (chat_id, 100_000 + ix * 64 + seg_ix);
+                    let copied = self.copied == Some(copy_key);
+                    let seg_copy = segment.clone();
+                    let menu_seg_copy = segment.clone();
+                    let menu_full_copy = full_copy_text.clone();
+                    let menu_meta = meta_label.clone();
+                    let panel_for_menu = panel.clone();
+
+                    let bubble: AnyElement = if is_error {
+                        div()
+                            .max_w(relative(0.80))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(16.))
+                            .bg(theme.danger.opacity(0.1))
+                            .border_1()
+                            .border_color(theme.danger.opacity(0.3))
+                            .text_size(TEXT)
+                            .line_height(relative(1.55))
+                            .text_color(theme.danger)
+                            .child(gpui_kit::base::SelectableText::new(("bot-err", ix * 64 + seg_ix), segment))
+                            .into_any_element()
+                    } else {
+                        render_markdown_bubble(("bot-bubble", ix * 64 + seg_ix), &segment, true, cx)
+                            .into_any_element()
+                    };
+
+                    div()
+                        .id(("bot-bubble-row", ix * 64 + seg_ix))
+                        .group(row_group.clone())
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(bubble)
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .invisible()
+                                .group_hover(row_group, |this| this.visible())
+                                .child(
+                                    Button::new(("copy-bot-bubble", ix * 64 + seg_ix))
+                                        .ghost()
+                                        .small()
+                                        .text_color(theme.muted_foreground)
+                                        .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(seg_copy.clone()));
+                                            this.copied = Some(copy_key);
+                                            cx.notify();
+                                        }))
+                                        .app_tooltip(t("Copy")),
+                                )
+                                .child(
+                                    Button::new(("more-bot-bubble", ix * 64 + seg_ix))
+                                        .ghost()
+                                        .small()
+                                        .text_color(theme.muted_foreground)
+                                        .app_icon(IconName::Ellipsis)
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let seg = menu_seg_copy.clone();
+                                            let full = menu_full_copy.clone();
+                                            let p1 = panel_for_menu.clone();
+                                            let p2 = panel_for_menu.clone();
+                                            let menu = menu.item(
+                                                crate::style::menu_item_with_icon(t("Copy"), IconName::Copy).on_click(
+                                                    move |_, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(seg.clone()));
+                                                        let _ = p1.update(cx, |this, cx| {
+                                                            this.copied = Some(copy_key);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ),
+                                            );
+                                            let menu = if total_bubbles > 1 {
+                                                menu.item(
+                                                    crate::style::menu_item_with_icon(t("Copy full reply"), IconName::Copy)
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+                                                            let _ = p2.update(cx, |this, cx| {
+                                                                this.copied = Some(copy_key);
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                )
+                                            } else {
+                                                menu
+                                            };
+                                            menu.separator().label(menu_meta.clone())
+                                        }),
+                                ),
+                        )
+                }))
+        });
+
+        div()
+            .id(("group-message", ix))
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .when_some(work, |column, work| column.child(work))
-            .when(has_text, |column| {
-                column.child(div().when(has_work, |body| body.mt(layout::SPACE_3)).child(self.render_item(chat_id, ix, &item, cx)))
+            .items_start()
+            .gap(px(6.))
+            .when(show_sender, |this| this.child(bot_sender_header(bot, cx)))
+            .children(image_strip)
+            .when_some(fallback_work, |this, work| {
+                this.child(div().w_full().max_w(relative(0.80)).min_w_0().child(work))
             })
-            .child(self.render_reply_footer((chat_id, ix), has_text.then_some(text), Some(message.at), usage, cx));
-        div()
-            .id(("group-message", ix))
-            .child(bot_reply_row(bot, content.into_any_element(), cx))
+            .children(bubble_stack)
             .into_any_element()
     }
 
@@ -863,27 +1305,362 @@ fn mention_query(text: &str) -> Option<String> {
     (!query.contains(char::is_whitespace) && query.chars().count() <= 24).then(|| query.to_string())
 }
 
-/// The extra identity shown beside a reply in a bot conversation.
-fn bot_reply_row(bot: Option<&Bot>, content: AnyElement, cx: &App) -> Div {
+/// User bubble background + foreground colors, matching the active bot's theme
+/// color (falling back to Grok-style blue for group chats and legacy emojis).
+fn user_bubble_palette(bot: Option<&Bot>, dark: bool) -> (Hsla, Hsla) {
+    let white: Hsla = rgb(0xffffff).into();
+    let ink: Hsla = rgb(0x18181b).into();
+    let default_blue: Hsla = rgb(0x1d7cf2).into();
+    let Some((_, color)) = bot.and_then(|b| crate::bot_avatars::parse(&b.avatar)) else {
+        return (default_blue, white);
+    };
+    match color.id {
+        "yellow" => (rgb(color.rgb).into(), ink),
+        "ink" => (rgb(if dark { 0x3f3f46 } else { 0x18181b }).into(), white),
+        "blue" => (default_blue, white),
+        _ => (rgb(color.rgb).into(), white),
+    }
+}
+
+/// Compact sender identity shown above a bot's bubbles in a group chat.
+fn bot_sender_header(bot: Option<&Bot>, cx: &App) -> Div {
+    let theme = cx.theme();
     let (avatar, id, name) = bot.map_or(("❔", "removed", t("Removed bot")), |b| {
         (b.avatar.as_str(), b.id.as_str(), b.name.as_str())
     });
     div()
-        .w_full()
         .flex()
-        .items_start()
-        .gap(layout::SPACE_3)
-        .child(bots::avatar(avatar, id, px(28.), cx))
+        .items_center()
+        .gap(px(6.))
+        .child(bots::avatar(avatar, id, px(20.), cx))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(layout::SPACE_1)
-                .child(div().text_size(TEXT).font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
-                .child(content),
+                .text_size(rems(0.88))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(name.to_owned()),
         )
+}
+
+/// Concise, dynamically updating status for an active bot turn. Inspects the
+/// latest chronological event first so the label transitions naturally across
+/// thinking, specific tool actions, analyzing results and replying.
+fn live_bot_step_label(items: &[ChatItem]) -> String {
+    // 1. Any currently running tool takes priority.
+    if let Some((title, detail)) = items.iter().rev().find_map(|item| match item {
+        ChatItem::Tool { title, detail, status: ToolStatus::Running, .. } => {
+            Some((title.as_str(), detail.as_deref()))
+        }
+        _ => None,
+    }) {
+        return describe_running_tool(title, detail);
+    }
+
+    // 2. Otherwise inspect the newest meaningful item in the turn so finished
+    // tools don't keep showing a stale "Running" label.
+    for item in items.iter().rev() {
+        match item {
+            ChatItem::Assistant(text) if !text.trim().is_empty() && !bots::is_pass(text) => {
+                return t("Replying…").to_string();
+            }
+            ChatItem::Thinking(text) => {
+                if let Some(summary) = latest_thinking_summary(text) {
+                    return clip_step(&summary, 40);
+                }
+                return t("Thinking…").to_string();
+            }
+            ChatItem::Plan(entries) => {
+                if let Some(step) = active_plan_step(entries) {
+                    return clip_step(step, 40);
+                }
+            }
+            ChatItem::Tool { .. } => {
+                if let Some(step) = items.iter().rev().find_map(|i| match i {
+                    ChatItem::Plan(entries) => active_plan_step(entries),
+                    _ => None,
+                }) {
+                    return clip_step(step, 40);
+                }
+                return t("Analyzing results…").to_string();
+            }
+            _ => {}
+        }
+    }
+
+    t("Thinking…").to_string()
+}
+
+fn active_plan_step(entries: &[crate::threads::PlanEntry]) -> Option<&str> {
+    entries
+        .iter()
+        .find(|e| matches!(e.status.as_str(), "in_progress" | "running" | "active"))
+        .map(|e| e.content.trim())
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract the latest bold/heading summary phrase from a thinking stream
+/// (e.g. `**Checking Downloads folder**` or `### Listing files`).
+fn latest_thinking_summary(text: &str) -> Option<String> {
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+            let inner = rest.trim().trim_end_matches(|c| c == ':' || c == '：');
+            if !inner.is_empty() && inner.chars().count() <= 60 {
+                return Some(inner.to_string());
+            }
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let heading = trimmed[hashes + 1..].trim();
+            if !heading.is_empty() {
+                return Some(heading.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn describe_running_tool(title: &str, detail: Option<&str>) -> String {
+    if title == "Run" {
+        return summarize_shell_step(detail);
+    }
+    let brief_detail: Option<String> = match title {
+        "Read" | "Edit" | "View image" => detail
+            .and_then(|d| d.lines().next())
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .and_then(|d| std::path::Path::new(d).file_name())
+            .map(|name| name.to_string_lossy().into_owned()),
+        _ => detail
+            .and_then(|d| d.lines().next())
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(|d| clip_step(d, 26)),
+    };
+    let (_, line) = super::tool_line(title, brief_detail.as_deref(), true, None);
+    if !line.trim().is_empty() {
+        clip_step(line.trim(), 44)
+    } else {
+        t("Working…").to_string()
+    }
+}
+
+/// Turn a shell command line into a concise, human-friendly step description
+/// without dumping raw flags or long pipelines.
+fn summarize_shell_step(detail: Option<&str>) -> String {
+    let Some(raw) = detail.and_then(|d| d.lines().next()).map(str::trim).filter(|d| !d.is_empty()) else {
+        return super::tool_line("Run", None, true, None).1;
+    };
+    // Look at the leading command segment before any pipe/chain.
+    let seg = raw.split(&['|', ';'][..]).next().unwrap_or(raw).trim();
+    let seg = seg.split("&&").next().unwrap_or(seg).trim();
+    let mut tokens = seg.split_whitespace();
+    // Skip leading `cd ...` or env assignments like `FOO=1`.
+    let mut cmd = tokens.next().unwrap_or("");
+    while cmd.contains('=') && !cmd.starts_with('-') {
+        cmd = tokens.next().unwrap_or("");
+    }
+    let base = std::path::Path::new(cmd)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cmd.to_string());
+    let args: Vec<&str> = tokens.collect();
+    let first_arg = args
+        .iter()
+        .copied()
+        .find(|a| !a.starts_with('-') && !a.starts_with('>'))
+        .map(|a| a.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|a| !a.is_empty());
+    let arg_name = |arg: &str| {
+        std::path::Path::new(arg.trim_end_matches('/'))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty() && n != "." && n != "~")
+    };
+
+    match base.as_str() {
+        "ls" | "find" | "tree" | "fd" => match first_arg.and_then(arg_name) {
+            Some(name) => tf("Listing {detail}", &[("detail", clip_step(&name, 24))]),
+            None => t("Listing files").to_string(),
+        },
+        "rg" | "grep" | "ag" | "ack" => {
+            let query = first_arg.map(|q| clip_step(q, 20));
+            super::tool_line("Search", query.as_deref(), true, None).1
+        }
+        "cat" | "head" | "tail" | "bat" | "less" => {
+            let file = first_arg.and_then(arg_name);
+            super::tool_line("Read", file.as_deref(), true, None).1
+        }
+        "curl" | "wget" => t("Fetching web data").to_string(),
+        "git" => t("Checking git status").to_string(),
+        "du" | "df" | "stat" | "wc" => t("Checking file stats").to_string(),
+        "pytest" => t("Running tests").to_string(),
+        "cargo" | "npm" | "pnpm" | "yarn" | "go" => match first_arg {
+            Some("test") => t("Running tests").to_string(),
+            Some("build" | "check" | "clippy" | "run") => t("Building project").to_string(),
+            _ => super::tool_line("Run", Some(&clip_step(&base, 24)), true, None).1,
+        },
+        "python" | "python3" | "node" | "ruby" | "osascript" | "sh" | "bash" | "zsh" => {
+            t("Running script").to_string()
+        }
+        "" => super::tool_line("Run", None, true, None).1,
+        other => {
+            let label = match first_arg.and_then(arg_name) {
+                Some(target) => format!("{other} {target}"),
+                None => other.to_string(),
+            };
+            super::tool_line("Run", Some(&clip_step(&label, 24)), true, None).1
+        }
+    }
+}
+
+fn clip_step(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// Collect all visible assistant bubble segments emitted in chronological order
+/// during a turn. Text separated by tool calls stays in separate bubbles so
+/// pre-tool progress messages remain visible both while working and once done.
+fn turn_bubbles(items: &[ChatItem]) -> Vec<String> {
+    let mut bubbles = Vec::new();
+    let mut chunk: Vec<&str> = Vec::new();
+    let flush = |chunk: &mut Vec<&str>, bubbles: &mut Vec<String>| {
+        if chunk.is_empty() {
+            return;
+        }
+        let joined = chunk.join("\n\n");
+        chunk.clear();
+        let cleaned = super::without_control_lines_for_bubbles(&joined);
+        if cleaned.trim().is_empty() || bots::is_pass(&cleaned) {
+            return;
+        }
+        bubbles.extend(bots::split_bubbles(&cleaned));
+    };
+    for item in items {
+        match item {
+            ChatItem::Assistant(text) if crate::threads::provider_error(text).is_none() => {
+                if !text.trim().is_empty() {
+                    chunk.push(text.as_str());
+                }
+            }
+            ChatItem::Tool { .. } | ChatItem::Approval { .. } => {
+                flush(&mut chunk, &mut bubbles);
+            }
+            _ => {}
+        }
+    }
+    flush(&mut chunk, &mut bubbles);
+    bubbles
+}
+
+/// Tables and fenced code blocks rely on the parent bubble's width rather than
+/// expanding a shrink-wrapped flex item; give those bubbles full max width so
+/// table columns never collapse into a narrow strip.
+fn needs_wide_bubble(segment: &str) -> bool {
+    let mut saw_pipe_line = false;
+    for line in segment.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            return true;
+        }
+        if trimmed.contains('|') {
+            if saw_pipe_line && is_table_separator(trimmed) {
+                return true;
+            }
+            saw_pipe_line = true;
+        } else {
+            saw_pipe_line = false;
+        }
+    }
+    false
+}
+
+fn is_table_separator(trimmed: &str) -> bool {
+    let inner = trimmed.trim_matches('|').trim();
+    !inner.is_empty()
+        && inner.contains('-')
+        && inner
+            .chars()
+            .all(|c| c == '-' || c == ':' || c == '|' || c.is_whitespace())
+}
+
+fn render_markdown_bubble(
+    id: impl Into<ElementId>,
+    segment: &str,
+    in_row: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let wide = needs_wide_bubble(segment);
+    let md = crate::style::markdown(id, super::normalize_message_bold(segment).into_owned(), cx)
+        .selectable(true);
+    div()
+        .map(|this| {
+            if wide {
+                if in_row {
+                    this.flex_1().min_w_0().max_w(relative(0.84))
+                } else {
+                    this.w_full().min_w_0().max_w(relative(0.84))
+                }
+            } else {
+                this.max_w(relative(0.80))
+            }
+        })
+        .px(px(14.))
+        .py(px(10.))
+        .rounded(px(16.))
+        .bg(theme.secondary)
+        .text_size(TEXT)
+        .line_height(relative(1.6))
+        .child(if wide {
+            div().w_full().min_w_0().child(md).into_any_element()
+        } else {
+            md.into_any_element()
+        })
+}
+
+/// One-line snippet of the latest visible message in a bot or group chat.
+fn last_chat_preview(chat: &bots::Chat, members: &[Bot], is_group: bool) -> Option<String> {
+    for message in chat.messages.iter().rev() {
+        if message.work_only() {
+            continue;
+        }
+        let raw = if message.error {
+            super::display_error(&message.text)
+        } else {
+            super::without_control_lines(&message.text).into_owned()
+        };
+        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = if !collapsed.is_empty() {
+            collapsed
+        } else if !message.images.is_empty() {
+            format!("[{}]", t("Image"))
+        } else {
+            continue;
+        };
+        let line = if is_group {
+            if let Some(name) = message
+                .from
+                .as_deref()
+                .and_then(|id| members.iter().find(|b| b.id == id))
+                .map(|b| b.name.as_str())
+            {
+                format!("{name}: {body}")
+            } else {
+                body
+            }
+        } else {
+            body
+        };
+        return Some(line.chars().take(120).collect());
+    }
+    None
 }
 
 /// A group's face: its first bots' faces, overlapping.
@@ -905,6 +1682,7 @@ fn stacked_avatars(members: &[Bot], size: Pixels, cx: &App) -> AnyElement {
                 .left(step * n as f32)
                 .top(if n % 2 == 0 { px(0.) } else { size - small })
                 .rounded_full()
+                .bg(theme.background)
                 .border_1()
                 .border_color(theme.background)
                 .child(bots::avatar(&bot.avatar, &bot.id, small - px(2.), cx))
@@ -944,7 +1722,8 @@ fn group_menu(panel: WeakEntity<AgentPanel>, id: u64) -> impl Fn(PopupMenu, &mut
 
 #[cfg(test)]
 mod tests {
-    use super::mention_query;
+    use super::{live_bot_step_label, mention_query, needs_wide_bubble, turn_bubbles};
+    use crate::threads::{ChatItem, ToolStatus};
 
     #[test]
     fn the_mention_being_typed_is_found() {
@@ -953,5 +1732,68 @@ mod tests {
         assert_eq!(mention_query("mail a@b"), None);
         assert_eq!(mention_query("@Code done"), None);
         assert_eq!(mention_query("nothing"), None);
+    }
+
+    #[test]
+    fn tables_and_code_blocks_request_wide_bubbles() {
+        assert!(needs_wide_bubble("其余文件按类型看：\n\n| 类型 | 总数 |\n| --- | --- |\n| 图片 | 24 |"));
+        assert!(needs_wide_bubble("示例：\n\n```rust\nfn main() {}\n```"));
+        assert!(!needs_wide_bubble("普通一段聊天回复。"));
+    }
+
+    #[test]
+    fn turn_bubbles_keeps_pre_tool_messages_as_separate_bubbles() {
+        let tool = ChatItem::Tool {
+            id: "1".into(),
+            title: "Run".into(),
+            detail: None,
+            path: None,
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let items = vec![
+            ChatItem::Assistant("先去查一下。".into()),
+            tool,
+            ChatItem::Assistant("查到了，共 3 个文件。".into()),
+        ];
+        assert_eq!(turn_bubbles(&items), vec!["先去查一下。", "查到了，共 3 个文件。"]);
+    }
+
+    #[test]
+    fn live_step_label_tracks_running_tools_thinking_and_transitions() {
+        let running_ls = ChatItem::Tool {
+            id: "1".into(),
+            title: "Run".into(),
+            detail: Some("ls -la ~/Downloads".into()),
+            path: None,
+            output: None,
+            status: ToolStatus::Running,
+            code: None,
+            images: Vec::new(),
+        };
+        assert!(live_bot_step_label(&[running_ls]).contains("Downloads"));
+
+        let done_ls = ChatItem::Tool {
+            id: "1".into(),
+            title: "Run".into(),
+            detail: Some("ls -la ~/Downloads".into()),
+            path: None,
+            output: Some("a.dmg".into()),
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        // Once the tool finishes, it transitions away from the stale tool label.
+        assert!(!live_bot_step_label(&[done_ls.clone()]).contains("Downloads"));
+        assert_eq!(
+            live_bot_step_label(&[done_ls.clone(), ChatItem::Thinking("**Grouping download files**".into())]),
+            "Grouping download files"
+        );
+        assert_ne!(
+            live_bot_step_label(&[done_ls, ChatItem::Assistant("整理好了".into())]),
+            "Grouping download files"
+        );
     }
 }

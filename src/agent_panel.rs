@@ -3236,21 +3236,9 @@ impl AgentPanel {
 
     pub fn render_chat(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.report();
-        // A group chat has a view of its own; a bot's chat, before anything
-        // is said, shows the bot.
-        let bot_view = self.active_thread().map(|t| {
-            let quiet = t.group.as_ref().is_some_and(|g| g.messages.is_empty());
-            (t.id, t.group.is_some(), t.is_bot_chat() && quiet)
-        });
-        match bot_view {
-            Some((id, true, true)) if self.hub.read(cx).group_busy(id).is_empty() => {
-                if let Some(intro) = self.render_bot_intro(id, cx) {
-                    return intro;
-                }
-                return self.render_group_chat(id, cx);
-            }
-            Some((id, true, _)) => return self.render_group_chat(id, cx),
-            _ => {}
+        // A bot's private chat and a group chat share the conversation view.
+        if let Some(id) = self.active_thread().filter(|t| t.group.is_some()).map(|t| t.id) {
+            return self.render_group_chat(id, cx);
         }
         let (id, target) = {
             let thread = self.active_thread()
@@ -6242,8 +6230,9 @@ fn worktree_label(worktree: &Worktree) -> String {
 }
 
 /// An answer without the control lines some agents print as text, such as
-/// `[MODE_UPDATE] yolo` when their approval mode changes.
-fn without_control_lines(text: &str) -> std::borrow::Cow<'_, str> {
+/// `[MODE_UPDATE] yolo` when their approval mode changes, keeping `<bubble/>`
+/// markers intact for multi-bubble bot message rendering.
+fn without_control_lines_for_bubbles(text: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let mut text = Cow::Borrowed(text);
     if text.contains(crate::bots::REMEMBER_OPEN) || text.contains(crate::bots::REMEMBER_ME_OPEN) {
@@ -6258,6 +6247,17 @@ fn without_control_lines(text: &str) -> std::borrow::Cow<'_, str> {
         return text;
     }
     text.lines().filter(|line| !is_control(line)).collect::<Vec<_>>().join("\n").into()
+}
+
+/// An answer without any control tags or lines (including `<bubble/>`), for
+/// plain Markdown views, copy-to-clipboard and sidebar previews.
+fn without_control_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = without_control_lines_for_bubbles(text);
+    if text.contains(crate::bots::BUBBLE_SPLIT) {
+        std::borrow::Cow::Owned(crate::bots::strip_bubble_tags(&text))
+    } else {
+        text
+    }
 }
 
 /// The first paragraph of a Markdown answer, as written, up to a length a

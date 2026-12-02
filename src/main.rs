@@ -12,6 +12,7 @@ mod agl_bridge;
 mod autostart;
 #[cfg(feature = "app")]
 mod background;
+mod bot_avatars;
 mod bots;
 #[cfg(feature = "app")]
 mod bot_dialog;
@@ -61,6 +62,7 @@ mod remote;
 mod rt;
 mod script_connect;
 mod serve;
+mod server_updater;
 mod service;
 #[cfg(feature = "app")]
 mod search_palette;
@@ -73,6 +75,7 @@ mod sync;
 #[cfg(feature = "app")]
 mod surfaces;
 mod tasks;
+mod task_cli;
 #[cfg(feature = "app")]
 mod terminal;
 mod themes;
@@ -256,9 +259,13 @@ fn main() {
     if args.first().is_some_and(|a| thread_cli::is_command(a)) {
         std::process::exit(thread_cli::run(&args));
     }
+    // `codeany tasks …`: scheduled tasks here or on another device.
+    if args.first().is_some_and(|a| task_cli::is_command(a)) {
+        std::process::exit(task_cli::run(&args));
+    }
     // `codeany mcp`: those commands as tools, for another agent.
     if args.first().map(String::as_str) == Some("mcp") {
-        std::process::exit(mcp::run());
+        std::process::exit(mcp::run(&args[1..]));
     }
     // `codeany service install|…`: `codeany serve` at boot.
     if args.first().map(String::as_str) == Some("service") {
@@ -270,6 +277,12 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("link") {
         std::process::exit(remote::serve_cli(&args));
+    }
+    if args.first().map(String::as_str) == Some("login") {
+        std::process::exit(remote::login_cli(&args));
+    }
+    if args.first().map(String::as_str) == Some("update") {
+        std::process::exit(server_updater::cli(&args));
     }
     #[cfg(feature = "app")]
     run_app();

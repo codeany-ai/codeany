@@ -270,6 +270,10 @@ pub struct Settings {
     link: Option<Link>,
     /// The authorization code was just copied.
     copied: bool,
+    /// Latest published server release version, for offering remote server updates.
+    latest_server_version: Option<String>,
+    /// In-progress or recent remote self-update state per device id.
+    remote_updates: HashMap<String, RemoteUpdateState>,
     /// The agent whose settings are open, with its inputs.
     agent_editor: Option<AgentEditor>,
     /// Connection tests, by agent: running, or how the last one went.
@@ -311,6 +315,14 @@ pub struct Settings {
     /// The shortcut waiting for its new keystroke.
     recording: Option<&'static str>,
     _recorder: Option<Subscription>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RemoteUpdateState {
+    Updating,
+    Restarting(String),
+    Scheduled(String),
+    Failed(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -357,6 +369,8 @@ impl Settings {
             ssh_error: None,
             ssh_shares: HashMap::new(),
             script_copy: None,
+            latest_server_version: None,
+            remote_updates: HashMap::new(),
             _input_subscriptions: Vec::new(),
             agent_editor: None,
             agent_tests: HashMap::new(),
@@ -2501,11 +2515,66 @@ impl Settings {
             return;
         }
         self.loading_devices = true;
+        let need_latest = self.latest_server_version.is_none();
         cx.spawn(async move |this, cx| {
-            let devices = device_call("devices.list", json!({})).await.map_err(|e| remote::describe_error(&e));
+            let devices: Result<Vec<remote::Device>, String> =
+                device_call("devices.list", json!({})).await.map_err(|e| remote::describe_error(&e));
+            let latest: Option<String> = if need_latest {
+                device_call::<Option<String>>("devices.latest_server_version", json!({})).await.ok().flatten()
+            } else {
+                None
+            };
             this.update(cx, |this, cx| {
                 this.loading_devices = false;
+                if let Some(version) = latest {
+                    this.latest_server_version = Some(version);
+                }
+                if let Ok(list) = &devices {
+                    this.remote_updates.retain(|id, state| match state {
+                        RemoteUpdateState::Restarting(target) | RemoteUpdateState::Scheduled(target) => {
+                            !list.iter().any(|d| &d.id == id && d.version.as_deref() == Some(target.as_str()))
+                        }
+                        _ => true,
+                    });
+                }
                 this.devices = Some(devices);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn update_remote_device(&mut self, id: String, cx: &mut Context<Self>) {
+        if matches!(self.remote_updates.get(&id), Some(RemoteUpdateState::Updating)) {
+            return;
+        }
+        self.remote_updates.insert(id.clone(), RemoteUpdateState::Updating);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<crate::server_updater::UpdateOutcome>(
+                "devices.update_remote",
+                json!({ "id": id }),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(outcome) => match outcome.status.as_str() {
+                        "up_to_date" => {
+                            this.remote_updates.remove(&id);
+                            this.load_devices(cx);
+                        }
+                        "restarting" => {
+                            this.remote_updates.insert(id.clone(), RemoteUpdateState::Restarting(outcome.version));
+                        }
+                        _ => {
+                            this.remote_updates.insert(id.clone(), RemoteUpdateState::Scheduled(outcome.version));
+                        }
+                    },
+                    Err(err) => {
+                        this.remote_updates.insert(id.clone(), RemoteUpdateState::Failed(remote::describe_error(&err)));
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -3407,6 +3476,16 @@ impl Settings {
         } else {
             detail.push(t("not sharing").into());
         }
+        if let Some(version) = &device.version {
+            detail.push(format!("v{version}"));
+        } else if device.online()
+            && device.shares
+            && !device.ssh
+            && !device.self_update
+            && !crate::desktop_core::client::supports_bots(&device.id)
+        {
+            detail.push(t("older version — update on server").into());
+        }
 
         // Both ways to it, as round trips: LAN 3 ms · Cloud 180 ms.
         // A device of the account that is not paired shows its direct way
@@ -3537,6 +3616,65 @@ impl Settings {
             }
         };
 
+        let update_state = self.remote_updates.get(&device.id).cloned();
+        let target_version = self.latest_server_version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+        let update_available = device.online()
+            && device.shares
+            && !device.ssh
+            && device.self_update
+            && device
+                .version
+                .as_deref()
+                .is_some_and(|v| crate::server_updater::newer(target_version, v));
+        let mut update_error: Option<String> = None;
+        let remote_update: Option<AnyElement> = match update_state {
+            Some(RemoteUpdateState::Updating) => Some(
+                Button::new(("update-device", ix))
+                    .outline()
+                    .disabled(true)
+                    .app_label(t("Updating…"))
+                    .into_any_element(),
+            ),
+            Some(RemoteUpdateState::Restarting(version)) => Some(
+                div()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(tf("Restarting to v{version}…", &[("version", version)]))
+                    .into_any_element(),
+            ),
+            Some(RemoteUpdateState::Scheduled(version)) => Some(
+                div()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(tf("Will update to v{version} when idle", &[("version", version)]))
+                    .into_any_element(),
+            ),
+            Some(RemoteUpdateState::Failed(err)) => {
+                update_error = Some(err);
+                let id = device.id.clone();
+                Some(
+                    Button::new(("update-device", ix))
+                        .outline()
+                        .app_icon(IconName::RefreshCw)
+                        .app_label(t("Retry update"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.update_remote_device(id.clone(), cx)))
+                        .into_any_element(),
+                )
+            }
+            None if update_available => {
+                let id = device.id.clone();
+                Some(
+                    Button::new(("update-device", ix))
+                        .outline()
+                        .app_icon(IconName::RefreshCw)
+                        .app_label(tf("Update to v{version}", &[("version", target_version.to_string())]))
+                        .on_click(cx.listener(move |this, _, _, cx| this.update_remote_device(id.clone(), cx)))
+                        .into_any_element(),
+                )
+            }
+            None => None,
+        };
+
         let dot = if device.online() {
             theme.success
         } else if pending {
@@ -3589,8 +3727,17 @@ impl Settings {
                                         .text_color(theme.muted_foreground.opacity(0.8))
                                         .child(direct_hint(&note)),
                                 )
+                            })
+                            .when_some(update_error, |this, err| {
+                                this.child(
+                                    div()
+                                        .text_size(TEXT)
+                                        .text_color(theme.danger)
+                                        .child(tf("The update failed: {error}", &[("error", err)])),
+                                )
                             }),
                     )
+                    .when_some(remote_update, |this, btn| this.child(btn))
                     .when_some(e2e, |this, e2e| this.child(e2e))
                     .when_some(actions, |this, actions| this.child(actions)),
             )

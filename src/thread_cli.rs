@@ -36,9 +36,12 @@ pub const USAGE: &str = "usage:
   codeany stop <thread>                            stop its turn
   codeany workspaces [--json]                      list the workspaces
   codeany workspace add <path> [workspace-id]      add a project to a workspace on its owner
+  codeany tasks [list|create|update|delete|run]    manage scheduled tasks
 every command takes --device <name>: run it on that device instead of this one
   codeany serve                                    run CodeAny here without a window
   codeany service install|uninstall|status|stop    manage the background service
+  codeany login [--force]                          sign in with your codeany.ai account
+  codeany update                                   update a standalone server install
   codeany pair <authorization code>                connect this machine to a device
   codeany link <relay url> <pairing code>          link this machine to your account
   codeany devices | send | fetch                   the other devices, and files to and from them

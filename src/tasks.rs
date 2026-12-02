@@ -122,6 +122,52 @@ impl Schedule {
         Self { kind: Kind::Cron, expr: expr.trim().to_string(), timezone: local_timezone() }
     }
 
+    /// Build and validate a schedule from user/agent input.
+    ///
+    /// - `every`: Go duration like `"5m"`, `"30m"`, `"2h"`, `"1h30m"` (minimum 5m).
+    /// - `cron`: 5-field cron expression; empty/missing `timezone` defaults to local timezone.
+    /// - `at`: RFC 3339 timestamp or local `"YYYY-MM-DD HH:MM"` / `"YYYY-MM-DD HH:MM:SS"`.
+    pub fn parse(kind: Kind, expr: &str, timezone: Option<&str>) -> Result<Self, String> {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return Err("schedule expression is required".into());
+        }
+        let schedule = match kind {
+            Kind::Every => {
+                let secs = parse_duration(expr)
+                    .ok_or_else(|| "invalid interval (use a duration like 5m, 30m, 2h, 1h30m)".to_string())?;
+                if secs < MIN_INTERVAL_SECS {
+                    return Err(format!("minimum interval is {}m ({MIN_INTERVAL_SECS}s)", MIN_INTERVAL_SECS / 60));
+                }
+                Self { kind: Kind::Every, expr: expr.to_string(), timezone: String::new() }
+            }
+            Kind::Cron => {
+                let tz = timezone
+                    .map(str::trim)
+                    .filter(|tz| !tz.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(local_timezone);
+                Self { kind: Kind::Cron, expr: expr.to_string(), timezone: tz }
+            }
+            Kind::At => {
+                if DateTime::parse_from_rfc3339(expr).is_ok() {
+                    Self { kind: Kind::At, expr: expr.to_string(), timezone: String::new() }
+                } else if let Some(ts) = parse_local_datetime(expr) {
+                    Self::at(ts)
+                } else {
+                    return Err("invalid time (use RFC 3339 like 2026-12-03T09:00:00+08:00 or local YYYY-MM-DD HH:MM)".into());
+                }
+            }
+        };
+        if let Some(problem) = schedule.problem() {
+            return Err(problem.to_string());
+        }
+        if kind == Kind::At && schedule.next_after(Local::now().timestamp()).is_none() {
+            return Err("one-time schedule must be in the future".into());
+        }
+        Ok(schedule)
+    }
+
     /// What is wrong with it, if anything.
     pub fn problem(&self) -> Option<&'static str> {
         match self.kind {
@@ -295,6 +341,22 @@ pub fn parse_local(date: &str, time: &str) -> Option<i64> {
     let date = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
     let (hour, minute) = parse_time(time)?;
     Local.from_local_datetime(&date.and_hms_opt(hour, minute, 0)?).earliest().map(|at| at.timestamp())
+}
+
+/// A local `"YYYY-MM-DD HH:MM"`, `"YYYY-MM-DDTHH:MM"`, or `"YYYY-MM-DD HH:MM:SS"` as a Unix time.
+fn parse_local_datetime(text: &str) -> Option<i64> {
+    let text = text.trim();
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(text, fmt) {
+            return Local.from_local_datetime(&naive).earliest().map(|at| at.timestamp());
+        }
+    }
+    None
+}
+
+/// Format a Unix timestamp in this device's local timezone as RFC 3339.
+pub fn format_local_rfc3339(ts: i64) -> Option<String> {
+    Local.timestamp_opt(ts, 0).single().map(|at| at.to_rfc3339())
 }
 
 /// Who a task belongs to.
@@ -505,6 +567,30 @@ impl ScheduledTask {
             _ => schedule,
         }
     }
+
+    /// JSON representation for CLI and MCP callers, with human-readable local times.
+    pub fn view(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "title": self.title,
+            "prompt": self.prompt,
+            "enabled": self.enabled,
+            "schedule": self.schedule,
+            "schedule_label": self.schedule.label(),
+            "missed": self.missed,
+            "owner": self.owner,
+            "target": self.target,
+            "fresh": self.fresh,
+            "next_run_at": self.next_run_at,
+            "next_run_local": self.next_run_at.and_then(format_local_rfc3339),
+            "last_run_at": self.last_run_at,
+            "last_run_local": self.last_run_at.and_then(format_local_rfc3339),
+            "last_status": self.last_status,
+            "last_error": self.last_error,
+            "last_thread": self.last_thread,
+            "run_count": self.run_count,
+        })
+    }
 }
 
 /// "in 51m", "in 12h", "in 4d"; "soon" when due.
@@ -685,5 +771,26 @@ mod tests {
         assert_eq!(own["schedule"], serde_json::json!({ "kind": "every", "expr": "10m" }));
         assert!(own.get("owner").is_none());
         assert_eq!(serde_json::from_value::<ScheduledTask>(own).unwrap().owner, Owner::User);
+    }
+
+    #[test]
+    fn schedule_parse_validates_and_normalizes_inputs() {
+        let every = Schedule::parse(Kind::Every, "5m", None).unwrap();
+        assert_eq!(every.expr, "5m");
+        assert!(Schedule::parse(Kind::Every, "1m", None).is_err());
+        assert!(Schedule::parse(Kind::Every, "nonsense", None).is_err());
+
+        let cron = Schedule::parse(Kind::Cron, "0 9 * * 1-5", None).unwrap();
+        assert_eq!(cron.expr, "0 9 * * 1-5");
+        assert!(!cron.timezone.is_empty());
+
+        let cron_tz = Schedule::parse(Kind::Cron, "0 9 * * *", Some("Asia/Shanghai")).unwrap();
+        assert_eq!(cron_tz.timezone, "Asia/Shanghai");
+        assert!(Schedule::parse(Kind::Cron, "bad cron", None).is_err());
+
+        let future = Local::now() + chrono::Duration::hours(2);
+        let at_local = Schedule::parse(Kind::At, &future.format("%Y-%m-%d %H:%M").to_string(), None).unwrap();
+        assert_eq!(at_local.kind, Kind::At);
+        assert!(Schedule::parse(Kind::At, "2020-01-01 09:00", None).is_err());
     }
 }

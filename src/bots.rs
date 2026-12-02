@@ -38,17 +38,11 @@ pub const MAX_BOT_HOPS: u32 = 8;
 /// What a bot answers in a group when it has nothing to add.
 pub const PASS: &str = "[PASS]";
 
-/// Faces offered for a new bot.
-pub const AVATARS: [&str; 24] = [
-    "🤖", "🦊", "🐼", "🐙", "🦉", "🐝", "🦄", "🐳", "🐯", "🐸", "🐧", "🦁",
-    "🧠", "🧑‍💻", "🕵️", "🧙", "🎨", "📚", "🧪", "🛠️", "🚀", "📈", "✍️", "🌱",
-];
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bot {
     pub id: String,
     pub name: String,
-    /// An emoji.
+    /// A built-in mascot (`mascot:<shape>:<color>`) or an emoji.
     pub avatar: String,
     /// One line on what it is for, shown under its name and to the other
     /// bots of a group.
@@ -99,6 +93,23 @@ impl Bot {
     /// The handle others mention it by.
     pub fn handle(&self) -> String {
         format!("@{}", self.name)
+    }
+}
+
+/// The opening greeting a bot sends in a new private chat.
+pub fn greeting(bot: &Bot) -> String {
+    let description = bot
+        .description
+        .trim()
+        .trim_end_matches(['.', '。', '!', '！', ';', '；'])
+        .trim();
+    if description.is_empty() {
+        crate::i18n::tf("Hi! I'm {name}. How can I help you today?", &[("name", bot.name.clone())])
+    } else {
+        crate::i18n::tf(
+            "Hi! I'm {name} — {description}. How can I help you today?",
+            &[("name", bot.name.clone()), ("description", description.to_string())],
+        )
     }
 }
 
@@ -326,6 +337,11 @@ pub fn persona(bot: &Bot, memory: &str, setting: Setting) -> String {
              with your memory and the chat's last messages but not this context. The user does not see the tag."
         ));
     }
+    text.push_str(&format!(
+        "\n\nYour replies appear in a chat-bubble messenger UI. When a reply naturally has a few distinct thoughts or beats, \
+         you can place {BUBBLE_SPLIT} on its own line between them so each part renders as its own separate chat bubble \
+         (usually 1–3 bubbles; never split inside a code block or list)."
+    ));
     text.push_str("\n</codeany-bot>\n\n");
     text
 }
@@ -341,6 +357,270 @@ fn clip_memory(memory: &str) -> String {
         }
         None => memory.to_string(),
     }
+}
+
+/// What a bot puts on its own line to split a reply into separate chat bubbles.
+pub const BUBBLE_SPLIT: &str = "<bubble/>";
+
+/// `text` with [`BUBBLE_SPLIT`] markers turned into paragraph breaks (for copy
+/// and previews).
+pub fn strip_bubble_tags(text: &str) -> String {
+    if !text.contains(BUBBLE_SPLIT) {
+        return text.to_string();
+    }
+    split_explicit_bubbles(text)
+        .unwrap_or_else(|| vec![text.replace(BUBBLE_SPLIT, "").trim().to_string()])
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Split a bot reply into 1 or more independent messenger bubbles while keeping
+/// fenced code blocks, headings, lists and lead-in lines intact.
+pub fn split_bubbles(text: &str) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if let Some(parts) = split_explicit_bubbles(text) {
+        return parts;
+    }
+
+    // Parse into Markdown blocks separated by blank lines or standalone rules,
+    // never splitting inside fenced code blocks (``` or ~~~).
+    let mut blocks: Vec<(String, bool)> = Vec::new(); // (content, preceded_by_hr)
+    let mut current: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut pending_hr = false;
+    let mut has_hr = false;
+
+    let flush = |blocks: &mut Vec<(String, bool)>, current: &mut Vec<&str>, pending_hr: &mut bool| {
+        if current.is_empty() {
+            return;
+        }
+        let body = current.join("\n");
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            blocks.push((trimmed.to_string(), *pending_hr));
+            *pending_hr = false;
+        }
+        current.clear();
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((ch, len)) = fence {
+            current.push(line);
+            if is_closing_fence(trimmed, ch, len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opening) = opening_fence(trimmed) {
+            fence = Some(opening);
+            current.push(line);
+            continue;
+        }
+        if is_thematic_break(trimmed) {
+            flush(&mut blocks, &mut current, &mut pending_hr);
+            if !blocks.is_empty() {
+                pending_hr = true;
+                has_hr = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut blocks, &mut current, &mut pending_hr);
+            continue;
+        }
+        current.push(line);
+    }
+    flush(&mut blocks, &mut current, &mut pending_hr);
+
+    if blocks.len() <= 1 {
+        return blocks.into_iter().map(|(b, _)| b).collect();
+    }
+
+    // If the reply used explicit horizontal rules (`---`), split cleanly on them.
+    if has_hr {
+        let mut sections: Vec<String> = Vec::new();
+        for (block, hr) in blocks {
+            if hr || sections.is_empty() {
+                sections.push(block);
+            } else {
+                sections.last_mut().unwrap().push_str("\n\n");
+                sections.last_mut().unwrap().push_str(&block);
+            }
+        }
+        return sections;
+    }
+
+    // Glue headings and short colon lead-ins onto the following block so they
+    // never float alone in a tiny bubble.
+    let mut units: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let mut combined = blocks[i].0.clone();
+        while i + 1 < blocks.len() && should_glue_with_next(&combined, &blocks[i + 1].0) {
+            i += 1;
+            combined.push_str("\n\n");
+            combined.push_str(&blocks[i].0);
+        }
+        units.push(combined);
+        i += 1;
+    }
+
+    const MAX_AUTO_BUBBLES: usize = 4;
+    if units.len() <= MAX_AUTO_BUBBLES {
+        return units;
+    }
+
+    // For longer structured replies, group into at most `MAX_AUTO_BUBBLES`
+    // balanced bubbles so chat stays scannable instead of over-fragmented.
+    let total_chars: usize = units.iter().map(|u| u.chars().count()).sum();
+    let target = (total_chars / MAX_AUTO_BUBBLES).max(1);
+    let mut grouped: Vec<String> = Vec::with_capacity(MAX_AUTO_BUBBLES);
+    for (idx, unit) in units.into_iter().enumerate() {
+        if grouped.is_empty() {
+            grouped.push(unit);
+            continue;
+        }
+        let starts_heading = is_heading(&unit);
+        let cur_len = grouped.last().unwrap().chars().count();
+        if grouped.len() < MAX_AUTO_BUBBLES && (cur_len >= target || (starts_heading && idx > 0 && cur_len >= target / 2)) {
+            grouped.push(unit);
+        } else {
+            let last = grouped.last_mut().unwrap();
+            last.push_str("\n\n");
+            last.push_str(&unit);
+        }
+    }
+    grouped
+}
+
+fn split_explicit_bubbles(text: &str) -> Option<Vec<String>> {
+    if !text.contains(BUBBLE_SPLIT) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut found = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((ch, len)) = fence {
+            current.push(line);
+            if is_closing_fence(trimmed, ch, len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opening) = opening_fence(trimmed) {
+            fence = Some(opening);
+            current.push(line);
+            continue;
+        }
+        if trimmed == BUBBLE_SPLIT {
+            found = true;
+            let body = current.join("\n");
+            if !body.trim().is_empty() {
+                parts.push(body.trim().to_string());
+            }
+            current.clear();
+            continue;
+        }
+        if line.contains(BUBBLE_SPLIT) {
+            found = true;
+            let mut pieces = line.split(BUBBLE_SPLIT).peekable();
+            while let Some(piece) = pieces.next() {
+                if !piece.trim().is_empty() {
+                    current.push(piece.trim());
+                }
+                if pieces.peek().is_some() {
+                    let body = current.join("\n");
+                    if !body.trim().is_empty() {
+                        parts.push(body.trim().to_string());
+                    }
+                    current.clear();
+                }
+            }
+            continue;
+        }
+        current.push(line);
+    }
+    if !found {
+        return None;
+    }
+    let tail = current.join("\n");
+    if !tail.trim().is_empty() {
+        parts.push(tail.trim().to_string());
+    }
+    Some(parts)
+}
+
+fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, ch: char, len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    count >= len && trimmed[count..].trim().is_empty()
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let mut chars = trimmed.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = chars.next() else { return false };
+    if first != '-' && first != '*' && first != '_' {
+        return false;
+    }
+    let mut count = 1usize;
+    for c in chars {
+        if c != first {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn is_heading(block: &str) -> bool {
+    let trimmed = block.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn is_list_or_code_or_table(block: &str) -> bool {
+    let first = block.lines().next().unwrap_or("").trim_start();
+    first.starts_with("```")
+        || first.starts_with("~~~")
+        || first.starts_with("- ")
+        || first.starts_with("* ")
+        || first.starts_with("+ ")
+        || first.starts_with("> ")
+        || first.starts_with('|')
+        || first
+            .split_once(". ")
+            .is_some_and(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn should_glue_with_next(block: &str, next: &str) -> bool {
+    if !block.contains('\n') && is_heading(block) {
+        return true;
+    }
+    let trimmed = block.trim_end();
+    (trimmed.ends_with(':') || trimmed.ends_with('：'))
+        && trimmed.chars().count() <= 80
+        && is_list_or_code_or_table(next)
 }
 
 /// What a bot ends a reply with in its private chat to start a new topic
@@ -659,10 +939,99 @@ pub fn group_prompt(
     text
 }
 
-/// A bot's face: its emoji on a tinted disc of `size`.
+/// A lively bouncing + wiggling bot avatar shown while the bot is actively
+/// working on a reply.
 #[cfg(feature = "app")]
-pub fn avatar(emoji: &str, seed: &str, size: Pixels, cx: &App) -> Div {
+pub fn working_avatar(face: &str, seed: &str, size: Pixels, anim_id: impl Into<ElementId>, cx: &App) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    let mascot = crate::bot_avatars::parse(face);
+    let anim_id = anim_id.into();
+    let box_w = size + px(4.);
+    let box_h = size + px(6.);
+
+    // Quantized tilt frames (-12°..+12° in 4° steps = 7 cached SVGs max per bot).
+    const TILT_STEPS: [i8; 7] = [-12, -8, -4, 0, 4, 8, 12];
+
+    let animated: AnyElement = if let Some((shape, color)) = mascot {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .with_animation(
+                anim_id,
+                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+                move |el, delta| {
+                    let phase = delta * std::f32::consts::TAU;
+                    // Two playful gentle hops per cycle + continuous head wiggle.
+                    let hop = phase.sin().abs();
+                    let lift = hop.powf(0.85) * 4.5;
+                    let sway = phase.cos() * 1.4;
+                    let raw_deg = (phase.sin() * 12.0).round() as i8;
+                    let deg = TILT_STEPS
+                        .into_iter()
+                        .min_by_key(|step| (step - raw_deg).abs())
+                        .unwrap_or(0);
+                    let image = crate::bot_avatars::image(
+                        shape,
+                        color,
+                        crate::bot_avatars::AvatarStyle::Tilted { dark, deg },
+                    );
+                    el.size(size)
+                        .mb(px(lift))
+                        .ml(px(sway))
+                        .child(img(image).size(size).object_fit(ObjectFit::Contain))
+                },
+            )
+            .into_any_element()
+    } else {
+        let icon = avatar(face, seed, size, cx);
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon)
+            .with_animation(
+                anim_id,
+                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+                move |el, delta| {
+                    let phase = delta * std::f32::consts::TAU;
+                    let lift = phase.sin().abs().powf(0.85) * 4.5;
+                    let sway = phase.cos() * 1.4;
+                    el.mb(px(lift)).ml(px(sway))
+                },
+            )
+            .into_any_element()
+    };
+
+    div()
+        .w(box_w)
+        .h(box_h)
+        .flex_none()
+        .flex()
+        .items_end()
+        .justify_center()
+        .child(animated)
+        .into_any_element()
+}
+
+/// A bot's face: its built-in mascot avatar, or its legacy emoji on a tinted disc of `size`.
+#[cfg(feature = "app")]
+pub fn avatar(face: &str, seed: &str, size: Pixels, cx: &App) -> Div {
     let theme = cx.theme();
+    if let Some((shape, color)) = crate::bot_avatars::parse(face) {
+        let image = crate::bot_avatars::image(
+            shape,
+            color,
+            crate::bot_avatars::AvatarStyle::Compact { dark: theme.is_dark() },
+        );
+        return div()
+            .size(size)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(image).size(size).object_fit(ObjectFit::Contain));
+    }
     let hue = seed.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 360;
     let tint = hsla(hue as f32 / 360., 0.55, if theme.is_dark() { 0.32 } else { 0.86 }, 1.);
     div()
@@ -675,16 +1044,62 @@ pub fn avatar(emoji: &str, seed: &str, size: Pixels, cx: &App) -> Div {
         .bg(tint)
         .text_size(size * 0.58)
         .line_height(size)
-        .child(SharedString::from(emoji.to_string()))
+        .child(SharedString::from(face.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` attribute would shadow the standard one.
     use super::{
-        Bot, GroupMessage, NEW_TOPIC, PASS, chat_prompt, group_prompt, is_pass, mentions, take_memories, take_new_topic,
-        Group, group_profile_files, profile_files, take_scoped_memories,
+        BUBBLE_SPLIT, Bot, Group, GroupMessage, NEW_TOPIC, PASS, chat_prompt, greeting, group_prompt,
+        group_profile_files, is_pass, mentions, profile_files, split_bubbles, strip_bubble_tags,
+        take_memories, take_new_topic, take_scoped_memories,
     };
+
+    #[test]
+    fn bubble_splitting_respects_tags_code_blocks_and_lists() {
+        // Explicit <bubble/> markers split cleanly.
+        let explicit = format!("先去查一下。\n{BUBBLE_SPLIT}\n查到了，结果如下。");
+        assert_eq!(split_bubbles(&explicit), vec!["先去查一下。", "查到了，结果如下。"]);
+        assert_eq!(strip_bubble_tags(&explicit), "先去查一下。\n\n查到了，结果如下。");
+
+        // Paragraph breaks split naturally without breaking fenced code blocks.
+        let with_code = "先给你一个示例：\n\n```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```\n\n这段代码可以直接运行。";
+        assert_eq!(
+            split_bubbles(with_code),
+            vec![
+                "先给你一个示例：\n\n```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```",
+                "这段代码可以直接运行。",
+            ]
+        );
+
+        // Headings stay glued to their following paragraph.
+        let with_heading = "## 结论\n\n第一点很关键。\n\n第二点也很重要。";
+        assert_eq!(
+            split_bubbles(with_heading),
+            vec!["## 结论\n\n第一点很关键。", "第二点也很重要。"]
+        );
+
+        // Long multi-paragraph replies stay capped at 4 bubbles.
+        let long = (1..=8).map(|i| format!("Paragraph {i} with enough text to test grouping.")).collect::<Vec<_>>().join("\n\n");
+        let bubbles = split_bubbles(&long);
+        assert!(bubbles.len() >= 2 && bubbles.len() <= 4);
+    }
+
+    #[test]
+    fn greeting_uses_bot_name_and_optional_description() {
+        let mut bot = Bot::new("喝水提醒".into(), "🐝".into(), "claude".into(), "edit".into());
+        let plain = greeting(&bot);
+        assert!(plain.contains("喝水提醒"));
+        assert!(!plain.contains("—"));
+
+        bot.description = "  每小时提醒我喝水。  ".into();
+        let with_desc = greeting(&bot);
+        assert!(with_desc.contains("喝水提醒"));
+        assert!(with_desc.contains("每小时提醒我喝水"));
+        assert!(!with_desc.contains("。。"));
+        assert!(!with_desc.contains("。."));
+    }
 
     #[test]
     fn a_group_profile_says_who_is_in_it_and_its_rules() {
