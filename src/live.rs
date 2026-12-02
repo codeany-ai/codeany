@@ -78,6 +78,9 @@ pub struct Live {
     /// What its agent runs in the background, as it last said.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<agl::protocol::BackgroundTask>,
+    /// For a bot's active member/topic thread: `(turn_id, start_item_index)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_turn: Option<(String, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,9 +233,11 @@ pub(crate) fn item_hash(item: &ChatItem) -> u64 {
 }
 
 /// Whether a thread of this device is worth telling others about: one
-/// with a transcript, or a message on its way to one.
+/// with a transcript, a bot/group chat, or a message on its way to one.
 fn shown(thread: &Thread, live: Option<&Live>) -> bool {
-    !thread.items.is_empty() || live.is_some_and(|l| l.running || !l.pending.is_empty())
+    !thread.items.is_empty()
+        || thread.group.is_some()
+        || live.is_some_and(|l| l.running || !l.pending.is_empty())
 }
 
 /// The threads that run here as they are now, with what their agents are
@@ -243,7 +248,7 @@ pub fn publish<'a>(threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
     let start = feed.seq;
     let mut present = HashSet::new();
     for (thread, live) in threads {
-        if thread.machine.is_some() || thread.is_bot_space() {
+        if thread.machine.is_some() {
             continue;
         }
         let live = live.or_else(|| feed.entries.get(&thread.id).map(|e| e.live.clone())).unwrap_or_default();
@@ -431,6 +436,13 @@ pub fn serves(method: &str) -> bool {
             | "threads.stop"
             | "threads.answer"
             | "threads.patch"
+            | "bots.create"
+            | "bots.edit_profile"
+            | "bots.delete"
+            | "bots.chat"
+            | "bots.send"
+            | "bots.stop"
+            | "groups.save"
     )
 }
 
@@ -799,7 +811,7 @@ pub fn saved(machine: &str, thread: &Thread) {
     agl_bridge::runtime().spawn(async move { flush_patches(&machine).await });
 }
 
-async fn flush_patches(machine: &str) {
+pub(crate) async fn flush_patches(machine: &str) {
     let patches: Vec<((String, u64), Value)> = {
         let state = FOLLOWING.lock().unwrap();
         state.patches.iter().filter(|((m, _), _)| m == machine).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -850,19 +862,22 @@ mod tests {
     }
 
     #[test]
-    fn bot_chats_and_their_members_stay_off_the_remote_feed() {
+    fn bot_chats_and_their_members_publish_to_the_remote_feed() {
         let _turn = lock_test_feed();
         let ordinary = thread(9_000_041, &["shared"]);
-        let mut group = thread(9_000_042, &["local group"]);
+        let mut group = thread(9_000_042, &[]);
         group.group = Some(crate::bots::Chat::default());
         let mut member = thread(9_000_043, &["local member"]);
         member.member_of = Some(group.id);
-        let mut bot = thread(9_000_044, &["local bot"]);
-        bot.bot = Some("bot-test".into());
-        publish_saved(&[ordinary.clone(), group, member, bot]);
+        let mut bot_chat = thread(9_000_044, &[]);
+        bot_chat.bot = Some("bot-test".into());
+        bot_chat.group = Some(crate::bots::Chat::default());
+        publish_saved(&[ordinary.clone(), group.clone(), member.clone(), bot_chat.clone()]);
         let feed = FEED.lock().unwrap();
-        assert_eq!(feed.entries.len(), 1);
         assert!(feed.entries.contains_key(&ordinary.id));
+        assert!(feed.entries.contains_key(&group.id));
+        assert!(feed.entries.contains_key(&member.id));
+        assert!(feed.entries.contains_key(&bot_chat.id));
     }
 
     #[test]

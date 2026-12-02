@@ -173,11 +173,31 @@ impl Hub {
             if s.unread.remove(&id) {
                 let _ = client::action(Action::Read(id));
             }
-            if s.unloaded_remote.contains_key(&id)
+            let unloaded_members: Vec<u64> = if s.thread(id).is_some_and(|t| t.group.is_some()) {
+                s.store
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        t.member_of == Some(id)
+                            && s.unloaded_remote.contains_key(&t.id)
+                            && !s.loading_remote.contains(&t.id)
+                            && !s.load_errors.contains_key(&t.id)
+                    })
+                    .map(|t| t.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let need_self = s.unloaded_remote.contains_key(&id)
                 && !s.loading_remote.contains(&id)
-                && !s.load_errors.contains_key(&id)
-            {
-                s.loading_remote.insert(id);
+                && !s.load_errors.contains_key(&id);
+            if need_self || !unloaded_members.is_empty() {
+                if need_self {
+                    s.loading_remote.insert(id);
+                }
+                for member in unloaded_members {
+                    s.loading_remote.insert(member);
+                }
                 let _ = client::action(Action::LoadThread(id));
             }
         }
@@ -188,6 +208,7 @@ impl Hub {
         s.hosts = update.hosts;
         s.agents_cache = update.agents.into_iter().collect();
         client::set_reach(update.reach);
+        client::set_bots_unsupported(update.bots_unsupported);
         self.instance = update.instance;
         self.revision = update.revision;
         drop(s);

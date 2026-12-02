@@ -175,11 +175,21 @@ impl AgentPanel {
             .collect()
     }
 
-    /// Whether the workspace shown is this device's: bots run here, so
-    /// another device's workspace has none.
+    /// Whether the workspace shown supports bots: this device's workspaces,
+    /// or another device's workspace whose CodeAny mirrors its own bots.
     fn workspace_has_bots(&self) -> bool {
         let s = self.s();
-        s.store.workspaces.iter().any(|w| Some(&w.id) == self.workspace.as_ref() && w.device.is_none())
+        let Some(ws) = s.store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()) else {
+            return false;
+        };
+        match ws.device.as_deref() {
+            None => true,
+            Some(machine) => {
+                !ws.id.starts_with(crate::threads::LEGACY_WORKSPACE)
+                    && (!crate::ssh::is_ssh(machine) || crate::ssh::keeps_own(machine))
+                    && crate::desktop_core::client::supports_bots(machine)
+            }
+        }
     }
 
     fn bot_entries(&self) -> Vec<BotEntry> {
@@ -187,7 +197,12 @@ impl AgentPanel {
         let s = self.s();
         let mut entries = Vec::new();
         for bot in &bots {
-            let chat = s.store.threads.iter().find(|t| t.is_bot_chat() && t.group.is_some() && t.bot.as_deref() == Some(&bot.id));
+            let chat = s.store.threads.iter().find(|t| {
+                t.machine == bot.device
+                    && t.is_bot_chat()
+                    && t.group.is_some()
+                    && t.bot.as_deref() == Some(&bot.id)
+            });
             let updated = chat.map_or(bot.created_at, |t| t.updated_at.max(bot.created_at));
             entries.push(BotEntry::Bot(bot.clone(), chat.map(|t| t.id), updated));
         }

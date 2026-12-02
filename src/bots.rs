@@ -67,10 +67,13 @@ pub struct Bot {
     /// The folder it works in; `None`: a folder of each chat's own.
     #[serde(default)]
     pub folder: Option<PathBuf>,
-    /// The workspace it belongs to, as projects and chats do; `None`: this
+    /// The workspace it belongs to, as projects and chats do; `None`: its
     /// device's first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// The device this bot lives on; `None` when it lives here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub created_at: u64,
 }
 
@@ -88,6 +91,7 @@ impl Bot {
             access,
             folder: None,
             workspace: None,
+            device: None,
             created_at: crate::threads::now_secs(),
         }
     }
@@ -123,6 +127,9 @@ pub struct Group {
     /// The folder its bots share; `None`: its own workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// The device this group lives on; `None` when it lives here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub created_at: u64,
 }
 
@@ -135,6 +142,7 @@ impl Group {
             rules: String::new(),
             bots,
             folder,
+            device: None,
             created_at: crate::threads::now_secs(),
         }
     }

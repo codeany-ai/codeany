@@ -57,9 +57,28 @@ pub fn start(engine: &rt::Model<Engine>) {
     tokio::task::spawn_local(async move {
         let mut history = DesktopHistory::default();
         while let Some((method, params, reply)) = rx.recv().await {
-            let result = engine.update(|engine, cx| match method.as_str() {
+            if method == "act" {
+                match serde_json::from_value::<Action>(params) {
+                    Ok(action) => {
+                        if let Some(machine) = remote_bot_machine(&engine, &action) {
+                            let engine = engine.clone();
+                            tokio::task::spawn_local(async move {
+                                let result = act_remote_bot(engine, machine, action).await;
+                                let _ = reply.send(result);
+                            });
+                            continue;
+                        }
+                        let result = engine.update(|engine, cx| act(engine, cx, action));
+                        let _ = reply.send(result);
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err.into()));
+                    }
+                }
+                continue;
+            }
+            let result = engine.update(|engine, _| match method.as_str() {
                 "snapshot" => snapshot(&engine.shared().borrow(), &params, &mut history),
-                "act" => act(engine, cx, serde_json::from_value(params)?),
                 _ => bail!("unknown desktop method {method}"),
             });
             let _ = reply.send(result);
@@ -145,7 +164,7 @@ pub enum Action {
 
 /// These ids name profile directories, including ids imported from older
 /// installations. Only a single portable file name may reach the filesystem.
-fn check_profile_id(id: &str) -> Result<()> {
+pub(crate) fn check_profile_id(id: &str) -> Result<()> {
     anyhow::ensure!(
         !id.is_empty()
             && id != "."
@@ -183,6 +202,164 @@ fn check_chat(s: &Shared, id: u64) -> Result<()> {
         "this chat is no longer available on this device"
     );
     Ok(())
+}
+
+/// If `action` targets a bot, group, or bot/group chat on another device,
+/// return that device's machine id so the action runs there via RPC.
+fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<String> {
+    let mirrored = |m: &String| !crate::ssh::is_ssh(m) || crate::ssh::keeps_own(m);
+    engine.update(|e, _| {
+        let shared = e.shared();
+        let s = shared.borrow();
+        match action {
+            Action::CreateBot { workspace, .. } => workspace
+                .as_ref()
+                .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
+                .and_then(|w| w.device.clone())
+                .filter(mirrored),
+            Action::EditBotProfile { id, .. } | Action::DeleteBot(id) | Action::BotChat(id) => {
+                s.store.bot(id).and_then(|b| b.device.clone()).filter(mirrored)
+            }
+            Action::SaveGroup { group, workspace } => group
+                .device
+                .clone()
+                .or_else(|| {
+                    workspace
+                        .as_ref()
+                        .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
+                        .and_then(|w| w.device.clone())
+                })
+                .filter(mirrored),
+            Action::SendToGroup(id, _) | Action::StopGroup(id) => {
+                if s.thread(*id).is_some_and(|t| t.group.is_some()) {
+                    s.remote_owner(*id)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    })
+}
+
+async fn act_remote_bot(engine: rt::Model<Engine>, machine: String, action: Action) -> Result<Value> {
+    let result = match action {
+        Action::CreateBot { profile, preferred_agent, access, workspace } => {
+            let reply = crate::live::ask(
+                machine.clone(),
+                "bots.create",
+                json!({
+                    "profile": profile,
+                    "preferred_agent": preferred_agent,
+                    "access": access,
+                    "workspace": workspace,
+                }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            let bot: Bot = serde_json::from_value(reply["bot"].clone())
+                .context("remote device returned no bot")?;
+            let id = bot.id.clone();
+            engine.update(|e, cx| e.apply_remote_bot(machine, bot, cx));
+            json!(id)
+        }
+        Action::EditBotProfile { id, profile } => {
+            check_profile_id(&id)?;
+            let reply = crate::live::ask(
+                machine.clone(),
+                "bots.edit_profile",
+                json!({ "id": id, "profile": profile }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            let bot: Bot = serde_json::from_value(reply["bot"].clone())
+                .context("remote device returned no bot")?;
+            engine.update(|e, cx| e.apply_remote_bot(machine, bot, cx));
+            Value::Null
+        }
+        Action::DeleteBot(id) => {
+            check_profile_id(&id)?;
+            crate::live::ask(machine.clone(), "bots.delete", json!({ "id": id }))
+                .await
+                .map_err(|err| anyhow!(err))?;
+            engine.update(|e, cx| e.apply_remote_bot_deleted(&machine, &id, cx));
+            Value::Null
+        }
+        Action::BotChat(id) => {
+            check_profile_id(&id)?;
+            let existing = engine.update(|e, _| {
+                e.shared()
+                    .borrow()
+                    .store
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        t.machine.as_deref() == Some(machine.as_str())
+                            && t.is_bot_chat()
+                            && t.group.is_some()
+                            && t.bot.as_deref() == Some(id.as_str())
+                    })
+                    .max_by_key(|t| (!t.settled, t.updated_at, t.id))
+                    .map(|t| t.id)
+            });
+            if let Some(chat_id) = existing {
+                json!(chat_id)
+            } else {
+                let reply = crate::live::ask(machine.clone(), "bots.chat", json!({ "id": id }))
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                let chat_id = reply["id"].as_u64().context("remote device returned no chat ID")?;
+                if let Ok(thread) = serde_json::from_value::<Thread>(reply["thread"].clone()) {
+                    engine.update(|e, cx| e.apply_remote_bot_thread(machine, thread, cx));
+                }
+                json!(chat_id)
+            }
+        }
+        Action::SaveGroup { mut group, workspace } => {
+            check_profile_id(&group.id)?;
+            group.device = None;
+            let reply = crate::live::ask(
+                machine.clone(),
+                "groups.save",
+                json!({ "group": group, "workspace": workspace }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            let chat_id = reply["id"].as_u64().context("remote device returned no chat ID")?;
+            let saved_group: Group = serde_json::from_value(reply["group"].clone()).unwrap_or(group);
+            let thread = serde_json::from_value::<Thread>(reply["thread"].clone()).ok();
+            engine.update(|e, cx| e.apply_remote_group(machine, saved_group, thread, cx));
+            json!(chat_id)
+        }
+        Action::SendToGroup(id, mut message) => {
+            // Ensure any just-picked model/agent/access patch lands on the owner before dispatching.
+            crate::live::flush_patches(&machine).await;
+            if !message.images.is_empty() {
+                message.images = crate::hub::upload_attachments(&machine, &message.images)
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+            }
+            let reply = crate::live::ask(
+                machine.clone(),
+                "bots.send",
+                json!({ "id": id, "message": message }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            if let Ok(thread) = serde_json::from_value::<Thread>(reply["thread"].clone()) {
+                engine.update(|e, cx| e.apply_remote_bot_thread(machine, thread, cx));
+            }
+            reply.get("turns").cloned().unwrap_or_else(|| json!([]))
+        }
+        Action::StopGroup(id) => {
+            crate::live::ask(machine, "bots.stop", json!({ "id": id }))
+                .await
+                .map_err(|err| anyhow!(err))?;
+            Value::Null
+        }
+        _ => bail!("unsupported remote bot action"),
+    };
+    Ok(json!({"revision": *CLOCK.borrow(), "instance": *INSTANCE, "result": result}))
 }
 
 fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
@@ -230,7 +407,7 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         }
         Action::EditBotProfile { id, profile } => {
             check_profile_id(&id)?;
-            let mut bot = e.shared().borrow().store.bot(&id).cloned().context("bot is gone")?;
+            let mut bot = e.shared().borrow().store.bot(&id).filter(|b| b.device.is_none()).cloned().context("bot is gone")?;
             bot.name = profile.name;
             bot.avatar = profile.avatar;
             bot.description = profile.description;
@@ -238,6 +415,7 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         }
         Action::SaveBot { bot, memory } => {
             check_profile_id(&bot.id)?;
+            anyhow::ensure!(bot.device.is_none(), "bot belongs to another device");
             if let Some((before, after)) = memory {
                 edit_memory(&bot.id, &before, &after)?;
             }
@@ -245,7 +423,7 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         }
         Action::DeleteBot(id) => {
             check_profile_id(&id)?;
-            anyhow::ensure!(e.shared().borrow().store.bot(&id).is_some(), "bot is gone");
+            anyhow::ensure!(e.shared().borrow().store.bot(&id).is_some_and(|b| b.device.is_none()), "bot is gone");
             e.delete_bot(&id, cx);
         }
         Action::BotChat(id) => {
@@ -258,7 +436,7 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
                 let shared = e.shared();
                 let s = shared.borrow();
                 anyhow::ensure!(
-                    group.bots.iter().all(|id| s.store.bot(id).is_some()),
+                    group.bots.iter().all(|id| s.store.bot(id).is_some_and(|b| b.device.is_none())),
                     "a bot in this group was removed"
                 );
             }
@@ -316,6 +494,8 @@ pub struct Snapshot {
         Result<Vec<agl::protocol::AgentInfo>, String>,
     )>,
     pub reach: HashMap<String, Reach>,
+    #[serde(default)]
+    pub bots_unsupported: HashSet<String>,
     #[serde(default)]
     pub unloaded_remote: HashSet<u64>,
     #[serde(default)]
@@ -445,6 +625,7 @@ fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory) -> Result<
             .map(|(m, a)| (m.clone(), a.clone()))
             .collect(),
         reach,
+        bots_unsupported: crate::sync::bots_unsupported(),
         unloaded_remote: s.unloaded_remote.keys().copied().collect(),
         loading_remote: s.loading_remote.clone(),
         load_errors: s.load_errors.clone(),
@@ -598,6 +779,7 @@ pub(crate) mod client {
         static BASE: RefCell<Baseline> = RefCell::default();
         static ACK: RefCell<(String,u64)> = RefCell::default();
         static REACH: RefCell<HashMap<String,Reach>> = RefCell::default();
+        static BOTS_UNSUPPORTED: RefCell<HashSet<String>> = RefCell::default();
     }
     fn fields(old: &Value, new: &Value) -> serde_json::Map<String, Value> {
         new.as_object()
@@ -706,6 +888,12 @@ pub(crate) mod client {
     }
     pub fn set_reach(map: HashMap<String, Reach>) {
         REACH.replace(map);
+    }
+    pub fn set_bots_unsupported(set: HashSet<String>) {
+        BOTS_UNSUPPORTED.replace(set);
+    }
+    pub fn supports_bots(machine: &str) -> bool {
+        BOTS_UNSUPPORTED.with_borrow(|set| !set.contains(machine))
     }
     pub fn reach(machine: &str) -> Reach {
         REACH.with_borrow(|m| m.get(machine).copied().unwrap_or(Reach::Unavailable))

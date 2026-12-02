@@ -298,7 +298,8 @@ impl Shared {
     }
 
     fn is_current_tab(&self, id: u64) -> bool {
-        self.store.tabs.iter().any(|set| set.current() == Some(id))
+        let target = self.parent_chat(id).unwrap_or(id);
+        self.store.tabs.iter().any(|set| set.current() == Some(id) || set.current() == Some(target))
     }
 
     fn touch_remote_lru(&mut self, id: u64, approx_bytes: usize) {
@@ -421,6 +422,7 @@ impl Shared {
             pending: self.pending_prompts.get(&id).map(|q| q.iter().map(PendingPrompt::to_live).collect()).unwrap_or_default(),
             ended: self.recent_ends.get(&id).map(|e| e.iter().cloned().collect()).unwrap_or_default(),
             tasks: self.tasks.get(&id).cloned().unwrap_or_default(),
+            member_turn: self.member_turns.get(&id).cloned(),
         }
     }
 
@@ -487,9 +489,16 @@ impl Shared {
             .then_some((id, *start..member.items.len()))
     }
 
-    /// Whether some window shows thread `id`.
+    /// The conversation a user opens for `id`: its parent bot/group chat when
+    /// `id` is a hidden member/topic thread.
+    pub fn parent_chat(&self, id: u64) -> Option<u64> {
+        self.thread(id).and_then(|t| t.member_of)
+    }
+
+    /// Whether some window shows thread `id`, or its parent bot/group chat.
     pub fn is_shown(&self, id: u64) -> bool {
-        self.views.values().any(|v| v.active == Some(id))
+        let target = self.parent_chat(id).unwrap_or(id);
+        self.views.values().any(|v| v.active == Some(id) || v.active == Some(target))
     }
 
     /// The window showing workspace `id`, other than panel `except`'s.
@@ -671,8 +680,9 @@ pub fn start(spawner: rt::Spawner, sink: impl Fn(rt::Signal<HubEvent>) + 'static
     model.after_notify(|this, cx| this.schedule_publish(cx));
     model.update(|this, cx| {
         crate::sync::saved_workspaces(&this.s().store.workspaces);
+        crate::sync::saved_bots(&this.s().store.bots, &this.s().store.groups);
         this.schedule_publish(cx);
-        if this.s().store.bots.iter().any(|bot| bot.agent.is_empty()) {
+        if this.s().store.bots.iter().any(|bot| bot.device.is_none() && bot.agent.is_empty()) {
             this.detect_agents(None, cx);
         }
     });
@@ -686,7 +696,7 @@ pub use crate::hub_view::{Hub, hub};
 const MAX_UPLOAD: u64 = 25 * 1024 * 1024;
 
 /// Copy attachments to `machine`; the paths of the copies there.
-async fn upload_attachments(machine: &str, paths: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, String> {
+pub(crate) async fn upload_attachments(machine: &str, paths: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, String> {
     use base64::Engine as _;
     let mut uploaded = Vec::with_capacity(paths.len());
     for path in paths {
@@ -1288,7 +1298,7 @@ impl Engine {
                 this.publishing = false;
                 let s = this.s();
                 live::publish(
-                    s.store.threads.iter().filter(|t| t.machine.is_none() && !t.is_bot_space()).map(|t| (t, Some(s.live_of(t.id)))),
+                    s.store.threads.iter().filter(|t| t.machine.is_none()).map(|t| (t, Some(s.live_of(t.id)))),
                 );
             })
             .ok();
@@ -1296,7 +1306,7 @@ impl Engine {
         .detach();
     }
 
-    /// Another device asks to act on a thread that runs here.
+    /// Another device asks to act on a thread or bot that runs here.
     fn command(&mut self, method: &str, params: serde_json::Value, cx: &mut Cx<Self>) -> Result<serde_json::Value, String> {
         if method == "workspaces.add_project" {
             let path = std::path::Path::new(params["path"].as_str().ok_or("path is required")?);
@@ -1329,11 +1339,124 @@ impl Engine {
             self.announce(HubEvent::WorkspacesChanged, cx);
             return Ok(serde_json::json!(true));
         }
+        if method == "bots.create" {
+            let profile: crate::desktop_core::BotProfile =
+                serde_json::from_value(params["profile"].clone()).map_err(|e| e.to_string())?;
+            let preferred_agent: Option<String> =
+                serde_json::from_value(params["preferred_agent"].clone()).unwrap_or(None);
+            let access = params["access"].as_str().unwrap_or("edit").to_string();
+            let requested_workspace: Option<String> =
+                serde_json::from_value(params["workspace"].clone()).unwrap_or(None);
+            let (agent, need_detect, workspace) = {
+                let s = self.s();
+                let workspace = requested_workspace.filter(|id| {
+                    s.store.workspaces.iter().any(|w| w.device.is_none() && &w.id == id)
+                });
+                let cached = s.agents_cache.get(&None);
+                let detected = cached.and_then(|result| result.as_deref().ok()).unwrap_or_default();
+                let agent = bots::available_agent(detected, &s.store.enabled_agents, preferred_agent.as_deref())
+                    .map(|agent| agent.id.clone())
+                    .unwrap_or_default();
+                (agent, cached.is_none(), workspace)
+            };
+            let bot = Bot {
+                description: profile.description,
+                workspace,
+                ..Bot::new(profile.name, profile.avatar, agent, access)
+            };
+            if self.s().store.bot(&bot.id).is_some() {
+                return Err("bot ID is already in use".into());
+            }
+            let created = bot.clone();
+            self.save_bot(bot, cx);
+            if need_detect && created.agent.is_empty() {
+                self.detect_agents(None, cx);
+            }
+            return Ok(serde_json::json!({ "bot": created }));
+        }
+        if method == "bots.edit_profile" {
+            let id = params["id"].as_str().ok_or("id is required")?;
+            crate::desktop_core::check_profile_id(id).map_err(|e| format!("{e:#}"))?;
+            let profile: crate::desktop_core::BotProfile =
+                serde_json::from_value(params["profile"].clone()).map_err(|e| e.to_string())?;
+            let mut bot = self
+                .s()
+                .store
+                .bot(id)
+                .filter(|b| b.device.is_none())
+                .cloned()
+                .ok_or("bot is gone")?;
+            bot.name = profile.name;
+            bot.avatar = profile.avatar;
+            bot.description = profile.description;
+            let updated = bot.clone();
+            self.save_bot(bot, cx);
+            return Ok(serde_json::json!({ "bot": updated }));
+        }
+        if method == "bots.delete" {
+            let id = params["id"].as_str().ok_or("id is required")?;
+            crate::desktop_core::check_profile_id(id).map_err(|e| format!("{e:#}"))?;
+            if !self.s().store.bot(id).is_some_and(|b| b.device.is_none()) {
+                return Err("bot is gone".into());
+            }
+            self.delete_bot(id, cx);
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        if method == "bots.chat" {
+            let id = params["id"].as_str().ok_or("id is required")?;
+            crate::desktop_core::check_profile_id(id).map_err(|e| format!("{e:#}"))?;
+            if !self.s().store.bot(id).is_some_and(|b| b.device.is_none()) {
+                return Err("bot is gone".into());
+            }
+            let chat_id = self.bot_chat(id, cx).ok_or("bot is gone")?;
+            let thread = self.s().thread(chat_id).map(Thread::meta_clone).ok_or("chat is gone")?;
+            return Ok(serde_json::json!({ "id": chat_id, "thread": thread }));
+        }
+        if method == "bots.send" {
+            let id = params["id"].as_u64().ok_or("id is required")?;
+            let message: UserMessage =
+                serde_json::from_value(params["message"].clone()).map_err(|e| e.to_string())?;
+            if !self.s().thread(id).is_some_and(|t| t.machine.is_none() && t.group.is_some()) {
+                return Err("this chat is no longer available on this device".into());
+            }
+            let turns = self.send_to_group(id, message, cx);
+            let thread = self.s().thread(id).map(Thread::meta_clone);
+            return Ok(serde_json::json!({ "turns": turns, "thread": thread }));
+        }
+        if method == "bots.stop" {
+            let id = params["id"].as_u64().ok_or("id is required")?;
+            if !self.s().thread(id).is_some_and(|t| t.machine.is_none() && t.group.is_some()) {
+                return Err("this chat is no longer available on this device".into());
+            }
+            self.stop_group(id, cx);
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        if method == "groups.save" {
+            let mut group: bots::Group =
+                serde_json::from_value(params["group"].clone()).map_err(|e| e.to_string())?;
+            crate::desktop_core::check_profile_id(&group.id).map_err(|e| format!("{e:#}"))?;
+            group.device = None;
+            let requested_workspace: Option<String> =
+                serde_json::from_value(params["workspace"].clone()).unwrap_or(None);
+            let workspace = {
+                let s = self.s();
+                if !group.bots.iter().all(|id| s.store.bot(id).is_some_and(|b| b.device.is_none())) {
+                    return Err("a bot in this group was removed".into());
+                }
+                requested_workspace.filter(|id| {
+                    s.store.workspaces.iter().any(|w| w.device.is_none() && &w.id == id)
+                })
+            };
+            let saved_group = group.clone();
+            let chat_id = self.save_group(group, workspace, cx);
+            let thread = self.s().thread(chat_id).map(Thread::meta_clone);
+            return Ok(serde_json::json!({ "id": chat_id, "group": saved_group, "thread": thread }));
+        }
         let id = params["id"].as_u64().or_else(|| params["thread"]["id"].as_u64()).ok_or("id is required")?;
         if params["thread"]["id"].as_u64().is_some_and(|sent| sent != id) {
             return Err("thread ID mismatch".into());
         }
-        let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none() && !t.is_bot_space());
+        let ours = |this: &Self| this.s().thread(id).is_some_and(|t| t.machine.is_none());
         let ok = serde_json::json!({ "ok": true });
         if method == "threads.prompt" {
             let message: UserMessage = serde_json::from_value(params["message"].clone()).map_err(|e| e.to_string())?;
@@ -1358,7 +1481,7 @@ impl Engine {
             } else if let Some(key) = params["thread"]["creation_key"].as_str()
                 && self.s().thread(id).and_then(|t|t.creation_key.as_deref()) != Some(key) {
                 return Err("thread ID is already in use".into());
-            } else if !ours(self) {
+            } else if !self.s().thread(id).is_some_and(|t| t.machine.is_none() && !t.is_bot_space()) {
                 return Err("that thread does not run on this device".into());
             }
             let known = {
@@ -1444,23 +1567,47 @@ impl Engine {
     }
 
     /// Load an unloaded remote thread's transcript on demand, or touch its LRU
-    /// entry if already loaded in memory.
+    /// entry if already loaded in memory. For a remote bot/group chat, also
+    /// loads its unloaded member/topic threads so inline tool work displays.
     pub fn load_remote_thread(&mut self, id: u64, cx: &mut Cx<Self>) {
         let mut s = self.sm();
         let Some(machine) = s.remote_owner(id) else { return };
         s.last_requested_remote = Some(id);
-        if !s.unloaded_remote.contains_key(&id) {
-            if let Some(bytes) = s.thread(id).filter(|t| !t.items.is_empty()).map(|t| estimate_items_bytes(&t.items)) {
-                s.touch_remote_lru(id, bytes);
-            }
-            return;
+        let mut targets = vec![id];
+        if s.thread(id).is_some_and(|t| t.group.is_some()) {
+            let members: Vec<u64> = s
+                .store
+                .threads
+                .iter()
+                .filter(|t| t.machine.as_deref() == Some(machine.as_str()) && t.member_of == Some(id))
+                .map(|t| t.id)
+                .collect();
+            targets.extend(members);
         }
-        let cleared_err = s.load_errors.remove(&id).is_some();
-        let started = s.loading_remote.insert(id);
+        let mut to_fetch = Vec::new();
+        let mut changed = Vec::new();
+        for target in targets {
+            if !s.unloaded_remote.contains_key(&target) {
+                if let Some(bytes) = s.thread(target).filter(|t| !t.items.is_empty()).map(|t| estimate_items_bytes(&t.items)) {
+                    s.touch_remote_lru(target, bytes);
+                }
+                continue;
+            }
+            let cleared_err = s.load_errors.remove(&target).is_some();
+            let started = s.loading_remote.insert(target);
+            to_fetch.push(target);
+            if started || cleared_err {
+                changed.push(target);
+            }
+        }
         drop(s);
-        live::refetch(machine, id);
-        if started || cleared_err {
-            cx.emit(HubEvent::ThreadChanged(id));
+        for target in to_fetch {
+            live::refetch(machine.clone(), target);
+        }
+        if !changed.is_empty() {
+            for target in changed {
+                cx.emit(HubEvent::ThreadChanged(target));
+            }
             cx.notify();
         }
     }
@@ -1483,7 +1630,7 @@ impl Engine {
     /// What `machine` says about one of its threads shown here.
     fn apply_update(&mut self, machine: String, update: live::Update, cx: &mut Cx<Self>) {
         let id = update.id;
-        if update.meta.as_ref().is_some_and(|t| t.id != id || t.is_bot_space()) { return; }
+        if update.meta.as_ref().is_some_and(|t| t.id != id) { return; }
         if update.deleted {
             let theirs = self.s().thread(id).is_some_and(|t| t.machine.as_deref() == Some(machine.as_str()));
             live::forget(&machine, id);
@@ -1504,10 +1651,15 @@ impl Engine {
             route_dropped = s.drop_route(old);
         }
         let name = s.machine_name(&machine, None);
-        let shown = s.is_shown(id);
+        let parent = s.parent_chat(id).or_else(|| update.meta.as_ref().and_then(|t| t.member_of));
+        let old_group_messages = s.thread(id).and_then(|t| t.group.as_ref()).map_or(0, |g| g.messages.len());
+        let had_thread = s.thread(id).is_some();
+        let shown = s.is_shown(id) || parent.is_some_and(|p| s.is_shown(p));
+        let current_tab = s.is_current_tab(id) || parent.is_some_and(|p| s.is_current_tab(p));
         let wants_transcript = shown
-            || s.is_current_tab(id)
+            || current_tab
             || s.last_requested_remote == Some(id)
+            || parent.is_some_and(|p| s.last_requested_remote == Some(p))
             || s.loading_remote.contains(&id);
         let was_unloaded = s.unloaded_remote.get(&id).cloned();
         let is_full = update.from == 0
@@ -1669,8 +1821,20 @@ impl Engine {
         } else {
             s.tasks.insert(id, live.tasks);
         }
+        match live.member_turn {
+            Some(turn) => {
+                s.member_turns.insert(id, turn);
+            }
+            None => {
+                s.member_turns.remove(&id);
+            }
+        }
         let finished = was_running && !live.running;
-        if (grew || finished) && !shown && !live.running {
+        let messages_grew = had_thread
+            && s.thread(id)
+                .and_then(|t| t.group.as_ref())
+                .is_some_and(|g| g.messages.len() > old_group_messages && g.messages.last().is_some_and(|m| m.from.is_some()));
+        if parent.is_none() && (grew || messages_grew || finished) && !shown && !live.running {
             s.unread.insert(id);
         }
         let task_ends: Vec<(String, Option<String>)> = live
@@ -1717,7 +1881,7 @@ impl Engine {
                 .iter()
                 .filter(|t| t.machine.as_deref() == Some(machine.as_str()) && !ids.contains(&t.id))
                 // One made here whose first message is still on its way.
-                .filter(|t| (!t.items.is_empty() || s.unloaded_remote.contains_key(&t.id)) && !s.outbox.contains_key(&t.id))
+                .filter(|t| (!t.items.is_empty() || t.group.is_some() || s.unloaded_remote.contains_key(&t.id)) && !s.outbox.contains_key(&t.id))
                 .map(|t| t.id)
                 .collect()
         };
@@ -1892,7 +2056,7 @@ impl Engine {
             for thread in self.sm().store.threads.iter_mut().filter(|t| t.workspace.as_ref() == Some(id)) {
                 thread.workspace = None;
             }
-            for bot in self.sm().store.bots.iter_mut().filter(|b| b.workspace.as_ref() == Some(id)) {
+            for bot in self.sm().store.bots.iter_mut().filter(|b| b.device.is_none() && b.workspace.as_ref() == Some(id)) {
                 bot.workspace = None;
             }
             let projects = ws.projects.clone();
@@ -1989,6 +2153,7 @@ impl Engine {
                 agl_bridge::backend(session.machine.as_deref()).close(session.id);
             }
             s.running.remove(id);
+            s.member_turns.remove(id);
             s.remote_pending.remove(id);
             s.remote_steer.remove(id);
             s.recent_ends.remove(id);
@@ -2007,6 +2172,8 @@ impl Engine {
         // A message still on its way there fails, rather than vanish.
         let waiting: Vec<u64> = ids.iter().copied().filter(|id| s.outbox.contains_key(id)).collect();
         s.store.threads.retain(|t| t.machine.as_deref() != Some(machine) || waiting.contains(&t.id));
+        s.store.bots.retain(|b| b.device.as_deref() != Some(machine));
+        s.store.groups.retain(|g| g.device.as_deref() != Some(machine));
         drop(s);
         for id in ids {
             cx.emit(HubEvent::ThreadChanged(id));
@@ -2122,7 +2289,7 @@ impl Engine {
             let s = self.s();
             let Some(Ok(agents)) = s.agents_cache.get(&None) else { return };
             let Some(agent) = bots::available_agent(agents, &s.store.enabled_agents, s.store.agent.as_deref()) else { return };
-            s.store.bots.iter().filter(|bot| bot.agent.is_empty()).map(|bot| {
+            s.store.bots.iter().filter(|bot| bot.device.is_none() && bot.agent.is_empty()).map(|bot| {
                 Bot { agent: agent.id.clone(), ..bot.clone() }
             }).collect::<Vec<_>>()
         };
@@ -2145,7 +2312,7 @@ impl Engine {
         };
         let persona_changed = previous.as_ref().is_some_and(|old| bots::persona(old, "", bots::Setting::Private) != bots::persona(&bot, "", bots::Setting::Private));
         let folder_changed = previous.as_ref().is_some_and(|old| old.folder != bot.folder);
-        let ids: Vec<u64> = s.store.threads.iter().filter(|t| t.bot.as_deref() == Some(&bot.id)).map(|t| t.id).collect();
+        let ids: Vec<u64> = s.store.threads.iter().filter(|t| t.machine.is_none() && t.bot.as_deref() == Some(&bot.id)).map(|t| t.id).collect();
         for id in ids {
             cx.emit(HubEvent::ThreadChanged(id));
             let busy = at_work(&s, id);
@@ -2197,7 +2364,7 @@ impl Engine {
             .store
             .threads
             .iter()
-            .filter(|t| t.bot.as_deref() == Some(id))
+            .filter(|t| t.machine.is_none() && t.bot.as_deref() == Some(id))
             .map(|t| t.id)
             .collect();
         for thread in threads {
@@ -2235,14 +2402,14 @@ impl Engine {
             .store
             .threads
             .iter()
-            .filter(|t| t.is_bot_chat() && t.group.is_some() && t.bot.as_deref() == Some(bot))
+            .filter(|t| t.machine.is_none() && t.is_bot_chat() && t.group.is_some() && t.bot.as_deref() == Some(bot))
             .max_by_key(|t| (!t.settled, t.updated_at, t.id))
             .map(|t| t.id);
         if let Some(id) = existing {
             return Some(id);
         }
         let mut s = self.sm();
-        let bot = s.store.bot(bot)?.clone();
+        let bot = s.store.bot(bot).filter(|b| b.device.is_none())?.clone();
         let mut thread = bot_chat_thread(&bot);
         // In the bot's workspace, as its chats belong there.
         thread.workspace = s.store.bot_workspace(&bot).map(|w| w.id.clone());
@@ -2253,6 +2420,80 @@ impl Engine {
         cx.emit(HubEvent::ThreadChanged(id));
         cx.notify();
         Some(id)
+    }
+
+    /// Mirror a bot returned from a remote RPC right away, without waiting for
+    /// the next poll round.
+    pub(crate) fn apply_remote_bot(&mut self, machine: String, mut bot: Bot, cx: &mut Cx<Self>) {
+        bot.device = Some(machine);
+        let mut s = self.sm();
+        match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
+            Some(existing) => *existing = bot,
+            None => s.store.bots.insert(0, bot),
+        }
+        drop(s);
+        cx.notify();
+    }
+
+    /// Drop a remote bot and its mirrored threads immediately after deletion.
+    pub(crate) fn apply_remote_bot_deleted(&mut self, machine: &str, id: &str, cx: &mut Cx<Self>) {
+        let threads: Vec<u64> = self
+            .s()
+            .store
+            .threads
+            .iter()
+            .filter(|t| t.machine.as_deref() == Some(machine) && t.bot.as_deref() == Some(id))
+            .map(|t| t.id)
+            .collect();
+        for thread in threads {
+            live::forget(machine, thread);
+            self.remove_thread(thread, false, cx);
+        }
+        let mut s = self.sm();
+        s.store.bots.retain(|b| !(b.id == id && b.device.as_deref() == Some(machine)));
+        drop(s);
+        cx.notify();
+    }
+
+    /// Mirror a bot/group chat thread returned from a remote RPC right away.
+    pub(crate) fn apply_remote_bot_thread(&mut self, machine: String, mut thread: Thread, cx: &mut Cx<Self>) {
+        let id = thread.id;
+        let mut s = self.sm();
+        let name = s.machine_name(&machine, None);
+        thread.machine = Some(machine.clone());
+        thread.machine_name = Some(name);
+        match s.thread_mut(id) {
+            Some(existing) if existing.machine.as_deref() == Some(machine.as_str()) => {
+                thread.items = std::mem::take(&mut existing.items);
+                *existing = thread;
+            }
+            Some(_) => return,
+            None => s.store.threads.insert(0, thread),
+        }
+        if let Some(t) = s.thread(id) {
+            live::applied(&machine, t);
+        }
+        s.store.ensure_workspaces(&remote::this_name());
+        drop(s);
+        cx.emit(HubEvent::ThreadChanged(id));
+        cx.notify();
+    }
+
+    /// Mirror a remote group and its chat thread returned from `groups.save`.
+    pub(crate) fn apply_remote_group(&mut self, machine: String, mut group: bots::Group, thread: Option<Thread>, cx: &mut Cx<Self>) {
+        group.device = Some(machine.clone());
+        {
+            let mut s = self.sm();
+            match s.store.groups.iter_mut().find(|g| g.id == group.id) {
+                Some(existing) => *existing = group,
+                None => s.store.groups.insert(0, group),
+            }
+        }
+        if let Some(thread) = thread {
+            self.apply_remote_bot_thread(machine, thread, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Add a group, or change the one with its id, and keep its chat in
@@ -2705,7 +2946,7 @@ impl Engine {
             }
             Target::Bot(bot) => {
                 // Its one chat, made if it has none yet.
-                let chat = if self.s().store.bot(&bot).is_some() { self.bot_chat(&bot, cx) } else { None };
+                let chat = if self.s().store.bot(&bot).is_some_and(|b| b.device.is_none()) { self.bot_chat(&bot, cx) } else { None };
                 match chat {
                     None => self.fail_task(&task.id, t("The bot it talks to was deleted.").into(), cx),
                     Some(chat) => {
@@ -2724,7 +2965,7 @@ impl Engine {
                     .store
                     .threads
                     .iter()
-                    .find(|t| t.is_group_chat() && t.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.as_str()))
+                    .find(|t| t.machine.is_none() && t.is_group_chat() && t.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.as_str()))
                     .map(|t| t.id);
                 match chat {
                     None => self.fail_task(&task.id, t("The group it talks to was deleted.").into(), cx),
@@ -2974,6 +3215,77 @@ impl Engine {
                     cx.notify();
                 }
             }
+            Incoming::Bots { machine, bots, groups } => {
+                let mut s = self.sm();
+                let mut changed = false;
+                // Reconcile route changes for bots and groups, mirroring workspaces.
+                for bot in s.store.bots.iter_mut() {
+                    if bot.device.as_deref().is_some_and(|d| d != machine && !crate::ssh::is_ssh(d))
+                        && bots.iter().any(|r| r.id == bot.id)
+                    {
+                        bot.device = Some(machine.clone());
+                        changed = true;
+                    }
+                }
+                for mut theirs in bots.clone() {
+                    theirs.device = Some(machine.clone());
+                    match s.store.bots.iter_mut().find(|b| b.id == theirs.id) {
+                        Some(existing) if existing.device.as_deref() == Some(machine.as_str()) => {
+                            if *existing != theirs {
+                                *existing = theirs;
+                                changed = true;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            s.store.bots.push(theirs);
+                            changed = true;
+                        }
+                    }
+                }
+                let bots_before = s.store.bots.len();
+                s.store.bots.retain(|b| {
+                    b.device.as_deref() != Some(machine.as_str())
+                        || bots.iter().any(|r| r.id == b.id)
+                });
+                changed |= s.store.bots.len() != bots_before;
+
+                for group in s.store.groups.iter_mut() {
+                    if group.device.as_deref().is_some_and(|d| d != machine && !crate::ssh::is_ssh(d))
+                        && groups.iter().any(|r| r.id == group.id)
+                    {
+                        group.device = Some(machine.clone());
+                        changed = true;
+                    }
+                }
+                for mut theirs in groups.clone() {
+                    theirs.device = Some(machine.clone());
+                    match s.store.groups.iter_mut().find(|g| g.id == theirs.id) {
+                        Some(existing) if existing.device.as_deref() == Some(machine.as_str()) => {
+                            if *existing != theirs {
+                                *existing = theirs;
+                                changed = true;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            s.store.groups.push(theirs);
+                            changed = true;
+                        }
+                    }
+                }
+                let groups_before = s.store.groups.len();
+                s.store.groups.retain(|g| {
+                    g.device.as_deref() != Some(machine.as_str())
+                        || groups.iter().any(|r| r.id == g.id)
+                });
+                changed |= s.store.groups.len() != groups_before;
+
+                if changed {
+                    drop(s);
+                    cx.notify();
+                }
+            }
             Incoming::DeleteWorkspace(id) => {
                 let here = self.s().store.workspaces.iter().any(|w| w.id == id && w.device.is_none());
                 if here {
@@ -2981,7 +3293,7 @@ impl Engine {
                 }
             }
             Incoming::Delete(id) => {
-                let here = self.s().store.threads.iter().any(|t| t.id == id && t.machine.is_none() && !t.is_bot_space());
+                let here = self.s().store.threads.iter().any(|t| t.id == id && t.machine.is_none() && t.member_of.is_none());
                 if here {
                     self.remove_thread(id, false, cx);
                 }
@@ -4064,5 +4376,197 @@ mod bot_tests {
         bot.id = 91_002;
         bot.bot = Some("bot_1".into());
         assert!(shared.is_visible_thread(&bot));
+    }
+
+    #[test]
+    fn remote_bots_and_chats_mirror_and_unload_cleanly() {
+        let _turn = crate::live::lock_test_feed();
+        use super::{Bot, Engine, GroupMessage, Shared, bot_chat_thread, bot_thread};
+        use crate::{
+            live, rt, sync::Incoming,
+            threads::{Store, Workspace},
+        };
+        use std::{cell::RefCell, collections::HashSet, rc::Rc};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let mut store = Store::default();
+            store.ensure_workspaces("mbp");
+            let local_bot = Bot::new("Here".into(), "🤖".into(), "claude".into(), "edit".into());
+            store.bots.push(local_bot.clone());
+            let remote_ws = Workspace::new("Mini".into(), None, Some("mini".into()), Some("Mini".into()));
+            store.workspaces.push(remote_ws.clone());
+
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(Shared::new(store))),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            // 1. Remote bots arrive via Incoming::Bots and map to the remote workspace.
+            let mut remote_bot = Bot::new("Ada".into(), "🦊".into(), "codex".into(), "edit".into());
+            remote_bot.workspace = Some(remote_ws.id.clone());
+            engine.update(|e, cx| {
+                e.apply_incoming(
+                    Incoming::Bots { machine: "mini".into(), bots: vec![remote_bot.clone()], groups: Vec::new() },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                let mirrored = s.store.bot(&remote_bot.id).expect("remote bot mirrored");
+                assert_eq!(mirrored.device.as_deref(), Some("mini"));
+                assert_eq!(s.store.bot_workspace(mirrored).map(|w| w.id.as_str()), Some(remote_ws.id.as_str()));
+            });
+
+            // 2. Remote bot private chat and its active member thread mirror live with member_turn.
+            let mut chat = bot_chat_thread(&remote_bot);
+            chat.workspace = Some(remote_ws.id.clone());
+            let mut member = bot_thread(&remote_bot, "topic".into());
+            member.member_of = Some(chat.id);
+            member.items = vec![
+                ChatItem::User("inspect".into()),
+                ChatItem::Tool {
+                    id: "c1".into(),
+                    title: "Read".into(),
+                    detail: Some("src/main.rs".into()),
+                    path: None,
+                    code: None,
+                    status: crate::threads::ToolStatus::Running,
+                    output: None,
+                    images: Vec::new(),
+                },
+            ];
+            let member_hash = crate::sync::content_hash(&member.items);
+            chat.group.as_mut().unwrap().members.insert(remote_bot.id.clone(), member.id);
+            chat.group.as_mut().unwrap().messages.push(GroupMessage::user("inspect".into(), Vec::new()));
+
+            engine.update(|e, cx| {
+                e.apply_update(
+                    "mini".into(),
+                    live::Update {
+                        id: chat.id,
+                        deleted: false,
+                        meta: Some(chat.meta_clone()),
+                        from: 0,
+                        items: Vec::new(),
+                        len: 0,
+                        content: 0,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+                e.apply_update(
+                    "mini".into(),
+                    live::Update {
+                        id: member.id,
+                        deleted: false,
+                        meta: Some(member.meta_clone()),
+                        from: 0,
+                        items: member.items.clone(),
+                        len: member.items.len(),
+                        content: member_hash,
+                        live: live::Live {
+                            running: true,
+                            member_turn: Some(("turn_1".into(), 0)),
+                            ..Default::default()
+                        },
+                        more: false,
+                    },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                assert_eq!(s.group_busy(chat.id), vec![remote_bot.id.clone()]);
+                assert_eq!(s.bot_active_turn(chat.id, &remote_bot.id), Some((member.id, 0..2)));
+                // Hidden member threads never mark themselves unread.
+                assert!(!s.unread.contains(&member.id));
+            });
+
+            // 3. When the remote bot posts a reply while nobody views the chat, the chat becomes unread.
+            chat.group.as_mut().unwrap().messages.push(GroupMessage::bot(&remote_bot.id, "done".into(), false));
+            engine.update(|e, cx| {
+                e.apply_update(
+                    "mini".into(),
+                    live::Update {
+                        id: chat.id,
+                        deleted: false,
+                        meta: Some(chat.meta_clone()),
+                        from: 0,
+                        items: Vec::new(),
+                        len: 0,
+                        content: 0,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                assert!(e.s().unread.contains(&chat.id));
+            });
+
+            // 4. Disconnecting unloads remote bots, threads, and member_turns, keeping local bots intact.
+            engine.update(|e, cx| e.unload_machine("mini", cx));
+            engine.update(|e, _| {
+                let s = e.s();
+                assert!(s.store.bot(&local_bot.id).is_some());
+                assert!(s.store.bot(&remote_bot.id).is_none());
+                assert!(s.thread(chat.id).is_none());
+                assert!(s.thread(member.id).is_none());
+                assert!(!s.member_turns.contains_key(&member.id));
+            });
+
+            // 5. Remote RPC commands create, edit, open chat, and delete bots on their owning device.
+            let local_ws_id = engine.update(|e, _| e.s().store.workspaces.iter().find(|w| w.device.is_none()).unwrap().id.clone());
+            let created_id: String = engine.update(|e, cx| {
+                let reply = e
+                    .command(
+                        "bots.create",
+                        serde_json::json!({
+                            "profile": { "name": "Ops", "avatar": "🛠️", "description": "Helper" },
+                            "preferred_agent": null,
+                            "access": "edit",
+                            "workspace": local_ws_id,
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                let bot: Bot = serde_json::from_value(reply["bot"].clone()).unwrap();
+                assert_eq!(bot.name, "Ops");
+                assert_eq!(bot.device, None);
+                bot.id
+            });
+            engine.update(|e, cx| {
+                let edited = e
+                    .command(
+                        "bots.edit_profile",
+                        serde_json::json!({
+                            "id": created_id,
+                            "profile": { "name": "Ops2", "avatar": "🚀", "description": "Updated" },
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                let bot: Bot = serde_json::from_value(edited["bot"].clone()).unwrap();
+                assert_eq!(bot.name, "Ops2");
+
+                let chat = e
+                    .command("bots.chat", serde_json::json!({ "id": created_id }), cx)
+                    .unwrap();
+                let chat_id = chat["id"].as_u64().unwrap();
+                assert!(e.s().thread(chat_id).is_some_and(|t| t.is_bot_chat()));
+
+                e.command("bots.delete", serde_json::json!({ "id": created_id }), cx).unwrap();
+                assert!(e.s().store.bot(&created_id).is_none());
+                assert!(e.s().thread(chat_id).is_none());
+            });
+        });
     }
 }

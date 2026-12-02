@@ -3654,7 +3654,28 @@ impl AgentPanel {
     fn request_remote_thread(&self, id: u64, force_touch: bool) {
         let should_call = {
             let mut s = self.sm();
-            if s.is_remote_unloaded(id) {
+            let unloaded_members: Vec<u64> = if s.thread(id).is_some_and(|t| t.machine.is_some() && t.group.is_some()) {
+                s.store
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        t.member_of == Some(id)
+                            && s.unloaded_remote.contains_key(&t.id)
+                            && !s.loading_remote.contains(&t.id)
+                            && (force_touch || !s.load_errors.contains_key(&t.id))
+                    })
+                    .map(|t| t.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !unloaded_members.is_empty() {
+                for member in unloaded_members {
+                    s.load_errors.remove(&member);
+                    s.loading_remote.insert(member);
+                }
+                true
+            } else if s.is_remote_unloaded(id) {
                 if s.loading_remote.contains(&id) {
                     false
                 } else if force_touch || !s.load_errors.contains_key(&id) {
@@ -4727,7 +4748,10 @@ impl AgentPanel {
                 let machine = thread.machine.clone()?;
                 let folder = match &thread.worktree {
                     Some(worktree) => worktree.checkout_dir.clone(),
-                    None => thread.project.clone(),
+                    None => thread
+                        .project
+                        .clone()
+                        .or_else(|| thread.group.as_ref().and_then(|g| g.folder.clone())),
                 };
                 Some((machine, folder))
             }

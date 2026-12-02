@@ -38,7 +38,12 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{agl_bridge, git, threads::{ChatItem, Thread, Workspace, Worktree}};
+use crate::{
+    agl_bridge,
+    bots::{Bot, Group},
+    git,
+    threads::{ChatItem, Thread, Workspace, Worktree},
+};
 
 type WorktreeCheckout = (std::path::PathBuf, Worktree);
 
@@ -135,6 +140,8 @@ pub enum Incoming {
     /// The workspaces that live on `machine` (called `name`), as it has
     /// them now: every one of them shows here.
     Workspaces { machine: String, name: String, list: Vec<Workspace> },
+    /// The bots and groups that live on `machine`, as it has them now.
+    Bots { machine: String, bots: Vec<Bot>, groups: Vec<Group> },
     /// Another device asks the window to act on a thread that runs here
     /// (see [`crate::live`]).
     Command { method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>> },
@@ -148,10 +155,17 @@ pub enum Incoming {
 struct State {
     /// Threads that run here, as last saved.
     local: HashMap<u64, Thread>,
-    /// Local-only bot chats and member threads, including those without transcripts.
+    /// Bot chats and member threads that legacy `threads.put` must never overwrite.
     private: HashSet<u64>,
+    /// Hidden member/topic threads that `threads.delete` must not remove directly.
+    bot_members: HashSet<u64>,
     /// Workspaces that live here, as last saved.
     workspaces: Vec<Workspace>,
+    /// Bots and groups that live here, as last saved.
+    bots: Vec<Bot>,
+    groups: Vec<Group>,
+    /// Devices whose CodeAny answered `unknown method` to `bots.list`.
+    bots_unsupported: HashSet<String>,
     /// Ids deleted here that their device should drop.
     deletes: Vec<(String, u64, Option<WorktreeCheckout>)>,
     inbox: Option<mpsc::UnboundedSender<Incoming>>,
@@ -162,7 +176,11 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
         local: HashMap::new(),
         private: HashSet::new(),
+        bot_members: HashSet::new(),
         workspaces: Vec::new(),
+        bots: Vec::new(),
+        groups: Vec::new(),
+        bots_unsupported: HashSet::new(),
         deletes: Vec::new(),
         inbox: None,
         url: None,
@@ -183,6 +201,7 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
         let mut state = STATE.lock().unwrap();
         state.inbox = Some(tx);
         state.private = threads.iter().filter(|t| t.is_bot_space()).map(|t| t.id).collect();
+        state.bot_members = threads.iter().filter(|t| t.member_of.is_some()).map(|t| t.id).collect();
         for thread in threads.iter().filter(|t| t.machine.is_none() && !t.is_bot_space()) {
             state.local.insert(thread.id, thread.clone());
         }
@@ -203,6 +222,7 @@ pub fn saved(threads: &[Thread]) {
     let mut state = STATE.lock().unwrap();
     // Copy only the local threads that changed since the last save.
     state.private = threads.iter().filter(|t| t.is_bot_space()).map(|t| t.id).collect();
+    state.bot_members = threads.iter().filter(|t| t.member_of.is_some()).map(|t| t.id).collect();
     let local = |t: &&Thread| t.machine.is_none() && !t.is_bot_space();
     let ids: HashSet<u64> = threads.iter().filter(local).map(|t| t.id).collect();
     state.local.retain(|id, _| ids.contains(id));
@@ -215,7 +235,7 @@ pub fn saved(threads: &[Thread]) {
     drop(state);
     crate::live::publish_saved(threads);
     for thread in threads {
-        if let Some(machine) = thread.machine.as_ref().filter(|m| !thread.is_bot_space() && mirrors(m)) {
+        if let Some(machine) = thread.machine.as_ref().filter(|m| thread.member_of.is_none() && mirrors(m)) {
             crate::live::saved(machine, thread);
         }
     }
@@ -224,6 +244,18 @@ pub fn saved(threads: &[Thread]) {
 /// After every save: the workspaces that live here, for other devices.
 pub fn saved_workspaces(workspaces: &[Workspace]) {
     STATE.lock().unwrap().workspaces = workspaces.iter().filter(|w| w.device.is_none()).cloned().collect();
+}
+
+/// After every save: the bots and groups that live here, for other devices.
+pub fn saved_bots(bots: &[Bot], groups: &[Group]) {
+    let mut state = STATE.lock().unwrap();
+    state.bots = bots.iter().filter(|b| b.device.is_none()).cloned().collect();
+    state.groups = groups.iter().filter(|g| g.device.is_none()).cloned().collect();
+}
+
+/// Devices whose CodeAny does not yet serve `bots.list`.
+pub fn bots_unsupported() -> HashSet<String> {
+    STATE.lock().unwrap().bots_unsupported.clone()
 }
 
 /// Make a workspace on the device it lives on (it keeps the record).
@@ -510,7 +542,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
             let stored = {
                 let mut state = STATE.lock().unwrap();
-                anyhow::ensure!(!state.private.contains(&id), "thread is private to this device");
+                anyhow::ensure!(!state.bot_members.contains(&id), "thread is private to this device");
                 state.local.remove(&id)
             };
             // A worktree can exist before the first turn is mirrored.
@@ -530,6 +562,10 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         "workspaces.list" => Ok(serde_json::to_value(&STATE.lock().unwrap().workspaces)?),
+        "bots.list" => {
+            let state = STATE.lock().unwrap();
+            Ok(json!({ "bots": state.bots, "groups": state.groups }))
+        }
         "workspaces.delete" => {
             let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
             send(Incoming::DeleteWorkspace(id.to_string()));
@@ -577,9 +613,32 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 
 // ---- Mirroring other devices ------------------------------------------------
 
+#[derive(Deserialize)]
+struct BotsList {
+    #[serde(default)]
+    bots: Vec<Bot>,
+    #[serde(default)]
+    groups: Vec<Group>,
+}
+
+async fn poll_bots(machine: &str, backend: &agl_bridge::Backend) {
+    match backend.call("bots.list", json!({})).await {
+        Ok(value) => {
+            STATE.lock().unwrap().bots_unsupported.remove(machine);
+            if let Ok(list) = serde_json::from_value::<BotsList>(value) {
+                send(Incoming::Bots { machine: machine.to_string(), bots: list.bots, groups: list.groups });
+            }
+        }
+        Err(err) if format!("{err:#}").contains("unknown method") => {
+            STATE.lock().unwrap().bots_unsupported.insert(machine.to_string());
+        }
+        Err(_) => {}
+    }
+}
+
 /// Ask the devices for what lives on them. Nothing of theirs is kept
-/// here: their workspaces come with each round, their threads as they
-/// change ([`crate::live`]), and both go when the device does.
+/// here: their workspaces and bots come with each round, their threads as they
+/// change ([`crate::live`]), and all go when the device does.
 async fn poll() {
     let deletes = std::mem::take(&mut STATE.lock().unwrap().deletes);
     let mut reachable: HashMap<String, String> = crate::remote::cached_devices()
@@ -606,8 +665,11 @@ async fn poll() {
             {
                 if !server.core {
                     send(Incoming::MoveToServer { machine: machine.clone() });
-                } else if let Ok(list) = serde_json::from_value::<Vec<Workspace>>(list) {
-                    send(Incoming::Workspaces { machine: machine.clone(), name: server.name, list });
+                } else {
+                    if let Ok(list) = serde_json::from_value::<Vec<Workspace>>(list) {
+                        send(Incoming::Workspaces { machine: machine.clone(), name: server.name, list });
+                    }
+                    poll_bots(&machine, &backend).await;
                 }
             }
             PROBING.lock().unwrap().remove(&machine);
@@ -636,6 +698,7 @@ async fn poll() {
                 send(Incoming::Workspaces { machine: machine.clone(), name: name.clone(), list });
             }
         }
+        poll_bots(&machine, &backend).await;
         // Its threads arrive as they change. One too old to keep their
         // record shows as needing an update, not as copies.
         crate::live::follow(machine);
@@ -697,5 +760,23 @@ mod tests {
         assert!(put(&next).is_ok());
         assert_eq!(STATE.lock().unwrap().local[&record.id].items.len(), 3);
         STATE.lock().unwrap().local.remove(&record.id);
+    }
+
+    #[test]
+    fn bots_list_serves_only_local_bots_and_groups() {
+        let _turn = crate::live::lock_test_feed();
+        let local_bot = Bot::new("Local".into(), "🤖".into(), "claude".into(), "edit".into());
+        let mut remote_bot = Bot::new("Remote".into(), "🦊".into(), "codex".into(), "edit".into());
+        remote_bot.device = Some("dev_other".into());
+        let local_group = Group::new("Team".into(), vec![local_bot.id.clone()], None);
+        let mut remote_group = Group::new("Other".into(), vec![remote_bot.id.clone()], None);
+        remote_group.device = Some("dev_other".into());
+
+        saved_bots(&[local_bot.clone(), remote_bot], &[local_group.clone(), remote_group]);
+        let reply = handle("bots.list", json!({})).unwrap();
+        let list: BotsList = serde_json::from_value(reply).unwrap();
+        assert_eq!(list.bots, vec![local_bot]);
+        assert_eq!(list.groups, vec![local_group]);
+        saved_bots(&[], &[]);
     }
 }

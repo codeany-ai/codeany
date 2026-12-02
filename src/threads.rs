@@ -1391,12 +1391,11 @@ impl Store {
     }
 
     /// The workspace `bot` shows in: the one it names when that is one of
-    /// this device's, else this device's first. Bots run here, so only this
-    /// device's workspaces have them.
+    /// its device's here, else its device's first.
     pub fn bot_workspace(&self, bot: &crate::bots::Bot) -> Option<&Workspace> {
-        let mut local = self.workspaces.iter().filter(|w| w.device.is_none());
-        let first = local.clone().next();
-        bot.workspace.as_ref().and_then(|id| local.find(|w| &w.id == id)).or(first)
+        let mut on_device = self.workspaces.iter().filter(|w| w.device == bot.device);
+        let first = on_device.clone().next();
+        bot.workspace.as_ref().and_then(|id| on_device.find(|w| &w.id == id)).or(first)
     }
 
     /// The workspace the window shows.
@@ -1555,7 +1554,9 @@ pub fn provider_error(text: &str) -> Option<String> {
 pub fn delete_thread_files(thread: &Thread) {
     if thread.is_group_chat() {
         // The group's profile and workspace; a folder chosen for it stays.
-        if let Some(group) = thread.group.as_ref().and_then(|c| c.group.as_deref()) {
+        if thread.machine.is_none()
+            && let Some(group) = thread.group.as_ref().and_then(|c| c.group.as_deref())
+        {
             let _ = std::fs::remove_dir_all(crate::paths::group_dir(group));
         }
     } else if thread.project.is_none() && thread.machine.is_none() && !thread.is_bot_space() {
@@ -1667,6 +1668,8 @@ impl Store {
     fn drop_other_devices(&mut self) {
         self.threads.retain(|t| kept_here(t.machine.as_deref()));
         self.workspaces.retain(|w| kept_here(w.device.as_deref()));
+        self.bots.retain(|b| b.device.is_none());
+        self.groups.retain(|g| g.device.is_none());
     }
 
     /// Drop ordinary threads that have no transcript items (e.g. left over
@@ -1776,8 +1779,10 @@ impl Store {
         db.set_setting("active_workspace", &self.active_workspace);
         db.set_setting("windows", &self.windows);
         db.set_setting("workspace_themes", &self.workspace_themes);
-        db.set_setting("bots", &self.bots);
-        db.set_setting("groups", &self.groups);
+        let bots: Vec<&crate::bots::Bot> = self.bots.iter().filter(|b| b.device.is_none()).collect();
+        db.set_setting("bots", &bots);
+        let groups: Vec<&crate::bots::Group> = self.groups.iter().filter(|g| g.device.is_none()).collect();
+        db.set_setting("groups", &groups);
         if let Err(err) = db.save_tasks(&self.tasks) {
             eprintln!("codeany: saving scheduled tasks failed: {err}");
         }
@@ -1799,6 +1804,7 @@ impl Store {
         // Serve the threads that run here; write others back to their device.
         crate::sync::saved(&self.threads);
         crate::sync::saved_workspaces(&self.workspaces);
+        crate::sync::saved_bots(&self.bots, &self.groups);
     }
 }
 
@@ -2535,6 +2541,45 @@ mod other_devices_tests {
         let db = Db::open(&path).unwrap();
         let saved: Vec<u64> = db.load_threads().iter().map(|t| t.id).collect();
         assert!(saved.contains(&real.id) && saved.contains(&bot_chat.id) && !saved.contains(&ghost.id));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remote_bots_map_to_their_devices_workspaces_and_stay_off_disk() {
+        let _turn = crate::live::lock_test_feed();
+        let path = std::env::temp_dir().join(format!("codeany-remote-bots-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let local_ws = Workspace::new("Here".into(), None, None, None);
+        let remote_ws_1 = Workspace::new("Mini 1".into(), None, Some("dev_mini".into()), Some("Mini".into()));
+        let remote_ws_2 = Workspace::new("Mini 2".into(), None, Some("dev_mini".into()), Some("Mini".into()));
+
+        let local_bot = crate::bots::Bot::new("Local".into(), "🤖".into(), "claude".into(), "edit".into());
+        let mut remote_bot = crate::bots::Bot::new("Remote".into(), "🦊".into(), "codex".into(), "edit".into());
+        remote_bot.device = Some("dev_mini".into());
+        remote_bot.workspace = Some(remote_ws_2.id.clone());
+        let mut remote_bot_default = crate::bots::Bot::new("Fallback".into(), "🦉".into(), "codex".into(), "edit".into());
+        remote_bot_default.device = Some("dev_mini".into());
+
+        let db = Db::open(&path).unwrap();
+        let store = Store {
+            workspaces: vec![local_ws.clone(), remote_ws_1.clone(), remote_ws_2.clone()],
+            bots: vec![local_bot.clone(), remote_bot.clone(), remote_bot_default.clone()],
+            db: Some(db),
+            ..Default::default()
+        };
+
+        // Each bot resolves only within its own device's workspaces.
+        assert_eq!(store.bot_workspace(&local_bot).map(|w| w.id.as_str()), Some(local_ws.id.as_str()));
+        assert_eq!(store.bot_workspace(&remote_bot).map(|w| w.id.as_str()), Some(remote_ws_2.id.as_str()));
+        assert_eq!(store.bot_workspace(&remote_bot_default).map(|w| w.id.as_str()), Some(remote_ws_1.id.as_str()));
+
+        // Saving persists only this device's bots, never mirrored remote ones.
+        store.save();
+        let db = Db::open(&path).unwrap();
+        let saved_bots: Vec<crate::bots::Bot> = db.setting("bots").unwrap_or_default();
+        assert_eq!(saved_bots.len(), 1);
+        assert_eq!(saved_bots[0].id, local_bot.id);
         let _ = std::fs::remove_file(&path);
     }
 }
