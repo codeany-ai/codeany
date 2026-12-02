@@ -138,7 +138,7 @@ pub fn start(cx: &mut App) -> bool {
                         cx.set_global(update);
                     }
                 }
-                Event::CheckRequested => check(),
+                Event::CheckRequested => check(cx),
             });
         }
     })
@@ -157,7 +157,10 @@ pub fn start(cx: &mut App) -> bool {
     true
 }
 
-pub fn check() {
+pub fn check(cx: &mut App) {
+    if crate::macos_install::prompt_if_needed(cx) {
+        return;
+    }
     UPDATER.with(|slot| {
         if let Some(updater) = slot.get() {
             if updater.delegate.ivars().probing.get() {

@@ -121,8 +121,7 @@ package() {
         "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$work/dist/appcast.xml"
 
         ln -s /Applications "$work/image/Applications"
-        /usr/bin/hdiutil create -quiet -volname CodeAny -srcfolder "$work/image" \
-            -format UDZO "$work/dist/$DMG"
+        build_dmg "$work/image" "$work/dist/$DMG"
         /usr/bin/codesign --sign "$IDENTITY" --timestamp "$work/dist/$DMG"
         submit_notarization "$work/dist/$DMG" "$notary_profile"
         /usr/bin/xcrun stapler staple "$work/dist/$DMG"
@@ -131,6 +130,246 @@ package() {
         mv "$work/dist" "$DIST"
         echo "Packaged $DIST"
     )
+}
+
+build_dmg() {
+    local src=$1 out=$2
+    local stage="$work/dmg-stage"
+    local mnt="$work/dmg-mnt"
+    local rw="$work/CodeAny.rw.dmg"
+    mkdir -p "$stage" "$mnt" "$src/.background"
+
+    /usr/bin/swift - "$stage/bg1x.png" "$stage/bg2x.png" <<'SWIFT'
+import AppKit
+import CoreGraphics
+import Foundation
+
+func render(scale: CGFloat, to path: String) throws {
+    let width: CGFloat = 540
+    let height: CGFloat = 340
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: Int(width * scale),
+        height: Int(height * scale),
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        fatalError("failed to create CGContext")
+    }
+    ctx.scaleBy(x: scale, y: scale)
+
+    // Neutral light background that pairs cleanly with both icons.
+    ctx.setFillColor(red: 0.965, green: 0.965, blue: 0.972, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    // Subtle drag-to-Applications arrow centered between (150, 158) and (390, 158).
+    // CoreGraphics origin is bottom-left: y = height - 158 = 182.
+    let cy: CGFloat = height - 158
+    ctx.setStrokeColor(red: 0.60, green: 0.62, blue: 0.66, alpha: 1.0)
+    ctx.setLineWidth(3.0)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.move(to: CGPoint(x: 248, y: cy))
+    ctx.addLine(to: CGPoint(x: 292, y: cy))
+    ctx.move(to: CGPoint(x: 278, y: cy + 13))
+    ctx.addLine(to: CGPoint(x: 292, y: cy))
+    ctx.addLine(to: CGPoint(x: 278, y: cy - 13))
+    ctx.strokePath()
+
+    guard let image = ctx.makeImage(),
+          let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+        fatalError("failed to encode DMG background PNG")
+    }
+    try png.write(to: URL(fileURLWithPath: path))
+}
+
+try render(scale: 1, to: CommandLine.arguments[1])
+try render(scale: 2, to: CommandLine.arguments[2])
+SWIFT
+    /usr/bin/tiffutil -cathidpicheck "$stage/bg1x.png" "$stage/bg2x.png" \
+        -out "$src/.background/background.tiff" >/dev/null
+
+    /usr/bin/hdiutil create -quiet -volname CodeAny -srcfolder "$src" \
+        -fs HFS+ -format UDRW "$rw"
+    /usr/bin/hdiutil attach -quiet -nobrowse -readwrite -mountpoint "$mnt" "$rw"
+    local detached=0
+    detach_dmg() {
+        if [ "$detached" -eq 0 ]; then
+            /usr/bin/hdiutil detach -quiet "$mnt" || /usr/bin/hdiutil detach -quiet -force "$mnt" || true
+            detached=1
+        fi
+    }
+    trap 'detach_dmg; rm -rf "$work"' EXIT
+
+    python3 - "$mnt" "CodeAny" ".background/background.tiff" <<'PY'
+import os
+import plistlib
+import struct
+import sys
+
+mnt, vol_name, rel_bg = sys.argv[1:4]
+bg_path = os.path.join(mnt, rel_bg)
+MAC_EPOCH_OFFSET = 2082844800
+
+def make_alias_v2() -> bytes:
+    st_file = os.stat(bg_path)
+    st_parent = os.stat(os.path.dirname(bg_path))
+    st_vol = os.stat(mnt)
+    vol_ctime = int(getattr(st_vol, "st_birthtime", st_vol.st_ctime)) + MAC_EPOCH_OFFSET
+    file_ctime = int(getattr(st_file, "st_birthtime", st_file.st_ctime)) + MAC_EPOCH_OFFSET
+    parent_cnid = st_parent.st_ino & 0xFFFFFFFF
+    file_cnid = st_file.st_ino & 0xFFFFFFFF
+    filename = os.path.basename(bg_path)
+    foldername = os.path.basename(os.path.dirname(bg_path))
+
+    vol_b = vol_name.encode("mac_roman")[:27]
+    vol_pascal = bytes([len(vol_b)]) + vol_b + b"\x00" * (27 - len(vol_b))
+    file_b = filename.encode("mac_roman")[:63]
+    file_pascal = bytes([len(file_b)]) + file_b + b"\x00" * (63 - len(file_b))
+
+    def tag(code: int, payload: bytes) -> bytes:
+        pad = b"\x00" if len(payload) % 2 else b""
+        return struct.pack(">hH", code, len(payload)) + payload + pad
+
+    carbon_path = f"{vol_name}:{rel_bg.replace('/', ':')}".encode("mac_roman")
+    extras = b"".join([
+        tag(0, foldername.encode("mac_roman")),
+        tag(1, struct.pack(">I", parent_cnid)),
+        tag(2, carbon_path),
+        tag(14, struct.pack(">H", len(filename)) + filename.encode("utf-16-be")),
+        tag(15, struct.pack(">H", len(vol_name)) + vol_name.encode("utf-16-be")),
+        tag(18, ("/" + rel_bg.lstrip("/")).encode("utf-8")),
+        tag(19, f"/Volumes/{vol_name}".encode("utf-8")),
+        struct.pack(">hH", -1, 0),
+    ])
+    header = struct.pack(
+        ">4sHHH28sI2sHI64sII4s4shhIH10s",
+        b"\x00\x00\x00\x00",
+        150 + len(extras),
+        2,
+        0,
+        vol_pascal,
+        vol_ctime & 0xFFFFFFFF,
+        b"H+",
+        5,
+        parent_cnid,
+        file_pascal,
+        file_cnid,
+        file_ctime & 0xFFFFFFFF,
+        b"\x00\x00\x00\x00",
+        b"\x00\x00\x00\x00",
+        -1,
+        -1,
+        0x00000D02,
+        0,
+        b"\x00" * 10,
+    )
+    return header + extras
+
+def encode_record(name: str, fourcc: bytes, dtype: bytes, value: bytes) -> bytes:
+    u16 = name.encode("utf-16-be")
+    body = struct.pack(">I", len(u16) // 2) + u16 + fourcc + dtype
+    if dtype == b"blob":
+        body += struct.pack(">I", len(value)) + value
+    else:
+        body += value
+    return body
+
+def write_ds_store(path: str, records: list[tuple[str, bytes, bytes, bytes]]) -> None:
+    records = sorted(records, key=lambda r: (r[0].lower(), r[1]))
+    leaf = bytearray(0x1000)
+    payload = struct.pack(">II", 0, len(records)) + b"".join(encode_record(*r) for r in records)
+    assert len(payload) <= len(leaf), "DS_Store leaf page overflow"
+    leaf[:len(payload)] = payload
+
+    dsdb = bytearray(32)
+    dsdb[:20] = struct.pack(">IIIII", 2, 0, len(records), 1, 0x1000)
+
+    # Buddy layout over 0x2000 bytes (relative to file byte 4):
+    #   0x0000..0x0020: Bud1 header
+    #   0x0020..0x0040: block 1 (DSDB, 2^5)
+    #   0x0040..0x0800: free blocks 2^6, 2^7, 2^8, 2^9, 2^10
+    #   0x0800..0x1000: block 0 (allocator root, 2^11)
+    #   0x1000..0x2000: block 2 (B-tree leaf, 2^12)
+    root = bytearray(0x800)
+    offsets = [0x0800 | 11, 0x0020 | 5, 0x1000 | 12]
+    offsets += [0] * (256 - len(offsets))
+    root_parts = [
+        struct.pack(">II", 3, 0),
+        struct.pack(">256I", *offsets),
+        struct.pack(">IB", 1, 4) + b"DSDB" + struct.pack(">I", 1),
+    ]
+    free_by_order = {6: [0x0040], 7: [0x0080], 8: [0x0100], 9: [0x0200], 10: [0x0400]}
+    for order in range(32):
+        entries = free_by_order.get(order, [])
+        root_parts.append(struct.pack(">I", len(entries)))
+        if entries:
+            root_parts.append(struct.pack(f">{len(entries)}I", *entries))
+    root_blob = b"".join(root_parts)
+    assert len(root_blob) <= len(root)
+    root[:len(root_blob)] = root_blob
+
+    buf = bytearray(4 + 0x2000)
+    buf[0:4] = struct.pack(">I", 1)
+    buf[4:36] = struct.pack(">4sIII16s", b"Bud1", 0x0800, 0x0800, 0x0800, b"\x00" * 16)
+    buf[4 + 0x0020:4 + 0x0040] = dsdb
+    buf[4 + 0x0800:4 + 0x1000] = root
+    buf[4 + 0x1000:4 + 0x2000] = leaf
+    with open(path, "wb") as f:
+        f.write(buf)
+
+bwsp = plistlib.dumps(
+    {
+        "ContainerShowSidebar": False,
+        "ShowPathbar": False,
+        "ShowSidebar": False,
+        "ShowStatusBar": False,
+        "ShowTabView": False,
+        "ShowToolbar": False,
+        "WindowBounds": "{{200, 120}, {540, 368}}",
+    },
+    fmt=plistlib.FMT_BINARY,
+)
+icvp = plistlib.dumps(
+    {
+        "arrangeBy": "none",
+        "backgroundColorBlue": 0.972,
+        "backgroundColorGreen": 0.965,
+        "backgroundColorRed": 0.965,
+        "backgroundImageAlias": make_alias_v2(),
+        "backgroundType": 2,
+        "gridOffsetX": 0.0,
+        "gridOffsetY": 0.0,
+        "gridSpacing": 100.0,
+        "iconSize": 104.0,
+        "labelOnBottom": True,
+        "showIconPreview": True,
+        "showItemInfo": False,
+        "textSize": 13.0,
+        "viewOptionsVersion": 1,
+    },
+    fmt=plistlib.FMT_BINARY,
+)
+
+write_ds_store(
+    os.path.join(mnt, ".DS_Store"),
+    [
+        (".", b"bwsp", b"blob", bwsp),
+        (".", b"icvp", b"blob", icvp),
+        (".", b"vstl", b"type", b"icnv"),
+        ("CodeAny.app", b"Iloc", b"blob", struct.pack(">II8x", 150, 158)),
+        ("Applications", b"Iloc", b"blob", struct.pack(">II8x", 390, 158)),
+    ],
+)
+PY
+    sync
+    detach_dmg
+    trap 'rm -rf "$work"' EXIT
+
+    /usr/bin/hdiutil convert -quiet "$rw" -format UDZO -imagekey zlib-level=9 -o "$out"
 }
 
 submit_notarization() {

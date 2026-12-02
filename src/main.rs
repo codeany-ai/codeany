@@ -35,6 +35,8 @@ mod icons;
 mod ids;
 #[cfg(feature = "app")]
 mod keymap;
+#[cfg(target_os = "macos")]
+mod macos_install;
 mod mcp;
 #[cfg(feature = "app")]
 mod model_picker;
@@ -379,7 +381,7 @@ fn run_app() {
             }
             if updater::start(cx) {
                 cx.set_global(UpdaterRunning);
-                cx.on_action(|_: &CheckForUpdates, _| updater::check());
+                cx.on_action(|_: &CheckForUpdates, cx| updater::check(cx));
             }
             set_app_menus(cx);
 
@@ -407,5 +409,7 @@ fn run_app() {
                 workspace::open_main_window(None, Some(id), cx);
             }
             cx.activate(true);
+            #[cfg(target_os = "macos")]
+            macos_install::prompt_if_needed(cx);
         });
 }

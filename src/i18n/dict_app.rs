@@ -429,6 +429,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Quit CodeAny Completely", "完全退出 CodeAny"),
     ("Keep running after closing", "关闭后继续在后台运行"),
     ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "没有窗口时，对话、定时任务和其他设备的请求照常进行。选择“完全退出 CodeAny”才会停止。"),
+    ("Move CodeAny to Applications?", "将 CodeAny 移至「应用程序」文件夹？"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it to {folder} will relaunch CodeAny from there.", "CodeAny 是从只读或临时位置打开的，无法在此位置安装更新。将其移至 {folder} 后，将从该位置重新启动 CodeAny。"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it will replace the existing copy in {folder} and relaunch CodeAny from there.", "CodeAny 是从只读或临时位置打开的，无法在此位置安装更新。移动后将替换 {folder} 中的现有副本，并从该位置重新启动 CodeAny。"),
+    ("Move to Applications", "移至应用程序"),
+    ("Not Now", "暂不"),
+    ("Could not move CodeAny to {folder}.", "无法将 CodeAny 移至 {folder}。"),
+    ("Use Finder to copy CodeAny to the Applications folder, relaunch it from there, and try again.", "请使用访达将 CodeAny 拷贝到「应用程序」文件夹，从那里重新打开后再试。"),
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
@@ -858,6 +865,13 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("Quit CodeAny Completely", "完全結束 CodeAny"),
     ("Keep running after closing", "關閉後繼續在背景執行"),
     ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "沒有視窗時，對話、排程任務和其他裝置的請求照常進行。選擇「完全結束 CodeAny」才會停止。"),
+    ("Move CodeAny to Applications?", "將 CodeAny 移至「應用程式」檔案夾？"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it to {folder} will relaunch CodeAny from there.", "CodeAny 是從唯讀或暫存位置開啟的，無法在此位置安裝更新。將其移至 {folder} 後，會從該位置重新啟動 CodeAny。"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it will replace the existing copy in {folder} and relaunch CodeAny from there.", "CodeAny 是從唯讀或暫存位置開啟的，無法在此位置安裝更新。移動後會取代 {folder} 中的現有副本，並從該位置重新啟動 CodeAny。"),
+    ("Move to Applications", "移至應用程式"),
+    ("Not Now", "暫時不要"),
+    ("Could not move CodeAny to {folder}.", "無法將 CodeAny 移至 {folder}。"),
+    ("Use Finder to copy CodeAny to the Applications folder, relaunch it from there, and try again.", "請使用 Finder 將 CodeAny 拷貝到「應用程式」檔案夾，從那裡重新開啟後再試。"),
 ];
 
 pub const JA: &[(&str, &str)] = &[
@@ -1287,6 +1301,13 @@ pub const JA: &[(&str, &str)] = &[
     ("Quit CodeAny Completely", "CodeAny を完全に終了"),
     ("Keep running after closing", "閉じた後もバックグラウンドで実行"),
     ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "ウインドウがなくても、スレッド、スケジュールタスク、他のデバイスからのリクエストは続きます。「CodeAny を完全に終了」で停止します。"),
+    ("Move CodeAny to Applications?", "CodeAny を「アプリケーション」フォルダに移動しますか？"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it to {folder} will relaunch CodeAny from there.", "CodeAny は読み取り専用または一時的な場所から開かれたため、アップデートをインストールできません。{folder} に移動して、そこから CodeAny を再起動します。"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it will replace the existing copy in {folder} and relaunch CodeAny from there.", "CodeAny は読み取り専用または一時的な場所から開かれたため、アップデートをインストールできません。移動すると {folder} にある既存のコピーを置き換え、そこから CodeAny を再起動します。"),
+    ("Move to Applications", "アプリケーションに移動"),
+    ("Not Now", "今はしない"),
+    ("Could not move CodeAny to {folder}.", "CodeAny を {folder} に移動できませんでした。"),
+    ("Use Finder to copy CodeAny to the Applications folder, relaunch it from there, and try again.", "Finder を使って CodeAny をアプリケーションフォルダにコピーし、そこから再起動してもう一度お試しください。"),
 ];
 
 pub const KO: &[(&str, &str)] = &[
@@ -1716,4 +1737,11 @@ pub const KO: &[(&str, &str)] = &[
     ("Quit CodeAny Completely", "CodeAny 완전히 종료"),
     ("Keep running after closing", "닫은 후에도 백그라운드에서 실행"),
     ("Threads, scheduled tasks and other devices' requests go on without a window. Quit CodeAny Completely stops it.", "창이 없어도 스레드, 예약 작업, 다른 기기의 요청이 계속됩니다. 'CodeAny 완전히 종료'를 선택하면 멈춥니다."),
+    ("Move CodeAny to Applications?", "CodeAny를 응용 프로그램 폴더로 이동할까요?"),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it to {folder} will relaunch CodeAny from there.", "CodeAny가 읽기 전용 또는 임시 위치에서 열려 업데이트를 설치할 수 없습니다. {folder}로 이동하면 해당 위치에서 CodeAny가 다시 실행됩니다."),
+    ("CodeAny was opened from a read-only or temporary location and cannot install updates there. Moving it will replace the existing copy in {folder} and relaunch CodeAny from there.", "CodeAny가 읽기 전용 또는 임시 위치에서 열려 업데이트를 설치할 수 없습니다. 이동하면 {folder}의 기존 복사본을 대체하고 해당 위치에서 CodeAny가 다시 실행됩니다."),
+    ("Move to Applications", "응용 프로그램으로 이동"),
+    ("Not Now", "나중에"),
+    ("Could not move CodeAny to {folder}.", "CodeAny를 {folder}로 이동할 수 없습니다."),
+    ("Use Finder to copy CodeAny to the Applications folder, relaunch it from there, and try again.", "Finder를 사용해 CodeAny를 응용 프로그램 폴더로 복사한 뒤, 그곳에서 다시 실행해 시도해 주세요."),
 ];

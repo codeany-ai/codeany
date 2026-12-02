@@ -132,7 +132,7 @@ pub fn start(cx: &mut App) -> bool {
 }
 
 /// Install the update found, or look for one now.
-pub fn check() {
+pub fn check(_cx: &mut App) {
     if let Some(requests) = REQUESTS.get() {
         let _ = requests.unbounded_send(Request::User);
     }

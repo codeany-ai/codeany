@@ -64,11 +64,15 @@ pub fn start_for_desktop() -> Result<bool> {
     }
     std::fs::create_dir_all(crate::paths::home())?;
     #[cfg(target_os = "macos")]
-    if !executable()?
-        .ancestors()
-        .any(|p| p.extension().is_some_and(|s| s == "app"))
     {
-        return Ok(false);
+        let exe = executable()?;
+        if !exe
+            .ancestors()
+            .any(|p| p.extension().is_some_and(|s| s == "app"))
+            || crate::macos_install::is_read_only_or_translocated(&exe)
+        {
+            return Ok(false);
+        }
     }
     install()?;
     Ok(true)

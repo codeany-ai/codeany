@@ -2262,13 +2262,13 @@ impl Settings {
                 .primary()
                 .small()
                 .app_label(tf("Update to v{version}", &[("version", version)]))
-                .on_click(|_, _, _| crate::updater::check())
+                .on_click(|_, _, cx| crate::updater::check(cx))
                 .into_any_element(),
             Some(None) => Button::new("check-updates")
                 .outline()
                 .small()
                 .app_label(t("Check for Updates"))
-                .on_click(|_, _, _| crate::updater::check())
+                .on_click(|_, _, cx| crate::updater::check(cx))
                 .into_any_element(),
             None => div()
                 .text_size(TEXT)
