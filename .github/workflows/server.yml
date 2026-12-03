@@ -205,10 +205,17 @@ jobs:
             } > latest.txt
             cat latest.txt
             put releases/server/latest.txt latest.txt text/plain 'no-cache, max-age=0, must-revalidate'
-            put install.sh packaging/install.sh text/plain 'public, max-age=300'
-            put install.ps1 packaging/install.ps1 text/plain 'public, max-age=300'
+            put scripts/headless-codeany/install.sh packaging/scripts/headless-codeany/install.sh text/plain 'public, max-age=300'
+            put scripts/headless-codeany/install.ps1 packaging/scripts/headless-codeany/install.ps1 text/plain 'public, max-age=300'
+            put skills/headless-codeany/SKILL.md packaging/skills/headless-codeany/SKILL.md 'text/markdown; charset=utf-8' 'public, max-age=300'
+            # Legacy root paths kept for existing links and older clients.
+            put install.sh packaging/scripts/headless-codeany/install.sh text/plain 'public, max-age=300'
+            put install.ps1 packaging/scripts/headless-codeany/install.ps1 text/plain 'public, max-age=300'
           fi
 
-          # The desktop requests an installer that understands its enrollment arguments.
-          put "releases/$VERSION/install.sh" packaging/install.sh text/plain 'public, max-age=31536000, immutable'
-          put "releases/$VERSION/install.ps1" packaging/install.ps1 text/plain 'public, max-age=31536000, immutable'
+          # Versioned snapshots of the installers and agent skill.
+          put "releases/$VERSION/scripts/headless-codeany/install.sh" packaging/scripts/headless-codeany/install.sh text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/scripts/headless-codeany/install.ps1" packaging/scripts/headless-codeany/install.ps1 text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/skills/headless-codeany/SKILL.md" packaging/skills/headless-codeany/SKILL.md 'text/markdown; charset=utf-8' 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/install.sh" packaging/scripts/headless-codeany/install.sh text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/install.ps1" packaging/scripts/headless-codeany/install.ps1 text/plain 'public, max-age=31536000, immutable'

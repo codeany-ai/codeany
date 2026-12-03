@@ -75,6 +75,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Project", "项目"),
     // File tree and remote folders.
     ("NO FOLDER", "无文件夹"),
+    ("No content yet", "暂无内容"),
     ("Loading…", "正在加载…"),
     ("No folders here", "此处没有文件夹"),
     ("Use this folder", "使用此文件夹"),
@@ -193,6 +194,7 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("Project", "專案"),
     // File tree and remote folders.
     ("NO FOLDER", "無資料夾"),
+    ("No content yet", "暫無內容"),
     ("Loading…", "正在載入…"),
     ("No folders here", "這裡沒有資料夾"),
     ("Use this folder", "使用此資料夾"),
@@ -311,6 +313,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Project", "プロジェクト"),
     // File tree and remote folders.
     ("NO FOLDER", "フォルダなし"),
+    ("No content yet", "まだ内容がありません"),
     ("Loading…", "読み込み中…"),
     ("No folders here", "フォルダがありません"),
     ("Use this folder", "このフォルダを使用"),
@@ -429,6 +432,7 @@ pub const KO: &[(&str, &str)] = &[
     ("Project", "프로젝트"),
     // File tree and remote folders.
     ("NO FOLDER", "폴더 없음"),
+    ("No content yet", "아직 내용이 없습니다"),
     ("Loading…", "불러오는 중…"),
     ("No folders here", "폴더가 없습니다"),
     ("Use this folder", "이 폴더 사용"),

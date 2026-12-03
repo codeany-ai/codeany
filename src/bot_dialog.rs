@@ -4,19 +4,23 @@ use crate::style::AppButtonStyle as _;
 
 use std::path::PathBuf;
 
+use agl::protocol::AgentInfo;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    popover::Popover,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::agl_bridge::ModelInfo;
 use crate::bot_avatars::{self, AvatarShape, AvatarStyle, ThemeColor};
 use crate::bots::{self, Bot, GROUP_MAX, GROUP_MIN};
 use crate::desktop_core::BotProfile;
 use crate::i18n::{t, tf};
+use crate::model_picker::{ModelPicker, ModelPickerEvent};
 use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
 
@@ -25,26 +29,121 @@ pub const BOT_WIDTH: f32 = 440.;
 
 pub enum BotDialogEvent {
     Save(BotProfile),
+    ToggleFavorite { agent: String, model: String },
+    OpenAgentSettings,
+    SignIn(String),
     Cancel,
 }
 
 pub struct BotDialog {
     bot_id: Option<String>,
+    machine: Option<String>,
     shape: Option<&'static AvatarShape>,
     color: &'static ThemeColor,
     legacy_avatar: Option<String>,
     description: String,
+    agent: String,
+    model: Option<String>,
+    effort: Option<String>,
+    agents: Vec<AgentInfo>,
+    agent_notice: Option<String>,
+    composer_default: (Option<String>, Option<String>, Option<String>),
+    picker: Entity<ModelPicker>,
+    picker_open: bool,
     name: Entity<InputState>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn select_initial_agent(
+    agent: &mut String,
+    model: &mut Option<String>,
+    effort: &mut Option<String>,
+    agents: &[AgentInfo],
+    default: &(Option<String>, Option<String>, Option<String>),
+) {
+    if !agent.is_empty() {
+        return;
+    }
+    if let Some(preferred) = &default.0
+        && agents.iter().any(|info| &info.id == preferred)
+    {
+        agent.clone_from(preferred);
+        model.clone_from(&default.1);
+        effort.clone_from(&default.2);
+    } else if let Some(first) = agents.first() {
+        agent.clone_from(&first.id);
+    }
+}
+
+/// Format an agent and model name together without repeating the agent name
+/// when the model display name already begins with it (e.g. "Claude Opus 4.6").
+pub(crate) fn format_agent_model(agent_name: &str, model_name: &str) -> String {
+    if model_name.is_empty() || model_name.eq_ignore_ascii_case(agent_name) {
+        return agent_name.to_string();
+    }
+    if model_name.to_lowercase().starts_with(&format!("{} ", agent_name.to_lowercase())) {
+        return model_name.to_string();
+    }
+    format!("{agent_name} · {model_name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentInfo, format_agent_model, select_initial_agent};
+
+    #[test]
+    fn delayed_agent_detection_initializes_a_new_bot_once() {
+        let agent = |id| -> AgentInfo {
+            serde_json::from_value(serde_json::json!({ "id": id, "available": true })).unwrap()
+        };
+        let agents = [agent("codex"), agent("claude")];
+        let default = (Some("claude".into()), Some("opus".into()), Some("high".into()));
+        let (mut chosen, mut model, mut effort) = (String::new(), None, None);
+        select_initial_agent(&mut chosen, &mut model, &mut effort, &[], &default);
+        assert!(chosen.is_empty());
+        select_initial_agent(&mut chosen, &mut model, &mut effort, &agents, &default);
+        assert_eq!((&*chosen, model.as_deref(), effort.as_deref()), ("claude", Some("opus"), Some("high")));
+
+        chosen = "codex".into();
+        model = Some("my-choice".into());
+        select_initial_agent(&mut chosen, &mut model, &mut effort, &agents, &default);
+        assert_eq!((&*chosen, model.as_deref()), ("codex", Some("my-choice")));
+    }
+
+    #[test]
+    fn formats_agent_and_model_without_duplicating_prefix() {
+        assert_eq!(format_agent_model("Claude", "Claude Opus 4.6"), "Claude Opus 4.6");
+        assert_eq!(format_agent_model("Codex", "GPT-5.4"), "Codex · GPT-5.4");
+        assert_eq!(format_agent_model("Claude", "Claude"), "Claude");
+    }
 }
 
 impl EventEmitter<BotDialogEvent> for BotDialog {}
 
 impl BotDialog {
-    pub fn new(bot: Option<Bot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (bot_id, shape, color, legacy_avatar, name, description) = match bot {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bot: Option<Bot>,
+        machine: Option<String>,
+        agents: Option<Result<Vec<AgentInfo>, String>>,
+        favorites: Vec<(String, String)>,
+        default: (Option<String>, Option<String>, Option<String>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (bot_id, shape, color, legacy_avatar, name, description, agent, model, effort) = match bot {
             Some(bot) => match bot_avatars::parse(&bot.avatar) {
-                Some((shape, color)) => (Some(bot.id), Some(shape), color, None, bot.name, bot.description),
+                Some((shape, color)) => (
+                    Some(bot.id),
+                    Some(shape),
+                    color,
+                    None,
+                    bot.name,
+                    bot.description,
+                    bot.agent,
+                    bot.model,
+                    bot.effort,
+                ),
                 None => (
                     Some(bot.id),
                     None,
@@ -52,11 +151,14 @@ impl BotDialog {
                     Some(bot.avatar),
                     bot.name,
                     bot.description,
+                    bot.agent,
+                    bot.model,
+                    bot.effort,
                 ),
             },
             None => {
                 let (shape, color) = bot_avatars::pick_default(crate::threads::now_secs() as usize);
-                (None, Some(shape), color, None, String::new(), String::new())
+                (None, Some(shape), color, None, String::new(), String::new(), String::new(), None, None)
             }
         };
         let name = cx.new(|cx| {
@@ -64,12 +166,232 @@ impl BotDialog {
             input.set_value(name, window, cx);
             input
         });
-        let _subscription = cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| match event {
-            InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => this.submit(cx),
-            _ => {}
+        let picker = cx.new(|cx| {
+            let mut picker = ModelPicker::new(window, cx);
+            picker.set_machine(machine.clone(), cx);
+            picker
         });
-        Self { bot_id, shape, color, legacy_avatar, description, name, _subscription }
+        let _subscriptions = vec![
+            cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit(cx),
+                _ => {}
+            }),
+            cx.subscribe(&picker, Self::on_picker),
+            cx.observe(&picker, |_, _, cx| cx.notify()),
+        ];
+        let mut dialog = Self {
+            bot_id,
+            machine,
+            shape,
+            color,
+            legacy_avatar,
+            description,
+            agent,
+            model,
+            effort,
+            agents: Vec::new(),
+            agent_notice: None,
+            composer_default: default,
+            picker,
+            picker_open: false,
+            name,
+            _subscriptions,
+        };
+        dialog.set_agents(agents, favorites, cx);
+        dialog
+    }
+
+    pub fn machine(&self) -> Option<&str> {
+        self.machine.as_deref()
+    }
+
+    pub fn selected_agent(&self) -> &str {
+        &self.agent
+    }
+
+    fn on_picker(&mut self, _: Entity<ModelPicker>, event: &ModelPickerEvent, cx: &mut Context<Self>) {
+        match event {
+            ModelPickerEvent::Select { agent, model, effort, done } => {
+                if *agent != self.agent {
+                    self.effort = None;
+                }
+                self.agent = agent.clone();
+                self.model = model.clone().filter(|m| m != "default");
+                if let Some(effort) = effort {
+                    self.effort = effort.clone();
+                }
+                if *done {
+                    self.picker_open = false;
+                }
+            }
+            ModelPickerEvent::ToggleFavorite { agent, model } => {
+                cx.emit(BotDialogEvent::ToggleFavorite { agent: agent.clone(), model: model.clone() });
+            }
+            ModelPickerEvent::OpenAgentSettings => {
+                self.picker_open = false;
+                cx.emit(BotDialogEvent::OpenAgentSettings);
+            }
+            ModelPickerEvent::SignIn { command } => {
+                self.picker_open = false;
+                cx.emit(BotDialogEvent::SignIn(command.clone()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_agents(
+        &mut self,
+        result: Option<Result<Vec<AgentInfo>, String>>,
+        favorites: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.agents, self.agent_notice) = match result {
+            Some(Ok(agents)) => (agents, None),
+            Some(Err(err)) => (Vec::new(), Some(err)),
+            None => (Vec::new(), Some(t("Detecting agents…").to_owned())),
+        };
+        select_initial_agent(
+            &mut self.agent,
+            &mut self.model,
+            &mut self.effort,
+            &self.agents,
+            &self.composer_default,
+        );
+        self.picker.update(cx, |picker, cx| {
+            picker.set_agents(&self.agents, cx);
+            if !self.agent.is_empty() {
+                picker.ensure_models(&self.agent, cx);
+            }
+        });
+        self.set_favorites(favorites, cx);
+        cx.notify();
+    }
+
+    pub fn set_favorites(&mut self, mut favorites: Vec<(String, String)>, cx: &mut Context<Self>) {
+        favorites.retain(|(agent, _)| self.agents.iter().any(|info| info.id == *agent));
+        self.picker.update(cx, |picker, cx| picker.set_favorites(favorites, cx));
+    }
+
+    fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_open = open;
+        if open {
+            let agent = if !self.agent.is_empty() && self.agents.iter().any(|a| a.id == self.agent) {
+                self.agent.clone()
+            } else if let Some(first) = self.agents.first() {
+                first.id.clone()
+            } else {
+                self.picker_open = false;
+                cx.notify();
+                return;
+            };
+            let (model, effort) = if agent == self.agent {
+                (self.model.clone(), self.effort.clone())
+            } else {
+                (None, None)
+            };
+            self.picker.update(cx, |picker, cx| picker.open(agent, model, effort, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn current_model(&self, cx: &App) -> Option<ModelInfo> {
+        let models = self.picker.read(cx).models(&self.agent).unwrap_or_default();
+        match &self.model {
+            Some(id) => models.iter().find(|m| &m.id == id),
+            None => models.iter().find(|m| m.default).or_else(|| models.first()),
+        }
+        .cloned()
+    }
+
+    fn render_model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        if self.agents.is_empty() {
+            let notice = self.agent_notice.clone().unwrap_or_else(|| t("No agent enabled").into());
+            let clickable = self.agent_notice.is_none();
+            return div()
+                .id("bot-model-empty")
+                .h(px(38.))
+                .px(layout::SPACE_3)
+                .flex()
+                .items_center()
+                .gap(layout::SPACE_2)
+                .rounded(px(10.))
+                .border_1()
+                .border_color(theme.input)
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(IconName::Bot).size(ICON).flex_none())
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(notice))
+                .when(clickable, |this| {
+                    this.cursor_pointer()
+                        .hover(|this| this.bg(theme.list_hover))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BotDialogEvent::OpenAgentSettings)))
+                })
+                .into_any_element();
+        }
+        let installed = self.agents.iter().any(|a| a.id == self.agent);
+        let agent_name = self
+            .agents
+            .iter()
+            .find(|a| a.id == self.agent)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| crate::threads::agent_name(&self.agent));
+        let model = self.current_model(cx);
+        let label = if !installed && !self.agent.is_empty() {
+            format!("{agent_name} · {}", t("Not installed"))
+        } else {
+            let model_name = match (&model, &self.model) {
+                (Some(info), _) => crate::model_picker::model_display_name(&self.agent, info),
+                (None, Some(id)) => id.clone(),
+                (None, None) => t("Default").to_string(),
+            };
+            format_agent_model(&agent_name, &model_name)
+        };
+        let effort = installed
+            .then_some(model)
+            .flatten()
+            .filter(|m| !m.efforts.is_empty())
+            .map(|_| crate::model_picker::effort_label(self.effort.as_deref()));
+        let picker = self.picker.clone();
+        Popover::new("bot-model-picker")
+            .anchor(Anchor::BottomLeft)
+            .open(self.picker_open)
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| this.set_picker_open(*open, window, cx)))
+            .p_0()
+            .trigger(
+                Button::new("bot-model")
+                    .outline()
+                    .w_full()
+                    .h(px(38.))
+                    .px(layout::SPACE_3)
+                    .rounded(px(10.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_2)
+                            .text_size(TEXT)
+                            .child(crate::agent_icons::agent_icon(&self.agent, crate::style::size::icon_pixels(cx), cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_left()
+                                    .child(label),
+                            )
+                            .when_some(effort, |this, effort| {
+                                this.child(div().flex_none().text_color(theme.muted_foreground).child(effort))
+                            })
+                            .child(Icon::new(IconName::ChevronDown).size(ICON).flex_none().text_color(theme.muted_foreground)),
+                    ),
+            )
+            .content(move |_, _, _| picker.clone())
+            .into_any_element()
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -120,6 +442,9 @@ impl BotDialog {
                 name,
                 avatar: self.encoded_avatar(),
                 description: self.description.clone(),
+                agent: (!self.agent.is_empty()).then(|| self.agent.clone()),
+                model: self.model.clone(),
+                effort: self.effort.clone(),
             }));
         }
     }
@@ -253,6 +578,7 @@ impl Render for BotDialog {
             )
             .child(shape_grid)
             .child(color_grid)
+            .child(div().mt(px(18.)).child(field("Agent and model", None, self.render_model_picker(cx), cx)))
             .child(
                 div()
                     .mt(px(20.))

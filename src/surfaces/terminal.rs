@@ -36,7 +36,7 @@ impl Extension for TerminalExt {
     }
 
     fn build(&self, ctx: &SurfaceContext, _host: Host, window: &mut Window, cx: &mut App) -> Box<dyn Surface> {
-        Box::new(cx.new(|cx| TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), window, cx)))
+        Box::new(cx.new(|cx| TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), window, cx)))
     }
 }
 
@@ -44,6 +44,7 @@ pub struct TerminalSurface {
     /// The device the shell runs on; `None` is this one.
     machine: Option<String>,
     cwd: Option<PathBuf>,
+    bot: Option<String>,
     terminal: Result<Entity<TerminalView>, String>,
     /// It runs a command (an agent's CLI): it stays as it is when the
     /// workspace moves to another project.
@@ -52,21 +53,40 @@ pub struct TerminalSurface {
 
 impl TerminalSurface {
     pub(crate) fn from_session(terminal: Entity<TerminalView>) -> Self {
-        Self { machine: None, cwd: None, terminal: Ok(terminal), pinned: true }
+        Self { machine: None, cwd: None, bot: None, terminal: Ok(terminal), pinned: true }
     }
 
-    fn new(machine: Option<String>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let terminal = Self::shell(machine.clone(), cwd.clone(), cx);
-        let this = Self { machine, cwd, terminal, pinned: false };
+    fn new(
+        machine: Option<String>,
+        cwd: Option<PathBuf>,
+        bot: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let terminal = Self::shell(machine.clone(), cwd.clone(), bot.clone(), cx);
+        let this = Self { machine, cwd, bot, terminal, pinned: false };
         this.focus(window, cx);
         this
     }
 
-    fn shell(machine: Option<String>, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Result<Entity<TerminalView>, String> {
+    fn shell(
+        machine: Option<String>,
+        cwd: Option<PathBuf>,
+        bot: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<TerminalView>, String> {
         match machine {
-            None => TerminalView::new(cwd, cx).map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))])),
+            None => {
+                let cwd = cwd.or_else(|| {
+                    let bot = bot.as_deref()?;
+                    let dir = crate::paths::bot_dir(bot).join("workspace");
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir.exists().then_some(dir)
+                });
+                TerminalView::new(cwd, cx).map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))]))
+            }
             // The workspace is on another device: so is its shell.
-            Some(machine) => Ok(TerminalView::remote(machine, cwd, cx)),
+            Some(machine) => Ok(TerminalView::remote(machine, cwd, bot, cx)),
         }
     }
 
@@ -95,9 +115,9 @@ pub(crate) fn command_title(command: &str) -> String {
 
 impl SurfaceView for TerminalSurface {
     fn set_context(&mut self, ctx: &SurfaceContext, window: &mut Window, cx: &mut Context<Self>) {
-        // A new project or device gets a fresh shell in its directory.
-        if !self.pinned && (ctx.project != self.cwd || ctx.machine != self.machine) {
-            *self = Self::new(ctx.machine.clone(), ctx.project.clone(), window, cx);
+        // A new project, bot, or device gets a fresh shell in its directory.
+        if !self.pinned && (ctx.project != self.cwd || ctx.machine != self.machine || ctx.bot != self.bot) {
+            *self = Self::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), window, cx);
             cx.notify();
         }
     }
@@ -120,7 +140,7 @@ impl SurfaceView for TerminalSurface {
         // would otherwise ask to trust the project's folder.
         let chats = crate::paths::home().join("threads");
         let cwd = std::fs::create_dir_all(&chats).ok().map(|_| chats);
-        let terminal = match Self::shell(None, cwd.clone(), cx) {
+        let terminal = match Self::shell(None, cwd.clone(), None, cx) {
             Ok(terminal) => terminal,
             Err(_) => return false,
         };

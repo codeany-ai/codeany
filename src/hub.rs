@@ -1367,20 +1367,28 @@ impl Engine {
             let access = params["access"].as_str().unwrap_or("edit").to_string();
             let requested_workspace: Option<String> =
                 serde_json::from_value(params["workspace"].clone()).unwrap_or(None);
-            let (agent, need_detect, workspace) = {
+            let (agent, model, effort, need_detect, workspace) = {
                 let s = self.s();
                 let workspace = requested_workspace.filter(|id| {
                     s.store.workspaces.iter().any(|w| w.device.is_none() && &w.id == id)
                 });
                 let cached = s.agents_cache.get(&None);
-                let detected = cached.and_then(|result| result.as_deref().ok()).unwrap_or_default();
-                let agent = bots::available_agent(detected, &s.store.enabled_agents, preferred_agent.as_deref())
-                    .map(|agent| agent.id.clone())
-                    .unwrap_or_default();
-                (agent, cached.is_none(), workspace)
+                let (agent, model, effort) = match profile.agent.filter(|a| !a.is_empty()) {
+                    Some(agent) => (agent, profile.model.filter(|m| m != "default"), profile.effort),
+                    None => {
+                        let detected = cached.and_then(|result| result.as_deref().ok()).unwrap_or_default();
+                        let agent = bots::available_agent(detected, &s.store.enabled_agents, preferred_agent.as_deref())
+                            .map(|agent| agent.id.clone())
+                            .unwrap_or_default();
+                        (agent, None, None)
+                    }
+                };
+                (agent, model, effort, cached.is_none(), workspace)
             };
             let bot = Bot {
                 description: profile.description,
+                model,
+                effort,
                 workspace,
                 ..Bot::new(profile.name, profile.avatar, agent, access)
             };
@@ -1409,8 +1417,19 @@ impl Engine {
             bot.name = profile.name;
             bot.avatar = profile.avatar;
             bot.description = profile.description;
+            let set_model = if let Some(agent) = profile.agent.filter(|a| !a.is_empty()) {
+                bot.agent = agent;
+                bot.model = profile.model.filter(|m| m != "default");
+                bot.effort = profile.effort;
+                true
+            } else {
+                false
+            };
             let updated = bot.clone();
             self.save_bot(bot, cx);
+            if set_model {
+                self.sync_bot_chat_model(&updated, cx);
+            }
             return Ok(serde_json::json!({ "bot": updated }));
         }
         if method == "bots.delete" {
@@ -2380,6 +2399,33 @@ impl Engine {
         cx.notify();
     }
 
+    /// Push a bot's explicitly saved agent/model/effort onto its local private
+    /// chat thread(s), even if the chat previously diverged from the bot.
+    pub(crate) fn sync_bot_chat_model(&mut self, bot: &Bot, cx: &mut Cx<Self>) {
+        let mut s = self.sm();
+        let mut changed = Vec::new();
+        for thread in s
+            .store
+            .threads
+            .iter_mut()
+            .filter(|t| t.machine.is_none() && t.is_bot_chat() && t.bot.as_deref() == Some(&bot.id))
+        {
+            if thread.agent != bot.agent || thread.model != bot.model || thread.effort != bot.effort {
+                set_bot_model(thread, &bot.agent, &bot.model);
+                thread.effort.clone_from(&bot.effort);
+                changed.push(thread.id);
+            }
+        }
+        if !changed.is_empty() {
+            s.store.save();
+            drop(s);
+            for id in changed {
+                cx.emit(HubEvent::ThreadChanged(id));
+            }
+            cx.notify();
+        }
+    }
+
     /// Delete bot `id`, its private chats, and its place in group chats.
     pub fn delete_bot(&mut self, id: &str, cx: &mut Cx<Self>) {
         let threads: Vec<u64> = self
@@ -2465,13 +2511,35 @@ impl Engine {
     /// Mirror a bot returned from a remote RPC right away, without waiting for
     /// the next poll round.
     pub(crate) fn apply_remote_bot(&mut self, machine: String, mut bot: Bot, cx: &mut Cx<Self>) {
-        bot.device = Some(machine);
+        bot.device = Some(machine.clone());
         let mut s = self.sm();
-        match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
-            Some(existing) => *existing = bot,
-            None => s.store.bots.insert(0, bot),
+        let previous = match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
+            Some(existing) => Some(std::mem::replace(existing, bot.clone())),
+            None => {
+                s.store.bots.insert(0, bot.clone());
+                None
+            }
+        };
+        let model_changed = previous
+            .as_ref()
+            .is_some_and(|old| old.agent != bot.agent || old.model != bot.model || old.effort != bot.effort);
+        let mut changed_threads = Vec::new();
+        for thread in s.store.threads.iter_mut().filter(|t| {
+            t.machine.as_deref() == Some(machine.as_str())
+                && t.is_bot_chat()
+                && t.bot.as_deref() == Some(&bot.id)
+        }) {
+            thread.title = bot.name.clone();
+            if model_changed && !bot.agent.is_empty() {
+                set_bot_model(thread, &bot.agent, &bot.model);
+                thread.effort.clone_from(&bot.effort);
+            }
+            changed_threads.push(thread.id);
         }
         drop(s);
+        for id in changed_threads {
+            cx.emit(HubEvent::ThreadChanged(id));
+        }
         cx.notify();
     }
 
@@ -2693,20 +2761,17 @@ impl Engine {
 
     /// A bot's thread `id` finished a turn: what it asked to remember goes
     /// to its memory, or in a group chat to the group's (and out of the
-    /// answer either way), and a topic that asked for the next to start
-    /// fresh is marked so.
+    /// answer either way).
     fn bot_turn_ended(&mut self, id: u64, work_start: Option<usize>) {
         let mut s = self.sm();
         let Some(thread) = s.thread(id) else { return };
         let Some(bot) = thread.bot.clone() else { return };
         let chat = thread.member_of;
         let group_chat = chat.and_then(|c| s.thread(c)).filter(|t| t.is_group_chat());
-        let in_group = group_chat.is_some();
         let group = group_chat.and_then(|t| t.group.as_ref()?.group.clone());
         let Some(thread) = s.thread_mut(id) else { return };
         let start = work_start.unwrap_or_else(|| thread.items.iter().rposition(|i| matches!(i, ChatItem::User(_))).map_or(0, |ix| ix + 1));
         let (mut shared, mut mine) = (Vec::new(), Vec::new());
-        let mut new_topic = false;
         for item in &mut thread.items[start..] {
             if let ChatItem::Assistant(text) = item {
                 let (shown, notes, personal) = bots::take_scoped_memories(text);
@@ -2718,7 +2783,6 @@ impl Engine {
                 let (shown, asked) = bots::take_new_topic(text);
                 if asked {
                     *text = shown;
-                    new_topic = true;
                 }
             }
         }
@@ -2727,13 +2791,6 @@ impl Engine {
             None => mine.append(&mut shared),
         }
         bots::remember(&bot, &mine);
-        // Only a private chat's topic may start the next one.
-        if new_topic
-            && !in_group
-            && let Some(group) = chat.and_then(|c| s.thread_mut(c)).and_then(|t| t.group.as_mut())
-        {
-            group.new_topic = true;
-        }
         s.store.save();
     }
 
@@ -4022,15 +4079,14 @@ fn topic_title(text: &str) -> String {
 }
 
 /// The topic of private chat `chat` that its messages from `from` on go
-/// to, and the prompt that gives them. The current topic, unless the bot
-/// asked for a new one or it is worn ([`worn`]), and it is not at work:
-/// then a new one, which starts fresh with the chat's last messages.
+/// to, and the prompt that gives them. Stays on the current topic unless a
+/// fresh topic was explicitly requested (e.g. a scheduled task with `fresh`).
 fn next_topic(s: &mut Shared, chat: u64, me: &Bot, from: usize) -> (u64, String) {
     let Some(thread) = s.thread(chat) else { return (chat, String::new()) };
     let group = thread.group.clone().unwrap_or_default();
     let workspace = thread.workspace.clone();
     let current = group.topics.last().map(|t| t.thread).filter(|m| s.thread(*m).is_some());
-    let keep = current.filter(|m| at_work(s, *m) || !(group.new_topic || worn(s, *m)));
+    let keep = current.filter(|m| at_work(s, *m) || !group.new_topic);
     let (member, fresh) = match keep {
         Some(member) => (member, false),
         None => {

@@ -228,31 +228,92 @@ impl Settings {
         cx.notify();
     }
 
+    fn refresh_ssh_servers(&mut self, cx: &mut Context<Self>) {
+        if self.measuring {
+            return;
+        }
+        self.measuring = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let state = device_call::<desktop_devices::State>("devices.state", json!({})).await;
+            this.update(cx, |this, cx| {
+                this.measuring = false;
+                match state {
+                    Ok(state) => this.device_state = Some(state),
+                    Err(err) => this.ssh_error = Some(err.to_string()),
+                }
+                this.ssh_servers_changed(cx);
+                this.load_devices(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn render_ssh_servers(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let adding = self.ssh_form.as_ref().is_some_and(|form| form.id.is_none());
+        let servers = crate::ssh::servers();
+        let measuring = self.measuring;
         let mut section = div().child(Self::tab_toolbar(
-            t("CodeAny installs its background service over SSH. Install the agents you want to run on the server.").into(),
-            Button::new("add-ssh-server")
-                .outline()
-                .app_icon(IconName::Plus)
-                .app_label(t("Add"))
-                .disabled(self.ssh_form.is_some())
-                .on_click(cx.listener(|this, _, window, cx| this.open_ssh_form(None, window, cx))),
+            t("Connect a server over SSH. CodeAny installs its background service automatically so you can use the agents on the server.").into(),
+            None,
             cx,
         ));
         if let Some(error) = self.ssh_error.clone() {
             section = section.child(Self::error_banner(error, cx));
         }
+
+        let header = div()
+            .mt_2()
+            .mb_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(tf("Connected servers ({n})", &[("n", servers.len().to_string())])),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("refresh-ssh-servers")
+                            .outline()
+                            .app_icon(IconName::RefreshCw)
+                            .app_label(if measuring { t("Refreshing…") } else { t("Refresh") })
+                            .disabled(measuring)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_ssh_servers(cx))),
+                    )
+                    .child(
+                        Button::new("add-ssh-server")
+                            .outline()
+                            .app_icon(IconName::Plus)
+                            .app_label(t("Add"))
+                            .disabled(self.ssh_form.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| this.open_ssh_form(None, window, cx))),
+                    ),
+            );
+        section = section.child(header);
+
         if adding {
             section = section.child(self.render_ssh_form(cx));
         }
 
-        let servers = crate::ssh::servers();
         let editing = self.ssh_form.as_ref().and_then(|form| form.id.clone());
         if servers.is_empty() {
             if !adding {
-                let empty = div().py_3().text_size(TEXT).text_color(theme.muted_foreground).child(t("No SSH servers yet."));
+                let empty = div()
+                    .py_3()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t("No servers connected via SSH yet. Click Add to configure an SSH connection and it will appear here."));
                 section = section.child(Self::card(empty, cx));
             }
             return section.into_any_element();

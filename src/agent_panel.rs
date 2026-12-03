@@ -43,7 +43,7 @@ use crate::{
     workspace_switcher::{MenuDevice, WorkspaceMenu, WorkspaceMenuEvent},
     remote,
     tasks::{RunContext, ScheduledTask},
-    project_picker::{ProjectPicker, ProjectPickerEvent},
+    project_picker::{ProjectPicker, ProjectPickerEvent, ProjectPickerSelection},
     threads::{
         ACCESS_LEVELS, CacheMiss, ChatItem, Thread, ToolStatus, TurnUsage, access_name, agent_name,
         UserMessage, clock_time, display_title, is_image_path,
@@ -157,6 +157,20 @@ fn needs_private_agent_choice(thread: &Thread, offered: Option<&str>) -> bool {
     thread.is_bot_chat() && !thread.agent.is_empty() && offered != Some(thread.agent.as_str())
 }
 
+pub(crate) enum BotModelState {
+    Detecting,
+    Failed,
+    EnableAgents,
+    InstallLocal,
+    NoneInstalled,
+    Ready {
+        agent: String,
+        label: String,
+        effort: Option<String>,
+        running: bool,
+    },
+}
+
 pub enum AgentPanelEvent {
     OpenFile(PathBuf),
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
@@ -174,6 +188,10 @@ pub enum AgentPanelEvent {
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.
     OpenTask(String),
+    /// Close the top-right overview popover (e.g. after picking a bot's model there).
+    CloseOverview,
+    /// Open the top-right overview popover directly on the model picker (for bot chats).
+    OpenOverviewModelPicker,
     #[cfg(feature = "artifacts")]
     OpenArtifacts,
 }
@@ -194,9 +212,11 @@ pub struct AgentPanel {
     agents_machine: Option<String>,
     /// The machine the next new thread runs on; `None` is this one.
     machine: Option<String>,
-    /// The composer's project menu, and whether it is open.
+    /// The composer's project/bot menu, and whether it is open.
     project_picker: Entity<ProjectPicker>,
     project_picker_open: bool,
+    /// Bot picked on the new-conversation screen: sending opens its private chat.
+    picked_bot: Option<String>,
     /// The workspace menu at the top of the sidebar, and whether it is open.
     workspace_menu: Entity<WorkspaceMenu>,
     workspace_menu_open: bool,
@@ -219,6 +239,7 @@ pub struct AgentPanel {
     reuse_worktree: Option<Worktree>,
     picker: Entity<ModelPicker>,
     picker_open: bool,
+    overview_picker_open: bool,
     /// Threads of closed tabs, most recent last, for reopening.
     closed_tabs: Vec<u64>,
     /// Threads whose expired-cache warning was set aside.
@@ -420,6 +441,7 @@ impl AgentPanel {
             agents_machine: machine,
             project_picker,
             project_picker_open: false,
+            picked_bot: None,
             workspace_menu,
             workspace_menu_open: false,
             project_dialog: None,
@@ -434,6 +456,7 @@ impl AgentPanel {
             reuse_worktree: None,
             picker,
             picker_open: false,
+            overview_picker_open: false,
             closed_tabs: Vec::new(),
             stale_dismissed: HashSet::new(),
             sidebar_tab,
@@ -632,6 +655,7 @@ impl AgentPanel {
     }
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picked_bot = None;
         self.tab_set_mut().open_new();
         self.show_active_tab(window, cx);
     }
@@ -807,6 +831,7 @@ impl AgentPanel {
             self.remember_workspace();
         }
         self.active = Some(id);
+        self.picked_bot = None;
         if self.sm().unread.remove(&id) {
             let _ = crate::desktop_core::client::action(crate::desktop_core::Action::Read(id));
         }
@@ -1088,6 +1113,17 @@ impl AgentPanel {
             return;
         }
 
+        if self.active.is_none()
+            && let Some(bot) = self.active_picked_bot()
+        {
+            let bot_id = bot.id.clone();
+            self.picked_bot = None;
+            let Some(chat_id) = self.hub.update(cx, |hub, cx| hub.bot_chat(&bot_id, cx)) else {
+                return;
+            };
+            self.select_thread(chat_id, window, cx);
+        }
+
         let private = self.active_thread().filter(|t| t.is_bot_chat()).map(|thread| {
             let agent = self.composer_selection(Some(&thread)).0;
             (needs_private_agent_choice(&thread, agent.as_deref()), thread.agent.is_empty(), agent)
@@ -1143,6 +1179,7 @@ impl AgentPanel {
                 let id = thread.id;
                 self.sm().store.threads.insert(0, thread);
                 self.active = Some(id);
+                self.picked_bot = None;
                 self.tab_set_mut().navigate(id);
                 id
             }
@@ -1350,6 +1387,7 @@ impl AgentPanel {
         self.sm().store.machine = machine;
         self.s().store.save();
         self.project_picker_open = false;
+        self.picked_bot = None;
         self.sync_machine(cx);
         cx.notify();
     }
@@ -1532,11 +1570,15 @@ impl AgentPanel {
                 }
             }
             HubEvent::AgentsDetected(machine) => {
+                self.refresh_bot_dialog_agents(Some(machine.as_deref()), cx);
                 if &self.agents_machine == machine {
                     self.show_agents(cx);
                 }
             }
-            HubEvent::AgentsChanged => self.show_agents(cx),
+            HubEvent::AgentsChanged => {
+                self.refresh_bot_dialog_agents(None, cx);
+                self.show_agents(cx);
+            }
             HubEvent::WorkspacesChanged => self.leave_gone_workspace(window, cx),
             HubEvent::TasksChanged => cx.emit(AgentPanelEvent::TasksChanged),
         }
@@ -1557,15 +1599,27 @@ impl AgentPanel {
                 // picking the effort (or a model without any) closes it.
                 if *done {
                     self.picker_open = false;
+                    if self.overview_picker_open {
+                        self.overview_picker_open = false;
+                        cx.emit(AgentPanelEvent::CloseOverview);
+                    }
                     self.focus_composer(window, cx);
                 }
             }
             ModelPickerEvent::OpenAgentSettings => {
                 self.picker_open = false;
+                if self.overview_picker_open {
+                    self.overview_picker_open = false;
+                    cx.emit(AgentPanelEvent::CloseOverview);
+                }
                 cx.emit(AgentPanelEvent::OpenAgentSettings);
             }
             ModelPickerEvent::SignIn { command } => {
                 self.picker_open = false;
+                if self.overview_picker_open {
+                    self.overview_picker_open = false;
+                    cx.emit(AgentPanelEvent::CloseOverview);
+                }
                 cx.emit(AgentPanelEvent::RunInTerminal(command.clone()));
             }
             ModelPickerEvent::ToggleFavorite { agent, model } => {
@@ -1577,7 +1631,10 @@ impl AgentPanel {
                 }
                 let favorites = self.s().store.favorites.clone();
                 self.picker
-                    .update(cx, |picker, cx| picker.set_favorites(favorites, cx));
+                    .update(cx, |picker, cx| picker.set_favorites(favorites.clone(), cx));
+                if let Some((dialog, _)) = &self.bot_dialog {
+                    dialog.update(cx, |dialog, cx| dialog.set_favorites(favorites, cx));
+                }
                 self.s().store.save();
             }
         }
@@ -1640,7 +1697,27 @@ impl AgentPanel {
         {
             thread.effort = effort.clone();
         }
-        if !private_chat {
+        if private_chat {
+            let bot_update = self.active_thread().and_then(|thread| {
+                let bot = self.s().store.bot(thread.bot.as_deref()?)?.clone();
+                Some((
+                    bot.id,
+                    crate::desktop_core::BotProfile {
+                        name: bot.name,
+                        avatar: bot.avatar,
+                        description: bot.description,
+                        agent: Some(agent.clone()),
+                        model: model.clone(),
+                        effort: thread.effort.clone(),
+                    },
+                ))
+            });
+            if let Some((bot_id, profile)) = bot_update {
+                self.hub.update(cx, |hub, cx| {
+                    let _ = hub.edit_bot_profile(&bot_id, profile, cx);
+                });
+            }
+        } else {
             self.agent = Some(agent.clone());
             self.model = model.clone();
             self.sm().store.agent = Some(agent.clone());
@@ -1653,6 +1730,94 @@ impl AgentPanel {
         self.picker.update(cx, |picker, cx| picker.ensure_models(&agent, cx));
         self.s().store.save();
         cx.notify();
+    }
+
+    pub(crate) fn picker(&self) -> Entity<ModelPicker> {
+        self.picker.clone()
+    }
+
+    pub(crate) fn open_overview_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (agent, model, effort) = self.composer_selection(self.active_thread().as_deref());
+        let Some(agent) = agent else {
+            return false;
+        };
+        self.overview_picker_open = true;
+        self.picker.update(cx, |picker, cx| picker.open(agent, model, effort, window, cx));
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn close_overview_picker(&mut self) {
+        self.overview_picker_open = false;
+    }
+
+    /// Open the model picker for the active conversation (in the top-right
+    /// overview popover for bot chats, or in the composer for normal chats).
+    pub(crate) fn request_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_thread().as_deref().is_some_and(Thread::is_bot_chat) {
+            cx.emit(AgentPanelEvent::OpenOverviewModelPicker);
+        } else if self.composer_selection(self.active_thread().as_deref()).0.is_some() {
+            self.set_picker_open(true, window, cx);
+        } else {
+            cx.emit(AgentPanelEvent::OpenAgentSettings);
+        }
+    }
+
+    pub(crate) fn active_bot(&self) -> Option<crate::bots::Bot> {
+        let thread = self.active_thread().filter(|t| t.is_bot_chat())?;
+        let id = thread.bot.as_deref()?;
+        self.s().store.bot(id).cloned()
+    }
+
+    pub(crate) fn active_bot_workspace(&self) -> Option<crate::threads::Workspace> {
+        let bot = self.active_bot()?;
+        let s = self.s();
+        s.store.bot_workspace(&bot).cloned().or_else(|| s.store.active_workspace().cloned())
+    }
+
+    pub(crate) fn active_bot_model_state(&self, cx: &App) -> BotModelState {
+        let thread = self.active_thread();
+        let running = thread
+            .as_ref()
+            .is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty() || self.s().running.contains(&t.id));
+        let (agent, model, effort) = self.composer_selection(thread.as_deref());
+        let needs_choice = thread.as_deref().is_some_and(|t| needs_private_agent_choice(t, agent.as_deref()));
+        match (&self.agents, agent) {
+            (None, _) => BotModelState::Detecting,
+            (Some(Err(_)), _) => BotModelState::Failed,
+            (Some(Ok(agents)), None) if agents.iter().any(|a| a.available) => BotModelState::EnableAgents,
+            (Some(Ok(_)), None) if self.agents_machine.is_none() => BotModelState::InstallLocal,
+            (Some(Ok(_)), None) => BotModelState::NoneInstalled,
+            (Some(Ok(_)), Some(agent)) => {
+                let unknown_default = model.is_none()
+                    && !self.picker.read(cx).models(&agent).is_some_and(|models| models.iter().any(|m| m.default));
+                let icon_agent = thread
+                    .as_deref()
+                    .filter(|_| needs_choice)
+                    .map_or(agent.as_str(), |t| t.agent.as_str())
+                    .to_string();
+                let label = if let Some(t) = thread.as_deref().filter(|_| needs_choice) {
+                    format!("{} · {}", self.model_label(&t.agent, t.model.as_deref(), cx), crate::i18n::t("Not installed"))
+                } else if unknown_default {
+                    self.agent_display_name(&agent)
+                } else {
+                    crate::bot_dialog::format_agent_model(
+                        &self.agent_display_name(&agent),
+                        &self.model_label(&agent, model.as_deref(), cx),
+                    )
+                };
+                let effort_label = (!needs_choice
+                    && !unknown_default
+                    && !self.model_efforts(&agent, model.as_deref(), cx).is_empty())
+                    .then(|| crate::model_picker::effort_label(effort.as_deref()));
+                BotModelState::Ready {
+                    agent: icon_agent,
+                    label,
+                    effort: effort_label,
+                    running,
+                }
+            }
+        }
     }
 
     fn composer_selection(&self, thread: Option<&Thread>) -> (Option<String>, Option<String>, Option<String>) {
@@ -4485,6 +4650,7 @@ impl AgentPanel {
                 .w_full()
                 .min_w_0()
                 .flex()
+                .flex_col()
                 .gap(layout::SPACE_2)
                 .px_3()
                 .py(px(9.))
@@ -4494,9 +4660,33 @@ impl AgentPanel {
                 .bg(theme.danger.opacity(0.08))
                 .text_size(TEXT)
                 .text_color(theme.danger)
-                .child(Icon::new(IconName::CircleAlert).size(ICON).mt(px(2.)).flex_none())
-                // Long errors wrap inside the box rather than run past it.
-                .child(div().flex_1().min_w_0().overflow_hidden().child(display_error(text)))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .gap(layout::SPACE_2)
+                        .child(Icon::new(IconName::CircleAlert).size(ICON).mt(px(2.)).flex_none())
+                        // Long errors wrap inside the box rather than run past it.
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(display_error(text))),
+                )
+                .child(
+                    div()
+                        .pl(px(24.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Button::new(("err-switch-model", ix))
+                                .outline()
+                                .small()
+                                .text_color(theme.foreground)
+                                .app_icon(IconName::ArrowLeftRight)
+                                .app_label(t("Switch agent and model"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.request_model_picker(window, cx);
+                                })),
+                        ),
+                )
                 .into_any_element(),
         }
     }
@@ -4555,11 +4745,35 @@ impl AgentPanel {
         Some(self.context_label("machine", IconName::Monitor, label, None, cx))
     }
 
-    /// The project a new conversation works in, on the workspace's device.
+    /// The bot picked on the new-conversation screen, while it still belongs to
+    /// the shown workspace.
+    fn active_picked_bot(&self) -> Option<crate::bots::Bot> {
+        if self.active.is_some() || !self.workspace_has_bots() {
+            return None;
+        }
+        let id = self.picked_bot.as_deref()?;
+        self.workspace_bots().into_iter().find(|b| b.id == id)
+    }
+
+    /// The project or bot a new conversation targets, on the workspace's device.
     fn render_project_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let picked_bot = self.active_picked_bot();
         let current = self.picked_project(None);
-        let label = current.as_ref().map(|p| project_label(p)).unwrap_or_else(|| t("Chats only").into());
-        let icon = if current.is_some() { IconName::Folder } else { IconName::MessageCircle };
+        let trigger = if let Some(bot) = &picked_bot {
+            Button::new("project-picker")
+                .ghost()
+                .small()
+                .h(layout::CONTROL)
+                .child(crate::bots::avatar(&bot.avatar, &bot.id, px(16.), cx))
+                .child(div().text_size(TEXT).child(bot.name.clone()))
+                .text_size(TEXT)
+                .text_color(cx.theme().muted_foreground)
+                .dropdown_caret(true)
+        } else {
+            let label = current.as_ref().map(|p| project_label(p)).unwrap_or_else(|| t("Chats only").into());
+            let icon = if current.is_some() { IconName::Folder } else { IconName::MessageCircle };
+            Self::context_button("project-picker", icon, label, cx)
+        };
         let picker = self.project_picker.clone();
         Popover::new("project-picker")
             .anchor(Anchor::BottomLeft)
@@ -4567,13 +4781,23 @@ impl AgentPanel {
             .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 this.project_picker_open = *open;
                 if *open {
-                    let (projects, current) = (this.device_projects(), this.picked_project(None));
-                    this.project_picker.update(cx, |picker, cx| picker.open(projects, current, window, cx));
+                    let projects = this.device_projects();
+                    let bots_enabled = this.workspace_has_bots();
+                    let bots = this.picker_bots();
+                    let selected = if let Some(bot) = this.active_picked_bot() {
+                        ProjectPickerSelection::Bot(bot.id)
+                    } else if let Some(dir) = this.picked_project(None) {
+                        ProjectPickerSelection::Project(dir)
+                    } else {
+                        ProjectPickerSelection::NoProject
+                    };
+                    this.project_picker
+                        .update(cx, |picker, cx| picker.open(projects, bots, bots_enabled, selected, window, cx));
                 }
                 cx.notify();
             }))
             .p_0()
-            .trigger(Self::context_button("project-picker", icon, label, cx))
+            .trigger(trigger)
             .content(move |_, _, _| picker.clone())
             .into_any_element()
     }
@@ -4605,31 +4829,46 @@ impl AgentPanel {
     ) {
         self.project_picker_open = false;
         match event {
-            ProjectPickerEvent::New => self.open_project_dialog(None, window, cx),
-            ProjectPickerEvent::Pick(project) => match self.machine.clone() {
-                None => {
-                    // Picked for the conversation being written: it stays
-                    // that one, in the other project.
-                    if *project != self.project {
-                        // Switched here first, to a new conversation's tab;
-                        // the window then follows, and finds it done.
-                        self.project = project.clone();
-                        self.tab_set_mut().open_new();
-                        self.active = None;
+            ProjectPickerEvent::New => {
+                self.picked_bot = None;
+                self.open_project_dialog(None, window, cx);
+            }
+            ProjectPickerEvent::NewBot => {
+                self.picked_bot = None;
+                self.open_bot_dialog(None, window, cx);
+            }
+            ProjectPickerEvent::PickBot(bot_id) => {
+                self.picked_bot = Some(bot_id.clone());
+                self.focus_composer(window, cx);
+            }
+            ProjectPickerEvent::Pick(project) => {
+                self.picked_bot = None;
+                match self.machine.clone() {
+                    None => {
+                        // Picked for the conversation being written: it stays
+                        // that one, in the other project.
+                        if *project != self.project {
+                            // Switched here first, to a new conversation's tab;
+                            // the window then follows, and finds it done.
+                            self.project = project.clone();
+                            self.tab_set_mut().open_new();
+                            self.active = None;
+                            self.s().store.save();
+                            self.sync_machine(cx);
+                            cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
+                        }
+                    }
+                    // A folder on that device: the next thread works in it there.
+                    Some(machine) => {
+                        match project.clone() {
+                            Some(dir) => self.sm().store.remote_dirs.insert(machine, dir),
+                            None => self.sm().store.remote_dirs.remove(&machine),
+                        };
                         self.s().store.save();
-                        self.sync_machine(cx);
-                        cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
                     }
                 }
-                // A folder on that device: the next thread works in it there.
-                Some(machine) => {
-                    match project.clone() {
-                        Some(dir) => self.sm().store.remote_dirs.insert(machine, dir),
-                        None => self.sm().store.remote_dirs.remove(&machine),
-                    };
-                    self.s().store.save();
-                }
-            },
+                self.focus_composer(window, cx);
+            }
         }
         cx.notify();
     }
@@ -4786,6 +5025,11 @@ impl AgentPanel {
     /// workspace shows it in place of the project.
     pub fn work_dir(&self) -> Option<PathBuf> {
         let thread = self.active_thread().filter(|t| t.machine.is_none())?;
+        if thread.is_bot_chat() {
+            let dir = thread.chat_workspace()?;
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.exists().then_some(dir);
+        }
         let dir = thread.worktree.as_ref()?.dir_for(thread.project.as_deref()?);
         dir.exists().then_some(dir)
     }
@@ -4819,7 +5063,9 @@ impl AgentPanel {
         // A group chat runs no agent of its own: its bots work, each in its
         // own thread, and anything written goes to all of them.
         let group = thread.filter(|t| t.group.is_some());
-        let show_agent_controls = !thread.is_some_and(Thread::is_group_chat);
+        let picked_bot = thread.is_none().then(|| self.active_picked_bot()).flatten();
+        let show_agent_controls = !thread.is_some_and(Thread::is_group_chat) && picked_bot.is_none();
+        let show_model_picker = show_agent_controls && !thread.is_some_and(Thread::is_bot_chat);
         let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
         let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
         let composer = self.composer.read(cx).value();
@@ -4827,14 +5073,17 @@ impl AgentPanel {
         let has_text = !composer.trim().is_empty() || !self.attachments.is_empty();
         let (agent, model, effort) = self.composer_selection(thread);
         let needs_choice = thread.is_some_and(|t| needs_private_agent_choice(t, agent.as_deref()));
-        let can_send = is_artifacts || has_text && !needs_choice && (agent.is_some() || thread.is_some_and(Thread::is_group_chat));
+        let can_send = is_artifacts
+            || has_text
+                && !needs_choice
+                && (agent.is_some() || picked_bot.is_some() || thread.is_some_and(Thread::is_group_chat));
         let will_queue = !is_artifacts && group.is_none()
             && thread.is_some_and(|t| self.is_busy(t.id) || self.s().pending_prompts.contains_key(&t.id));
         let entity = cx.entity().downgrade();
 
         // Agent and model, for the open thread or the next new one.
         let agent_picker = match (&self.agents, agent) {
-            _ if !show_agent_controls => div().into_any_element(),
+            _ if !show_model_picker => div().into_any_element(),
             (None, _) => div()
                 .px_2()
                 .text_size(TEXT)
@@ -4979,7 +5228,7 @@ impl AgentPanel {
         let offline_device = self.render_offline_device(thread, cx);
         let choosing = thread.is_none();
         let project_picker = choosing.then(|| self.render_project_picker(cx));
-        let has_project = choosing && self.project_target(None).is_some();
+        let has_project = choosing && picked_bot.is_none() && self.project_target(None).is_some();
         let workspace_picker = has_project.then(|| self.render_workspace_picker(cx));
         let branch = has_project.then(|| self.render_branch_picker(cx)).flatten();
         let bar_empty = offline_device.is_none() && project_picker.is_none();
@@ -5274,8 +5523,9 @@ impl AgentPanel {
                                 .child(t("Enter to queue")),
                         )
                     })
-                    .child(agent_picker)
-                    .child(div().w(layout::SPACE_1))
+                    .when(show_model_picker, |this| {
+                        this.child(agent_picker).child(div().w(layout::SPACE_1))
+                    })
                     .child(action),
             );
 

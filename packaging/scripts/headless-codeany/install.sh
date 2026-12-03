@@ -2,8 +2,8 @@
 # Install CodeAny for a server (no windows): `codeany serve`, `codeany login`,
 # `codeany update`, the thread commands and `codeany mcp`.
 #
-#   curl -fsSL https://cdn.codeany.ai/install.sh | sh
-#   curl -fsSL https://cdn.codeany.ai/install.sh | sh -s -- --login
+#   curl -fsSL https://cdn.codeany.ai/scripts/headless-codeany/install.sh | sh
+#   curl -fsSL https://cdn.codeany.ai/scripts/headless-codeany/install.sh | sh -s -- --login
 #
 # CODEANY_INSTALL_DIR: where `codeany` goes (default ~/.local/bin).
 # CODEANY_VERSION: a version to install instead of the latest.

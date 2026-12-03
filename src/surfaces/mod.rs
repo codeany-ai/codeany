@@ -37,6 +37,8 @@ pub struct SurfaceContext {
     pub project_folder: Option<PathBuf>,
     /// The project's git work tree, if it is in one.
     pub git_root: Option<PathBuf>,
+    /// The active bot id when showing a bot conversation.
+    pub bot: Option<String>,
 }
 
 /// Things a surface asks the host to do.

@@ -345,6 +345,7 @@ pub fn devices() -> Vec<remote::Device> {
             ssh: true,
             version: None,
             self_update: false,
+            server: false,
         })
         .collect()
 }
@@ -437,7 +438,7 @@ fn ssh(server: &Server) -> Command {
 
 /// A shell on server `machine` in `cwd`, for a terminal here: the program,
 /// its arguments and its environment.
-pub fn shell(machine: &str, cwd: Option<&Path>) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
+pub fn shell(machine: &str, cwd: Option<&Path>, bot: Option<&str>) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
     let server = server_of(machine)?;
     let (mut args, env) = options(&server, true);
     args.push("-t".into());
@@ -445,6 +446,10 @@ pub fn shell(machine: &str, cwd: Option<&Path>) -> Option<(String, Vec<String>, 
     if let Some(cwd) = cwd {
         let dir = cwd.to_string_lossy().replace('\'', "'\\''");
         args.push(format!("cd '{dir}'; exec \"$SHELL\" -l"));
+    } else if let Some(bot) = bot.filter(|id| crate::desktop_core::check_profile_id(id).is_ok()) {
+        args.push(format!(
+            "dir=\"${{CODEANY_HOME:-$HOME/.codeany}}/bots/{bot}/workspace\"; mkdir -p \"$dir\" && cd \"$dir\"; exec \"$SHELL\" -l"
+        ));
     }
     Some(("ssh".into(), args, env))
 }

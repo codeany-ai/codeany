@@ -168,6 +168,8 @@ pub struct Workspace {
     /// The other device the conversation shown runs on, and its folder
     /// there: the surfaces show that in place of anything on this one.
     remote: Option<(String, Option<PathBuf>)>,
+    /// The active bot id when showing a bot private chat.
+    active_bot: Option<String>,
     /// The main window shows the agent; an editor window, opened from it, the editor.
     mode: Mode,
     /// From the main window: its editor window, while open.
@@ -185,6 +187,7 @@ pub struct Workspace {
     active_tab: Option<usize>,
     git: RepoSnapshot,
     overview_open: bool,
+    overview_model_picker: bool,
     overview_git: Option<((Option<String>, PathBuf), Option<RepoSnapshot>)>,
     overview_poll: Option<Task<()>>,
     show_sidebar: bool,
@@ -358,15 +361,26 @@ impl Workspace {
             );
             subscriptions.push(cx.subscribe_in(&agent_panel, window, Self::on_agent_event));
             subscriptions.push(cx.observe_in(&agent_panel, window, |this, panel, window, cx| {
-                let (work_dir, remote) = {
+                let (work_dir, remote, active_bot) = {
                     let panel = panel.read(cx);
-                    (panel.work_dir(), panel.remote_location())
+                    (panel.work_dir(), panel.remote_location(), panel.active_bot().map(|b| b.id))
                 };
-                if work_dir != this.work_dir {
-                    this.set_work_dir(work_dir, window, cx);
-                }
+                let mut sync = false;
                 if remote != this.remote {
                     this.remote = remote;
+                    sync = true;
+                }
+                if active_bot != this.active_bot {
+                    this.active_bot = active_bot;
+                    this.overview_model_picker = false;
+                    sync = true;
+                }
+                if work_dir != this.work_dir {
+                    // `set_work_dir` syncs the surfaces too.
+                    this.set_work_dir(work_dir, window, cx);
+                    sync = false;
+                }
+                if sync {
                     this.sync_surfaces(window, cx);
                 }
                 this.sync_chrome(cx);
@@ -378,6 +392,7 @@ impl Workspace {
             root: None,
             work_dir: None,
             remote: None,
+            active_bot: None,
             renaming_tab: None,
             _rename_subscription: None,
             mode,
@@ -393,6 +408,7 @@ impl Workspace {
             active_tab: None,
             git: RepoSnapshot::default(),
             overview_open: false,
+            overview_model_picker: false,
             overview_git: None,
             overview_poll: None,
             show_sidebar: true,
@@ -407,10 +423,16 @@ impl Workspace {
         if root.is_some() {
             this.set_root(root, window, cx);
         }
-        // A window that opens on another device's workspace.
+        // A window that opens on another device's workspace or a bot chat.
         if mode == Mode::Agent {
-            this.remote = this.agent_panel.read(cx).remote_location();
-            if this.remote.is_some() {
+            let (work_dir, remote, active_bot) = {
+                let panel = this.agent_panel.read(cx);
+                (panel.work_dir(), panel.remote_location(), panel.active_bot().map(|b| b.id))
+            };
+            this.work_dir = work_dir;
+            this.remote = remote;
+            this.active_bot = active_bot;
+            if this.work_dir.is_some() || this.remote.is_some() || this.active_bot.is_some() {
                 this.sync_surfaces(window, cx);
             }
         }
@@ -421,11 +443,11 @@ impl Workspace {
     /// folder on its device, or this one's project.
     fn sync_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (machine, dir) = self.conversation_location();
-        let project = match self.mode {
-            Mode::Agent => self.agent_panel.read(cx).conversation_project(),
-            Mode::Editor => self.root.clone(),
+        let (project, bot) = match self.mode {
+            Mode::Agent => (self.agent_panel.read(cx).conversation_project(), self.active_bot.clone()),
+            Mode::Editor => (self.root.clone(), None),
         };
-        self.surfaces.update(cx, |surfaces, cx| surfaces.set_location(machine, dir, project, window, cx));
+        self.surfaces.update(cx, |surfaces, cx| surfaces.set_location(machine, dir, project, bot, window, cx));
     }
 
     fn conversation_location(&self) -> (Option<String>, Option<PathBuf>) {
@@ -786,7 +808,34 @@ impl Workspace {
         self.surfaces.update(cx, |surfaces, cx| surfaces.toggle("diff", window, cx));
     }
 
+    fn ensure_bot_surface_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Agent {
+            return;
+        }
+        let (work_dir, remote, active_bot) = {
+            let panel = self.agent_panel.read(cx);
+            (panel.work_dir(), panel.remote_location(), panel.active_bot().map(|b| b.id))
+        };
+        let mut sync = false;
+        if remote != self.remote {
+            self.remote = remote;
+            sync = true;
+        }
+        if active_bot != self.active_bot {
+            self.active_bot = active_bot;
+            sync = true;
+        }
+        if work_dir != self.work_dir {
+            self.set_work_dir(work_dir, window, cx);
+            sync = false;
+        }
+        if sync {
+            self.sync_surfaces(window, cx);
+        }
+    }
+
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_bot_surface_location(window, cx);
         self.surfaces.update(cx, |surfaces, cx| surfaces.toggle("terminal", window, cx));
     }
 
@@ -1083,12 +1132,29 @@ impl Workspace {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
             }
             AgentPanelEvent::OpenAgentSettings => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
                 self.settings.update(cx, |settings, cx| settings.show_agents(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
             AgentPanelEvent::OpenWorkspaceSettings => {
                 self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
                 self.open_settings(&OpenSettings, window, cx);
+            }
+            AgentPanelEvent::CloseOverview => {
+                self.set_overview_open(false, cx);
+            }
+            AgentPanelEvent::OpenOverviewModelPicker => {
+                let opened = self.agent_panel.update(cx, |panel, cx| panel.open_overview_picker(window, cx));
+                if opened {
+                    self.overview_open = true;
+                    self.overview_model_picker = true;
+                    cx.notify();
+                } else {
+                    self.settings.update(cx, |settings, cx| settings.show_agents(cx));
+                    self.open_settings(&OpenSettings, window, cx);
+                }
             }
             AgentPanelEvent::OpenTask(id) => {
                 let id = id.clone();
@@ -1099,6 +1165,9 @@ impl Workspace {
                 self.open_settings(&OpenSettings, window, cx);
             }
             AgentPanelEvent::RunInTerminal(command) => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
                 self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
             }
             AgentPanelEvent::ShowAgentOperation(title, terminal) => {
@@ -2036,8 +2105,12 @@ impl Workspace {
 
     fn set_overview_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.overview_open = open;
+        if !open {
+            self.overview_model_picker = false;
+            self.agent_panel.update(cx, |panel, _| panel.close_overview_picker());
+        }
         self.overview_git = None;
-        self.overview_poll = open.then(|| cx.spawn(async move |this, cx| {
+        self.overview_poll = (open && self.active_bot.is_none()).then(|| cx.spawn(async move |this, cx| {
             loop {
                 let Ok((machine, dir)) = this.read_with(cx, |this, _| this.conversation_location()) else {
                     break;
@@ -2082,12 +2155,259 @@ impl Workspace {
                     .accessibility_label(t("Project Overview")),
             )
             .content(move |_, _, cx| {
-                workspace.read_with(cx, |this, cx| this.project_overview_content(workspace.clone(), cx))
+                workspace
+                    .read_with(cx, |this, cx| {
+                        if this.overview_model_picker {
+                            this.agent_panel.read(cx).picker().into_any_element()
+                        } else {
+                            this.project_overview_content(workspace.clone(), cx)
+                        }
+                    })
                     .unwrap_or_else(|_| div().into_any_element())
             })
     }
 
+    fn bot_overview_content(
+        &self,
+        bot: crate::bots::Bot,
+        workspace: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        use crate::agent_panel::BotModelState;
+        let theme = cx.theme().clone();
+        let icon_px = crate::style::size::icon_pixels(cx);
+        let ws = self.agent_panel.read(cx).active_bot_workspace();
+        let ws_leading = match &ws {
+            Some(ws) => crate::workspace_switcher::avatar(ws.icon.as_deref(), &ws.title, icon_px, cx),
+            None => Icon::new(IconName::Layers)
+                .size(ICON)
+                .flex_none()
+                .text_color(theme.muted_foreground)
+                .into_any_element(),
+        };
+        let ws_label = ws.map(|ws| ws.title).unwrap_or_else(crate::remote::this_name);
+
+        let custom_row = |id: &'static str, leading: AnyElement, label: AnyElement, trailing: Option<IconName>| {
+            div()
+                .id(id)
+                .h(layout::CONTROL)
+                .px(layout::SPACE_2)
+                .rounded(layout::RADIUS)
+                .flex()
+                .items_center()
+                .gap(layout::SPACE_2)
+                .min_w_0()
+                .child(leading)
+                .child(label)
+                .when_some(trailing, |this, icon| {
+                    this.child(Icon::new(icon).size(ICON).flex_none().text_color(theme.muted_foreground))
+                })
+        };
+        let ellipsis = |text: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(text)
+                .into_any_element()
+        };
+
+        let ws_workspace = workspace.clone();
+        let workspace_row = custom_row(
+            "overview-workspace",
+            ws_leading,
+            ellipsis(ws_label),
+            Some(IconName::ChevronRight),
+        )
+        .cursor_pointer()
+        .hover(|this| this.bg(theme.list_hover))
+        .on_click(move |_, window, cx| {
+            let _ = ws_workspace.update(cx, |this, cx| {
+                this.set_overview_open(false, cx);
+                this.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
+                this.open_settings(&OpenSettings, window, cx);
+            });
+        });
+
+        let bot_workspace = workspace.clone();
+        let bot_id_for_edit = bot.id.clone();
+        let bot_row = custom_row(
+            "overview-bot",
+            crate::bots::avatar(&bot.avatar, &bot.id, px(18.), cx).into_any_element(),
+            ellipsis(bot.name.clone()),
+            Some(IconName::ChevronRight),
+        )
+        .cursor_pointer()
+        .hover(|this| this.bg(theme.list_hover))
+        .on_click(move |_, window, cx| {
+            let _ = bot_workspace.update(cx, |this, cx| {
+                this.set_overview_open(false, cx);
+                this.agent_panel
+                    .update(cx, |panel, cx| panel.open_bot_dialog(Some(bot_id_for_edit.clone()), window, cx));
+            });
+        });
+
+        let model_row = match self.agent_panel.read(cx).active_bot_model_state(cx) {
+            BotModelState::Detecting => custom_row(
+                "overview-bot-model",
+                Icon::new(IconName::Bot).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme.muted_foreground)
+                    .child(t("Detecting agents…"))
+                    .into_any_element(),
+                None,
+            ),
+            BotModelState::Failed => custom_row(
+                "overview-bot-model",
+                Icon::new(IconName::CircleAlert).size(ICON).flex_none().text_color(theme.danger).into_any_element(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme.danger)
+                    .child(t("Agents unavailable"))
+                    .into_any_element(),
+                None,
+            ),
+            BotModelState::EnableAgents | BotModelState::InstallLocal => {
+                let text = match self.agent_panel.read(cx).active_bot_model_state(cx) {
+                    BotModelState::EnableAgents => t("Enable an agent first"),
+                    _ => t("Install a local agent first"),
+                };
+                let settings_workspace = workspace.clone();
+                custom_row(
+                    "overview-bot-model",
+                    Icon::new(IconName::Bot).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element(),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                        .into_any_element(),
+                    Some(IconName::ChevronRight),
+                )
+                .cursor_pointer()
+                .hover(|this| this.bg(theme.list_hover))
+                .on_click(move |_, window, cx| {
+                    let _ = settings_workspace.update(cx, |this, cx| {
+                        this.set_overview_open(false, cx);
+                        this.settings.update(cx, |settings, cx| settings.show_agents(cx));
+                        this.open_settings(&OpenSettings, window, cx);
+                    });
+                })
+            }
+            BotModelState::NoneInstalled => custom_row(
+                "overview-bot-model",
+                Icon::new(IconName::Bot).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme.muted_foreground)
+                    .child(t("No agent installed"))
+                    .into_any_element(),
+                None,
+            ),
+            BotModelState::Ready { agent, label, effort, running } => {
+                let picker_workspace = workspace.clone();
+                let label_el = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_2)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .when_some(effort, |this, effort| {
+                        this.child(div().flex_none().text_color(theme.muted_foreground).child(effort))
+                    })
+                    .into_any_element();
+                custom_row(
+                    "overview-bot-model",
+                    crate::agent_icons::agent_icon(&agent, icon_px, cx),
+                    label_el,
+                    Some(IconName::ChevronRight),
+                )
+                .when(running, |this| this.opacity(0.5))
+                .when(!running, |this| {
+                    this.cursor_pointer()
+                        .hover(|this| this.bg(theme.list_hover))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = picker_workspace.update(cx, |this, cx| {
+                                let opened = this
+                                    .agent_panel
+                                    .update(cx, |panel, cx| panel.open_overview_picker(window, cx));
+                                if opened {
+                                    this.overview_model_picker = true;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                })
+            }
+        };
+
+        let terminal_workspace = workspace.clone();
+        let workspace_dir_label = bot
+            .folder
+            .as_deref()
+            .map(crate::threads::project_label)
+            .unwrap_or_else(|| "workspace".to_string());
+        let bot_id_row = custom_row(
+            "overview-bot-id",
+            Icon::new(IconName::FolderRoot)
+                .size(ICON)
+                .flex_none()
+                .text_color(theme.muted_foreground)
+                .into_any_element(),
+            ellipsis(workspace_dir_label),
+            Some(IconName::FolderTree),
+        )
+        .cursor_pointer()
+        .hover(|this| this.bg(theme.list_hover))
+        .on_click(move |_, window, cx| {
+            let _ = terminal_workspace.update(cx, |this, cx| {
+                this.ensure_bot_surface_location(window, cx);
+                this.sync_surfaces(window, cx);
+                if this.surfaces.update(cx, |host, cx| {
+                    host.open("files", window, cx) || host.open("terminal", window, cx)
+                }) {
+                    this.set_overview_open(false, cx);
+                }
+            });
+        });
+
+        div()
+            .w(px(320.))
+            .p(layout::SPACE_2)
+            .flex()
+            .flex_col()
+            .gap(layout::SPACE_1)
+            .text_size(TEXT)
+            .child(workspace_row)
+            .child(bot_row)
+            .child(model_row)
+            .child(bot_id_row)
+            .children(self.overview_tasks(workspace, cx))
+            .into_any_element()
+    }
+
     fn project_overview_content(&self, workspace: WeakEntity<Self>, cx: &App) -> AnyElement {
+        if let Some(bot) = self.agent_panel.read(cx).active_bot() {
+            return self.bot_overview_content(bot, workspace, cx);
+        }
         let theme = cx.theme();
         let (machine, dir) = self.conversation_location();
         let device = machine.as_deref()
@@ -2154,7 +2474,7 @@ impl Workspace {
                     }),
             ))
             .when(dir.is_some(), |this| this.child(
-                row("overview-worktree", IconName::GitFork, checkout.into(), IconName::Files)
+                row("overview-worktree", IconName::GitFork, checkout.into(), IconName::FolderTree)
                     .on_click(open_surface("files")),
             ))
             .child(
@@ -2431,7 +2751,16 @@ impl Workspace {
                     chrome_button("toggle-surfaces")
                         .app_icon(IconName::PanelRight)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.surfaces.update(cx, |surfaces, cx| surfaces.set_visible(true, window, cx))
+                            this.ensure_bot_surface_location(window, cx);
+                            if this.active_bot.is_some() && !this.surfaces.read(cx).has_open_allowed() {
+                                this.surfaces.update(cx, |surfaces, cx| {
+                                    if !surfaces.open("terminal", window, cx) {
+                                        surfaces.set_visible(true, window, cx);
+                                    }
+                                });
+                            } else {
+                                this.surfaces.update(cx, |surfaces, cx| surfaces.set_visible(true, window, cx));
+                            }
                         }))
                         .app_tooltip(t("Surfaces (⌥⌘T)")),
                 )

@@ -19,7 +19,7 @@ impl Default for Files {
             manifest: Manifest {
                 id: "files",
                 name: "Files",
-                icon: IconName::Files,
+                icon: IconName::FolderTree,
                 key: 'F',
             },
         }

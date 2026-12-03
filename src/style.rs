@@ -1,11 +1,18 @@
 //! The app's look: a calm palette for light and dark that follows the
 //! system, or one of the built-in themes in [`crate::themes`].
 
-use std::sync::RwLock;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash as _, Hasher as _},
+    sync::RwLock,
+};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable, Theme, ThemeMode, button::{Button, ButtonVariants as _}, menu::PopupMenuItem,
-    text::{TextView, TextViewStyle},
+    ActiveTheme as _, Icon, Selectable, Sizable as _, Theme, ThemeMode,
+    button::{Button, ButtonVariants as _},
+    menu::PopupMenuItem,
+    text::{MarkdownNode, TextView, TextViewStyle},
 };
 use anyhow::Result;
 use gpui_kit::*;
@@ -312,7 +319,147 @@ pub fn menu_item_with_icon(label: impl Into<SharedString>, icon: impl Into<Icon>
     })
 }
 
+const CODE_BLOCK_NODE: &str = "codeany-code-block";
+
+#[derive(Clone, PartialEq, Eq)]
+struct MarkdownCodeBlock {
+    lang: SharedString,
+    code: SharedString,
+}
+
+#[derive(Default)]
+struct CodeBlockCopy {
+    seq: u64,
+    copied: bool,
+}
+
+fn fenced_markdown(lang: Option<&str>, code: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for byte in code.bytes() {
+        if byte == b'`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    let info = lang.unwrap_or("").trim();
+    format!("{fence}{info}\n{code}\n{fence}")
+}
+
+fn element_id_hash(id: &ElementId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    format!("{id:?}").hash(&mut hasher);
+    hasher.finish()
+}
+
+fn code_block_key(owner_hash: u64, span_start: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    owner_hash.hash(&mut hasher);
+    span_start.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn render_code_block_card(
+    owner_hash: u64,
+    node: &MarkdownNode,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(block) = node.data::<MarkdownCodeBlock>() else {
+        return div().child(node.as_text().to_string()).into_any_element();
+    };
+    let theme = cx.theme().clone();
+    let block_key = code_block_key(owner_hash, node.source_range().map_or(0, |r| r.start));
+    let copy_state = window.use_keyed_state(("code-block-copy-state", block_key), cx, |_, _| CodeBlockCopy::default());
+    let copied = copy_state.read(cx).copied;
+    let code = block.code.clone();
+    let copy_button = div()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new(("code-block-copy", block_key))
+                .ghost()
+                .xsmall()
+                .size(px(24.))
+                .text_color(if copied { theme.foreground } else { theme.muted_foreground })
+                .child(Icon::new(if copied { IconName::Check } else { IconName::Copy }).size(px(14.)))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                    let seq = copy_state.update(cx, |state, cx| {
+                        state.seq = state.seq.wrapping_add(1);
+                        state.copied = true;
+                        cx.notify();
+                        state.seq
+                    });
+                    let weak = copy_state.downgrade();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1500))
+                            .await;
+                        let _ = weak.update(cx, |state, cx| {
+                            if state.seq == seq {
+                                state.copied = false;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                })
+                .app_tooltip(if copied { crate::i18n::t("Copied") } else { crate::i18n::t("Copy") }),
+        );
+
+    let body_style = StyleRefinement::default()
+        .text_size(size::TEXT)
+        .border_0()
+        .rounded_none()
+        .bg(gpui_kit::transparent_black())
+        .px(px(14.))
+        .pt(px(10.))
+        .pb(px(12.));
+    let body = TextView::markdown(("code-block-body", block_key), node.as_markdown().to_string())
+        .style(TextViewStyle::default().code_block(body_style))
+        .code_block_actions(|_, _, _| div());
+
+    let radius = theme.semantic_tokens().radius.md;
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(32.))
+                .pl(px(14.))
+                .pr(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(theme.border.opacity(0.6))
+                .child(
+                    div()
+                        .font_family(theme.font_family.clone())
+                        .text_size(theme.font_size * 0.86)
+                        .text_color(theme.muted_foreground)
+                        .child(block.lang.clone()),
+                )
+                .child(copy_button),
+        )
+        .child(div().w_full().min_w_0().child(body))
+        .into_any_element()
+}
+
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> TextView {
+    let id: ElementId = id.into();
+    let owner_hash = element_id_hash(&id);
     let font_size = cx.theme().font_size;
     let text_style = StyleRefinement::default().text_size(size::TEXT);
     TextView::markdown(id, text)
@@ -323,6 +470,32 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &Ap
                 .table_cell(text_style.clone()),
         )
         .inline_code_style(text_style)
+        .markdown_block_parser(|node, _| {
+            let markdown::mdast::Node::Code(code) = node else {
+                return None;
+            };
+            let lang = code
+                .lang
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("text");
+            let fenced = fenced_markdown(code.lang.as_deref(), &code.value);
+            Some(
+                MarkdownNode::new(
+                    CODE_BLOCK_NODE,
+                    MarkdownCodeBlock {
+                        lang: SharedString::from(lang.to_string()),
+                        code: SharedString::from(code.value.clone()),
+                    },
+                )
+                .text(code.value.clone())
+                .markdown(fenced),
+            )
+        })
+        .markdown_block_renderer(CODE_BLOCK_NODE, move |node, window, cx| {
+            render_code_block_card(owner_hash, node, window, cx)
+        })
         .on_link_click(|url, _, _, cx| open_link(url, cx))
 }
 
@@ -638,4 +811,15 @@ fn apply_palette(p: &Palette, window: &mut Window, cx: &mut App) {
             theme.danger = color(ansi[1]);
         }
     });
+}
+
+#[cfg(test)]
+mod code_block_tests {
+    use super::fenced_markdown;
+
+    #[test]
+    fn fences_grow_past_backticks_inside_code() {
+        assert_eq!(fenced_markdown(Some("rust"), "let x = 1;"), "```rust\nlet x = 1;\n```");
+        assert_eq!(fenced_markdown(None, "echo ```hi```"), "````\necho ```hi```\n````");
+    }
 }

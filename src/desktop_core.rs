@@ -116,6 +116,12 @@ pub struct BotProfile {
     pub name: String,
     pub avatar: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -386,18 +392,24 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::EnableTask(id, enabled) => e.set_task_enabled(&id, enabled, cx),
         Action::RunTask(id) => e.run_task_now(&id, cx),
         Action::CreateBot { profile, preferred_agent, access, workspace } => {
-            let agent = {
-                let shared = e.shared();
-                let s = shared.borrow();
-                let detected = s.agents_cache.get(&None)
-                    .and_then(|result| result.as_deref().ok())
-                    .unwrap_or_default();
-                bots::available_agent(detected, &s.store.enabled_agents, preferred_agent.as_deref())
-                    .map(|agent| agent.id.clone())
-                    .unwrap_or_default()
+            let (agent, model, effort) = match profile.agent.filter(|a| !a.is_empty()) {
+                Some(agent) => (agent, profile.model.filter(|m| m != "default"), profile.effort),
+                None => {
+                    let shared = e.shared();
+                    let s = shared.borrow();
+                    let detected = s.agents_cache.get(&None)
+                        .and_then(|result| result.as_deref().ok())
+                        .unwrap_or_default();
+                    let agent = bots::available_agent(detected, &s.store.enabled_agents, preferred_agent.as_deref())
+                        .map(|agent| agent.id.clone())
+                        .unwrap_or_default();
+                    (agent, None, None)
+                }
             };
             let bot = Bot {
                 description: profile.description,
+                model,
+                effort,
                 workspace,
                 ..Bot::new(profile.name, profile.avatar, agent, access)
             };
@@ -411,7 +423,19 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
             bot.name = profile.name;
             bot.avatar = profile.avatar;
             bot.description = profile.description;
+            let set_model = if let Some(agent) = profile.agent.filter(|a| !a.is_empty()) {
+                bot.agent = agent;
+                bot.model = profile.model.filter(|m| m != "default");
+                bot.effort = profile.effort;
+                true
+            } else {
+                false
+            };
+            let saved = bot.clone();
             e.save_bot(bot, cx);
+            if set_model {
+                e.sync_bot_chat_model(&saved, cx);
+            }
         }
         Action::SaveBot { bot, memory } => {
             check_profile_id(&bot.id)?;

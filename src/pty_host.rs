@@ -80,7 +80,13 @@ async fn serve(mut ws: WebSocketStream<TcpStream>) {
         let _ = ws.send(Message::Text(json!({ "error": "unknown request" }).to_string().into())).await;
         return;
     }
-    let cwd = open["cwd"].as_str().map(std::path::PathBuf::from);
+    let cwd = open["cwd"].as_str().map(std::path::PathBuf::from).or_else(|| {
+        let bot = open["bot"].as_str()?;
+        crate::desktop_core::check_profile_id(bot).ok()?;
+        let dir = crate::paths::bot_dir(bot).join("workspace");
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    });
     let size = (cells(&open["cols"], 80), cells(&open["rows"], 24));
     shell::run(ws, cwd, size).await;
 }

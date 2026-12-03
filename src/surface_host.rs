@@ -99,19 +99,46 @@ impl SurfaceHost {
         self.visible && self.expanded
     }
 
+    fn extension_allowed(&self, id: &str) -> bool {
+        if self.ctx.bot.is_some() {
+            return matches!(id, "terminal" | "files");
+        }
+        true
+    }
+
+    pub fn has_open_allowed(&self) -> bool {
+        self.open.iter().any(|o| self.extension_allowed(o.extension.manifest().id))
+    }
+
     fn showing_launcher(&self) -> bool {
-        self.launcher || self.active.is_none()
+        self.launcher
+            || self
+                .active
+                .and_then(|ix| self.open.get(ix))
+                .is_none_or(|o| !self.extension_allowed(o.extension.manifest().id))
     }
 
     /// Show `project` on `machine` (`None`: this one): every surface follows
     /// the workspace to the device it is on.
-    pub fn set_location(&mut self, machine: Option<String>, project: Option<PathBuf>, project_folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_location(
+        &mut self,
+        machine: Option<String>,
+        project: Option<PathBuf>,
+        project_folder: Option<PathBuf>,
+        bot: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(device) = machine.clone() else {
-            let git_root = project.as_deref().and_then(|p| git::toplevel(None, p));
-            self.set_context(SurfaceContext { machine, project, project_folder, git_root }, window, cx);
+            let git_root = if bot.is_some() {
+                None
+            } else {
+                project.as_deref().and_then(|p| git::toplevel(None, p))
+            };
+            self.set_context(SurfaceContext { machine, project, project_folder, git_root, bot }, window, cx);
             return;
         };
-        if self.ctx.machine == machine && self.ctx.project == project {
+        if self.ctx.machine == machine && self.ctx.project == project && self.ctx.bot == bot {
             if self.ctx.project_folder != project_folder {
                 self.set_context(SurfaceContext { project_folder, ..self.ctx.clone() }, window, cx);
             }
@@ -119,7 +146,15 @@ impl SurfaceHost {
         }
         // Its work tree is a round trip away: surfaces open without it and
         // hear of it when it is known.
-        self.set_context(SurfaceContext { machine, project: project.clone(), project_folder, git_root: None }, window, cx);
+        let is_bot = bot.is_some();
+        self.set_context(
+            SurfaceContext { machine, project: project.clone(), project_folder, git_root: None, bot },
+            window,
+            cx,
+        );
+        if is_bot {
+            return;
+        }
         let Some(project) = project else { return };
         cx.spawn_in(window, async move |this, cx| {
             let git_root = cx
@@ -131,7 +166,11 @@ impl SurfaceHost {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 // Moved on meanwhile.
-                if this.ctx.machine.as_ref() == Some(&device) && this.ctx.project.as_ref() == Some(&project) && git_root.is_some() {
+                if this.ctx.machine.as_ref() == Some(&device)
+                    && this.ctx.project.as_ref() == Some(&project)
+                    && this.ctx.bot.is_none()
+                    && git_root.is_some()
+                {
                     let ctx = SurfaceContext { git_root, ..this.ctx.clone() };
                     this.set_context(ctx, window, cx);
                 }
@@ -145,6 +184,17 @@ impl SurfaceHost {
         self.ctx = ctx.clone();
         for open in &self.open {
             open.surface.set_context(&ctx, window, cx);
+        }
+        if let Some(ix) = self.active
+            && let Some(open) = self.open.get(ix)
+            && !self.extension_allowed(open.extension.manifest().id)
+        {
+            open.surface.set_active(false, window, cx);
+            let next = self.open.iter().position(|o| self.extension_allowed(o.extension.manifest().id));
+            self.active = next;
+            if let Some(next_ix) = next.filter(|_| self.visible && !self.launcher) {
+                self.open[next_ix].surface.set_active(true, window, cx);
+            }
         }
         cx.notify();
     }
@@ -161,6 +211,9 @@ impl SurfaceHost {
 
     /// Show a surface, opening it if needed. Returns whether it is shown.
     pub fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.extension_allowed(id) {
+            return false;
+        }
         if let Some(ix) = self.index_of(id) {
             self.visible = true;
             self.activate(ix, window, cx);
@@ -186,6 +239,9 @@ impl SurfaceHost {
     /// Open another of a surface that can be open more than once (a new
     /// terminal), or show the one there is otherwise.
     fn open_another(&mut self, id: &str, title: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        if !self.extension_allowed(id) {
+            return None;
+        }
         let extension = self.extensions.iter().find(|e| e.manifest().id == id).cloned()?;
         if !extension.multiple() {
             return self.open(id, window, cx).then(|| self.index_of(id)).flatten();
@@ -301,7 +357,12 @@ impl SurfaceHost {
         self.active = match self.active {
             _ if self.open.is_empty() => None,
             Some(active) if active > ix => Some(active - 1),
-            Some(active) if active == ix => Some(ix.min(self.open.len() - 1)),
+            Some(active) if active == ix => {
+                // Pick the nearest remaining allowed tab.
+                (ix..self.open.len())
+                    .chain((0..ix).rev())
+                    .find(|&i| self.extension_allowed(self.open[i].extension.manifest().id))
+            }
             other => other,
         };
         if let Some(ix) = self.active.filter(|_| !self.launcher) {
@@ -339,7 +400,7 @@ impl SurfaceHost {
                     this.extensions.iter().fold(menu, |menu, extension| {
                         let manifest = extension.manifest();
                         let id = manifest.id;
-                        if ssh && id != "terminal" {
+                        if !this.extension_allowed(id) || (ssh && id != "terminal") {
                             return menu;
                         }
                         if this.index_of(id).is_none() && extension.unavailable(&this.ctx).is_some() {
@@ -373,7 +434,9 @@ impl SurfaceHost {
         let items: Vec<_> = self
             .extensions
             .iter()
-            .filter(|extension| extension.unavailable(&self.ctx).is_none())
+            .filter(|extension| {
+                self.extension_allowed(extension.manifest().id) && extension.unavailable(&self.ctx).is_none()
+            })
             .map(|extension| extension.manifest())
             .collect();
         let keys: Vec<(char, &'static str)> = items
@@ -464,7 +527,16 @@ impl Render for SurfaceHost {
         } else {
             self.active.and_then(|ix| self.open.get(ix)).map(|o| o.surface.view().into_any_element())
         };
-        let tabs = self.open.iter().enumerate().map(|(ix, open)| {
+        let visible_tabs: Vec<usize> = self
+            .open
+            .iter()
+            .enumerate()
+            .filter(|(_, open)| self.extension_allowed(open.extension.manifest().id))
+            .map(|(ix, _)| ix)
+            .collect();
+        let has_visible_tabs = !visible_tabs.is_empty();
+        let tabs = visible_tabs.into_iter().map(|ix| {
+            let open = &self.open[ix];
             let m = open.extension.manifest();
             let active = !launcher && self.active == Some(ix);
             div()
@@ -576,7 +648,7 @@ impl Render for SurfaceHost {
                                     .overflow_x_scroll()
                                     .children(tabs),
                             )
-                            .when(!self.open.is_empty(), |this| this.child(self.add_surface_menu(cx))),
+                            .when(has_visible_tabs, |this| this.child(self.add_surface_menu(cx))),
                     )
                     .child(
                         // The panel in the conversation's place, beside the sidebar.

@@ -22,7 +22,7 @@ function Wait-ServiceReady($exe) {
 $env:CODEANY_CDN = 'https://test.invalid'
 $exe = Join-Path $env:CODEANY_INSTALL_DIR 'codeany.exe'
 try {
-    & ./packaging/install.ps1
+    & ./packaging/scripts/headless-codeany/install.ps1
     if ((& $exe --version) -ne "codeany $env:CODEANY_VERSION") { throw 'Install failed.' }
     # A different executable with the same PE image simulates an older build.
     $file = [IO.File]::Open($exe, 'Append', 'Write')
@@ -31,13 +31,13 @@ try {
     Wait-ServiceReady $exe
     & $exe service install
     if ($LASTEXITCODE -ne 0 -or (& $exe service status) -notcontains 'service: installed') { throw 'Registration failed.' }
-    & ./packaging/install.ps1
+    & ./packaging/scripts/headless-codeany/install.ps1
     if (-not $old.WaitForExit(10000)) { throw 'Old process still holds the image.' }
     Wait-ServiceReady $exe
     if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/codeany.exe).Hash) { throw 'Upgrade failed.' }
     # The UI passes its invitation to the downloaded script block. An invalid
     # invitation must fail on a healthy service without claiming success.
-    $installer = [scriptblock]::Create((Get-Content -Raw packaging/install.ps1))
+    $installer = [scriptblock]::Create((Get-Content -Raw packaging/scripts/headless-codeany/install.ps1))
     $rejected = $false
     try { & $installer -Enrollment '{}' } catch { $rejected = $_.Exception.Message -match 'connect this server' }
     if (-not $rejected) { throw 'An invalid script invitation was accepted.' }
@@ -45,7 +45,7 @@ try {
     $badArchive = Get-ChildItem $release -Filter '*.tar.gz'
     [IO.File]::AppendAllText($badArchive.FullName, 'bad checksum')
     $rejected = $false
-    try { & ./packaging/install.ps1 } catch { $rejected = $_.Exception.Message -match 'checksum' }
+    try { & ./packaging/scripts/headless-codeany/install.ps1 } catch { $rejected = $_.Exception.Message -match 'checksum' }
     if (-not $rejected) { throw 'A bad archive was accepted.' }
     Wait-ServiceReady $exe
 } finally {

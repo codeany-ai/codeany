@@ -40,6 +40,8 @@ pub const SERVICE: &str = "agl";
 /// Present while a device shares its agents, even when it only lets paired
 /// devices in (and so exposes no plain `agl`).
 const HOST_MARKER: &str = "codeany.host";
+/// Present on standalone headless server installs (`codeany serve`).
+const SERVER_MARKER: &str = "codeany.server";
 const APP: &str = "codeany";
 
 /// A WebSocket to a service, however it is carried.
@@ -510,7 +512,10 @@ pub async fn sign_out() -> Result<()> {
 /// Remove a device from the account.
 pub async fn revoke(device_id: String) -> Result<()> {
     let client = client().map_err(|e| anyhow!(e))?;
-    agl_bridge::spawn(async move { client.revoke(&device_id).await }).await
+    let id = device_id.clone();
+    agl_bridge::spawn(async move { client.revoke(&id).await }).await?;
+    peer::forget_server(&device_id);
+    Ok(())
 }
 
 // ---- Sharing ------------------------------------------------------------
@@ -567,6 +572,9 @@ async fn services() -> Result<Vec<ExposedService>> {
         ExposedService::echo(),
         ExposedService { name: identity_service(), target: Target::Echo },
     ];
+    if !cfg!(feature = "app") {
+        out.push(ExposedService { name: SERVER_MARKER.into(), target: Target::Echo });
+    }
     if let Some(port) = peer::port() {
         out.push(ExposedService::tcp(peer::E2E_SERVICE, &format!("127.0.0.1:{port}"))?);
         // The account's devices may come straight over the LAN or tailnet.
@@ -687,6 +695,9 @@ pub struct Device {
     /// Whether this device is a standalone server that supports `core.update`.
     #[serde(default)]
     pub self_update: bool,
+    /// Whether this device is a standalone headless CodeAny server (connected via script).
+    #[serde(default)]
+    pub server: bool,
 }
 
 impl Device {
@@ -834,6 +845,17 @@ pub async fn devices() -> Result<Vec<Device>> {
                 } else {
                     crate::sync::device_meta(&info.id).unwrap_or((None, false))
                 };
+                let server = if info.is_self {
+                    !cfg!(feature = "app")
+                } else if has_service(&info, SERVER_MARKER) || self_update {
+                    peer::mark_server(&info.id);
+                    true
+                } else if info.online && version.is_some() {
+                    peer::forget_server(&info.id);
+                    false
+                } else {
+                    peer::is_known_server(&info.id)
+                };
                 out.push(Device {
                     requires_pairing: info.online && shares && !has_service(&info, SERVICE) && !paired && !info.is_self,
                     direct,
@@ -850,6 +872,7 @@ pub async fn devices() -> Result<Vec<Device>> {
                     ssh: false,
                     version,
                     self_update,
+                    server,
                 });
             }
         }
@@ -873,12 +896,22 @@ pub async fn devices() -> Result<Vec<Device>> {
             ssh: false,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             self_update: crate::server_updater::can_self_update(),
+            server: !cfg!(feature = "app"),
         });
     }
     for p in peers.into_iter().filter(|p| !matched.contains(&p.public_key)) {
         let direct = peer::direct_status(&p.public_key);
         let id = p.id();
         let (version, self_update) = crate::sync::device_meta(&id).unwrap_or((None, false));
+        let server = if self_update {
+            peer::mark_server(&id);
+            true
+        } else if version.is_some() {
+            peer::forget_server(&id);
+            false
+        } else {
+            peer::is_known_server(&id)
+        };
         out.push(Device {
             id,
             name: p.display_name(),
@@ -895,6 +928,7 @@ pub async fn devices() -> Result<Vec<Device>> {
             peer: Some(p),
             version,
             self_update,
+            server,
         });
     }
     *DEVICES.lock().unwrap() = out.clone();

@@ -224,11 +224,12 @@ impl TerminalView {
         Ok(Self::build(term, Link::Local(notifier), size, rx, cx))
     }
 
-    /// A shell in `cwd` on another device. It opens at once and says so in
-    /// the terminal when that device cannot be reached.
-    pub fn remote(machine: String, cwd: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+    /// A shell in `cwd` (or `bot`'s workspace when `cwd` is `None`) on another
+    /// device. It opens at once and says so in the terminal when that device
+    /// cannot be reached.
+    pub fn remote(machine: String, cwd: Option<PathBuf>, bot: Option<String>, cx: &mut App) -> Entity<Self> {
         // A server reached over SSH: its shell is `ssh` itself, run here.
-        if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref()) {
+        if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref(), bot.as_deref()) {
             if let Ok(view) = Self::local(None, Some(tty::Shell::new(program, args)), env, cx) {
                 return view;
             }
@@ -249,7 +250,7 @@ impl TerminalView {
         let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let device = crate::remote::name_of(&machine);
         let connect = async move { crate::agl_bridge::open(Some(&machine), crate::pty_host::SERVICE).await };
-        crate::agl_bridge::runtime().spawn(run_remote(connect, device, cwd, size, term.clone(), listener, from_view));
+        crate::agl_bridge::runtime().spawn(run_remote(connect, device, cwd, bot, size, term.clone(), listener, from_view));
         Self::build(term, Link::Remote(to_remote), size, rx, cx)
     }
 
@@ -594,10 +595,12 @@ impl Drop for TerminalView {
 
 /// Carry a shell on the device `connect` reaches to `term`: its output in,
 /// keys and sizes out, until either side ends.
+#[allow(clippy::too_many_arguments)]
 async fn run_remote(
     connect: impl Future<Output = anyhow::Result<crate::remote::Ws>>,
     device: String,
     cwd: Option<PathBuf>,
+    bot: Option<String>,
     size: TermSize,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
@@ -628,7 +631,7 @@ async fn run_remote(
     let opened = async {
         let ws = connect.await?;
         let (mut sink, mut stream) = ws.split();
-        let open = json!({ "open": { "cwd": cwd, "cols": size.columns, "rows": size.lines } });
+        let open = json!({ "open": { "cwd": cwd, "bot": bot, "cols": size.columns, "rows": size.lines } });
         sink.send(Message::Text(open.to_string().into())).await?;
         anyhow::Ok((sink, stream.next().await, stream))
     };
@@ -1007,7 +1010,7 @@ mod remote_tests {
             let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
             anyhow::Ok(Box::new(ws) as crate::remote::Ws)
         };
-        let task = tokio::spawn(run_remote(connect, "mini".into(), None, size, term.clone(), listener, from_view));
+        let task = tokio::spawn(run_remote(connect, "mini".into(), None, None, size, term.clone(), listener, from_view));
 
         to_remote.send(RemoteMsg::Resize { cols: 100, rows: 30 }).unwrap();
         to_remote.send(RemoteMsg::Input(b"echo remote-$((40+2))\r".to_vec())).unwrap();
@@ -1031,7 +1034,7 @@ mod remote_tests {
         let term = Arc::new(FairMutex::new(Term::new(term::Config::default(), &size, listener.clone())));
         let (_to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let connect = async { Err(anyhow::anyhow!("unknown service 'codeany.pty'")) };
-        run_remote(connect, "mini".into(), None, size, term.clone(), listener, from_view).await;
+        run_remote(connect, "mini".into(), None, None, size, term.clone(), listener, from_view).await;
         let mut exited = false;
         while let Ok(event) = events.try_recv() {
             exited |= matches!(event, TermEvent::Exit);

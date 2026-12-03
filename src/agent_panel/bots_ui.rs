@@ -32,17 +32,95 @@ enum BotEntry {
 impl AgentPanel {
     // ---- Actions ------------------------------------------------------------
 
+    /// Offered agents and favorites for a bot dialog on `machine`.
+    fn bot_dialog_agents(
+        &self,
+        machine: Option<&str>,
+        keep_agent: Option<&str>,
+    ) -> (Option<Result<Vec<agl::protocol::AgentInfo>, String>>, Vec<(String, String)>) {
+        let s = self.s();
+        let enabled = &s.store.enabled_agents;
+        let key = machine.map(str::to_owned);
+        let agents = s.agents_cache.get(&key).map(|result| {
+            result.as_ref().map(|list| {
+                list.iter()
+                    .filter(|a| a.available && (enabled.contains(&a.id) || keep_agent == Some(a.id.as_str())))
+                    .cloned()
+                    .collect()
+            }).map_err(Clone::clone)
+        });
+        let favorites = s
+            .store
+            .favorites
+            .iter()
+            .filter(|(a, _)| enabled.contains(a))
+            .cloned()
+            .collect();
+        (agents, favorites)
+    }
+
+    pub(crate) fn refresh_bot_dialog_agents(&mut self, machine: Option<Option<&str>>, cx: &mut Context<Self>) {
+        let Some(dialog) = self.bot_dialog.as_ref().map(|(d, _)| d.clone()) else {
+            return;
+        };
+        let (dialog_machine, keep_agent) = {
+            let d = dialog.read(cx);
+            let m = d.machine().map(str::to_owned);
+            let keep = (!d.selected_agent().is_empty()).then(|| d.selected_agent().to_owned());
+            (m, keep)
+        };
+        if let Some(target) = machine
+            && dialog_machine.as_deref() != target
+        {
+            return;
+        }
+        let (agents, favorites) = self.bot_dialog_agents(dialog_machine.as_deref(), keep_agent.as_deref());
+        dialog.update(cx, |dialog, cx| dialog.set_agents(agents, favorites, cx));
+    }
+
     /// Make a bot, or edit bot `id`.
     pub(crate) fn open_bot_dialog(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let bot = match &id {
+        let (bot, machine) = match &id {
             Some(id) => {
-                let Some(bot) = self.s().store.bot(id).cloned() else { return };
-                Some(bot)
+                let s = self.s();
+                let Some(mut bot) = s.store.bot(id).cloned() else { return };
+                // Prefer the live private chat's agent/model/effort if present.
+                if let Some(chat) = s.store.threads.iter().find(|t| {
+                    t.machine == bot.device && t.is_bot_chat() && t.bot.as_deref() == Some(bot.id.as_str())
+                }) && !chat.agent.is_empty()
+                {
+                    bot.agent = chat.agent.clone();
+                    bot.model = chat.model.clone();
+                    bot.effort = chat.effort.clone();
+                }
+                let machine = bot.device.clone();
+                (Some(bot), machine)
             }
-            None => None,
+            None => {
+                let machine = self
+                    .s()
+                    .store
+                    .workspaces
+                    .iter()
+                    .find(|w| Some(&w.id) == self.workspace.as_ref())
+                    .and_then(|w| w.device.clone());
+                (None, machine)
+            }
+        };
+        let keep_agent = bot.as_ref().filter(|b| !b.agent.is_empty()).map(|b| b.agent.as_str());
+        let (agents, favorites) = self.bot_dialog_agents(machine.as_deref(), keep_agent);
+        if agents.is_none() {
+            let target = machine.clone();
+            self.hub.update(cx, |hub, cx| hub.detect_agents(target, cx));
+        }
+        let default = if machine == self.agents_machine {
+            (self.agent.clone(), self.model.clone(), self.effort.clone())
+        } else {
+            let s = self.s();
+            (s.store.agent.clone(), s.store.model.clone(), s.store.effort.clone())
         };
         let editing = id.is_some();
-        let dialog = cx.new(|cx| BotDialog::new(bot, window, cx));
+        let dialog = cx.new(|cx| BotDialog::new(bot, machine, agents, favorites, default, window, cx));
         let subscription = cx.subscribe_in(&dialog, window, move |this: &mut Self, _, event, window, cx| {
             this.on_bot_dialog(id.as_deref(), event, window, cx)
         });
@@ -61,18 +139,62 @@ impl AgentPanel {
 
     fn on_bot_dialog(&mut self, id: Option<&str>, event: &BotDialogEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mut created = None;
-        if let BotDialogEvent::Save(profile) = event {
-            if let Some(id) = id {
-                if !self.hub.update(cx, |hub, cx| hub.edit_bot_profile(id, profile.clone(), cx)) {
-                    return;
+        match event {
+            BotDialogEvent::Save(profile) => {
+                if let Some(id) = id {
+                    if !self.hub.update(cx, |hub, cx| hub.edit_bot_profile(id, profile.clone(), cx)) {
+                        return;
+                    }
+                    if let Some(agent) = profile.agent.as_deref().filter(|a| !a.is_empty()) {
+                        self.picker.update(cx, |picker, cx| picker.ensure_models(agent, cx));
+                    }
+                } else {
+                    let Some(id) = self.hub.update(cx, |hub, cx| {
+                        hub.create_bot(
+                            profile.clone(),
+                            profile.agent.clone().or_else(|| self.agent.clone()),
+                            self.access.clone(),
+                            self.workspace.clone(),
+                            cx,
+                        )
+                    }) else {
+                        return;
+                    };
+                    created = Some(id);
                 }
-            } else {
-                let Some(id) = self.hub.update(cx, |hub, cx| {
-                    hub.create_bot(profile.clone(), self.agent.clone(), self.access.clone(), self.workspace.clone(), cx)
-                }) else { return };
-                created = Some(id);
+                self.set_sidebar_tab(super::SidebarTab::Bots, cx);
             }
-            self.set_sidebar_tab(super::SidebarTab::Bots, cx);
+            BotDialogEvent::ToggleFavorite { agent, model } => {
+                let key = (agent.clone(), model.clone());
+                if let Some(ix) = self.s().store.favorites.iter().position(|f| *f == key) {
+                    self.sm().store.favorites.remove(ix);
+                } else {
+                    self.sm().store.favorites.push(key);
+                }
+                let favorites = self.s().store.favorites.clone();
+                self.picker.update(cx, |picker, cx| picker.set_favorites(favorites.clone(), cx));
+                if let Some((dialog, _)) = &self.bot_dialog {
+                    dialog.update(cx, |dialog, cx| dialog.set_favorites(favorites, cx));
+                }
+                self.s().store.save();
+                cx.notify();
+                return;
+            }
+            BotDialogEvent::OpenAgentSettings => {
+                window.close_dialog(cx);
+                self.bot_dialog = None;
+                cx.emit(super::AgentPanelEvent::OpenAgentSettings);
+                cx.notify();
+                return;
+            }
+            BotDialogEvent::SignIn(command) => {
+                window.close_dialog(cx);
+                self.bot_dialog = None;
+                cx.emit(super::AgentPanelEvent::RunInTerminal(command.clone()));
+                cx.notify();
+                return;
+            }
+            BotDialogEvent::Cancel => {}
         }
         window.close_dialog(cx);
         self.bot_dialog = None;
@@ -164,13 +286,32 @@ impl AgentPanel {
     // ---- Sidebar ------------------------------------------------------------
 
     /// The bots of the workspace shown.
-    fn workspace_bots(&self) -> Vec<Bot> {
+    pub(super) fn workspace_bots(&self) -> Vec<Bot> {
         let s = self.s();
         s.store
             .bots
             .iter()
             .filter(|b| self.workspace.is_some() && s.store.bot_workspace(b).map(|w| &w.id) == self.workspace.as_ref())
             .cloned()
+            .collect()
+    }
+
+    /// Bots offered in the new-conversation target picker, in the same
+    /// most-recently-active order as the sidebar.
+    pub(super) fn picker_bots(&self) -> Vec<crate::project_picker::BotOption> {
+        if !self.workspace_has_bots() {
+            return Vec::new();
+        }
+        self.bot_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                BotEntry::Bot(bot, _, _, _) => Some(crate::project_picker::BotOption {
+                    id: bot.id,
+                    name: bot.name,
+                    avatar: bot.avatar,
+                }),
+                BotEntry::Group(..) => None,
+            })
             .collect()
     }
 
@@ -1008,6 +1149,8 @@ impl AgentPanel {
         let theme = cx.theme().clone();
         let panel = cx.entity().downgrade();
         let state = self.s();
+        let is_group_chat = state.thread(chat_id).is_some_and(Thread::is_group_chat);
+        let bot_id_for_err = bot.map(|b| b.id.clone());
         let source = state.bot_reply_turn(chat_id, message).and_then(|(id, range)| {
             state.thread(id).map(|member| (member, range))
         });
@@ -1120,7 +1263,9 @@ impl AgentPanel {
                     let menu_meta = meta_label.clone();
                     let panel_for_menu = panel.clone();
 
+                    let err_bot_id = bot_id_for_err.clone();
                     let bubble: AnyElement = if is_error {
+                        let show_switch = !is_group_chat || err_bot_id.is_some();
                         div()
                             .max_w(relative(0.80))
                             .px(px(14.))
@@ -1129,10 +1274,37 @@ impl AgentPanel {
                             .bg(theme.danger.opacity(0.1))
                             .border_1()
                             .border_color(theme.danger.opacity(0.3))
-                            .text_size(TEXT)
-                            .line_height(relative(1.55))
-                            .text_color(theme.danger)
-                            .child(gpui_kit::base::SelectableText::new(("bot-err", ix * 64 + seg_ix), segment))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(layout::SPACE_2)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(TEXT)
+                                    .line_height(relative(1.55))
+                                    .text_color(theme.danger)
+                                    .child(gpui_kit::base::SelectableText::new(("bot-err", ix * 64 + seg_ix), segment)),
+                            )
+                            .when(show_switch, |this| {
+                                this.child(
+                                    Button::new(("bot-err-switch-model", ix * 64 + seg_ix))
+                                        .outline()
+                                        .small()
+                                        .text_color(theme.foreground)
+                                        .app_icon(IconName::ArrowLeftRight)
+                                        .app_label(t("Switch agent and model"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if is_group_chat {
+                                                if let Some(id) = err_bot_id.clone() {
+                                                    this.open_bot_dialog(Some(id), window, cx);
+                                                }
+                                            } else {
+                                                this.request_model_picker(window, cx);
+                                            }
+                                        })),
+                                )
+                            })
                             .into_any_element()
                     } else {
                         render_markdown_bubble(("bot-bubble", ix * 64 + seg_ix), &segment, true, cx)

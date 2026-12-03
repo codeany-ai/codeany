@@ -329,14 +329,6 @@ pub fn persona(bot: &Bot, memory: &str, setting: Setting) -> String {
          search and read them when the user refers to past work.",
         transcripts_dir(&bot.id).display()
     ));
-    if matches!(setting, Setting::Private) {
-        text.push_str(&format!(
-            "\n\nThis is a topic of your private chat with the user: the chat goes on, but each topic is a session of its own. \
-             When the user's latest message turns to something unrelated to this topic, or a task is done and what was said \
-             will not be needed again, end your reply with {NEW_TOPIC}: the user's next message then opens a new topic, \
-             with your memory and the chat's last messages but not this context. The user does not see the tag."
-        ));
-    }
     text.push_str(&format!(
         "\n\nYour replies appear in a chat-bubble messenger UI. When a reply naturally has a few distinct thoughts or beats, \
          you can place {BUBBLE_SPLIT} on its own line between them so each part renders as its own separate chat bubble \

@@ -73,24 +73,22 @@ enum Section {
 /// The tabs of Settings → Devices.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceTab {
-    /// This machine: its name, account and sharing, and the ways another
-    /// one connects to it (authorization code, connecting, verifying).
-    ThisDevice,
-    /// The other devices connected, by account or authorization code.
-    Clients,
+    /// This machine's account and sharing settings, authorization code, and
+    /// other devices connected by account or authorization code.
+    Account,
     /// Servers reached over SSH.
     Ssh,
+    /// Servers installed and connected via script or agent skill.
     Script,
 }
 
 impl DeviceTab {
-    const ALL: [DeviceTab; 4] = [DeviceTab::ThisDevice, DeviceTab::Clients, DeviceTab::Ssh, DeviceTab::Script];
+    const ALL: [DeviceTab; 3] = [DeviceTab::Account, DeviceTab::Ssh, DeviceTab::Script];
 
     fn label(self) -> &'static str {
         match self {
-            DeviceTab::ThisDevice => "This device",
-            DeviceTab::Clients => "Shared devices",
-            DeviceTab::Ssh => "SSH servers",
+            DeviceTab::Account => "Account connection",
+            DeviceTab::Ssh => "SSH connection",
             DeviceTab::Script => "Script connection",
         }
     }
@@ -259,6 +257,7 @@ pub struct Settings {
     /// Why a server could not be removed.
     ssh_error: Option<String>,
     ssh_shares: HashMap<String, ssh_pane::Share>,
+    script_platform: crate::script_connect::Platform,
     script_copy: Option<script_pane::CopyState>,
     /// Enter in each input does what its button does.
     _input_subscriptions: Vec<Subscription>,
@@ -368,6 +367,7 @@ impl Settings {
             ssh_form: None,
             ssh_error: None,
             ssh_shares: HashMap::new(),
+            script_platform: crate::script_connect::Platform::Unix,
             script_copy: None,
             latest_server_version: None,
             remote_updates: HashMap::new(),
@@ -378,7 +378,7 @@ impl Settings {
             agent_device: None,
             task_device: None,
             workspace_device: None,
-            device_tab: DeviceTab::ThisDevice,
+            device_tab: DeviceTab::Account,
             workspace_editor: None,
             workspace_delete: None,
             workspace_error: None,
@@ -2892,8 +2892,7 @@ impl Settings {
             page = page.child(self.render_request(ix, request, cx));
         }
         match tab {
-            DeviceTab::ThisDevice => page.child(self.render_this_device(window, cx)),
-            DeviceTab::Clients => page.child(self.render_other_devices(window, cx)),
+            DeviceTab::Account => page.child(self.render_account_connection(window, cx)),
             DeviceTab::Ssh => page.child(self.render_ssh_servers(window, cx)),
             DeviceTab::Script => page.child(self.render_script_connection(cx)),
         }
@@ -2986,6 +2985,9 @@ impl Settings {
                     .child(t(tab.label()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.device_tab = tab;
+                        if matches!(tab, DeviceTab::Account | DeviceTab::Script) {
+                            this.load_devices(cx);
+                        }
                         cx.notify();
                     }))
             }))
@@ -3039,10 +3041,13 @@ impl Settings {
         div().size(px(8.)).flex_none().rounded_full().bg(color)
     }
 
-    fn render_this_device(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_account_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let busy = self.busy;
-        let Some(state) = &self.device_state else { return div().into_any_element() };
+        let measuring = self.measuring;
+        let Some(state) = &self.device_state else {
+            return Self::tab_toolbar(t("Loading…").into(), None, cx).into_any_element();
+        };
         let status = state.account.clone();
         let pending_login = state.login == remote::Login::Pending;
         let me = self
@@ -3054,10 +3059,7 @@ impl Settings {
         let self_id = me.as_ref().map(|d| d.id.clone()).unwrap_or_else(|| remote::SELF_ID.to_string());
         let online = status.as_ref().is_some_and(|s| s.host == remote::HostStatus::On);
 
-        // This machine: its name and whether it is shared. Access: the ways
-        // another machine connects, from either end.
         let mut card = div();
-        let mut access = div();
         let mut notes = div();
 
         // Name and account, with the one action on the account.
@@ -3179,40 +3181,6 @@ impl Settings {
             notes = notes.child(Self::error_banner(tf("Not reachable through the account: {err}", &[("err", err.to_string())]), cx));
         }
 
-        // The authorization code another device pastes to connect.
-        // A fresh code on every copy, good for ten minutes.
-        let hint = match state.invite_left {
-            Some(left) => tf(
-                "Copied. Paste it into “Connect a device” on your other machine within {minutes} min.",
-                &[("minutes", left.as_secs().div_ceil(60).max(1).to_string())],
-            ),
-            None => t("Copy a code and paste it into “Connect a device” on your other machine; it works for 10 minutes.").to_string(),
-        };
-        access = access.child(Self::row(
-            "Authorization code",
-            Some(hint),
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("invite-qr")
-                        .outline()
-                        .app_icon(crate::icons::qr_code())
-                        .app_label(t("QR code"))
-                        .on_click(cx.listener(|this, _, window, cx| this.show_invite_qr(window, cx))),
-                )
-                .child(
-                    Button::new("copy-invite")
-                        .outline()
-                        .app_icon(if self.copied { IconName::Check } else { IconName::Copy })
-                        .app_label(if self.copied { t("Copied") } else { t("Copy") })
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_invite(cx))),
-                )
-                .into_any_element(),
-            cx,
-        ));
-
         let sharing = state.hosting;
         card = card.child(Self::row(
             "Share this machine",
@@ -3245,25 +3213,140 @@ impl Settings {
             ));
         }
 
-        access = access
-            .child(Self::row(
-                "Connect a device",
-                Some(t("Paste the authorization code from another machine to use it from here.").into()),
-                Button::new("connect-device")
-                    .outline()
-                    .app_label(t("Connect"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_connect(window, cx)))
-                    .into_any_element(),
+        // The authorization code another device pastes to connect.
+        // A fresh code on every copy, good for ten minutes.
+        let hint = match state.invite_left {
+            Some(left) => tf(
+                "Copied. Paste it into “Connect a device” on your other machine within {minutes} min.",
+                &[("minutes", left.as_secs().div_ceil(60).max(1).to_string())],
+            ),
+            None => t("Copy a code and paste it into “Connect a device” on your other machine; it works for 10 minutes.").to_string(),
+        };
+        card = card.child(Self::row(
+            "Authorization code",
+            Some(hint),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("invite-qr")
+                        .outline()
+                        .app_icon(crate::icons::qr_code())
+                        .app_label(t("QR code"))
+                        .on_click(cx.listener(|this, _, window, cx| this.show_invite_qr(window, cx))),
+                )
+                .child(
+                    Button::new("copy-invite")
+                        .outline()
+                        .app_icon(if self.copied { IconName::Check } else { IconName::Copy })
+                        .app_label(if self.copied { t("Copied") } else { t("Copy") })
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_invite(cx))),
+                )
+                .into_any_element(),
+            cx,
+        ));
+
+        let other_devices: Option<Result<Vec<remote::Device>, String>> = self.devices.as_ref().map(|res| {
+            res.as_ref()
+                .map(|devices| {
+                    let mut list: Vec<remote::Device> = devices
+                        .iter()
+                        .filter(|d| !d.is_self && !d.ssh)
+                        .cloned()
+                        .collect();
+                    list.sort_by(|a, b| {
+                        (!a.online(), a.name.to_lowercase()).cmp(&(!b.online(), b.name.to_lowercase()))
+                    });
+                    list
+                })
+                .map_err(Clone::clone)
+        });
+        let device_count = other_devices.as_ref().and_then(|res| res.as_ref().ok()).map_or(0, Vec::len);
+        let devices_title = tf("Connected devices ({n})", &[("n", device_count.to_string())]);
+        let devices_header = div()
+            .mt_6()
+            .mb_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(devices_title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("refresh-devices")
+                            .outline()
+                            .app_icon(IconName::RefreshCw)
+                            .app_label(if measuring { t("Measuring…") } else { t("Refresh") })
+                            .disabled(measuring)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                    )
+                    .child(
+                        Button::new("connect-device")
+                            .outline()
+                            .app_icon(IconName::Plus)
+                            .app_label(t("Connect a device"))
+                            .disabled(self.link.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| this.open_connect(window, cx))),
+                    ),
+            );
+
+        let devices_body: AnyElement = match other_devices {
+            None => Self::card(
+                div().py_3().text_size(TEXT).text_color(theme.muted_foreground).child(t("Loading…")),
                 cx,
-            ));
-        // The machine, then the ways another one connects to it.
+            )
+            .into_any_element(),
+            Some(Err(err)) => Self::error_banner(err, cx).into_any_element(),
+            Some(Ok(devices)) => {
+                if devices.is_empty() {
+                    Self::card(
+                        div()
+                            .py_3()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(if ACCOUNTS {
+                                t("No connected devices yet. Sign in with the same codeany.ai account on another device, or click Connect a device to pair with an authorization code.")
+                            } else {
+                                t("No other devices yet. Copy the authorization code on another machine, then use Connect a device here.")
+                            }),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    Self::card(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(devices.into_iter().enumerate().map(|(ix, device)| self.render_device(ix, device, cx))),
+                        cx,
+                    )
+                    .into_any_element()
+                }
+            }
+        };
+
         div()
-            .child(Self::tab_toolbar(t("This machine's name, account and sharing, and how other devices connect to it.").into(), None, cx))
+            .child(Self::tab_toolbar(
+                t("Sign in with the same codeany.ai account or pair with an authorization code to use agents across your devices.").into(),
+                None,
+                cx,
+            ))
             .child(Self::card(card, cx))
             .child(notes)
-            .child(Self::subheading("Access", cx))
-            .child(Self::card(access, cx))
+            .child(devices_header)
             .when(self.link.is_some(), |this| this.child(div().mt_2().child(self.render_link(window, cx))))
+            .child(devices_body)
             .into_any_element()
     }
 
@@ -3290,54 +3373,6 @@ impl Settings {
                     })),
             )
             .into_any_element()
-    }
-
-    fn render_other_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let measuring = self.measuring;
-        // The toolbar is a row of its own; the list goes under it.
-        let card = div().child(Self::tab_toolbar(
-            t("Devices connected through your account or paired with an authorization code.").into(),
-            Button::new("refresh-devices")
-                .outline()
-                .app_icon(IconName::RefreshCw)
-                .app_label(if measuring { t("Measuring…") } else { t("Refresh") })
-                .disabled(measuring)
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-            cx,
-        ));
-        let _ = window;
-
-        let list: AnyElement = match &self.devices {
-            None => div().py_3().text_size(TEXT).text_color(theme.muted_foreground).child(t("Loading…")).into_any_element(),
-            Some(Err(err)) => Self::error_banner(err.clone(), cx).into_any_element(),
-            Some(Ok(devices)) => {
-                let mut devices: Vec<remote::Device> = devices.iter().filter(|d| !d.is_self).cloned().collect();
-                devices.sort_by(|a, b| {
-                    (!a.online(), a.name.to_lowercase()).cmp(&(!b.online(), b.name.to_lowercase()))
-                });
-                if devices.is_empty() {
-                    div()
-                        .py_3()
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(if ACCOUNTS {
-                            t("No other devices yet. Sign in to the same account on another machine, or \
-                               click Connect a device and paste its authorization code.")
-                        } else {
-                            t("No other devices yet. Copy the authorization code on another machine, then use Connect a device here.")
-                        })
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(devices.into_iter().enumerate().map(|(ix, device)| self.render_device(ix, device, cx)))
-                        .into_any_element()
-                }
-            }
-        };
-        card.child(Self::card(list, cx)).into_any_element()
     }
 
     fn render_link(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

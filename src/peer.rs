@@ -220,6 +220,9 @@ struct PeersFile {
     /// Let other devices run agents and read threads here.
     #[serde(default)]
     share: Option<bool>,
+    /// Device ids known to run the standalone CodeAny server (script-connected).
+    #[serde(default)]
+    servers: std::collections::HashSet<String>,
 }
 
 /// A device asking to connect, until it is accepted or declined here.
@@ -716,6 +719,28 @@ pub fn set_saved_name(name: &str) {
 
 pub fn alias(nex_id: &str) -> Option<String> {
     STATE.lock().unwrap().file.aliases.get(nex_id).cloned()
+}
+
+pub fn is_known_server(id: &str) -> bool {
+    STATE.lock().unwrap().file.servers.contains(id)
+}
+
+pub fn mark_server(id: &str) {
+    if STATE.lock().unwrap().file.servers.contains(id) {
+        return;
+    }
+    with_file(|file| {
+        file.servers.insert(id.to_string());
+    });
+}
+
+pub fn forget_server(id: &str) {
+    if !STATE.lock().unwrap().file.servers.contains(id) {
+        return;
+    }
+    with_file(|file| {
+        file.servers.remove(id);
+    });
 }
 
 /// Name another device here only; an empty name restores its own.

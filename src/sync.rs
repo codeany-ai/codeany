@@ -663,6 +663,9 @@ async fn poll_machine_info(machine: &str, backend: &agl_bridge::Backend) {
     if let Ok(info) = backend.call("machine.info", json!({})).await {
         let version = info["version"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
         let self_update = info["self_update"].as_bool().unwrap_or(false);
+        if self_update {
+            crate::peer::mark_server(machine);
+        }
         STATE.lock().unwrap().device_meta.insert(machine.to_string(), (version, self_update));
     }
 }

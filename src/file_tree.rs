@@ -526,18 +526,36 @@ impl Render for FileTree {
                     .text_color(theme.muted_foreground)
                     .child(div().min_w_0().truncate().child(title)),
             )
-            .when_some(self.notice.clone().filter(|_| self.rows.is_empty()), |this, notice| {
-                this.child(div().px_3().py_2().text_size(TEXT).text_color(theme.muted_foreground).child(notice))
+            .map(|this| {
+                if self.rows.is_empty() {
+                    let message = self
+                        .notice
+                        .clone()
+                        .or_else(|| self.root.is_some().then(|| t("No content yet").into()));
+                    this.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px_6()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .text_center()
+                            .when_some(message, |this, message| this.child(message)),
+                    )
+                } else {
+                    this.child(
+                        uniform_list(
+                            "file-tree",
+                            self.rows.len(),
+                            cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
+                        )
+                        .track_scroll(&self.scroll_handle)
+                        .flex_1()
+                        .pb_4(),
+                    )
+                }
             })
-            .child(
-                uniform_list(
-                    "file-tree",
-                    self.rows.len(),
-                    cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-                )
-                .track_scroll(&self.scroll_handle)
-                .flex_1()
-                .pb_4(),
-            )
     }
 }
