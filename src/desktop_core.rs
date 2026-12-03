@@ -122,6 +122,8 @@ pub struct BotProfile {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -431,10 +433,19 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
             } else {
                 false
             };
+            let set_access = if let Some(access) = profile.access.filter(|a| !a.is_empty()) {
+                bot.access = access;
+                true
+            } else {
+                false
+            };
             let saved = bot.clone();
             e.save_bot(bot, cx);
             if set_model {
                 e.sync_bot_chat_model(&saved, cx);
+            }
+            if set_access {
+                e.sync_bot_chat_access(&saved, cx);
             }
         }
         Action::SaveBot { bot, memory } => {
@@ -673,6 +684,7 @@ macro_rules! preference_fields {
             typography,
             machine,
             enabled_agents,
+            remote_enabled_agents,
             agent_args,
             language,
             flat_project_threads,

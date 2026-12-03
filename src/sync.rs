@@ -42,6 +42,7 @@ use crate::{
     agl_bridge,
     bots::{Bot, Group},
     git,
+    tasks::ScheduledTask,
     threads::{ChatItem, Thread, Workspace, Worktree},
 };
 
@@ -142,6 +143,8 @@ pub enum Incoming {
     Workspaces { machine: String, name: String, list: Vec<Workspace> },
     /// The bots and groups that live on `machine`, as it has them now.
     Bots { machine: String, bots: Vec<Bot>, groups: Vec<Group> },
+    /// The scheduled tasks that live on `machine`, as it has them now.
+    Tasks { machine: String, name: String, tasks: Vec<ScheduledTask> },
     /// Another device asks the window to act on a thread that runs here
     /// (see [`crate::live`]).
     Command { method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>> },
@@ -659,6 +662,23 @@ async fn poll_bots(machine: &str, backend: &agl_bridge::Backend) {
     }
 }
 
+async fn poll_tasks(machine: &str, name: &str, backend: &agl_bridge::Backend) {
+    if let Ok(value) = backend.call("tasks.list", json!({ "all": true })).await
+        && let Ok(tasks) = serde_json::from_value::<Vec<ScheduledTask>>(value)
+    {
+        send(Incoming::Tasks { machine: machine.to_string(), name: name.to_string(), tasks });
+    }
+}
+
+/// Ask `machine` for its current scheduled tasks right away (e.g. after creating
+/// or editing one from this device).
+pub fn refresh_tasks(machine: String, name: String) {
+    agl_bridge::runtime().spawn(async move {
+        let backend = agl_bridge::backend_for(Some(&machine), SERVICE);
+        poll_tasks(&machine, &name, &backend).await;
+    });
+}
+
 async fn poll_machine_info(machine: &str, backend: &agl_bridge::Backend) {
     if let Ok(info) = backend.call("machine.info", json!({})).await {
         let version = info["version"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
@@ -700,10 +720,12 @@ async fn poll() {
                 if !server.core {
                     send(Incoming::MoveToServer { machine: machine.clone() });
                 } else {
+                    let server_name = server.name.clone();
                     if let Ok(list) = serde_json::from_value::<Vec<Workspace>>(list) {
-                        send(Incoming::Workspaces { machine: machine.clone(), name: server.name, list });
+                        send(Incoming::Workspaces { machine: machine.clone(), name: server_name.clone(), list });
                     }
                     poll_bots(&machine, &backend).await;
+                    poll_tasks(&machine, &server_name, &backend).await;
                     poll_machine_info(&machine, &backend).await;
                 }
             }
@@ -734,6 +756,7 @@ async fn poll() {
             }
         }
         poll_bots(&machine, &backend).await;
+        poll_tasks(&machine, &name, &backend).await;
         poll_machine_info(&machine, &backend).await;
         // Its threads arrive as they change. One too old to keep their
         // record shows as needing an update, not as copies.

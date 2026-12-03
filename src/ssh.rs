@@ -436,20 +436,51 @@ fn ssh(server: &Server) -> Command {
     command
 }
 
-/// A shell on server `machine` in `cwd`, for a terminal here: the program,
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn shell_command(server: &Server, cwd: Option<&Path>, bot: Option<&str>, thread: Option<u64>) -> Option<String> {
+    if let Some(cwd) = cwd.filter(|path| !path.as_os_str().is_empty()) {
+        let raw = cwd.to_string_lossy();
+        let (dir, argument) = if raw == "~" {
+            ("$HOME", "")
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            ("$HOME/$1", rest)
+        } else {
+            ("$1", raw.as_ref())
+        };
+        let argument = shell_single_quote(argument);
+        return Some(format!(r#"sh -c 'cd -- "{dir}" && exec "${{SHELL:-/bin/sh}}" -l' sh {argument}"#));
+    }
+    let dir = if let Some(bot) = bot.filter(|id| crate::desktop_core::check_profile_id(id).is_ok()) {
+        format!("$HOME/.codeany/bots/{bot}/workspace")
+    } else if server.core {
+        // The SSH setup starts the core with CODEANY_HOME=$HOME/.codeany.
+        format!("$HOME/.codeany/threads/{}", thread?)
+    } else {
+        format!("$HOME/{REMOTE_DIR}/threads/{}", thread?)
+    };
+    Some(format!(
+        r#"sh -c 'dir="{dir}"; mkdir -p "$dir" && cd -- "$dir" && exec "${{SHELL:-/bin/sh}}" -l'"#
+    ))
+}
+
+/// A shell on server `machine` in `cwd` (or `bot`'s workspace / plain chat
+/// `thread`'s folder when `cwd` is `None`), for a terminal here: the program,
 /// its arguments and its environment.
-pub fn shell(machine: &str, cwd: Option<&Path>, bot: Option<&str>) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
+pub fn shell(
+    machine: &str,
+    cwd: Option<&Path>,
+    bot: Option<&str>,
+    thread: Option<u64>,
+) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
     let server = server_of(machine)?;
     let (mut args, env) = options(&server, true);
     args.push("-t".into());
     args.push(server.destination());
-    if let Some(cwd) = cwd {
-        let dir = cwd.to_string_lossy().replace('\'', "'\\''");
-        args.push(format!("cd '{dir}'; exec \"$SHELL\" -l"));
-    } else if let Some(bot) = bot.filter(|id| crate::desktop_core::check_profile_id(id).is_ok()) {
-        args.push(format!(
-            "dir=\"${{CODEANY_HOME:-$HOME/.codeany}}/bots/{bot}/workspace\"; mkdir -p \"$dir\" && cd \"$dir\"; exec \"$SHELL\" -l"
-        ));
+    if let Some(command) = shell_command(&server, cwd, bot, thread) {
+        args.push(command);
     }
     Some(("ssh".into(), args, env))
 }
@@ -905,6 +936,46 @@ mod tests {
         assert!(has(&args, "BatchMode=no") && has(&args, "PubkeyAuthentication=no") && !has(&args, "BatchMode=yes"));
         assert!(env.iter().any(|(k, v)| k == ASKPASS_SECRET && v == "secret"));
         assert!(env.iter().any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v == "force"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_shell_command_handles_cwd_tilde_bot_and_thread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let core_server = Server { core: true, ..server("host") };
+        let legacy_server = Server { core: false, ..server("host") };
+        let home = std::env::temp_dir().canonicalize().unwrap().join(uuid::Uuid::new_v4().to_string());
+        let project = home.join("work/my app's folder");
+        std::fs::create_dir_all(&project).unwrap();
+        let login_shell = home.join("shell");
+        std::fs::write(&login_shell, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&login_shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |server: &Server, cwd: Option<&Path>, bot: Option<&str>, thread| {
+            std::process::Command::new("sh")
+                .env("HOME", &home)
+                .env("SHELL", &login_shell)
+                .args(["-c", &shell_command(server, cwd, bot, thread).unwrap()])
+                .output()
+                .unwrap()
+        };
+        let cases = [
+            (run(&core_server, Some(&project), Some("bot_123456"), Some(9)), project.clone()),
+            (run(&core_server, Some(Path::new("~/work/my app's folder")), None, None), project),
+            (run(&core_server, Some(Path::new("~")), None, None), home.clone()),
+            (run(&core_server, None, Some("bot_123456"), Some(9)), home.join(".codeany/bots/bot_123456/workspace")),
+            (run(&core_server, None, None, Some(42)), home.join(".codeany/threads/42")),
+            (run(&legacy_server, None, None, Some(42)), home.join(REMOTE_DIR).join("threads/42")),
+        ];
+        let missing = run(&core_server, Some(Path::new("~/missing")), None, None);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        for (output, dir) in cases {
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), dir.to_str().unwrap());
+        }
+        assert!(!missing.status.success());
+        assert_eq!(shell_command(&core_server, None, None, None), None);
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub struct SurfaceContext {
     pub git_root: Option<PathBuf>,
     /// The active bot id when showing a bot conversation.
     pub bot: Option<String>,
+    /// The active plain chat thread id on another device, used to find its working directory.
+    pub thread: Option<u64>,
 }
 
 /// Things a surface asks the host to do.

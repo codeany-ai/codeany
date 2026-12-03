@@ -191,6 +191,11 @@ impl ModelPicker {
             query.set_value("", window, cx);
             query.focus(window, cx);
         });
+        if matches!(self.models.get(&agent), Some(Models::Ready(m)) if m.is_empty())
+            || matches!(self.models.get(&agent), Some(Models::Failed(_)))
+        {
+            self.models.remove(&agent);
+        }
         self.ensure_models(&agent, cx);
         cx.notify();
     }
@@ -210,7 +215,8 @@ impl ModelPicker {
         self.models.insert(agent.to_string(), Models::Loading);
         let id = agent.to_string();
         let machine = self.machine.clone();
-        let models = agl_bridge::backend(machine.as_deref()).list_models(&id);
+        let bin_path = self.agents.iter().find(|a| a.id == id).and_then(|a| a.path.clone());
+        let models = agl_bridge::backend(machine.as_deref()).list_models(&id, bin_path);
         cx.spawn(async move |this, cx| {
             let result = models.await;
             this.update(cx, |this, cx| {
@@ -356,6 +362,9 @@ impl ModelPicker {
 
     fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if let Tab::Agent(agent) = &tab {
+            if matches!(self.models.get(agent), Some(Models::Ready(m)) if m.is_empty()) {
+                self.models.remove(agent);
+            }
             self.ensure_models(agent, cx);
         }
         // Favorites may come from any agent; load their names.
@@ -773,7 +782,30 @@ impl Render for ModelPicker {
                 (_, false, Tab::Favorites) => {
                     empty(t("Star a model to keep it here").into()).into_any_element()
                 }
-                _ => empty(t("This agent lists no models").into()).into_any_element(),
+                (_, false, Tab::Agent(agent)) => {
+                    let agent = agent.clone();
+                    div()
+                        .py_8()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(t("This agent lists no models")),
+                        )
+                        .child(
+                            Button::new("retry-empty-models")
+                                .outline()
+                                .small()
+                                .app_icon(IconName::RefreshCw)
+                                .app_label(t("Try again"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.reload_models(&agent, cx))),
+                        )
+                        .into_any_element()
+                }
             });
         }
         for (ix, row) in rows.iter().enumerate() {

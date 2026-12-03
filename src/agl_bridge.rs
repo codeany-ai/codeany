@@ -278,6 +278,7 @@ pub fn delete_agent(agent: String) -> impl Future<Output = Result<()>> + Send + 
 /// Look at this machine again after an agent CLI was installed, updated or
 /// removed: agl re-reads the PATH a new terminal would get.
 pub async fn reload_environment() {
+    sync_antigravity_auth();
     let _ = backend(None).call("env.reload", json!({})).await;
 }
 
@@ -460,6 +461,235 @@ pub fn set_home() {
     // CLI. CodeAny's helper processes initialize the same brand in main.
     // SAFETY: called once at process startup before creating any threads.
     unsafe { std::env::remove_var("AGL_HOME") };
+    ensure_agent_runtime_env();
+}
+
+/// Default installation directories for CLIs whose installers may not be on a
+/// headless service's PATH (Antigravity, Cursor), beyond what `agl::shellenv`
+/// already checks.
+fn extra_agent_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(not(windows))]
+    {
+        for rel in [
+            ".local/bin",
+            ".antigravity/antigravity/bin",
+            ".antigravity/bin",
+            ".gemini/antigravity/bin",
+            ".gemini/antigravity-cli/bin",
+            ".cursor/bin",
+        ] {
+            dirs.push(home.join(rel));
+        }
+        dirs.push(PathBuf::from("/opt/antigravity/bin"));
+        #[cfg(target_os = "macos")]
+        {
+            dirs.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"));
+            dirs.push(home.join("Applications/Antigravity.app/Contents/Resources/app/bin"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            dirs.push(local.join("Antigravity").join("bin"));
+            dirs.push(local.join("agy").join("bin"));
+            dirs.push(local.join("Programs").join("Antigravity").join("bin"));
+            dirs.push(local.join("Programs").join("cursor").join("resources").join("app").join("bin"));
+        }
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".antigravity").join("antigravity").join("bin"));
+        dirs.push(home.join(".antigravity").join("bin"));
+        dirs.push(home.join(".cursor").join("bin"));
+    }
+    dirs
+}
+
+/// Append `extra` directories to `existing` without duplicating entries or
+/// changing existing precedence.
+fn merge_path_entries(existing: Option<&std::ffi::OsStr>, extra: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let mut entries: Vec<PathBuf> = existing
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let mut changed = false;
+    for dir in extra {
+        if !dir.as_os_str().is_empty() && !entries.contains(dir) {
+            entries.push(dir.clone());
+            changed = true;
+        }
+    }
+    changed.then(|| std::env::join_paths(entries).ok()).flatten()
+}
+
+/// Ensure background services (such as Linux `systemd --user` units) have a
+/// usable `SHELL` for `agl`'s login-shell probe and include Antigravity's
+/// default installation directories on `PATH`.
+/// Must be called once at process startup before spawning worker threads.
+fn ensure_agent_runtime_env() {
+    #[cfg(unix)]
+    if std::env::var_os("SHELL").is_none_or(|s| s.is_empty()) {
+        let detected = unix_login_shell().or_else(|| {
+            ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+        });
+        if let Some(shell) = detected {
+            // SAFETY: called once at process startup before creating any threads.
+            unsafe { std::env::set_var("SHELL", shell) };
+        }
+    }
+    let home = crate::paths::user_home();
+    if !home.as_os_str().is_empty() {
+        let extra = extra_agent_bin_dirs(&home);
+        if let Some(merged) = merge_path_entries(std::env::var_os("PATH").as_deref(), &extra) {
+            // SAFETY: called once at process startup before creating any threads.
+            unsafe { std::env::set_var("PATH", merged) };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_login_shell() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    // SAFETY: called once at startup before any threads exist; `pw_shell` is a
+    // valid NUL-terminated C string when `getpwuid` returns non-null.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr((*pw).pw_shell).to_str().ok()?.trim();
+        let p = PathBuf::from(s);
+        (!s.is_empty() && p.is_file()).then_some(p)
+    }
+}
+
+/// Directories inside `~/.gemini/antigravity-cli` that hold per-session or
+/// runtime state and must stay isolated per `--app-data-dir`.
+const ANTIGRAVITY_SESSION_DIRS: &[&str] = &[
+    "brain",
+    "conversations",
+    "sessions",
+    "logs",
+    "log",
+    "tmp",
+    "temp",
+    "cache",
+    "caches",
+    "code_tracker",
+    "implicit",
+    "annotations",
+    "browser_recordings",
+    "daemon",
+    "run",
+    "locks",
+    "lock",
+    "scratch",
+    "builtin",
+];
+
+fn is_antigravity_session_entry(name: &str, is_dir: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if is_dir {
+        return ANTIGRAVITY_SESSION_DIRS.iter().any(|s| lower == *s);
+    }
+    if matches!(lower.as_str(), "cli.log" | "acp.log" | "daemon.json" | "lock") {
+        return true;
+    }
+    [".log", ".lock", ".sock", ".pid", ".tmp", "-wal", "-shm", "-journal", ".db", ".sqlite", ".sqlite3"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+fn is_antigravity_auth_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["oauth", "auth", "cred", "token", "account", "login", "secret", "key"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Share non-session files (especially terminal OAuth/credential files on
+/// headless Linux servers without a keyring) from `source` into an isolated
+/// `--app-data-dir` `target`.
+fn sync_antigravity_dir(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(source) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(target)?;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else { continue };
+        let src_path = entry.path();
+        let Ok(meta) = std::fs::metadata(&src_path) else { continue };
+        let is_dir = meta.is_dir();
+        if is_antigravity_session_entry(name, is_dir) {
+            continue;
+        }
+        let dst_path = target.join(&name_os);
+        #[cfg(unix)]
+        {
+            if std::fs::read_link(&dst_path).ok().as_deref() == Some(src_path.as_path()) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&dst_path) {
+                Ok(dst_meta) => {
+                    let broken_link = dst_meta.file_type().is_symlink() && !dst_path.exists();
+                    let stale_auth_file = !is_dir
+                        && is_antigravity_auth_entry(name)
+                        && !dst_meta.is_dir();
+                    if broken_link || stale_auth_file {
+                        let _ = std::fs::remove_file(&dst_path);
+                    } else {
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+            let _ = std::os::unix::fs::symlink(&src_path, &dst_path);
+        }
+        #[cfg(not(unix))]
+        {
+            if is_dir {
+                continue;
+            }
+            let should_copy = match std::fs::metadata(&dst_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(dst_meta) if is_antigravity_auth_entry(name) => {
+                    meta.modified().ok() > dst_meta.modified().ok()
+                }
+                _ => false,
+            };
+            if should_copy {
+                let _ = std::fs::copy(&src_path, &dst_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Share the user's terminal `agy` login credentials and config into both of
+/// CodeAny's isolated Antigravity data directories (`antigravity` for sessions
+/// and `antigravity-probe` for model discovery).
+pub(crate) fn sync_antigravity_auth() {
+    let user_home = crate::paths::user_home();
+    if user_home.as_os_str().is_empty() {
+        return;
+    }
+    let gemini = user_home.join(".gemini");
+    let primary = gemini.join("antigravity-cli");
+    let fallback = gemini.join("antigravity");
+    let source = if primary.is_dir() {
+        primary
+    } else if fallback.is_dir() {
+        fallback
+    } else {
+        return;
+    };
+    let agents_root = agl::config::home().join("agents");
+    for name in ["antigravity", "antigravity-probe"] {
+        let _ = sync_antigravity_dir(&source, &agents_root.join(name));
+    }
 }
 
 /// The SDK's private helper modes execute with this product's own macOS
@@ -536,12 +766,14 @@ impl Endpoint {
 struct AgentHost {
     daemon: agl::daemon::EmbeddedDaemon,
     endpoint: Endpoint,
+    auth_sync: tokio::task::JoinHandle<()>,
     #[cfg(target_os = "macos")]
     listener: tokio::task::JoinHandle<()>,
 }
 
 impl AgentHost {
     async fn shutdown(self) {
+        self.auth_sync.abort();
         #[cfg(target_os = "macos")]
         self.listener.abort();
         self.daemon.shutdown().await;
@@ -609,6 +841,7 @@ pub async fn local_endpoint() -> Result<Endpoint> {
     let port = std::env::var("CODEANY_AGL_PORT").ok().and_then(|p| p.parse::<u16>().ok());
     #[cfg(target_os = "macos")]
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port.unwrap_or(0))).await?;
+    sync_antigravity_auth();
     let cfg = agl::config::Config::load()?;
     let opts = agl::daemon::DaemonOptions {
         port: Some(if cfg!(target_os = "macos") { 0 } else { port.unwrap_or(0) }),
@@ -647,9 +880,18 @@ pub async fn local_endpoint() -> Result<Endpoint> {
         });
         (published, listener)
     };
+    let auth_sync = tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            sync_antigravity_auth();
+        }
+    });
     *own = Some(AgentHost {
         daemon: d,
         endpoint: endpoint.clone(),
+        auth_sync,
         #[cfg(target_os = "macos")]
         listener,
     });
@@ -941,6 +1183,9 @@ impl Backend {
 
     /// Installed agents and what agl can do with each.
     pub fn detect(&self) -> impl Future<Output = Result<Vec<AgentInfo>>> + Send + 'static {
+        if self.shared.machine.is_none() {
+            sync_antigravity_auth();
+        }
         let call = self.call("agents.list", json!({}));
         async move {
             let mut agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
@@ -962,18 +1207,34 @@ impl Backend {
         }
     }
 
-    /// Models an agent offers, without starting a conversation.
-    pub fn list_models(&self, agent: &str) -> impl Future<Output = Result<Vec<ModelInfo>>> + Send + 'static {
-        let call = self.call("agents.models", json!({ "agent": agent }));
-        async move {
-            let value = call.await?;
-            Ok(value["models"]
+    /// Models an agent offers, without starting a conversation. Optionally
+    /// takes the detected executable path on the target machine for fallback
+    /// CLI probing (e.g. Cursor CLI).
+    pub fn list_models(
+        &self,
+        agent: &str,
+        bin_path: Option<String>,
+    ) -> impl Future<Output = Result<Vec<ModelInfo>>> + Send + 'static {
+        if self.shared.machine.is_none() && agent_base(agent) == "antigravity" {
+            sync_antigravity_auth();
+        }
+        let shared = self.shared.clone();
+        let agent = agent.to_string();
+        let is_cursor = is_cursor_agent(&agent, bin_path.as_deref());
+        spawn(async move {
+            let value = shared.call("agents.models", json!({ "agent": agent })).await?;
+            let mut models: Vec<ModelInfo> = value["models"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|m| serde_json::from_value(m.clone()).ok())
-                .collect())
-        }
+                .filter_map(|m| serde_json::from_value::<ModelInfo>(m.clone()).ok())
+                .filter_map(sanitize_model_info)
+                .collect();
+            if models.is_empty() && is_cursor {
+                models = probe_cursor_models(&shared, bin_path.as_deref()).await;
+            }
+            Ok(models)
+        })
     }
 
     /// The machine's home directory, where a remote folder picker starts.
@@ -987,6 +1248,37 @@ impl Backend {
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow!("CodeAny there is too old to report its home folder"))
         }
+    }
+
+    /// A bot's default workspace folder on the backend's machine
+    /// (`${CODEANY_HOME:-$HOME/.codeany}/bots/<bot>/workspace`), created if absent.
+    pub fn bot_workspace(&self, bot_id: &str) -> impl Future<Output = Result<PathBuf>> + Send + 'static {
+        let shared = self.shared.clone();
+        let bot = bot_id.to_string();
+        spawn(async move {
+            crate::desktop_core::check_profile_id(&bot)?;
+            let cmd = format!(
+                "dir=\"${{CODEANY_HOME:-$HOME/.codeany}}/bots/{bot}/workspace\"; mkdir -p \"$dir\" && printf '%s' \"$dir\""
+            );
+            if let Ok(out) = shared
+                .call("exec", json!({ "command": cmd, "timeout_ms": 10_000 }))
+                .await
+                && out["exit_code"].as_i64() == Some(0)
+            {
+                let path = out["stdout"].as_str().unwrap_or_default().trim();
+                if !path.is_empty() {
+                    return Ok(PathBuf::from(path));
+                }
+            }
+            // Fallback for remote devices without `/bin/sh` (e.g. Windows).
+            let info = shared.call("machine.info", json!({})).await?;
+            let home = info["home"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow!("CodeAny there is too old to report its home folder"))?;
+            Ok(home.join(".codeany").join("bots").join(&bot).join("workspace"))
+        })
     }
 
     /// The folders in `dir`, by name, on the backend's machine.
@@ -1035,6 +1327,9 @@ impl Backend {
     ) -> impl Future<Output = Result<SessionMeta>> + Send + 'static {
         let shared = self.shared.clone();
         spawn(async move {
+            if shared.machine.is_none() && agent_base(&opts.agent) == "antigravity" {
+                sync_antigravity_auth();
+            }
             let meta: SessionMeta = serde_json::from_value(
                 shared
                     .call(
@@ -1156,6 +1451,266 @@ impl Backend {
         self.shared.subs.lock().unwrap().remove(&session_id);
         self.send("session.close", json!({ "session_id": session_id }));
     }
+}
+
+fn is_cursor_agent(agent: &str, bin_path: Option<&str>) -> bool {
+    if agent.eq_ignore_ascii_case("cursor") || agent_base(agent).eq_ignore_ascii_case("cursor") {
+        return true;
+    }
+    if agent_protocol(agent) == Some(agl::agents::Protocol::Cursor) {
+        return true;
+    }
+    bin_path.is_some_and(|p| {
+        std::path::Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.contains("cursor-agent") || lower == "agent" || lower == "agent.exe" || lower == "agent.cmd"
+            })
+    })
+}
+
+/// Remove ANSI CSI/OSC escape sequences (color, bold, cursor-hide, clear-line).
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for ch in chars.by_ref() {
+                        if ch == '\x07' || (prev_esc && ch == '\\') {
+                            break;
+                        }
+                        prev_esc = ch == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\x00' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn sanitize_model_info(mut model: ModelInfo) -> Option<ModelInfo> {
+    model.id = strip_ansi(&model.id).trim().to_string();
+    model.name = strip_ansi(&model.name).trim().to_string();
+    model.description = strip_ansi(&model.description).trim().to_string();
+    if model.id.is_empty() || model.id.contains(char::is_whitespace) {
+        return None;
+    }
+    if model.name.is_empty() {
+        model.name = model.id.clone();
+    }
+    Some(model)
+}
+
+fn clean_cursor_model_name(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_default = lower.contains("(default)")
+        || lower.contains(", default)")
+        || lower.contains("(current, default)")
+        || lower.contains("(default, current)")
+        || lower.contains("[default]");
+    let mut name = trimmed.to_string();
+    for suffix in [
+        "(current, default)",
+        "(default, current)",
+        "(default)",
+        "(current)",
+        "[default]",
+        "[current]",
+    ] {
+        if name.to_ascii_lowercase().ends_with(suffix) {
+            let cut = name.len() - suffix.len();
+            name = name[..cut].trim_end().to_string();
+        }
+    }
+    (name, is_default)
+}
+
+fn is_valid_cursor_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains(char::is_whitespace)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+        && id.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn parse_cursor_models(raw: &str) -> Vec<ModelInfo> {
+    let stripped = strip_ansi(raw);
+    let trimmed = stripped.trim();
+    // Handle JSON output if a Cursor CLI build supports it.
+    if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        let arr = val.as_array().or_else(|| val.get("models").and_then(Value::as_array));
+        if let Some(arr) = arr {
+            let parsed: Vec<ModelInfo> = arr
+                .iter()
+                .filter_map(|m| {
+                    if let Some(id) = m.as_str() {
+                        sanitize_model_info(ModelInfo {
+                            id: id.into(),
+                            name: id.into(),
+                            description: String::new(),
+                            efforts: Vec::new(),
+                            default: false,
+                        })
+                    } else {
+                        serde_json::from_value::<ModelInfo>(m.clone())
+                            .ok()
+                            .and_then(sanitize_model_info)
+                    }
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+
+    let mut out: Vec<ModelInfo> = Vec::new();
+    for raw_line in stripped.lines() {
+        // Spinners overwrite via `\r` before printing the real line.
+        let line = raw_line
+            .rsplit('\r')
+            .find(|part| !part.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("available models")
+            || lower.starts_with("loading")
+            || lower.starts_with("tip:")
+            || lower.starts_with("use ")
+            || lower.starts_with("run ")
+            || lower.starts_with("no models")
+            || lower.starts_with("error")
+            || lower.starts_with("usage:")
+            || line.chars().all(|c| matches!(c, '-' | '=' | '─' | '═' | ' '))
+        {
+            continue;
+        }
+        let has_bullet = ["* ", "- ", "• ", "> ", "› ", "❯ ", "✓ ", "✔ "]
+            .iter()
+            .any(|prefix| line.starts_with(prefix));
+        let body = line
+            .trim_start_matches(['*', '>', '•', '›', '❯', '✓', '✔', '-', ' '])
+            .trim();
+        if body.is_empty() {
+            continue;
+        }
+
+        let parsed = if let Some((id, rest)) = body
+            .split_once(" - ")
+            .or_else(|| body.split_once(" – "))
+            .or_else(|| body.split_once(" — "))
+        {
+            let id = id.trim();
+            is_valid_cursor_model_id(id).then(|| (id, rest.trim()))
+        } else if let Some((id, rest)) = body.split_once('\t').or_else(|| body.split_once("  ")) {
+            let id = id.trim();
+            let looks_like_slug = id == "auto" || id.contains('-') || id.contains('.') || id.contains('/');
+            (looks_like_slug && is_valid_cursor_model_id(id)).then(|| (id, rest.trim()))
+        } else if has_bullet {
+            // Grok-style bullet lists: `- default`, `* grok-4.7 (default)`, `- grok-4.6`.
+            let (id, rest) = body
+                .split_once(char::is_whitespace)
+                .map(|(a, b)| (a.trim(), b.trim()))
+                .unwrap_or((body, ""));
+            let valid_tail = rest.is_empty() || rest.starts_with('(') || rest.starts_with('[');
+            (valid_tail && is_valid_cursor_model_id(id)).then_some((id, rest))
+        } else {
+            None
+        };
+
+        let Some((id, rest)) = parsed else { continue };
+        if out.iter().any(|m| m.id == id) {
+            continue;
+        }
+        let (name, default) = clean_cursor_model_name(rest);
+        out.push(ModelInfo {
+            id: id.to_string(),
+            name: if name.is_empty() { id.to_string() } else { name },
+            description: String::new(),
+            efforts: Vec::new(),
+            default,
+        });
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    out
+}
+
+/// Fallback when `agl`'s built-in `agents.models` returns empty for Cursor
+/// (e.g. ANSI/spinner output, `--list-models`, custom binary path, or copied profile).
+async fn probe_cursor_models(shared: &Arc<Shared>, bin_path: Option<&str>) -> Vec<ModelInfo> {
+    let mut bins: Vec<&str> = Vec::new();
+    if let Some(p) = bin_path.filter(|p| !p.trim().is_empty()) {
+        bins.push(p);
+    }
+    for fallback in ["cursor-agent", "agent"] {
+        if !bins.contains(&fallback) {
+            bins.push(fallback);
+        }
+    }
+    let env = json!({
+        "NO_COLOR": "1",
+        "FORCE_COLOR": "0",
+        "CLICOLOR": "0",
+        "TERM": "dumb",
+    });
+    for bin in bins {
+        for flag in ["models", "--list-models"] {
+            let Ok(out) = shared
+                .call(
+                    "exec",
+                    json!({
+                        "argv": [bin, flag],
+                        "env": env,
+                        "timeout_ms": 25_000,
+                    }),
+                )
+                .await
+            else {
+                continue;
+            };
+            let stdout = out["stdout"].as_str().unwrap_or_default();
+            let models = parse_cursor_models(stdout);
+            if !models.is_empty() {
+                return models;
+            }
+            let stderr = out["stderr"].as_str().unwrap_or_default();
+            let models = parse_cursor_models(stderr);
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
+    Vec::new()
 }
 
 impl Shared {
@@ -1538,5 +2093,120 @@ mod live_tests {
             println!("\n---");
         }
         shutdown();
+    }
+}
+
+#[cfg(test)]
+mod antigravity_compat_tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_paths_append_without_shadowing_existing_path() {
+        let home = PathBuf::from("/home/alice");
+        let extra = extra_agent_bin_dirs(&home);
+        assert!(extra.contains(&home.join(".local/bin")));
+        assert!(extra.contains(&home.join(".antigravity/antigravity/bin")));
+        assert!(extra.contains(&home.join(".antigravity/bin")));
+        assert!(extra.contains(&home.join(".cursor/bin")));
+
+        let existing = std::env::join_paths([PathBuf::from("/custom/bin"), home.join(".local/bin")]).unwrap();
+        let merged = merge_path_entries(Some(existing.as_os_str()), &extra).unwrap();
+        let list: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(list[0], PathBuf::from("/custom/bin"));
+        assert_eq!(list[1], home.join(".local/bin"));
+        assert_eq!(list.iter().filter(|p| *p == &home.join(".local/bin")).count(), 1);
+        assert!(list.contains(&home.join(".antigravity/antigravity/bin")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_auth_sync_links_credentials_and_keeps_sessions_isolated() {
+        let root = std::env::temp_dir().join(format!("codeany-agy-sync-{}", uuid::Uuid::new_v4().simple()));
+        let src = root.join("gemini-antigravity-cli");
+        let dst = root.join("codeany-antigravity");
+        std::fs::create_dir_all(src.join("brain/conv-1")).unwrap();
+        std::fs::create_dir_all(src.join("logs")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("antigravity-oauth-token"), "fresh-token").unwrap();
+        std::fs::write(src.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        std::fs::write(src.join("cli.log"), "noise").unwrap();
+        std::fs::write(src.join("state.db"), "db").unwrap();
+        // Simulate a stale unauthenticated file previously written in the isolated dir.
+        std::fs::write(dst.join("antigravity-oauth-token"), "").unwrap();
+
+        sync_antigravity_dir(&src, &dst).unwrap();
+
+        // Auth file was replaced by a symlink to the terminal login.
+        assert_eq!(
+            std::fs::read_link(dst.join("antigravity-oauth-token")).unwrap(),
+            src.join("antigravity-oauth-token"),
+        );
+        assert_eq!(std::fs::read_to_string(dst.join("antigravity-oauth-token")).unwrap(), "fresh-token");
+        // Settings are shared.
+        assert_eq!(
+            std::fs::read_link(dst.join("settings.json")).unwrap(),
+            src.join("settings.json"),
+        );
+        // Session/runtime entries stay isolated.
+        assert!(!dst.join("brain").exists());
+        assert!(!dst.join("logs").exists());
+        assert!(!dst.join("cli.log").exists());
+        assert!(!dst.join("state.db").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_model_parser_handles_ansi_spinners_bullets_and_tables() {
+        let sample = concat!(
+            "\x1b[?25l⠋ Loading models...\r\x1b[2K\x1b[1mAvailable models\x1b[0m\n",
+            "\x1b[36mauto\x1b[0m                  - Auto (current, default)\n",
+            "  * \x1b[1mcomposer-2.5\x1b[0m - Composer 2.5\n",
+            "  > grok-4.6 - Grok 4.6\n",
+            "  claude-opus-5.5   Claude Opus 5.5\n",
+            "  gemini-4-neon – Gemini 4 Neon\n",
+            "Tip: Use --model <id> to pick a model\n",
+        );
+        let models = parse_cursor_models(sample);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["auto", "composer-2.5", "grok-4.6", "claude-opus-5.5", "gemini-4-neon"],
+        );
+        assert_eq!(models[0].name, "Auto");
+        assert!(models[0].default);
+        assert_eq!(models[1].name, "Composer 2.5");
+        assert_eq!(models[3].name, "Claude Opus 5.5");
+        assert_eq!(models[4].name, "Gemini 4 Neon");
+
+        // Grok-style bullet output (`- id`, `* id (default)`), without ` - ` separators.
+        let grok_style = concat!(
+            "Available models:\n",
+            "  - default\n",
+            "  * grok-4.7 (default)\n",
+            "  - grok-4.6\n",
+            "  - composer-2.5\n",
+            "  - Run cursor-agent login to sign in\n",
+        );
+        let grok_models = parse_cursor_models(grok_style);
+        let grok_ids: Vec<&str> = grok_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(grok_ids, vec!["default", "grok-4.7", "grok-4.6", "composer-2.5"]);
+        assert!(grok_models[1].default);
+        assert_eq!(grok_models[1].name, "grok-4.7");
+    }
+
+    #[test]
+    fn sanitize_model_info_strips_ansi_from_remote_agl_output() {
+        let dirty = ModelInfo {
+            id: "\x1b[36mclaude-opus-5\x1b[0m".into(),
+            name: "\x1b[1mClaude Opus 5\x1b[0m".into(),
+            description: String::new(),
+            efforts: Vec::new(),
+            default: false,
+        };
+        let clean = sanitize_model_info(dirty).unwrap();
+        assert_eq!(clean.id, "claude-opus-5");
+        assert_eq!(clean.name, "Claude Opus 5");
     }
 }

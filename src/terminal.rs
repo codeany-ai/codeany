@@ -21,6 +21,7 @@ use alacritty_terminal::{
     tty,
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb},
 };
+use anyhow::Context as _;
 use futures::{SinkExt as _, StreamExt as _, channel::mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use gpui_kit::component::ActiveTheme as _;
@@ -224,12 +225,18 @@ impl TerminalView {
         Ok(Self::build(term, Link::Local(notifier), size, rx, cx))
     }
 
-    /// A shell in `cwd` (or `bot`'s workspace when `cwd` is `None`) on another
-    /// device. It opens at once and says so in the terminal when that device
-    /// cannot be reached.
-    pub fn remote(machine: String, cwd: Option<PathBuf>, bot: Option<String>, cx: &mut App) -> Entity<Self> {
+    /// A shell in `cwd` (or `bot`'s workspace / plain chat `thread`'s folder
+    /// when `cwd` is `None`) on another device. It opens at once and says so in
+    /// the terminal when that device cannot be reached.
+    pub fn remote(
+        machine: String,
+        cwd: Option<PathBuf>,
+        bot: Option<String>,
+        thread: Option<u64>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         // A server reached over SSH: its shell is `ssh` itself, run here.
-        if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref(), bot.as_deref()) {
+        if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref(), bot.as_deref(), thread) {
             if let Ok(view) = Self::local(None, Some(tty::Shell::new(program, args)), env, cx) {
                 return view;
             }
@@ -249,8 +256,27 @@ impl TerminalView {
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
         let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let device = crate::remote::name_of(&machine);
+        let chat = thread.filter(|_| cwd.is_none() && bot.is_none()).map(|id| (machine.clone(), id));
+        let resolve_cwd = async move {
+            let Some((machine, id)) = chat else { return Ok(cwd) };
+            // Use the same directory as the agent and the existing PTY open message.
+            let reply = crate::agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE)
+                .call("threads.dir", serde_json::json!({ "id": id }))
+                .await?;
+            let path = reply["path"].as_str().filter(|p| !p.is_empty()).context("The device did not return the chat directory")?;
+            Ok(Some(PathBuf::from(path)))
+        };
         let connect = async move { crate::agl_bridge::open(Some(&machine), crate::pty_host::SERVICE).await };
-        crate::agl_bridge::runtime().spawn(run_remote(connect, device, cwd, bot, size, term.clone(), listener, from_view));
+        crate::agl_bridge::runtime().spawn(run_remote(
+            connect,
+            device,
+            resolve_cwd,
+            bot,
+            size,
+            term.clone(),
+            listener,
+            from_view,
+        ));
         Self::build(term, Link::Remote(to_remote), size, rx, cx)
     }
 
@@ -599,7 +625,7 @@ impl Drop for TerminalView {
 async fn run_remote(
     connect: impl Future<Output = anyhow::Result<crate::remote::Ws>>,
     device: String,
-    cwd: Option<PathBuf>,
+    resolve_cwd: impl Future<Output = anyhow::Result<Option<PathBuf>>>,
     bot: Option<String>,
     size: TermSize,
     term: Arc<FairMutex<Term<Listener>>>,
@@ -629,6 +655,7 @@ async fn run_remote(
     };
 
     let opened = async {
+        let cwd = resolve_cwd.await?;
         let ws = connect.await?;
         let (mut sink, mut stream) = ws.split();
         let open = json!({ "open": { "cwd": cwd, "bot": bot, "cols": size.columns, "rows": size.lines } });
@@ -1000,6 +1027,7 @@ mod remote_tests {
     /// service: what is typed runs there and what it prints shows here.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_remote_shell_draws_into_the_terminal() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
         let size = TermSize { columns: 100, lines: 30, cell_width: px(8.), cell_height: px(16.) };
         let (tx, mut events) = mpsc::unbounded();
         let listener = Listener(tx);
@@ -1010,14 +1038,25 @@ mod remote_tests {
             let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
             anyhow::Ok(Box::new(ws) as crate::remote::Ws)
         };
-        let task = tokio::spawn(run_remote(connect, "mini".into(), None, None, size, term.clone(), listener, from_view));
+        let task = tokio::spawn(run_remote(
+            connect,
+            "mini".into(),
+            std::future::ready(Ok(Some(cwd.clone()))),
+            None,
+            size,
+            term.clone(),
+            listener,
+            from_view,
+        ));
 
         to_remote.send(RemoteMsg::Resize { cols: 100, rows: 30 }).unwrap();
-        to_remote.send(RemoteMsg::Input(b"echo remote-$((40+2))\r".to_vec())).unwrap();
+        to_remote.send(RemoteMsg::Input(b"pwd; echo remote-$((40+2))\r".to_vec())).unwrap();
         let drawn = async {
             while !screen(&term).contains("remote-42") {
                 events.next().await.expect("the shell is still there");
             }
+            let contents = screen(&term);
+            assert!(contents.contains(cwd.to_str().unwrap()), "{contents}");
             to_remote.send(RemoteMsg::Input(b"exit\r".to_vec())).unwrap();
             while !matches!(events.next().await, Some(TermEvent::Exit)) {}
         };
@@ -1034,7 +1073,17 @@ mod remote_tests {
         let term = Arc::new(FairMutex::new(Term::new(term::Config::default(), &size, listener.clone())));
         let (_to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let connect = async { Err(anyhow::anyhow!("unknown service 'codeany.pty'")) };
-        run_remote(connect, "mini".into(), None, None, size, term.clone(), listener, from_view).await;
+        run_remote(
+            connect,
+            "mini".into(),
+            std::future::ready(Ok(None)),
+            None,
+            size,
+            term.clone(),
+            listener,
+            from_view,
+        )
+        .await;
         let mut exited = false;
         while let Ok(event) = events.try_recv() {
             exited |= matches!(event, TermEvent::Exit);

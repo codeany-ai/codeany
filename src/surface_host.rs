@@ -126,6 +126,7 @@ impl SurfaceHost {
         project: Option<PathBuf>,
         project_folder: Option<PathBuf>,
         bot: Option<String>,
+        thread: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -135,10 +136,10 @@ impl SurfaceHost {
             } else {
                 project.as_deref().and_then(|p| git::toplevel(None, p))
             };
-            self.set_context(SurfaceContext { machine, project, project_folder, git_root, bot }, window, cx);
+            self.set_context(SurfaceContext { machine, project, project_folder, git_root, bot, thread }, window, cx);
             return;
         };
-        if self.ctx.machine == machine && self.ctx.project == project && self.ctx.bot == bot {
+        if self.ctx.machine == machine && self.ctx.project == project && self.ctx.bot == bot && self.ctx.thread == thread {
             if self.ctx.project_folder != project_folder {
                 self.set_context(SurfaceContext { project_folder, ..self.ctx.clone() }, window, cx);
             }
@@ -148,7 +149,7 @@ impl SurfaceHost {
         // hear of it when it is known.
         let is_bot = bot.is_some();
         self.set_context(
-            SurfaceContext { machine, project: project.clone(), project_folder, git_root: None, bot },
+            SurfaceContext { machine, project: project.clone(), project_folder, git_root: None, bot, thread },
             window,
             cx,
         );
@@ -206,7 +207,8 @@ impl SurfaceHost {
     }
 
     fn index_of(&self, id: &str) -> Option<usize> {
-        self.open.iter().position(|o| o.extension.manifest().id == id)
+        // Named terminal tabs are dedicated to commands or agent sessions.
+        self.open.iter().position(|o| o.extension.manifest().id == id && o.title.is_none())
     }
 
     /// Show a surface, opening it if needed. Returns whether it is shown.
@@ -302,7 +304,8 @@ impl SurfaceHost {
     /// For ⌘J and the like: show the surface, or hide the panel if it is
     /// already what the panel shows.
     pub fn toggle(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let showing = self.is_visible() && self.active.and_then(|ix| self.open.get(ix)).is_some_and(|o| o.extension.manifest().id == id);
+        let showing = self.is_visible()
+            && self.active.and_then(|ix| self.open.get(ix)).is_some_and(|o| o.extension.manifest().id == id && o.title.is_none());
         if showing {
             self.set_visible(false, window, cx);
         } else {

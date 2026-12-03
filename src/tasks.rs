@@ -406,7 +406,9 @@ pub struct RunContext {
     pub project: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(default)]
     pub agent: String,
+    #[serde(default)]
     pub access: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -495,8 +497,14 @@ pub struct ScheduledTask {
     /// (shown in it, but not remembering it), a new topic of the bot's chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
+    #[serde(default)]
     pub context: RunContext,
+    #[serde(default)]
     pub created_at: i64,
+    /// The device that owns and schedules this task; `None` is this device.
+    /// Mirrored remote tasks live only in memory while their device is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// The next run, while enabled and one is due some time.
     #[serde(default)]
     pub next_run_at: Option<i64>,
@@ -527,6 +535,7 @@ impl ScheduledTask {
             fresh: false,
             context,
             created_at: Local::now().timestamp(),
+            device: None,
             next_run_at: None,
             last_run_at: None,
             last_status: RunStatus::Never,
@@ -547,6 +556,14 @@ impl ScheduledTask {
     /// Whether it shows among a thread's tasks: bound to it (or to its bot,
     /// or its group, when it is their chat), or the thread is one of its runs.
     pub fn concerns(&self, thread: &Thread) -> bool {
+        let same_device = match (&self.device, &thread.machine) {
+            (None, machine) => crate::threads::kept_here(machine.as_deref()),
+            (Some(device), Some(machine)) => device == machine,
+            (Some(_), None) => false,
+        };
+        if !same_device {
+            return false;
+        }
         let goes_there = match &self.target {
             Target::NewThread => false,
             Target::Thread(id) => *id == thread.id,
@@ -581,6 +598,8 @@ impl ScheduledTask {
             "owner": self.owner,
             "target": self.target,
             "fresh": self.fresh,
+            "context": self.context,
+            "created_at": self.created_at,
             "next_run_at": self.next_run_at,
             "next_run_local": self.next_run_at.and_then(format_local_rfc3339),
             "last_run_at": self.last_run_at,
@@ -792,5 +811,41 @@ mod tests {
         let at_local = Schedule::parse(Kind::At, &future.format("%Y-%m-%d %H:%M").to_string(), None).unwrap();
         assert_eq!(at_local.kind, Kind::At);
         assert!(Schedule::parse(Kind::At, "2020-01-01 09:00", None).is_err());
+    }
+
+    #[test]
+    fn remote_task_views_deserialize_and_match_only_their_devices_threads() {
+        // Simulates an older remote device's `tasks.list` response that omits `context` and `created_at`.
+        let legacy_view = serde_json::json!({
+            "id": "task_remote_1",
+            "title": "Tell a joke every 5m",
+            "prompt": "Tell me a joke",
+            "enabled": true,
+            "schedule": { "kind": "every", "expr": "5m" },
+            "missed": "once",
+            "target": { "kind": "thread", "thread": 77 },
+            "fresh": false,
+            "next_run_at": 1_800_000_000i64,
+            "last_status": "never",
+            "run_count": 0
+        });
+        let mut remote_task: ScheduledTask = serde_json::from_value(legacy_view).unwrap();
+        remote_task.device = Some("mini".into());
+        remote_task.context.machine = Some("mini".into());
+
+        let mut mini_thread = Thread::new(None, "antigravity".into(), "full".into());
+        mini_thread.id = 77;
+        mini_thread.machine = Some("mini".into());
+        assert!(remote_task.concerns(&mini_thread));
+
+        // Same numeric thread id on local or another device must not match.
+        let mut local_thread = Thread::new(None, "antigravity".into(), "full".into());
+        local_thread.id = 77;
+        assert!(!remote_task.concerns(&local_thread));
+
+        let mut alius_thread = Thread::new(None, "antigravity".into(), "full".into());
+        alius_thread.id = 77;
+        alius_thread.machine = Some("alius".into());
+        assert!(!remote_task.concerns(&alius_thread));
     }
 }

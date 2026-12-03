@@ -63,16 +63,24 @@ impl Settings {
         self.select_section(Section::Tasks, cx);
     }
 
+    pub(crate) fn show_tasks_for(&mut self, device: Option<String>, cx: &mut Context<Self>) {
+        self.task_device = device;
+        self.select_section(Section::Tasks, cx);
+    }
+
     /// Start a task: one that continues `thread`, or one that starts a
     /// thread each run with the composer's current choices.
     pub(crate) fn new_task(&mut self, thread: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         self.select_section(Section::Tasks, cx);
         let Some(panel) = self.agent_panel.upgrade() else { return };
-        let Some(context) = panel.read(cx).task_context(thread) else {
+        let Some(context) = panel.read(cx).task_context_for_device(thread, self.task_device.as_deref()) else {
             self.task_error = Some(t("Pick an agent in the composer first.").into());
             cx.notify();
             return;
         };
+        if self.task_device != context.machine {
+            self.task_device = context.machine.clone();
+        }
         // Made in a bot's or a group's chat, it talks to the bot or the group.
         let target = thread.map_or(Target::NewThread, |id| panel.read(cx).task_target_for(id));
         let task = ScheduledTask::new(
@@ -102,12 +110,15 @@ impl Settings {
             let panel = panel.read(cx);
             let id = match task.target {
                 Target::Thread(id) => Some(id),
-                // The thread open, unless it is a bot's or a group's chat:
-                // a task goes to those as to the bot or the group.
+                // The thread open, unless it is a bot's or a group's chat or
+                // belongs to a different device.
                 Target::NewThread => panel
                     .thread_tasks()
                     .map(|(id, _)| id)
-                    .filter(|id| matches!(panel.task_target_for(*id), Target::Thread(_))),
+                    .filter(|id| {
+                        matches!(panel.task_target_for(*id), Target::Thread(_))
+                            && panel.thread_machine(*id) == task.context.machine
+                    }),
                 Target::Bot(_) | Target::Group(_) => None,
             };
             id.and_then(|id| panel.thread_title(id).map(|title| (id, title)))

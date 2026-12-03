@@ -266,6 +266,11 @@ pub struct AgentPanel {
     /// The answer last copied, to show a check.
     copied: Option<(u64, usize)>,
     composer: Entity<TextareaState>,
+    /// Whether `composer` is configured to start at a single row (for bot chats).
+    composer_single_line: bool,
+    /// Whether the bot composer has expanded from its single-line pill into a
+    /// multi-line card. Latched across soft-wrap width changes to avoid flicker.
+    bot_composer_expanded: bool,
     /// Files attached to the composer, sent with the next message.
     attachments: Vec<PathBuf>,
     git_project: Option<(Option<String>, PathBuf)>,
@@ -477,6 +482,8 @@ impl AgentPanel {
             worked: HashSet::new(),
             copied: None,
             composer,
+            composer_single_line: false,
+            bot_composer_expanded: false,
             attachments: Vec::new(),
             git_project: None,
             project_git: None,
@@ -1278,6 +1285,10 @@ impl AgentPanel {
         self.s().thread(id).filter(|t| t.can_open_chat()).map(|t| t.title.clone())
     }
 
+    pub(crate) fn thread_machine(&self, id: u64) -> Option<String> {
+        self.s().thread(id).and_then(|t| t.machine.clone())
+    }
+
     /// Where a task made in thread `id` sends its runs: a bot's chat to the
     /// bot, a group's to the group (their chats run no agent of their own),
     /// any other thread to itself.
@@ -1328,15 +1339,79 @@ impl AgentPanel {
         })
     }
 
+    /// What a task made for `device` starts its threads with: `thread`'s own
+    /// choices, or the composer's choices when `device` matches it, or that
+    /// device's defaults.
+    pub(crate) fn task_context_for_device(&self, thread: Option<u64>, device: Option<&str>) -> Option<RunContext> {
+        if thread.is_some() || device == self.machine.as_deref() {
+            return self.task_context(thread);
+        }
+        let s = self.s();
+        let enabled = s.store.enabled_agents_for(device);
+        let key = device.map(str::to_owned);
+        let agent = s
+            .agents_cache
+            .get(&key)
+            .and_then(|r| r.as_deref().ok())
+            .and_then(|list| {
+                list.iter()
+                    .find(|a| a.available && enabled.contains(&a.id))
+                    .or_else(|| list.iter().find(|a| a.available))
+                    .map(|a| a.id.clone())
+            })
+            .or_else(|| enabled.first().cloned())
+            .or_else(|| self.agent.clone())?;
+        let machine = device.map(str::to_owned);
+        let machine_name = device.map(|id| s.machine_name(id, None));
+        let project = device
+            .and_then(|id| s.store.remote_dirs.get(id).cloned())
+            .or_else(|| {
+                s.store
+                    .workspaces
+                    .iter()
+                    .find(|w| w.device.as_deref() == device)
+                    .and_then(|w| w.projects.first().cloned())
+            });
+        let workspace = s
+            .store
+            .workspaces
+            .iter()
+            .find(|w| w.device.as_deref() == device)
+            .map(|w| w.id.clone());
+        Some(RunContext {
+            machine,
+            machine_name,
+            project,
+            workspace,
+            agent,
+            access: self.access.clone(),
+            model: None,
+            effort: None,
+            worktree: false,
+            reuse_worktree: None,
+            start_branch: None,
+        })
+    }
+
     /// "Codex · GPT-5 · Mac mini · codeany-desktop · New worktree".
     pub(crate) fn task_context_label(&self, context: &RunContext, cx: &App) -> String {
-        let agent = self
-            .local_agents()
-            .and_then(|agents| agents.into_iter().find(|a| a.id == context.agent).map(|a| a.name))
-            .unwrap_or_else(|| agent_name(&context.agent));
-        let mut parts = vec![agent];
-        if context.model.is_some() {
-            parts.push(self.model_label(&context.agent, context.model.as_deref(), cx));
+        let mut parts = Vec::new();
+        if !context.agent.is_empty() {
+            let agent = self
+                .s()
+                .agents_cache
+                .get(&context.machine)
+                .and_then(|r| r.as_deref().ok())
+                .and_then(|agents| agents.iter().find(|a| a.id == context.agent).map(|a| a.name.clone()))
+                .or_else(|| {
+                    self.local_agents()
+                        .and_then(|agents| agents.into_iter().find(|a| a.id == context.agent).map(|a| a.name))
+                })
+                .unwrap_or_else(|| agent_name(&context.agent));
+            parts.push(agent);
+            if context.model.is_some() {
+                parts.push(self.model_label(&context.agent, context.model.as_deref(), cx));
+            }
         }
         parts.push(match context.machine.as_deref() {
             Some(machine) => self.machine_name(machine, context.machine_name.as_deref()),
@@ -1414,16 +1489,22 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Whether an agent is offered for threads (Settings → Agents).
+    /// Whether an agent is offered for threads on this device (Settings → Agents).
     pub fn agent_enabled(&self, agent: &str) -> bool {
-        self.s().store.enabled_agents.iter().any(|a| a == agent)
+        self.agent_enabled_on(None, agent)
+    }
+
+    /// Whether an agent is offered for threads on `machine` (`None` is this device).
+    pub fn agent_enabled_on(&self, machine: Option<&str>, agent: &str) -> bool {
+        self.s().store.is_agent_enabled_for(machine, agent)
     }
 
     pub fn set_agent_enabled(&mut self, agent: &str, enabled: bool, cx: &mut Context<Self>) {
-        self.sm().store.enabled_agents.retain(|a| a != agent);
-        if enabled {
-            self.sm().store.enabled_agents.push(agent.to_string());
-        }
+        self.set_agent_enabled_on(None, agent, enabled, cx);
+    }
+
+    pub fn set_agent_enabled_on(&mut self, machine: Option<&str>, agent: &str, enabled: bool, cx: &mut Context<Self>) {
+        self.sm().store.set_agent_enabled_for(machine, agent, enabled);
         self.s().store.save();
         // Every window's picker offers what is on now.
         self.hub.update(cx, |hub, cx| hub.announce(HubEvent::AgentsChanged, cx));
@@ -1512,7 +1593,7 @@ impl AgentPanel {
         let agents = self.s().agents_cache.get(&machine).cloned();
         self.agents = agents;
         if let Some(Ok(agents)) = &self.agents {
-            let enabled = self.s().store.enabled_agents.clone();
+            let enabled = self.s().store.enabled_agents_for(machine.as_deref()).to_vec();
             let usable = |a: &AgentInfo| a.available && enabled.contains(&a.id);
             // The next new thread's agent must be one installed and enabled there.
             if machine == self.machine && self.agent.as_deref().is_none_or(|id| !agents.iter().any(|a| a.id == id && usable(a))) {
@@ -1709,6 +1790,7 @@ impl AgentPanel {
                         agent: Some(agent.clone()),
                         model: model.clone(),
                         effort: thread.effort.clone(),
+                        access: None,
                     },
                 ))
             });
@@ -1769,6 +1851,12 @@ impl AgentPanel {
         self.s().store.bot(id).cloned()
     }
 
+    /// A plain chat on another device needs its thread id to find its working directory there.
+    pub(crate) fn active_remote_chat_thread_id(&self) -> Option<u64> {
+        let thread = self.active_thread()?;
+        (thread.machine.is_some() && thread.project.is_none() && !thread.is_bot_space()).then_some(thread.id)
+    }
+
     pub(crate) fn active_bot_workspace(&self) -> Option<crate::threads::Workspace> {
         let bot = self.active_bot()?;
         let s = self.s();
@@ -1825,7 +1913,8 @@ impl AgentPanel {
             Some(t) if t.is_bot_chat() => {
                 let detected = self.agents.as_ref().and_then(|r| r.as_deref().ok());
                 let state = self.s();
-                private_chat_selection(t, detected, &state.store.enabled_agents, state.store.agent.as_deref())
+                let enabled = state.store.enabled_agents_for(t.machine.as_deref());
+                private_chat_selection(t, detected, enabled, state.store.agent.as_deref())
             }
             Some(t) => (Some(t.agent.clone()), t.model.clone(), t.effort.clone()),
             None => (self.agent.clone(), self.model.clone(), self.effort.clone()),
@@ -1847,8 +1936,14 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn set_access(&mut self, access: &str, cx: &mut Context<Self>) {
-        if !self.active_thread().is_some_and(|thread| thread.is_bot_chat()) {
+    pub(crate) fn active_bot_access(&self) -> Option<String> {
+        let thread = self.active_thread()?;
+        thread.is_bot_chat().then(|| thread.access.clone())
+    }
+
+    pub(crate) fn set_access(&mut self, access: &str, cx: &mut Context<Self>) {
+        let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
+        if !private_chat {
             self.access = access.to_string();
             self.sm().store.access = access.to_string();
         }
@@ -1856,6 +1951,28 @@ impl AgentPanel {
         if let Some(id) = self.active {
             if let Some(mut thread) = self.thread_mut(id) {
                 thread.access = access.to_string();
+            }
+        }
+        if private_chat {
+            let bot_update = self.active_thread().and_then(|thread| {
+                let bot = self.s().store.bot(thread.bot.as_deref()?)?.clone();
+                Some((
+                    bot.id,
+                    crate::desktop_core::BotProfile {
+                        name: bot.name,
+                        avatar: bot.avatar,
+                        description: bot.description,
+                        agent: None,
+                        model: None,
+                        effort: None,
+                        access: Some(access.to_string()),
+                    },
+                ))
+            });
+            if let Some((bot_id, profile)) = bot_update {
+                self.hub.update(cx, |hub, cx| {
+                    let _ = hub.edit_bot_profile(&bot_id, profile, cx);
+                });
             }
         }
         self.s().store.save();
@@ -1886,6 +2003,8 @@ impl AgentPanel {
             Some(ChatItem::TurnEnd { usage: Some(usage), .. }) => Some((end, *usage, crate::threads::cache_miss(items, end))),
             _ => None,
         });
+        let answer = answer.filter(|text| !text.trim().is_empty());
+        let has_actions = usage.is_some() || answer.is_some();
         div()
             .mt(layout::SPACE_1)
             .flex()
@@ -1893,29 +2012,37 @@ impl AgentPanel {
             .gap(layout::SPACE_2)
             .text_size(TEXT)
             .text_color(theme.muted_foreground)
-            .when_some(answer.filter(|text| !text.trim().is_empty()), |row, text| {
-                let copied = self.copied == Some(key);
+            .when(has_actions, |row| {
                 row.child(
-                    Button::new(("copy-answer", key.1))
-                        .ghost()
-                        .size(layout::CONTROL)
-                        .w(layout::CONTROL)
-                        .h(layout::CONTROL)
-                        .p_0()
-                        .text_color(theme.muted_foreground)
-                        .app_icon(if copied { IconName::Check } else { IconName::Copy })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            this.copied = Some(key);
-                            cx.notify();
-                        }))
-                        .app_tooltip(t("Copy")),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(layout::SPACE_1)
+                        .when_some(usage, |this, (end, usage, miss)| {
+                            this.child(render_turn_usage(end, usage, miss, cx))
+                        })
+                        .when_some(answer, |this, text| {
+                            let copied = self.copied == Some(key);
+                            this.child(
+                                Button::new(("copy-answer", key.1))
+                                    .ghost()
+                                    .size(layout::CONTROL)
+                                    .w(layout::CONTROL)
+                                    .h(layout::CONTROL)
+                                    .p_0()
+                                    .text_color(theme.muted_foreground)
+                                    .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                        this.copied = Some(key);
+                                        cx.notify();
+                                    }))
+                                    .app_tooltip(t("Copy")),
+                            )
+                        }),
                 )
             })
             .when_some(at, |this, at| this.child(clock_time(at)))
-            .when_some(usage, |this, (end, usage, miss)| {
-                this.child(render_turn_usage(end, usage, miss, cx))
-            })
             .into_any_element()
     }
 
@@ -1924,17 +2051,23 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Items laid out with tool runs grouped. `open_groups` opens groups by
-    /// default (inside a fold); `live` opens only the newest one.
+    /// Items laid out with tool runs grouped. While `live`, the active tool
+    /// run opens in tail mode so ongoing work stays visible without flooding
+    /// the view, and folds automatically once the next message or thought starts.
     fn render_blocks(
         &self,
         thread_id: u64,
         items: &[ChatItem],
         ixs: &[usize],
         at_top: bool,
+        live: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let blocks = group_items(items, ixs);
+        let block_count = blocks.len();
+        let live_tail_ix = live
+            .then(|| ixs.iter().rev().copied().find(|&ix| !is_hidden(&items[ix])))
+            .flatten();
         let is_step_block = |block: &Block| match block {
             Block::Group(_) => true,
             Block::Gallery(_) => false,
@@ -1942,7 +2075,7 @@ impl AgentPanel {
         };
         let mut previous_step: Option<bool> = None;
         let mut out = Vec::new();
-        for block in blocks {
+        for (block_ix, block) in blocks.into_iter().enumerate() {
             let step = is_step_block(&block);
             let gap = match previous_step {
                 None if at_top => px(0.),
@@ -1952,14 +2085,18 @@ impl AgentPanel {
             };
             previous_step = Some(step);
             let element = match block {
-                Block::Single(ix) => self.render_item(thread_id, ix, &items[ix], cx),
+                Block::Single(ix) => self.render_item(thread_id, ix, &items[ix], live_tail_ix == Some(ix), cx),
                 Block::Gallery(ixs) => self.render_gallery(items, &ixs, cx),
                 Block::Group(ixs) => {
                     let key = (thread_id, ixs[0]);
-                    // Folded until opened, even while the turn runs: a long
-                    // turn reads as its messages with one line per run of tools.
-                    let open = self.groups.get(&key).copied().unwrap_or(false);
-                    self.render_group(thread_id, items, ixs, open, cx)
+                    let has_running = ixs.iter().any(|&ix| {
+                        matches!(&items[ix], ChatItem::Tool { status: ToolStatus::Running, .. })
+                    });
+                    let active_live = live && (block_ix + 1 == block_count || has_running);
+                    let user_choice = self.groups.get(&key).copied();
+                    let open = user_choice.unwrap_or(active_live);
+                    let auto_tail = open && user_choice.is_none() && active_live;
+                    self.render_group(thread_id, items, ixs, open, auto_tail, cx)
                 }
             };
             out.push(div().mt(gap).child(element).into_any_element());
@@ -1976,8 +2113,6 @@ impl AgentPanel {
             1 => t("Generated image").to_string(),
             n => tf("Generated {n} images", &[("n", n.to_string())]),
         };
-        // Two fit side by side in a typical panel; more get smaller.
-        let side = px(if images.len() <= 2 { 320. } else { 220. });
         div()
             .min_w_0()
             .flex()
@@ -1994,26 +2129,14 @@ impl AgentPanel {
                     .child(Icon::new(IconName::Image).size(ICON))
                     .child(label),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(layout::SPACE_2)
-                    .children(images.into_iter().enumerate().map(|(n, path)| {
-                        let open = path.clone();
-                        div()
-                            .id(("gallery-image", ixs[0] * 64 + n))
-                            .size(side)
-                            .flex_none()
-                            .rounded(layout::RADIUS)
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border)
-                            .cursor_pointer()
-                            .child(img(path).size_full().object_fit(ObjectFit::Contain))
-                            .on_click(move |_, _, cx| cx.open_with_system(&open))
-                    })),
-            )
+            .child(render_message_attachments(
+                "gallery-image",
+                ixs[0],
+                &images,
+                false,
+                (380., 300.),
+                &theme,
+            ))
             .into_any_element()
     }
 
@@ -2024,19 +2147,71 @@ impl AgentPanel {
         items: &[ChatItem],
         ixs: Vec<usize>,
         open: bool,
+        auto_tail: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const LIVE_GROUP_TAIL: usize = 6;
         let theme = cx.theme().clone();
         let (summary, failed, icon) = summarize_group(items, &ixs);
         let running = ixs.iter().any(|&ix| {
             matches!(&items[ix], ChatItem::Tool { status: ToolStatus::Running, .. })
         });
         let key = (thread_id, ixs[0]);
-        let children: Vec<AnyElement> = ixs
+        let visible: Vec<usize> = ixs
             .iter()
-            .filter(|&&ix| !is_hidden(&items[ix]))
-            .map(|&ix| self.render_item(thread_id, ix, &items[ix], cx))
+            .copied()
+            .filter(|&ix| !is_hidden(&items[ix]))
             .collect();
+        let (hidden_earlier, shown_ixs): (usize, Vec<usize>) =
+            if open && auto_tail && visible.len() > LIVE_GROUP_TAIL {
+                let tail_start = visible.len() - LIVE_GROUP_TAIL;
+                let shown: Vec<usize> = visible
+                    .iter()
+                    .enumerate()
+                    .filter(|&(pos, &ix)| {
+                        pos >= tail_start
+                            || matches!(&items[ix], ChatItem::Tool { status: ToolStatus::Running, .. })
+                    })
+                    .map(|(_, &ix)| ix)
+                    .collect();
+                (visible.len().saturating_sub(shown.len()), shown)
+            } else if open {
+                (0, visible)
+            } else {
+                (0, Vec::new())
+            };
+        let mut children: Vec<AnyElement> = Vec::with_capacity(shown_ixs.len() + usize::from(hidden_earlier > 0));
+        if hidden_earlier > 0 {
+            let label = if hidden_earlier == 1 {
+                t("Show 1 earlier step").to_string()
+            } else {
+                tf("Show {n} earlier steps", &[("n", hidden_earlier.to_string())])
+            };
+            children.push(
+                div()
+                    .id(("tool-group-earlier", ixs[0]))
+                    .h(layout::CONTROL)
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_2)
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground.opacity(0.75))
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child(Icon::new(IconName::ChevronRight).size(ICON).flex_none())
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.groups.insert(key, true);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        children.extend(
+            shown_ixs
+                .into_iter()
+                .map(|ix| self.render_item(thread_id, ix, &items[ix], false, cx)),
+        );
         div()
             .flex()
             .flex_col()
@@ -2775,6 +2950,11 @@ impl AgentPanel {
         self.workspace.clone()
     }
 
+    pub(crate) fn active_workspace(&self) -> Option<Ref<'_, crate::threads::Workspace>> {
+        let id = self.workspace.as_deref()?;
+        Ref::filter_map(self.s(), |s| s.store.workspaces.iter().find(|ws| ws.id == id)).ok()
+    }
+
     /// How many conversations are in workspace `id`.
     pub(crate) fn workspace_thread_count(&self, id: &str) -> usize {
         let s = self.s();
@@ -2867,7 +3047,7 @@ impl AgentPanel {
     /// is another one.
     pub fn render_workspace_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let ws = self.s().store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()).cloned();
+        let ws = self.active_workspace();
         let title = ws.as_ref().map(|w| w.title.clone()).unwrap_or_else(remote::this_name);
         let icon = ws.as_ref().and_then(|w| w.icon.clone());
         let menu = self.workspace_menu.clone();
@@ -3178,7 +3358,7 @@ impl AgentPanel {
                         .px(layout::SIDEBAR_ROW_INSET)
                         .py_1()
                         .text_size(TEXT)
-                        .text_color(theme.muted_foreground.opacity(0.7))
+                        .text_color(theme.muted_foreground)
                         .child(t("Open a folder to start a project")),
                 );
             }
@@ -3399,11 +3579,11 @@ impl AgentPanel {
 
     // ---- Conversation -------------------------------------------------------
 
-    pub fn render_chat(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.report();
         // A bot's private chat and a group chat share the conversation view.
         if let Some(id) = self.active_thread().filter(|t| t.group.is_some()).map(|t| t.id) {
-            return self.render_group_chat(id, cx);
+            return self.render_group_chat(id, window, cx);
         }
         let (id, target) = {
             let thread = self.active_thread()
@@ -3430,7 +3610,7 @@ impl AgentPanel {
         self.poll_project_git(target, cx);
         let theme = cx.theme().clone();
         let Some(id) = id else {
-            return self.render_empty(cx);
+            return self.render_empty(window, cx);
         };
         self.sync_chat_rows(id);
 
@@ -3445,6 +3625,9 @@ impl AgentPanel {
             }),
         )
         .size_full();
+
+        let active_thread = self.active_thread().map(|t| t.clone());
+        let composer = self.render_composer(active_thread.as_ref(), window, cx);
 
         div()
             .size_full()
@@ -3499,7 +3682,7 @@ impl AgentPanel {
                     .px(layout::SPACE_6)
                     .pb(layout::SPACE_4)
                     .flex_none()
-                    .child(self.render_composer(self.active_thread().as_deref(), cx)),
+                    .child(composer),
             )
             .into_any_element()
     }
@@ -3739,7 +3922,14 @@ impl AgentPanel {
             })
             .collect();
         if running {
-            sigs.push(u64::MAX - 1);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let status = s
+                .notes
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| live_turn_status(&thread.items, turns.last(), self.project.as_deref()));
+            (u64::MAX - 1, status).hash(&mut h);
+            sigs.push(h.finish());
         }
         sigs.push(u64::MAX);
         Some((turns, sigs))
@@ -3760,21 +3950,23 @@ impl AgentPanel {
         let running = self.s().running.contains(&thread.id);
         let Some(turn) = self.chat_turns.get(n) else {
             if running && n == self.chat_turns.len() {
+                let status = self
+                    .s()
+                    .notes
+                    .get(&thread.id)
+                    .cloned()
+                    .unwrap_or_else(|| live_turn_status(&thread.items, self.chat_turns.last(), self.project.as_deref()));
                 return row
                     .child(
                         div()
                             .mt(px(16.))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .text_size(TEXT)
                             .text_color(cx.theme().muted_foreground)
-                            .child(
-                                ShimmerText::new(
-                                    self.s().notes
-                                        .get(&thread.id)
-                                        .cloned()
-                                        .unwrap_or_else(|| t("Working…").into()),
-                                )
-                                .id("working"),
-                            ),
+                            .child(ShimmerText::new(status).id("working")),
                     )
                     .into_any_element();
             }
@@ -3788,7 +3980,7 @@ impl AgentPanel {
             row = row.child(
                 div()
                     .when(!first, |this| this.mt(px(40.)))
-                    .child(self.render_item(thread.id, user, &thread.items[user], cx)),
+                    .child(self.render_item(thread.id, user, &thread.items[user], false, cx)),
             );
             first = false;
         }
@@ -3831,7 +4023,7 @@ impl AgentPanel {
             // In progress: everything in order, the newest steps open.
             let mut ixs: Vec<usize> = turn.work.iter().chain(&turn.visible).copied().collect();
             ixs.sort_unstable();
-            row = row.children(self.render_blocks(thread.id, &thread.items, &ixs, first, cx));
+            row = row.children(self.render_blocks(thread.id, &thread.items, &ixs, first, live, cx));
         } else {
             // Done: the work folds under "Worked for …"; the answer stays.
             let key = (thread.id, turn.work[0]);
@@ -3860,9 +4052,9 @@ impl AgentPanel {
                     })),
             );
             if open {
-                row = row.children(self.render_blocks(thread.id, &thread.items, &turn.work, false, cx));
+                row = row.children(self.render_blocks(thread.id, &thread.items, &turn.work, false, false, cx));
             }
-            row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, cx));
+            row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, false, cx));
         }
         row
     }
@@ -4036,7 +4228,7 @@ impl AgentPanel {
         )
     }
 
-    fn render_empty(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.follow_workspace_device();
         if let Some(notice) = self.render_device_notice(false, cx) {
             return notice;
@@ -4064,12 +4256,19 @@ impl AgentPanel {
                     .mt(px(28.))
                     .w_full()
                     .max_w(layout::NEW_CHAT_COMPOSER_MAX)
-                    .child(self.render_composer(None, cx)),
+                    .child(self.render_composer(None, window, cx)),
             )
             .into_any_element()
     }
 
-    fn render_item(&self, thread_id: u64, ix: usize, item: &ChatItem, cx: &mut Context<Self>) -> AnyElement {
+    fn render_item(
+        &self,
+        thread_id: u64,
+        ix: usize,
+        item: &ChatItem,
+        streaming: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = (thread_id, ix);
         let expanded = self.expanded.contains(&key);
@@ -4118,33 +4317,14 @@ impl AgentPanel {
                     )
                 })
                 .when(!message.images.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .max_w(relative(0.82))
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap(layout::SPACE_2)
-                            .children(message.images.iter().enumerate().map(|(n, path)| {
-                                let open_path = path.clone();
-                                div()
-                                    .id(("user-image", ix * 64 + n))
-                                    .rounded(layout::RADIUS)
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .cursor_pointer()
-                                    .map(|this| {
-                                        if is_image_path(path) {
-                                            this.child(img(path.clone()).max_w(px(240.)).max_h(px(180.)))
-                                        } else {
-                                            this.h(px(32.)).max_w(px(260.)).px(px(10.)).bg(theme.secondary)
-                                                .child(file_label(path, &theme))
-                                        }
-                                    })
-                                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
-                            })),
-                    )
+                    this.child(render_message_attachments(
+                        "user-image",
+                        ix,
+                        &message.images,
+                        true,
+                        (360., 260.),
+                        &theme,
+                    ))
                 })
                 .when(!message.text.is_empty(), |this| {
                     this.child(
@@ -4210,7 +4390,7 @@ impl AgentPanel {
             // Saved before errors like this were caught when the turn ended.
             ChatItem::Assistant(text) if crate::threads::provider_error(text).is_some() => {
                 let message = crate::threads::provider_error(text).unwrap_or_default();
-                self.render_item(thread_id, ix, &ChatItem::Error(message), cx)
+                self.render_item(thread_id, ix, &ChatItem::Error(message), false, cx)
             }
             ChatItem::Assistant(text) => {
                 let text = without_control_lines(text);
@@ -4233,7 +4413,7 @@ impl AgentPanel {
                     .into_any_element()
             }
             ChatItem::Thinking(text) => {
-                let preview: String = text.lines().next().unwrap_or("").chars().take(120).collect();
+                let preview = thinking_preview(text, streaming);
                 div()
                     .min_w_0()
                     .flex()
@@ -4263,6 +4443,9 @@ impl AgentPanel {
                                         .text_color(theme.muted_foreground.opacity(0.7))
                                         .child(preview),
                                 )
+                            })
+                            .when(streaming, |this| {
+                                this.child(Spinner::new().with_size(crate::style::size::icon_pixels(cx)))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(key, cx))),
                     )
@@ -4308,15 +4491,22 @@ impl AgentPanel {
                     Some(t) if remote => t.project.as_deref(),
                     _ => member_root.as_deref().or(self.project.as_deref()),
                 };
-                let (icon, text) = tool_line(title, detail.as_deref(), running, base);
+                let (canonical_title, canonical_detail) = canonical_tool(title, detail.as_deref());
+                let (icon, text) = tool_line(canonical_title, canonical_detail, running, base);
                 let code = code.as_ref().or_else(|| title.contains('\n').then_some(title));
                 let has_output = output.as_ref().is_some_and(|o| !o.trim().is_empty())
                     || code.is_some()
                     || !images.is_empty();
-                let path = path.as_ref().filter(|_| !remote).map(|p| {
+                let inferred_path = path.clone().or_else(|| {
+                    matches!(canonical_title, "Read" | "Edit" | "View image")
+                        .then_some(canonical_detail)
+                        .flatten()
+                        .map(PathBuf::from)
+                });
+                let path = inferred_path.as_ref().filter(|_| !remote).map(|p| {
                     member_root.as_ref().map_or_else(|| p.clone(), |root| root.join(p))
                 });
-                let generated = title == "Generate image";
+                let generated = canonical_title == "Generate image";
                 let images = if generated { generated_images(item) } else { images.clone() };
                 let shots = images.len();
                 div()
@@ -4368,7 +4558,7 @@ impl AgentPanel {
                                 // agent looking around (`git status` outside a
                                 // repo, a glob with no match): worth a note, not
                                 // an alarm. Other tools failing is.
-                                let command = title == "Run";
+                                let command = canonical_title == "Run";
                                 this.child(
                                     div()
                                         .flex_none()
@@ -4494,7 +4684,18 @@ impl AgentPanel {
                                 this.answer(thread_id, request_id.clone(), decision, cx)
                             }))
                     };
+                    let duplicate_detail = detail.as_deref().is_some_and(|d| d.trim() == title.trim());
+                    let heading = if duplicate_detail {
+                        t("Allow running this command?").to_string()
+                    } else if title.ends_with('?') {
+                        title.clone()
+                    } else {
+                        tf("Allow {title}?", &[("title", title.clone())])
+                    };
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .gap(layout::SPACE_2)
@@ -4505,27 +4706,35 @@ impl AgentPanel {
                         .bg(theme.warning.opacity(0.06))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap(layout::SPACE_2)
                                 .text_size(TEXT)
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(Icon::new(IconName::ShieldQuestionMark).size(ICON).text_color(theme.warning))
-                                .child(if title.ends_with('?') {
-                                    title.clone()
-                                } else {
-                                    tf("Allow {title}?", &[("title", title.clone())])
-                                }),
+                                .child(
+                                    Icon::new(IconName::ShieldQuestionMark)
+                                        .size(ICON)
+                                        .flex_none()
+                                        .mt(px(2.))
+                                        .text_color(theme.warning),
+                                )
+                                .child(div().flex_1().min_w_0().overflow_hidden().child(heading)),
                         )
                         .when_some(detail.clone(), |this, detail| {
                             this.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .px(layout::ROW_INSET)
                                     .py(px(6.))
                                     .rounded(layout::RADIUS)
                                     .bg(theme.secondary)
                                     .font_family(theme.mono_font_family.clone())
                                     .text_size(TEXT)
+                                    .line_height(relative(1.5))
                                     .child(detail),
                             )
                         })
@@ -5042,11 +5251,22 @@ impl AgentPanel {
             Some(thread) => {
                 let machine = thread.machine.clone()?;
                 let folder = match &thread.worktree {
-                    Some(worktree) => worktree.checkout_dir.clone(),
+                    Some(worktree) => worktree
+                        .checkout_dir
+                        .clone()
+                        .or_else(|| thread.project.as_deref().map(|project| worktree.dir_for(project)))
+                        .or_else(|| (!worktree.path.as_os_str().is_empty()).then(|| worktree.path.clone()))
+                        .or_else(|| thread.project.clone()),
                     None => thread
                         .project
                         .clone()
-                        .or_else(|| thread.group.as_ref().and_then(|g| g.folder.clone())),
+                        .or_else(|| thread.group.as_ref().and_then(|g| g.folder.clone()))
+                        .or_else(|| {
+                            thread
+                                .bot
+                                .as_deref()
+                                .and_then(|id| self.s().store.bot(id).and_then(|b| b.folder.clone()))
+                        }),
                 };
                 Some((machine, folder))
             }
@@ -5058,14 +5278,16 @@ impl AgentPanel {
         }
     }
 
-    fn render_composer(&self, thread: Option<&Thread>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_composer(&mut self, thread: Option<&Thread>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         // A group chat runs no agent of its own: its bots work, each in its
         // own thread, and anything written goes to all of them.
         let group = thread.filter(|t| t.group.is_some());
         let picked_bot = thread.is_none().then(|| self.active_picked_bot()).flatten();
-        let show_agent_controls = !thread.is_some_and(Thread::is_group_chat) && picked_bot.is_none();
-        let show_model_picker = show_agent_controls && !thread.is_some_and(Thread::is_bot_chat);
+        let is_bot_composer = thread.is_some_and(|t| t.is_bot_chat() || t.is_group_chat());
+        let show_agent_controls = !is_bot_composer && picked_bot.is_none();
+        let show_model_picker = show_agent_controls;
+        self.sync_composer_for_mode(thread, is_bot_composer, window, cx);
         let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
         let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
         let composer = self.composer.read(cx).value();
@@ -5259,9 +5481,10 @@ impl AgentPanel {
                 menu
             });
 
+        let action_size = if is_bot_composer { px(32.) } else { layout::CONTROL };
         let action = div()
             .id("composer-action")
-            .size(layout::CONTROL)
+            .size(action_size)
             .flex_none()
             .flex()
             .items_center()
@@ -5357,177 +5580,100 @@ impl AgentPanel {
                     )
             });
 
-        let input_box = div()
-            .id("composer")
-            .w_full()
-            .min_w_0()
-            .rounded(layout::BUBBLE_RADIUS)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .shadow_sm()
-            .p(layout::SPACE_3)
-            .flex()
-            .flex_col()
-            .gap(layout::SPACE_2)
-            .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
-            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.attach_files([file.path.clone()], cx);
-                this.focus_composer(window, cx);
-            }))
-            .when(!self.attachments.is_empty(), |this| {
-                this.child(
+        let attachments_view = (!self.attachments.is_empty()).then(|| self.render_composer_attachments(&theme, cx));
+        let input_box = if is_bot_composer {
+            let expanded = self.update_bot_composer_expanded(&composer, cx);
+            self.render_bot_composer_box(expanded, attachments_view, action, will_queue && can_send, &theme, cx)
+        } else {
+            div()
+                .id("composer")
+                .w_full()
+                .min_w_0()
+                .rounded(layout::BUBBLE_RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_sm()
+                .p(layout::SPACE_3)
+                .flex()
+                .flex_col()
+                .gap(layout::SPACE_2)
+                .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
+                .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
+                    this.attach_files([file.path.clone()], cx);
+                    this.focus_composer(window, cx);
+                }))
+                .children(attachments_view)
+                .child(
+                    div()
+                        .text_size(TEXT)
+                        // The textarea pads its text on every side and offers no
+                        // way to turn that off; step out by as much, so the text
+                        // sits the box's own padding from its edges, like the
+                        // attachments and buttons do. On the left it stays in
+                        // line with the "+" glyph below, which its button and
+                        // icon inset by about 4px; the top keeps the same gap
+                        // to the box's edge as the left (the line's own leading
+                        // already makes up most of it).
+                        .ml(-gpui_kit::component::Size::default().input_px() + px(4.))
+                        .mr(-gpui_kit::component::Size::default().input_px())
+                        .mt(-gpui_kit::component::Size::default().input_py() + px(2.))
+                        .child({
+                            let panel = cx.entity().downgrade();
+                            Textarea::new(&self.composer).text_size(TEXT)
+                                .appearance(false)
+                                .bordered(false)
+                                .on_paste(move |item, _, cx| {
+                                    panel.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
+                                })
+                        }),
+                )
+                .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap(layout::SPACE_2)
-                        .children(self.attachments.iter().enumerate().map(|(ix, path)| {
-                            let open_path = path.clone();
-                            let remove = cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.remove_attachment(ix, cx)
-                            });
-                            // A file that is not an image: a compact chip,
-                            // its name and an × always there.
-                            if !is_image_path(path) {
-                                return div()
-                                    .id(("attachment", ix))
-                                    .h(px(32.))
-                                    .max_w(px(240.))
-                                    .pl(layout::SPACE_2)
-                                    .pr(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .rounded(layout::RADIUS)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.secondary)
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(theme.secondary_hover))
-                                    .child(file_label(path, &theme))
-                                    .child(
-                                        div()
-                                            .id(("remove-attachment", ix))
-                                            .flex_none()
-                                            .size(px(20.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(4.))
-                                            .text_color(theme.muted_foreground)
-                                            .hover(|this| this.bg(theme.foreground.opacity(0.08)).text_color(theme.foreground))
-                                            .child(Icon::new(IconName::X).size(px(12.)))
-                                            .on_click(remove),
-                                    )
-                                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
-                                    .into_any_element();
-                            }
-                            div()
-                                .id(("attachment", ix))
-                                .group("attachment")
-                                .relative()
-                                .size(px(64.))
-                                .rounded(layout::RADIUS)
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(theme.border)
-                                .cursor_pointer()
-                                .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
-                                .on_click(move |_, _, cx| cx.open_with_system(&open_path))
-                                .child(
-                                    div()
-                                        .id(("remove-attachment", ix))
-                                        .absolute()
-                                        .top(px(3.))
-                                        .right(px(3.))
-                                        .size(rems(1.5))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(theme.foreground.opacity(0.7))
-                                        .invisible()
-                                        .group_hover("attachment", |this| this.visible())
-                                        .child(
-                                            Icon::new(IconName::X)
-                                                .size(ICON)
-                                                .text_color(theme.background),
-                                        )
-                                        .on_click(remove),
-                                )
-                                .into_any_element()
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .text_size(TEXT)
-                    // The textarea pads its text on every side and offers no
-                    // way to turn that off; step out by as much, so the text
-                    // sits the box's own padding from its edges, like the
-                    // attachments and buttons do. On the left it stays in
-                    // line with the "+" glyph below, which its button and
-                    // icon inset by about 4px; the top keeps the same gap
-                    // to the box's edge as the left (the line's own leading
-                    // already makes up most of it).
-                    .ml(-gpui_kit::component::Size::default().input_px() + px(4.))
-                    .mr(-gpui_kit::component::Size::default().input_px())
-                    .mt(-gpui_kit::component::Size::default().input_py() + px(2.))
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        Textarea::new(&self.composer).text_size(TEXT)
-                            .appearance(false)
-                            .bordered(false)
-                            .on_paste(move |item, _, cx| {
-                                panel.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
-                            })
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_1)
-                    // Icon buttons have room around their glyphs; pull them
-                    // left by that, so the glyph lines up with the text.
-                    // (Not down: the round send button on the right is drawn
-                    // to its edge and already keeps the box's padding.)
-                    .ml(px(-5.))
-                    // One "+" in every composer; what it adds is in its menu.
-                    // Files for an agent on another machine are copied there
-                    // when the message is sent.
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        crate::style::chrome_button("composer-add")
-                            .app_icon(IconName::Plus)
-                            .text_color(theme.muted_foreground)
-                            .dropdown_menu(move |menu, _, _| {
-                                let panel = panel.clone();
-                                menu.item(
-                                    crate::style::menu_item_with_icon(t("Upload attachment"), IconName::Paperclip)
-                                        .on_click(move |_, window, cx| {
-                                            panel.update(cx, |this, cx| this.attach_images(window, cx)).ok();
-                                        }),
-                                )
-                            })
-                    })
-                    .when(show_agent_controls, |this| this.child(access_picker))
-                    .child(div().flex_1())
-                    .when(will_queue && can_send, |this| {
-                        this.child(
-                            div()
-                                .mr_2()
-                                .text_size(TEXT)
+                        .items_center()
+                        .gap(layout::SPACE_1)
+                        // Icon buttons have room around their glyphs; pull them
+                        // left by that, so the glyph lines up with the text.
+                        // (Not down: the round send button on the right is drawn
+                        // to its edge and already keeps the box's padding.)
+                        .ml(px(-5.))
+                        // One "+" in every composer; what it adds is in its menu.
+                        // Files for an agent on another machine are copied there
+                        // when the message is sent.
+                        .child({
+                            let panel = cx.entity().downgrade();
+                            crate::style::chrome_button("composer-add")
+                                .app_icon(IconName::Plus)
                                 .text_color(theme.muted_foreground)
-                                .child(t("Enter to queue")),
-                        )
-                    })
-                    .when(show_model_picker, |this| {
-                        this.child(agent_picker).child(div().w(layout::SPACE_1))
-                    })
-                    .child(action),
-            );
+                                .dropdown_menu(move |menu, _, _| {
+                                    let panel = panel.clone();
+                                    menu.item(
+                                        crate::style::menu_item_with_icon(t("Upload attachment"), IconName::Paperclip)
+                                            .on_click(move |_, window, cx| {
+                                                panel.update(cx, |this, cx| this.attach_images(window, cx)).ok();
+                                            }),
+                                    )
+                                })
+                        })
+                        .when(show_agent_controls, |this| this.child(access_picker))
+                        .child(div().flex_1())
+                        .when(will_queue && can_send, |this| {
+                            this.child(
+                                div()
+                                    .mr_2()
+                                    .text_size(TEXT)
+                                    .text_color(theme.muted_foreground)
+                                    .child(t("Enter to queue")),
+                            )
+                        })
+                        .when(show_model_picker, |this| {
+                            this.child(agent_picker).child(div().w(layout::SPACE_1))
+                        })
+                        .child(action),
+                )
+                .into_any_element()
+        };
 
         let divider = || div().w(px(1.)).h(px(14.)).mx_1().bg(theme.border);
         let context_bar = div()
@@ -5565,6 +5711,316 @@ impl AgentPanel {
             .children(stale_notice)
             .child(input_box)
             .when(!bar_empty, |this| this.child(context_bar))
+            .into_any_element()
+    }
+
+    /// Match the shared textarea's minimum row count and placeholder to whether
+    /// it is serving a bot conversation (single-line pill) or a normal chat.
+    fn sync_composer_for_mode(
+        &mut self,
+        thread: Option<&Thread>,
+        is_bot_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_single_line != is_bot_composer {
+            self.composer_single_line = is_bot_composer;
+            if !is_bot_composer {
+                self.bot_composer_expanded = false;
+            }
+            let min_rows = if is_bot_composer { 1 } else { 2 };
+            self.composer.update(cx, |composer, cx| composer.set_auto_grow(min_rows, 12, cx));
+        }
+        let placeholder: SharedString = if is_bot_composer {
+            let name = thread.and_then(|t| {
+                t.bot
+                    .as_deref()
+                    .and_then(|id| self.s().store.bot(id).map(|b| b.name.clone()))
+                    .or_else(|| {
+                        let title = display_title(&t.title);
+                        (!title.is_empty()).then_some(title)
+                    })
+            });
+            match name {
+                Some(name) => tf("Message {name}", &[("name", name)]).into(),
+                None => t("Ask anything, or describe a change to make").into(),
+            }
+        } else {
+            t("Ask anything, or describe a change to make").into()
+        };
+        if self.composer.read(cx).presentation().placeholder().as_ref() != placeholder.as_ref() {
+            self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, window, cx));
+        }
+    }
+
+    /// Track whether the bot composer should show as a single-line pill or an
+    /// expanded multi-line card.
+    fn update_bot_composer_expanded(&mut self, text: &str, cx: &App) -> bool {
+        let state = self.composer.read(cx);
+        let wrap_rows = state.display_map().wrap_row_count();
+        let fits_single_line = if text.is_empty() {
+            true
+        } else if let (Some(bounds), Some(line_height)) =
+            (state.range_to_bounds(&(0..text.len())), state.line_height())
+        {
+            // Expanded mode removes the two 32px side buttons (~72px wider);
+            // add hysteresis margin so soft-wrapped text never oscillates.
+            let single_width = (state.input_bounds().size.width - px(104.)).max(px(80.));
+            bounds.size.height <= line_height * 1.5 && bounds.size.width < single_width
+        } else {
+            false
+        };
+        self.bot_composer_expanded = next_bot_composer_expanded(
+            self.bot_composer_expanded,
+            text,
+            !self.attachments.is_empty(),
+            wrap_rows,
+            fits_single_line,
+        );
+        self.bot_composer_expanded
+    }
+
+    fn render_composer_attachments(
+        &self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(layout::SPACE_2)
+            .children(self.attachments.iter().enumerate().map(|(ix, path)| {
+                let open_path = path.clone();
+                let remove = cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.remove_attachment(ix, cx)
+                });
+                // A file that is not an image: a compact chip,
+                // its name and an × always there.
+                if !is_image_path(path) {
+                    return div()
+                        .id(("attachment", ix))
+                        .h(px(32.))
+                        .max_w(px(240.))
+                        .pl(layout::SPACE_2)
+                        .pr(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .rounded(layout::RADIUS)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .cursor_pointer()
+                        .hover(|this| this.bg(theme.secondary_hover))
+                        .child(file_label(path, theme))
+                        .child(
+                            div()
+                                .id(("remove-attachment", ix))
+                                .flex_none()
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_color(theme.muted_foreground)
+                                .hover(|this| this.bg(theme.foreground.opacity(0.08)).text_color(theme.foreground))
+                                .child(Icon::new(IconName::X).size(px(12.)))
+                                .on_click(remove),
+                        )
+                        .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                        .into_any_element();
+                }
+                div()
+                    .id(("attachment", ix))
+                    .group("attachment")
+                    .relative()
+                    .size(px(64.))
+                    .rounded(layout::RADIUS)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                    .child(
+                        div()
+                            .id(("remove-attachment", ix))
+                            .absolute()
+                            .top(px(3.))
+                            .right(px(3.))
+                            .size(rems(1.5))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(theme.foreground.opacity(0.7))
+                            .invisible()
+                            .group_hover("attachment", |this| this.visible())
+                            .child(
+                                Icon::new(IconName::X)
+                                    .size(ICON)
+                                    .text_color(theme.background),
+                            )
+                            .on_click(remove),
+                    )
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
+    /// Bot chat composer: starts as a single-line pill with concentric circular
+    /// "+" and send buttons, and expands into a rounded multi-line card as text
+    /// grows or files are attached.
+    fn render_bot_composer_box(
+        &self,
+        expanded: bool,
+        attachments: Option<AnyElement>,
+        action: impl IntoElement,
+        show_queue_hint: bool,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const BUTTON: Pixels = px(32.);
+        const INSET: Pixels = px(6.);
+        const RADIUS: Pixels = px(22.); // BUTTON / 2 + INSET, concentric in both modes
+
+        let panel = cx.entity().downgrade();
+        let add_bg = theme.secondary;
+        let add_fg = theme.foreground.opacity(0.75);
+        let add_button = Button::new("composer-add")
+            .custom(
+                gpui_kit::component::button::ButtonCustomVariant::new(cx)
+                    .color(add_bg)
+                    .hover(theme.secondary_hover)
+                    .active(theme.secondary_active)
+                    .foreground(add_fg)
+                    .shadow(false),
+            )
+            .flex_none()
+            .size(BUTTON)
+            .w(BUTTON)
+            .h(BUTTON)
+            .p_0()
+            .rounded(BUTTON / 2.)
+            .rounded_full()
+            .bg(add_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(add_fg)
+            .app_icon(IconName::Plus)
+            .dropdown_menu(move |menu, _, _| {
+                let panel = panel.clone();
+                menu.item(
+                    crate::style::menu_item_with_icon(t("Upload attachment"), IconName::Paperclip)
+                        .on_click(move |_, window, cx| {
+                            panel.update(cx, |this, cx| this.attach_images(window, cx)).ok();
+                        }),
+                )
+            });
+
+        let panel = cx.entity().downgrade();
+        let textarea = Textarea::new(&self.composer)
+            .small()
+            .text_size(TEXT)
+            .appearance(false)
+            .bordered(false)
+            .on_paste(move |item, _, cx| {
+                panel.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
+            });
+
+        let shell = div()
+            .id("composer")
+            .w_full()
+            .min_w_0()
+            .rounded(RADIUS)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_sm()
+            .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
+            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
+                this.attach_files([file.path.clone()], cx);
+                this.focus_composer(window, cx);
+            }));
+
+        if !expanded {
+            return shell
+                .p(INSET)
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(add_button)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(BUTTON)
+                        .flex()
+                        .items_center()
+                        .cursor_text()
+                        .text_size(TEXT)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if !this.composer_focus_handle(cx).is_focused(window) {
+                                    this.focus_composer(window, cx);
+                                }
+                            }),
+                        )
+                        .child(textarea),
+                )
+                .when(show_queue_hint, |this| {
+                    this.child(
+                        div()
+                            .mr(layout::SPACE_1)
+                            .flex_none()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("Enter to queue")),
+                    )
+                })
+                .child(action)
+                .into_any_element();
+        }
+
+        let has_attachments = attachments.is_some();
+        shell
+            .flex()
+            .flex_col()
+            .when_some(attachments, |this, attachments| {
+                this.child(div().px(px(14.)).pt(px(12.)).pb(px(4.)).child(attachments))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(6.))
+                    .pt(if has_attachments { px(4.) } else { px(10.) })
+                    .pb(px(2.))
+                    .text_size(TEXT)
+                    .child(textarea),
+            )
+            .child(
+                div()
+                    .px(INSET)
+                    .pb(INSET)
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_2)
+                    .child(add_button)
+                    .child(div().flex_1())
+                    .when(show_queue_hint, |this| {
+                        this.child(
+                            div()
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(t("Enter to queue")),
+                        )
+                    })
+                    .child(action),
+            )
             .into_any_element()
     }
 
@@ -5828,8 +6284,14 @@ fn is_step(item: &ChatItem) -> bool {
     matches!(item, ChatItem::Tool { .. } | ChatItem::Thinking(_)) || is_hidden(item)
 }
 
-/// Fold runs of two or more tool calls (with thinking and settled approvals
-/// in between) into groups; hidden items outside a group are dropped.
+fn is_tool_run(item: &ChatItem) -> bool {
+    matches!(item, ChatItem::Tool { .. }) || is_hidden(item)
+}
+
+/// Fold runs of two or more tool calls (with settled approvals in between)
+/// into groups; thinking stays outside groups so each reasoning phase remains
+/// visible as a milestone during long turns. Hidden items outside a group are
+/// dropped.
 fn group_items(items: &[ChatItem], ixs: &[usize]) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut run: Vec<usize> = Vec::new();
@@ -5855,7 +6317,7 @@ fn group_items(items: &[ChatItem], ixs: &[usize]) -> Vec<Block> {
                 Some(Block::Gallery(gallery)) => gallery.push(ix),
                 _ => blocks.push(Block::Gallery(vec![ix])),
             }
-        } else if is_step(&items[ix]) {
+        } else if is_tool_run(&items[ix]) {
             run.push(ix);
         } else {
             flush(&mut run, &mut blocks);
@@ -5986,6 +6448,143 @@ fn cache_miss_text(sent: u64, why: CacheMiss) -> String {
     }
 }
 
+/// Read an image's header dimensions with an in-memory cache so repeated GPUI
+/// renders do not hit the filesystem.
+fn cached_image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<(u32, u32)>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(dims) = guard.get(path)
+    {
+        return *dims;
+    }
+    let dims = image::image_dimensions(path).ok().filter(|&(w, h)| w > 0 && h > 0);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), dims);
+    }
+    dims
+}
+
+fn fit_image_dimensions(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
+    let (w, h) = (dims.0 as f32, dims.1 as f32);
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    ((w * scale).round().max(24.), (h * scale).round().max(24.))
+}
+
+/// Render image and file attachments for a message:
+/// - Single image: natural aspect ratio fitted inside `max_single`, rounded,
+///   no border and no inner padding.
+/// - Multiple images: uniform tiled grid (`ObjectFit::Cover`), rounded, no
+///   border and no inner padding.
+/// - Non-image files: compact file pills.
+fn render_message_attachments(
+    id_prefix: &'static str,
+    ix: usize,
+    paths: &[PathBuf],
+    align_end: bool,
+    max_single: (f32, f32),
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let images: Vec<(usize, &PathBuf)> = paths.iter().enumerate().filter(|(_, p)| is_image_path(p)).collect();
+    let files: Vec<(usize, &PathBuf)> = paths.iter().enumerate().filter(|(_, p)| !is_image_path(p)).collect();
+
+    let image_block: Option<AnyElement> = match images.as_slice() {
+        [] => None,
+        [(n, path)] => {
+            let open_path = (*path).clone();
+            let dims = cached_image_dimensions(path);
+            let (w, h, fit) = match dims {
+                Some(d) => {
+                    let (rw, rh) = fit_image_dimensions(d, max_single.0, max_single.1);
+                    (px(rw), px(rh), ObjectFit::Cover)
+                }
+                None => (px(max_single.0.min(240.)), px(max_single.1.min(180.)), ObjectFit::Contain),
+            };
+            Some(
+                div()
+                    .id((id_prefix, ix * 64 + *n))
+                    .w(w)
+                    .h(h)
+                    .flex_none()
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .child(img((*path).clone()).size_full().object_fit(fit))
+                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                    .into_any_element(),
+            )
+        }
+        many => {
+            const GAP: f32 = 6.;
+            let (cols, tile) = if many.len() == 2 || many.len() == 4 { (2, 160.) } else { (3, 132.) };
+            let grid_max_w = px(cols as f32 * tile + (cols - 1) as f32 * GAP);
+            Some(
+                div()
+                    .max_w(grid_max_w)
+                    .flex()
+                    .flex_wrap()
+                    .when(align_end, |this| this.justify_end())
+                    .gap(px(GAP))
+                    .children(many.iter().map(|(n, path)| {
+                        let open_path = (*path).clone();
+                        div()
+                            .id((id_prefix, ix * 64 + *n))
+                            .size(px(tile))
+                            .flex_none()
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .child(img((*path).clone()).size_full().object_fit(ObjectFit::Cover))
+                            .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                    }))
+                    .into_any_element(),
+            )
+        }
+    };
+
+    let file_block: Option<AnyElement> = (!files.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_wrap()
+            .when(align_end, |this| this.justify_end())
+            .gap(layout::SPACE_2)
+            .children(files.into_iter().map(|(n, path)| {
+                let open_path = path.clone();
+                div()
+                    .id((id_prefix, ix * 64 + n))
+                    .h(px(32.))
+                    .max_w(px(260.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(layout::RADIUS)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .cursor_pointer()
+                    .child(file_label(path, theme))
+                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+            }))
+            .into_any_element()
+    });
+
+    div()
+        .max_w(relative(if align_end { 0.82 } else { 0.80 }))
+        .flex()
+        .flex_col()
+        .when(align_end, |this| this.items_end())
+        .when(!align_end, |this| this.items_start())
+        .gap(layout::SPACE_2)
+        .children(image_block)
+        .children(file_block)
+        .into_any_element()
+}
+
 /// An info mark under a finished turn: pointing at it shows the tokens the
 /// turn took. Amber when the turn sent the conversation again instead of
 /// reading it from the cache, which the tooltip explains.
@@ -6013,23 +6612,59 @@ fn render_turn_usage(end: usize, usage: TurnUsage, miss: Option<(u64, CacheMiss)
                         .child(div().text_color(theme.muted_foreground).child(label))
                         .child(value)
                 };
+                let sub_row = |label: String, value: String| {
+                    div()
+                        .pl(layout::SPACE_3)
+                        .flex()
+                        .justify_between()
+                        .gap(layout::SPACE_4)
+                        .text_color(theme.muted_foreground)
+                        .child(label)
+                        .child(value)
+                };
+                let total_input = usage.total_input();
+                let cache_write = usage.cache_write.unwrap_or(0);
+                let has_cache_breakdown = usage.cache_read > 0 || cache_write > 0;
+                let cache_read_value = match usage.hit_rate() {
+                    Some(rate) => format!("{} ({:.0}%)", format_tokens(usage.cache_read), rate * 100.),
+                    None => format_tokens(usage.cache_read),
+                };
+                let has_meta = usage.requests.is_some() || usage.context.is_some();
                 div()
                     .max_w(px(300.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .text_size(TEXT)
-                    .child(row(t("Input").into(), format_tokens(usage.input)))
-                    .child(row(t("Cache read").into(), format_tokens(usage.cache_read)))
-                    .when_some(usage.cache_write, |this, written| {
-                        this.child(row(t("Cache write").into(), format_tokens(written)))
+                    .child(row(t("Input").into(), format_tokens(total_input)))
+                    .when(has_cache_breakdown && usage.input > 0, |this| {
+                        this.child(sub_row(t("Uncached").into(), format_tokens(usage.input)))
+                    })
+                    .when(usage.cache_read > 0, |this| {
+                        this.child(sub_row(t("Cache read").into(), cache_read_value))
+                    })
+                    .when(cache_write > 0, |this| {
+                        this.child(sub_row(t("Cache write").into(), format_tokens(cache_write)))
                     })
                     .child(row(t("Output").into(), format_tokens(usage.output)))
-                    .when_some(usage.hit_rate(), |this, rate| {
-                        this.child(row(t("Cache hit rate").into(), format!("{:.0}%", rate * 100.)))
+                    .when(has_meta, |this| {
+                        this.child(
+                            div()
+                                .mt(layout::SPACE_1)
+                                .pt(layout::SPACE_1)
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .when_some(usage.requests, |this, n| {
+                                    this.child(row(t("Requests").into(), n.to_string()))
+                                })
+                                .when_some(usage.context, |this, tokens| {
+                                    this.child(row(t("Current context").into(), format_tokens(tokens)))
+                                }),
+                        )
                     })
-                    .when_some(usage.requests, |this, n| this.child(row(t("Requests").into(), n.to_string())))
-                    .when_some(usage.context, |this, tokens| this.child(row(t("Context").into(), format_tokens(tokens))))
                     .when_some(miss, |this, (sent, why)| {
                         this.child(
                             div()
@@ -6083,6 +6718,27 @@ fn worked_for(ms: Option<u64>) -> String {
     }
 }
 
+/// Normalize legacy or raw ACP tool titles (such as `File src/foo.rs` or raw
+/// shell commands saved before structured parsing) into canonical tool kinds.
+fn canonical_tool<'a>(title: &'a str, detail: Option<&'a str>) -> (&'a str, Option<&'a str>) {
+    if detail.is_none() {
+        if let Some(rest) = title
+            .strip_prefix("File ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\n'))
+        {
+            if is_image_path(std::path::Path::new(rest)) {
+                return ("View image", Some(rest));
+            }
+            return ("Read", Some(rest));
+        }
+        if crate::threads::looks_like_shell_command(title) {
+            return ("Run", Some(title));
+        }
+    }
+    (title, detail)
+}
+
 /// A tool call as one line of text, the way Codex reads: "Ran cargo test".
 fn tool_line(
     title: &str,
@@ -6090,12 +6746,21 @@ fn tool_line(
     running: bool,
     project: Option<&std::path::Path>,
 ) -> (IconName, String) {
+    let (title, detail) = canonical_tool(title, detail);
     let detail = detail.map(|d| d.lines().next().unwrap_or("").trim()).unwrap_or("");
-    // Paths inside the project read better relative to it.
-    let short = project
-        .and_then(|root| std::path::Path::new(detail).strip_prefix(root).ok())
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| detail.to_string());
+    // Paths inside the project read better relative to it; pasted images in
+    // `.codeany/images/` read better as their filename than `../../.codeany/...`.
+    let short = if title == "View image" && detail.contains(".codeany/images/") {
+        std::path::Path::new(detail)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| detail.to_string())
+    } else {
+        project
+            .and_then(|root| std::path::Path::new(detail).strip_prefix(root).ok())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| detail.to_string())
+    };
     // Each verb has its own key with and without the detail, so every
     // language places the detail where it reads naturally.
     let with = |(alone, with_detail): (&'static str, &'static str), rest: &str| {
@@ -6143,20 +6808,150 @@ fn tool_title_preview(title: &str) -> String {
     title.lines().next().unwrap_or_default().trim().to_owned()
 }
 
+fn clean_thinking_line(line: &str) -> String {
+    let mut s = line.trim();
+    if s.starts_with('#') {
+        s = s.trim_start_matches('#').trim();
+    }
+    if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")).or_else(|| s.strip_prefix("> ")) {
+        s = rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("**").and_then(|r| r.strip_suffix("**")) {
+        s = rest.trim();
+    }
+    s.chars().take(120).collect()
+}
+
+fn latest_thinking_heading(text: &str) -> Option<String> {
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+            let inner = rest.trim().trim_end_matches(|c| c == ':' || c == '：');
+            if !inner.is_empty() && inner.chars().count() <= 56 {
+                return Some(inner.to_string());
+            }
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let heading = trimmed[hashes + 1..].trim();
+            if !heading.is_empty() && heading.chars().count() <= 56 {
+                return Some(heading.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Concise preview for a `ChatItem::Thinking` row: while streaming, tracks the
+/// latest heading or line so ongoing reasoning visibly advances; once settled,
+/// shows the first non-empty line.
+fn thinking_preview(text: &str, streaming: bool) -> String {
+    if streaming {
+        if let Some(heading) = latest_thinking_heading(text) {
+            return heading;
+        }
+        if let Some(last) = text.lines().rev().map(clean_thinking_line).find(|l| !l.is_empty()) {
+            return last;
+        }
+    }
+    text.lines()
+        .map(clean_thinking_line)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+}
+
+fn clip_status(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
+/// Dynamic status text for the live shimmer line at the bottom of a running turn.
+fn live_turn_status(items: &[ChatItem], turn: Option<&Turn>, project: Option<&std::path::Path>) -> String {
+    let Some(turn) = turn.filter(|t| t.end.is_none()) else {
+        return t("Working…").into();
+    };
+    let start = turn.user.map_or(0, |u| u + 1).min(items.len());
+    let slice = &items[start..];
+
+    // 1. Any currently running tool call takes priority.
+    if let Some((title, detail)) = slice.iter().rev().find_map(|item| match item {
+        ChatItem::Tool { title, detail, status: ToolStatus::Running, .. } => {
+            Some((title.as_str(), detail.as_deref()))
+        }
+        _ => None,
+    }) {
+        let (_, line) = tool_line(title, detail, true, project);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return clip_status(trimmed, 68);
+        }
+    }
+
+    // 2. Otherwise inspect the latest item in the active turn.
+    for item in slice.iter().rev() {
+        match item {
+            ChatItem::Assistant(text) if !without_control_lines(text).trim().is_empty() => {
+                return t("Replying…").into();
+            }
+            ChatItem::Thinking(text) => {
+                if let Some(heading) = latest_thinking_heading(text) {
+                    return clip_status(&format!("{} · {heading}", t("Thought")), 68);
+                }
+                return t("Thinking…").into();
+            }
+            ChatItem::Plan(entries) => {
+                if let Some(step) = entries
+                    .iter()
+                    .find(|e| matches!(e.status.as_str(), "in_progress" | "running" | "active"))
+                    .map(|e| e.content.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    return clip_status(step, 68);
+                }
+            }
+            ChatItem::Tool { .. } => {
+                if let Some(step) = slice.iter().rev().find_map(|i| match i {
+                    ChatItem::Plan(entries) => entries
+                        .iter()
+                        .find(|e| matches!(e.status.as_str(), "in_progress" | "running" | "active"))
+                        .map(|e| e.content.trim())
+                        .filter(|s| !s.is_empty()),
+                    _ => None,
+                }) {
+                    return clip_status(step, 68);
+                }
+                return t("Analyzing results…").into();
+            }
+            _ => {}
+        }
+    }
+
+    t("Working…").into()
+}
+
 /// "Read files, ran commands, searched the web", the failures, and an icon.
 fn summarize_group(items: &[ChatItem], ixs: &[usize]) -> (String, usize, IconName) {
     // Each kind of tool, in order of first use, with how many times it ran.
     let mut kinds: Vec<(&str, usize)> = Vec::new();
     let mut failed = 0;
     for &ix in ixs {
-        if let ChatItem::Tool { title, status, .. } = &items[ix] {
+        if let ChatItem::Tool { title, detail, status, .. } = &items[ix] {
+            let (kind, _) = canonical_tool(title, detail.as_deref());
             // Commands exiting non-zero are routine; see `render_item`.
-            if *status == ToolStatus::Failed && title != "Run" {
+            if *status == ToolStatus::Failed && kind != "Run" {
                 failed += 1;
             }
-            match kinds.iter_mut().find(|(kind, _)| *kind == title.as_str()) {
+            match kinds.iter_mut().find(|(existing, _)| *existing == kind) {
                 Some((_, count)) => *count += 1,
-                None => kinds.push((title.as_str(), 1)),
+                None => kinds.push((kind, 1)),
             }
         }
     }
@@ -6187,6 +6982,8 @@ fn summarize_group(items: &[ChatItem], ixs: &[usize]) -> (String, usize, IconNam
         Some("Computer") => IconName::Monitor,
         Some("Browser") | Some("Web") => IconName::Globe,
         Some("Edit") => IconName::FilePen,
+        Some("Read") => IconName::FileText,
+        Some("View image") | Some("Generate image") => IconName::Image,
         Some("Run") => IconName::SquareTerminal,
         _ => IconName::Search,
     };
@@ -6195,8 +6992,20 @@ fn summarize_group(items: &[ChatItem], ixs: &[usize]) -> (String, usize, IconNam
 
 #[cfg(test)]
 mod group_tests {
-    use super::{Block, group_items, split_turns, summarize_group, tool_line, worked_for};
+    use super::{Block, fit_image_dimensions, group_items, split_turns, summarize_group, tool_line, worked_for};
     use crate::threads::{ChatItem, ToolStatus};
+
+    #[test]
+    fn fit_image_dimensions_preserves_aspect_ratio_without_upscaling() {
+        // Wide banner fits max_w with matching slim height (no vertical padding).
+        assert_eq!(fit_image_dimensions((1600, 180), 360., 260.), (360., 41.));
+        // Tall portrait fits max_h with matching slim width.
+        assert_eq!(fit_image_dimensions((600, 1200), 360., 260.), (130., 260.));
+        // Standard 4:3 fits within both bounds.
+        assert_eq!(fit_image_dimensions((1200, 900), 360., 260.), (347., 260.));
+        // Small images are never upscaled.
+        assert_eq!(fit_image_dimensions((80, 60), 360., 260.), (80., 60.));
+    }
 
     #[test]
     fn private_chat_resolves_a_runnable_agent_before_its_first_send() {
@@ -6428,6 +7237,139 @@ mod group_tests {
         assert_eq!(tool_line("Read", Some("/p/src/main.rs"), false, Some(root)).1, "Read src/main.rs");
         assert_eq!(tool_line("Web", Some("\"RouteAny\" router"), false, None).1, "Searched the web for \"RouteAny\" router");
         assert_eq!(tool_line("Computer", Some("Play the song"), false, None).1, "Play the song");
+    }
+
+    #[test]
+    fn legacy_acp_tools_summarize_and_format_like_codex() {
+        let items = vec![
+            tool("File ../../.codeany/images/paste-a.png", ToolStatus::Done),
+            tool("File ../../.codeany/images/paste-b.png", ToolStatus::Done),
+            tool("rg -n \"secondary\" src/style.rs", ToolStatus::Failed),
+            tool("File src/agent_panel.rs", ToolStatus::Done),
+            tool("File src/themes.rs", ToolStatus::Done),
+        ];
+        assert_eq!(
+            tool_line("File ../../.codeany/images/paste-a.png", None, false, None).1,
+            "Viewed paste-a.png",
+        );
+        assert_eq!(
+            tool_line("rg -n \"secondary\" src/style.rs", None, false, None).1,
+            "Ran rg -n \"secondary\" src/style.rs",
+        );
+        assert_eq!(
+            tool_line("File src/agent_panel.rs", None, false, None).1,
+            "Read src/agent_panel.rs",
+        );
+        let (summary, failed, _) = summarize_group(&items, &[0, 1, 2, 3, 4]);
+        assert_eq!(summary, "Viewed 2 images, ran 1 command, read 2 files");
+        assert_eq!(failed, 0);
+    }
+
+    #[test]
+    fn thinking_separates_tool_batches_and_updates_live_status() {
+        use super::{live_turn_status, thinking_preview};
+
+        let items = vec![
+            ChatItem::User("check theme".into()),
+            tool("Read", ToolStatus::Done),
+            tool("Read", ToolStatus::Done),
+            ChatItem::Thinking("\n**Checking button background**\nInspecting secondary tokens".into()),
+            ChatItem::Tool {
+                id: "c3".into(),
+                title: "Run".into(),
+                detail: Some("rg -n secondary src/style.rs".into()),
+                path: None,
+                output: None,
+                status: ToolStatus::Running,
+                code: None,
+                images: Vec::new(),
+            },
+        ];
+        let body: Vec<usize> = (1..items.len()).collect();
+        let blocks = group_items(&items, &body);
+        assert_eq!(blocks, vec![Block::Group(vec![1, 2]), Block::Single(3), Block::Single(4)]);
+
+        assert_eq!(
+            thinking_preview("\n**Checking button background**\nInspecting secondary tokens", true),
+            "Checking button background",
+        );
+        assert_eq!(
+            thinking_preview("\nFirst line\nSecond line", false),
+            "First line",
+        );
+        assert_eq!(
+            thinking_preview("\nFirst line\nSecond line", true),
+            "Second line",
+        );
+
+        let turns = split_turns(&items);
+        assert_eq!(
+            live_turn_status(&items, turns.last(), None),
+            "Running rg -n secondary src/style.rs",
+        );
+
+        // After the tool finishes, status transitions to analyzing results.
+        let mut done_items = items.clone();
+        if let ChatItem::Tool { status, .. } = &mut done_items[4] {
+            *status = ToolStatus::Done;
+        }
+        let done_turns = split_turns(&done_items);
+        assert_eq!(
+            live_turn_status(&done_items, done_turns.last(), None),
+            "Analyzing results…",
+        );
+
+        // When Thinking is newest, status shows the heading.
+        let thinking_items = items[..4].to_vec();
+        let thinking_turns = split_turns(&thinking_items);
+        assert_eq!(
+            live_turn_status(&thinking_items, thinking_turns.last(), None),
+            "Thought · Checking button background",
+        );
+    }
+
+    #[test]
+    fn bot_composer_expands_and_collapses_without_oscillating() {
+        use super::next_bot_composer_expanded;
+
+        // Empty or short single-line input stays in the pill.
+        assert!(!next_bot_composer_expanded(false, "", false, 1, true));
+        assert!(!next_bot_composer_expanded(false, "hello", false, 1, true));
+
+        // Explicit newline, soft-wrap, or attachments expand into the card.
+        assert!(next_bot_composer_expanded(false, "hello\nworld", false, 2, false));
+        assert!(next_bot_composer_expanded(false, "long line", false, 2, false));
+        assert!(next_bot_composer_expanded(false, "", true, 1, true));
+
+        // Once expanded, widening the textarea can reduce wrap_rows back to 1;
+        // stay expanded until the text fits comfortably within single-line width.
+        assert!(next_bot_composer_expanded(true, "long line", false, 1, false));
+        assert!(!next_bot_composer_expanded(true, "short", false, 1, true));
+
+        // Clearing text always collapses back to the pill when no files remain.
+        assert!(!next_bot_composer_expanded(true, "", false, 1, false));
+    }
+}
+
+/// Decide whether the bot composer stays in its single-line pill or expands
+/// into a multi-line card with the toolbar underneath.
+fn next_bot_composer_expanded(
+    currently_expanded: bool,
+    text: &str,
+    has_attachments: bool,
+    wrap_rows: usize,
+    fits_single_line: bool,
+) -> bool {
+    if has_attachments || text.contains('\n') || wrap_rows > 1 {
+        return true;
+    }
+    if text.is_empty() {
+        return false;
+    }
+    if currently_expanded {
+        !fits_single_line
+    } else {
+        false
     }
 }
 

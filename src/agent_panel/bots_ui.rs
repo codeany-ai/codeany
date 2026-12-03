@@ -39,7 +39,7 @@ impl AgentPanel {
         keep_agent: Option<&str>,
     ) -> (Option<Result<Vec<agl::protocol::AgentInfo>, String>>, Vec<(String, String)>) {
         let s = self.s();
-        let enabled = &s.store.enabled_agents;
+        let enabled = s.store.enabled_agents_for(machine);
         let key = machine.map(str::to_owned);
         let agents = s.agents_cache.get(&key).map(|result| {
             result.as_ref().map(|list| {
@@ -153,7 +153,7 @@ impl AgentPanel {
                         hub.create_bot(
                             profile.clone(),
                             profile.agent.clone().or_else(|| self.agent.clone()),
-                            self.access.clone(),
+                            "full".to_string(),
                             self.workspace.clone(),
                             cx,
                         )
@@ -376,8 +376,8 @@ impl AgentPanel {
                 .and_then(|t| t.group.as_ref())
                 .and_then(|g| last_chat_preview(g, &[], false))
                 .or_else(|| {
-                    let desc = bot.description.trim();
-                    (!desc.is_empty()).then(|| desc.to_string())
+                    let desc = markdown_preview_text(&bot.description);
+                    (!desc.is_empty()).then_some(desc)
                 });
             let updated = chat.map_or(bot.created_at, |t| t.updated_at.max(bot.created_at));
             entries.push(BotEntry::Bot(bot.clone(), chat.map(|t| t.id), preview, updated));
@@ -455,32 +455,11 @@ impl AgentPanel {
             return list.child(
                 div()
                     .id("bots-empty")
-                    .mx(layout::SIDEBAR_ROW_INSET)
-                    .my_1()
-                    .p(layout::SPACE_3)
-                    .flex()
-                    .flex_col()
-                    .gap(layout::SPACE_2)
-                    .rounded(layout::RADIUS)
-                    .border_1()
-                    .border_color(theme.border)
+                    .px(layout::SIDEBAR_ROW_INSET)
+                    .py_1()
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
-                    .child(t("No bots yet"))
-                    .child(
-                        div()
-                            .id("bots-empty-create")
-                            .flex()
-                            .items_center()
-                            .gap(layout::SPACE_1)
-                            .text_color(theme.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|this| this.text_color(theme.primary))
-                            .child(Icon::new(IconName::Plus).size(ICON))
-                            .child(t("Create bot"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_bot_dialog(None, window, cx))),
-                    ),
+                    .child(t("No bots yet")),
             );
         }
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -634,7 +613,7 @@ impl AgentPanel {
     // ---- Conversation -------------------------------------------------------
 
     /// A group chat: its members, what was said, who is answering, and the composer.
-    pub(crate) fn render_group_chat(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_group_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(thread) = self.s().thread(id).cloned() else { return div().into_any_element() };
         let Some(group) = thread.group.as_ref() else { return div().into_any_element() };
@@ -835,7 +814,7 @@ impl AgentPanel {
                     .pb(layout::SPACE_4)
                     .pt(layout::SPACE_2)
                     .flex_none()
-                    .child(self.render_composer(Some(&thread), cx)),
+                    .child(self.render_composer(Some(&thread), window, cx)),
             )
             .into_any_element()
     }
@@ -909,7 +888,7 @@ impl AgentPanel {
         {
             for (offset, item) in slice.iter().enumerate() {
                 if matches!(item, ChatItem::Approval { decision: None, .. }) {
-                    approvals.push(self.render_item(member.id, range.start + offset, item, cx));
+                    approvals.push(self.render_item(member.id, range.start + offset, item, false, cx));
                 }
             }
             live_bubbles = turn_bubbles(slice);
@@ -1080,36 +1059,14 @@ impl AgentPanel {
                 )
             })
             .when(!images.is_empty(), |this| {
-                this.child(
-                    div()
-                        .max_w(relative(0.80))
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(layout::SPACE_2)
-                        .children(images.iter().enumerate().map(|(n, path)| {
-                            let open_path = path.clone();
-                            div()
-                                .id(("bot-user-image", ix * 64 + n))
-                                .rounded(layout::RADIUS)
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(theme.border)
-                                .cursor_pointer()
-                                .map(|this| {
-                                    if super::is_image_path(path) {
-                                        this.child(img(path.clone()).max_w(px(240.)).max_h(px(180.)))
-                                    } else {
-                                        this.h(px(32.))
-                                            .max_w(px(260.))
-                                            .px(px(10.))
-                                            .bg(theme.secondary)
-                                            .child(super::file_label(path, &theme))
-                                    }
-                                })
-                                .on_click(move |_, _, cx| cx.open_with_system(&open_path))
-                        })),
-                )
+                this.child(super::render_message_attachments(
+                    "bot-user-image",
+                    ix,
+                    &images,
+                    true,
+                    (360., 260.),
+                    &theme,
+                ))
             })
             .when(!text.is_empty(), |this| {
                 this.child(
@@ -1226,23 +1183,14 @@ impl AgentPanel {
         };
 
         let image_strip = (!tool_images.is_empty()).then(|| {
-            div()
-                .max_w(relative(0.80))
-                .flex()
-                .flex_wrap()
-                .gap(layout::SPACE_2)
-                .children(tool_images.iter().enumerate().map(|(n, path)| {
-                    let open_path = path.clone();
-                    div()
-                        .id(("bot-tool-image", ix * 64 + n))
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(theme.border)
-                        .cursor_pointer()
-                        .child(img(path.clone()).max_w(px(280.)).max_h(px(220.)))
-                        .on_click(move |_, _, cx| cx.open_with_system(&open_path))
-                }))
+            super::render_message_attachments(
+                "bot-tool-image",
+                ix,
+                &tool_images,
+                false,
+                (360., 260.),
+                &theme,
+            )
         });
 
         let bubble_stack = has_text.then(|| {
@@ -1797,18 +1745,197 @@ fn render_markdown_bubble(
         })
 }
 
+/// Flatten Markdown into a single-line plain-text snippet for sidebar previews.
+fn markdown_preview_text(text: &str) -> String {
+    use markdown::{ParseOptions, mdast::Node, to_mdast};
+    use std::sync::LazyLock;
+
+    fn preview_slice(text: &str) -> &str {
+        const SOFT_LIMIT: usize = 512;
+        const HARD_LIMIT: usize = 1024;
+        for (ix, (byte, ch)) in text.char_indices().enumerate() {
+            if ix >= SOFT_LIMIT && ch == '\n' {
+                return &text[..byte];
+            }
+            if ix == HARD_LIMIT {
+                return &text[..byte];
+            }
+        }
+        text
+    }
+
+    fn push_space(out: &mut String) {
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    }
+
+    fn strip_unparsed_inline_markers(text: &str) -> String {
+        static STRONG: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\*\*([^\s*\r\n](?:[^*\r\n]*[^\s*\r\n])?)\*\*").unwrap()
+        });
+        static STRIKE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"~~([^\s~\r\n](?:[^~\r\n]*[^\s~\r\n])?)~~").unwrap()
+        });
+        let s = STRONG.replace_all(text, "$1");
+        STRIKE.replace_all(&s, "$1").into_owned()
+    }
+
+    fn strip_html_tags(html: &str) -> String {
+        let mut out = String::with_capacity(html.len());
+        let mut in_tag = false;
+        for ch in html.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    push_space(&mut out);
+                }
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn collect(node: &Node, out: &mut String) {
+        match node {
+            Node::Text(t) => out.push_str(&strip_unparsed_inline_markers(&t.value)),
+            Node::InlineCode(c) => out.push_str(&c.value),
+            Node::Code(c) => {
+                push_space(out);
+                out.push_str(&c.value);
+                push_space(out);
+            }
+            Node::Image(img) => {
+                let alt = img.alt.trim();
+                if !alt.is_empty() {
+                    out.push_str(alt);
+                } else {
+                    push_space(out);
+                    out.push_str(&format!("[{}]", t("Image")));
+                    push_space(out);
+                }
+            }
+            Node::ImageReference(img) => {
+                let alt = img.alt.trim();
+                if !alt.is_empty() {
+                    out.push_str(alt);
+                } else {
+                    push_space(out);
+                    out.push_str(&format!("[{}]", t("Image")));
+                    push_space(out);
+                }
+            }
+            Node::Break(_) => push_space(out),
+            Node::Html(h) => {
+                let trimmed = h.value.trim_start();
+                if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("<br") {
+                    push_space(out);
+                } else {
+                    let stripped = strip_html_tags(&h.value);
+                    let trimmed = stripped.trim();
+                    if !trimmed.is_empty() {
+                        push_space(out);
+                        out.push_str(trimmed);
+                        push_space(out);
+                    }
+                }
+            }
+            Node::ThematicBreak(_)
+            | Node::Definition(_)
+            | Node::FootnoteDefinition(_)
+            | Node::FootnoteReference(_) => {}
+            Node::List(list) => {
+                let mut index = list.start.unwrap_or(1);
+                for item in &list.children {
+                    let mut item_text = String::new();
+                    collect(item, &mut item_text);
+                    let item_text = item_text.trim();
+                    if !item_text.is_empty() {
+                        push_space(out);
+                        if list.ordered {
+                            out.push_str(&format!("{index}. "));
+                            index += 1;
+                        }
+                        out.push_str(item_text);
+                        push_space(out);
+                    }
+                }
+            }
+            Node::Strong(_)
+            | Node::Emphasis(_)
+            | Node::Delete(_)
+            | Node::Link(_)
+            | Node::LinkReference(_) => {
+                if let Some(children) = node.children() {
+                    for child in children {
+                        collect(child, out);
+                    }
+                }
+            }
+            _ => {
+                if let Some(children) = node.children() {
+                    for child in children {
+                        let is_block = !matches!(
+                            child,
+                            Node::Text(_)
+                                | Node::InlineCode(_)
+                                | Node::Strong(_)
+                                | Node::Emphasis(_)
+                                | Node::Delete(_)
+                                | Node::Link(_)
+                                | Node::LinkReference(_)
+                                | Node::Image(_)
+                                | Node::ImageReference(_)
+                                | Node::Break(_)
+                                | Node::Html(_)
+                                | Node::FootnoteReference(_)
+                        );
+                        if is_block {
+                            push_space(out);
+                        }
+                        collect(child, out);
+                        if is_block {
+                            push_space(out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let slice = preview_slice(trimmed);
+    let normalized = super::normalize_message_bold(slice);
+    let plain = match to_mdast(&normalized, &ParseOptions::gfm()) {
+        Ok(root) => {
+            let mut out = String::with_capacity(normalized.len());
+            collect(&root, &mut out);
+            out
+        }
+        Err(_) => strip_unparsed_inline_markers(&normalized),
+    };
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One-line snippet of the latest visible message in a bot or group chat.
 fn last_chat_preview(chat: &bots::Chat, members: &[Bot], is_group: bool) -> Option<String> {
     for message in chat.messages.iter().rev() {
         if message.work_only() {
             continue;
         }
-        let raw = if message.error {
+        let collapsed = if message.error {
             super::display_error(&message.text)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         } else {
-            super::without_control_lines(&message.text).into_owned()
+            markdown_preview_text(&super::without_control_lines(&message.text))
         };
-        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let body = if !collapsed.is_empty() {
             collapsed
         } else if !message.images.is_empty() {
@@ -1894,7 +2021,8 @@ fn group_menu(panel: WeakEntity<AgentPanel>, id: u64) -> impl Fn(PopupMenu, &mut
 
 #[cfg(test)]
 mod tests {
-    use super::{live_bot_step_label, mention_query, needs_wide_bubble, turn_bubbles};
+    use super::{last_chat_preview, live_bot_step_label, markdown_preview_text, mention_query, needs_wide_bubble, turn_bubbles};
+    use crate::bots::{self, GroupMessage};
     use crate::threads::{ChatItem, ToolStatus};
 
     #[test]
@@ -1966,6 +2094,56 @@ mod tests {
         assert_ne!(
             live_bot_step_label(&[done_ls, ChatItem::Assistant("整理好了".into())]),
             "Grouping download files"
+        );
+    }
+
+    #[test]
+    fn markdown_preview_text_strips_markdown_syntax_to_plain_text() {
+        assert_eq!(
+            markdown_preview_text("**这台 Mac 上，当前的慢**主要来自后台任务。"),
+            "这台 Mac 上，当前的慢主要来自后台任务。"
+        );
+        assert_eq!(
+            markdown_preview_text("**这台 Mac 上，当前的慢：**主要来自后台任务。"),
+            "这台 Mac 上，当前的慢： 主要来自后台任务。"
+        );
+        assert_eq!(
+            markdown_preview_text("**这台 Mac 上，当前的慢。**主要来自后台任务。"),
+            "这台 Mac 上，当前的慢。主要来自后台任务。"
+        );
+        assert_eq!(
+            markdown_preview_text("### 排查结论\n\n- 查看 [日志](https://example.com) 和 `Cargo.toml`\n- ~~旧方案~~ *新方案*"),
+            "排查结论 查看 日志 和 Cargo.toml 旧方案 新方案"
+        );
+        assert_eq!(
+            markdown_preview_text("1. 清理缓存\n2. 重启服务"),
+            "1. 清理缓存 2. 重启服务"
+        );
+        assert_eq!(
+            markdown_preview_text("| 类型 | 数量 |\n| --- | --- |\n| 图片 | 24 |"),
+            "类型 数量 图片 24"
+        );
+        assert_eq!(
+            markdown_preview_text("```rust\nfn main() {}\n```"),
+            "fn main() {}"
+        );
+        assert_eq!(
+            markdown_preview_text("保留 `**code**` 与 foo_bar 和 2 ** 3"),
+            "保留 **code** 与 foo_bar 和 2 ** 3"
+        );
+    }
+
+    #[test]
+    fn last_chat_preview_renders_clean_plain_text() {
+        let mut chat = bots::Chat::default();
+        chat.messages.push(GroupMessage::bot(
+            "bot_1",
+            "**这台 Mac 上，当前的慢**是因为索引还没跑完。\n<bubble/>\n详情看 [报告](https://example.com)。".into(),
+            false,
+        ));
+        assert_eq!(
+            last_chat_preview(&chat, &[], false).as_deref(),
+            Some("这台 Mac 上，当前的慢是因为索引还没跑完。 详情看 报告。")
         );
     }
 }

@@ -27,6 +27,8 @@ stop_app() {
             sleep 0.2
         done
         kill -9 "$APP_PID" 2>/dev/null
+    fi
+    if [ -x "$APP_BIN" ]; then
         "$APP_BIN" service stop >/dev/null 2>&1 || true
     fi
     APP_PID=
@@ -62,7 +64,10 @@ trap stop_app EXIT
 
 mkdir -p target
 touch "$STAMP"
-build && start_app
+if build; then
+    stop_app
+    start_app
+fi
 echo "dev: watching $WATCH (Ctrl-C to quit)"
 
 while true; do

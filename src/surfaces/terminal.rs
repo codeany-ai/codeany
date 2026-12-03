@@ -35,8 +35,10 @@ impl Extension for TerminalExt {
         true
     }
 
-    fn build(&self, ctx: &SurfaceContext, _host: Host, window: &mut Window, cx: &mut App) -> Box<dyn Surface> {
-        Box::new(cx.new(|cx| TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), window, cx)))
+    fn build(&self, ctx: &SurfaceContext, _host: Host, _window: &mut Window, cx: &mut App) -> Box<dyn Surface> {
+        Box::new(cx.new(|cx| {
+            TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), ctx.thread, cx)
+        }))
     }
 }
 
@@ -45,6 +47,7 @@ pub struct TerminalSurface {
     machine: Option<String>,
     cwd: Option<PathBuf>,
     bot: Option<String>,
+    thread: Option<u64>,
     terminal: Result<Entity<TerminalView>, String>,
     /// It runs a command (an agent's CLI): it stays as it is when the
     /// workspace moves to another project.
@@ -53,26 +56,25 @@ pub struct TerminalSurface {
 
 impl TerminalSurface {
     pub(crate) fn from_session(terminal: Entity<TerminalView>) -> Self {
-        Self { machine: None, cwd: None, bot: None, terminal: Ok(terminal), pinned: true }
+        Self { machine: None, cwd: None, bot: None, thread: None, terminal: Ok(terminal), pinned: true }
     }
 
     fn new(
         machine: Option<String>,
         cwd: Option<PathBuf>,
         bot: Option<String>,
-        window: &mut Window,
+        thread: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let terminal = Self::shell(machine.clone(), cwd.clone(), bot.clone(), cx);
-        let this = Self { machine, cwd, bot, terminal, pinned: false };
-        this.focus(window, cx);
-        this
+        let terminal = Self::shell(machine.clone(), cwd.clone(), bot.clone(), thread, cx);
+        Self { machine, cwd, bot, thread, terminal, pinned: false }
     }
 
     fn shell(
         machine: Option<String>,
         cwd: Option<PathBuf>,
         bot: Option<String>,
+        thread: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Result<Entity<TerminalView>, String> {
         match machine {
@@ -86,7 +88,7 @@ impl TerminalSurface {
                 TerminalView::new(cwd, cx).map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))]))
             }
             // The workspace is on another device: so is its shell.
-            Some(machine) => Ok(TerminalView::remote(machine, cwd, bot, cx)),
+            Some(machine) => Ok(TerminalView::remote(machine, cwd, bot, thread, cx)),
         }
     }
 
@@ -115,9 +117,15 @@ pub(crate) fn command_title(command: &str) -> String {
 
 impl SurfaceView for TerminalSurface {
     fn set_context(&mut self, ctx: &SurfaceContext, window: &mut Window, cx: &mut Context<Self>) {
-        // A new project, bot, or device gets a fresh shell in its directory.
-        if !self.pinned && (ctx.project != self.cwd || ctx.machine != self.machine || ctx.bot != self.bot) {
-            *self = Self::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), window, cx);
+        // A new project, bot, plain chat thread, or device gets a fresh shell in its directory.
+        if !self.pinned
+            && (ctx.project != self.cwd || ctx.machine != self.machine || ctx.bot != self.bot || ctx.thread != self.thread)
+        {
+            let focused = self.terminal.as_ref().is_ok_and(|terminal| terminal.read(cx).focus_handle(cx).is_focused(window));
+            *self = Self::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), ctx.thread, cx);
+            if focused {
+                self.focus(window, cx);
+            }
             cx.notify();
         }
     }
@@ -140,7 +148,7 @@ impl SurfaceView for TerminalSurface {
         // would otherwise ask to trust the project's folder.
         let chats = crate::paths::home().join("threads");
         let cwd = std::fs::create_dir_all(&chats).ok().map(|_| chats);
-        let terminal = match Self::shell(None, cwd.clone(), None, cx) {
+        let terminal = match Self::shell(None, cwd.clone(), None, None, cx) {
             Ok(terminal) => terminal,
             Err(_) => return false,
         };

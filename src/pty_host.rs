@@ -14,7 +14,7 @@
 //!
 //! Closing the connection ends the shell.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -80,15 +80,42 @@ async fn serve(mut ws: WebSocketStream<TcpStream>) {
         let _ = ws.send(Message::Text(json!({ "error": "unknown request" }).to_string().into())).await;
         return;
     }
-    let cwd = open["cwd"].as_str().map(std::path::PathBuf::from).or_else(|| {
-        let bot = open["bot"].as_str()?;
-        crate::desktop_core::check_profile_id(bot).ok()?;
-        let dir = crate::paths::bot_dir(bot).join("workspace");
-        let _ = std::fs::create_dir_all(&dir);
-        Some(dir)
-    });
+    let cwd = match resolve_cwd(open) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            let _ = ws.send(Message::Text(json!({ "error": format!("{error:#}") }).to_string().into())).await;
+            return;
+        }
+    };
     let size = (cells(&open["cols"], 80), cells(&open["rows"], 24));
     shell::run(ws, cwd, size).await;
+}
+
+/// Expand leading `~` or `~/` against this device's user home directory.
+fn expand_cwd(raw: &str) -> std::path::PathBuf {
+    if raw == "~" {
+        return crate::paths::user_home();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return crate::paths::user_home().join(rest.trim_start_matches('/'));
+    }
+    std::path::PathBuf::from(raw)
+}
+
+/// Resolve the requested directory, or let the shell start in the user's home.
+fn resolve_cwd(open: &Value) -> Result<Option<std::path::PathBuf>> {
+    if let Some(raw) = open["cwd"].as_str().filter(|s| !s.is_empty()) {
+        let dir = expand_cwd(raw);
+        anyhow::ensure!(dir.is_dir(), "Terminal directory is unavailable: {}", dir.display());
+        return Ok(Some(dir));
+    }
+    if let Some(bot) = open["bot"].as_str() {
+        crate::desktop_core::check_profile_id(bot)?;
+        let dir = crate::paths::bot_dir(bot).join("workspace");
+        std::fs::create_dir_all(&dir).with_context(|| format!("Cannot open terminal directory: {}", dir.display()))?;
+        return Ok(Some(dir));
+    }
+    Ok(None)
 }
 
 /// A terminal dimension from the wire, within what a PTY takes.
@@ -132,11 +159,9 @@ mod shell {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "codeany".to_string());
-        // A folder that is gone must not keep the shell from opening.
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         let options = tty::Options {
             shell: None,
-            working_directory: cwd.filter(|dir| dir.is_dir()).or(home),
+            working_directory: cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
             drain_on_exit: false,
             env,
         };
@@ -281,5 +306,24 @@ mod tests {
             read_until(&mut ws, r#""exit":true"#).await;
         };
         tokio::time::timeout(std::time::Duration::from_secs(30), all).await.expect("the shell answers in time");
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    #[test]
+    fn expands_tilde_and_reports_an_unavailable_directory() {
+        let home = crate::paths::user_home();
+        assert_eq!(expand_cwd("~"), home);
+        assert_eq!(expand_cwd("~/code/app"), home.join("code/app"));
+        assert_eq!(expand_cwd("/tmp/demo"), std::path::PathBuf::from("/tmp/demo"));
+
+        assert_eq!(resolve_cwd(&json!({ "cwd": "~", "bot": "another-bot" })).unwrap(), Some(home));
+        assert_eq!(resolve_cwd(&json!({ "cwd": "" })).unwrap(), None);
+        let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(resolve_cwd(&json!({ "cwd": missing })).unwrap_err().to_string().contains(missing.to_str().unwrap()));
+        assert!(resolve_cwd(&json!({ "bot": "../escape" })).is_err());
     }
 }

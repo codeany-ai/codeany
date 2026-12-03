@@ -1425,10 +1425,19 @@ impl Engine {
             } else {
                 false
             };
+            let set_access = if let Some(access) = profile.access.filter(|a| !a.is_empty()) {
+                bot.access = access;
+                true
+            } else {
+                false
+            };
             let updated = bot.clone();
             self.save_bot(bot, cx);
             if set_model {
                 self.sync_bot_chat_model(&updated, cx);
+            }
+            if set_access {
+                self.sync_bot_chat_access(&updated, cx);
             }
             return Ok(serde_json::json!({ "bot": updated }));
         }
@@ -2216,9 +2225,15 @@ impl Engine {
         s.store.threads.retain(|t| t.machine.as_deref() != Some(machine) || waiting.contains(&t.id));
         s.store.bots.retain(|b| b.device.as_deref() != Some(machine));
         s.store.groups.retain(|g| g.device.as_deref() != Some(machine));
+        let tasks_before = s.store.tasks.len();
+        s.store.tasks.retain(|t| t.device.as_deref() != Some(machine));
+        let tasks_dropped = s.store.tasks.len() != tasks_before;
         drop(s);
         for id in ids {
             cx.emit(HubEvent::ThreadChanged(id));
+        }
+        if tasks_dropped {
+            self.announce(HubEvent::TasksChanged, cx);
         }
         cx.notify();
     }
@@ -2274,6 +2289,7 @@ impl Engine {
                 delete_pasted_images(&prompt.message.images);
             }
         }
+        let thread_machine = s.thread(id).and_then(|t| t.machine.clone());
         if let Some(thread) = s.thread(id) {
             if let Some(machine) = thread.machine.as_deref().filter(|_| propagate) {
                 crate::sync::deleted(machine, id, thread.project.clone().zip(thread.worktree.clone()));
@@ -2294,11 +2310,21 @@ impl Engine {
         // A task that continued this thread has nowhere to run; one that was
         // running in it will never hear how the turn ended.
         let tasks = s.store.tasks.len();
-        s.store.tasks.retain(|task| match &task.target {
-            Target::Thread(thread) => *thread != id,
-            // A group goes with its chat, and its tasks with it.
-            Target::Group(group) => entity.as_ref() != Some(group),
-            Target::NewThread | Target::Bot(_) => true,
+        s.store.tasks.retain(|task| {
+            let same_owner = match (&task.device, &thread_machine) {
+                (None, machine) => crate::threads::kept_here(machine.as_deref()),
+                (Some(device), Some(machine)) => device == machine,
+                _ => false,
+            };
+            if !same_owner {
+                return true;
+            }
+            match &task.target {
+                Target::Thread(thread) => *thread != id,
+                // A group goes with its chat, and its tasks with it.
+                Target::Group(group) => entity.as_ref() != Some(group),
+                Target::NewThread | Target::Bot(_) => true,
+            }
         });
         let mut tasks_changed = s.store.tasks.len() != tasks;
         let stranded: Vec<String> = s.task_runs.iter().filter(|(_, run)| run.1 == id).map(|(turn, _)| turn.clone()).collect();
@@ -2426,6 +2452,32 @@ impl Engine {
         }
     }
 
+    /// Push a bot's explicitly saved access level onto its local private chat
+    /// thread(s), even if the chat previously diverged from the bot.
+    pub(crate) fn sync_bot_chat_access(&mut self, bot: &Bot, cx: &mut Cx<Self>) {
+        let mut s = self.sm();
+        let mut changed = Vec::new();
+        for thread in s
+            .store
+            .threads
+            .iter_mut()
+            .filter(|t| t.machine.is_none() && t.is_bot_chat() && t.bot.as_deref() == Some(&bot.id))
+        {
+            if thread.access != bot.access {
+                thread.access.clone_from(&bot.access);
+                changed.push(thread.id);
+            }
+        }
+        if !changed.is_empty() {
+            s.store.save();
+            drop(s);
+            for id in changed {
+                cx.emit(HubEvent::ThreadChanged(id));
+            }
+            cx.notify();
+        }
+    }
+
     /// Delete bot `id`, its private chats, and its place in group chats.
     pub fn delete_bot(&mut self, id: &str, cx: &mut Cx<Self>) {
         let threads: Vec<u64> = self
@@ -2457,7 +2509,10 @@ impl Engine {
             bots::write_group_profile(group, &bots);
         }
         // Its own routines, and the tasks that talk to it, go with it.
-        s.store.tasks.retain(|task| task.target != Target::Bot(id.to_string()) && task.owner != tasks::Owner::Bot(id.to_string()));
+        s.store.tasks.retain(|task| {
+            task.device.is_some()
+                || (task.target != Target::Bot(id.to_string()) && task.owner != tasks::Owner::Bot(id.to_string()))
+        });
         s.store.save();
         drop(s);
         self.announce(HubEvent::TasksChanged, cx);
@@ -2892,9 +2947,76 @@ impl Engine {
     /// Add a task, or replace the one with its id. Its next run is worked
     /// out again unless neither its schedule nor its switch changed.
     pub fn save_task(&mut self, mut task: ScheduledTask, cx: &mut Cx<Self>) {
+        let remote_device = task.device.clone().or_else(|| {
+            (!crate::threads::kept_here(task.context.machine.as_deref()))
+                .then(|| task.context.machine.clone())
+                .flatten()
+        });
+        if let Some(machine) = remote_device {
+            let (exists, name) = {
+                let mut s = self.sm();
+                let name = s.machine_name(&machine, task.context.machine_name.as_deref());
+                let existing = s
+                    .store
+                    .tasks
+                    .iter()
+                    .position(|t| t.id == task.id && t.device.as_deref() == Some(machine.as_str()));
+                task.device = Some(machine.clone());
+                task.context.machine = Some(machine.clone());
+                task.context.machine_name = Some(name.clone());
+                if let Some(ix) = existing {
+                    let unchanged = s.store.tasks[ix].schedule == task.schedule
+                        && s.store.tasks[ix].enabled == task.enabled;
+                    if !unchanged {
+                        task.reschedule(chrono::Local::now().timestamp());
+                    }
+                    s.store.tasks[ix] = task.clone();
+                }
+                (existing.is_some(), name)
+            };
+            if exists {
+                self.announce(HubEvent::TasksChanged, cx);
+            }
+            let (method, params) = if exists {
+                (
+                    "tasks.update",
+                    serde_json::json!({
+                        "id": task.id,
+                        "title": task.title,
+                        "prompt": task.prompt,
+                        "schedule": task.schedule,
+                        "target": task.target,
+                        "enabled": task.enabled,
+                        "fresh": task.fresh,
+                        "missed": task.missed,
+                    }),
+                )
+            } else {
+                (
+                    "tasks.create",
+                    serde_json::json!({
+                        "title": task.title,
+                        "prompt": task.prompt,
+                        "schedule": task.schedule,
+                        "target": task.target,
+                        "enabled": task.enabled,
+                        "fresh": task.fresh,
+                        "missed": task.missed,
+                        "project": task.context.project,
+                        "workspace": task.context.workspace,
+                        "agent": task.context.agent,
+                        "access": task.context.access,
+                        "model": task.context.model,
+                        "effort": task.context.effort,
+                    }),
+                )
+            };
+            Self::call_remote_task(machine, name, method, params);
+            return;
+        }
         {
             let mut s = self.sm();
-            let existing = s.store.tasks.iter().position(|t| t.id == task.id);
+            let existing = s.store.tasks.iter().position(|t| t.id == task.id && t.device.is_none());
             let unchanged = existing
                 .map(|ix| &s.store.tasks[ix])
                 .is_some_and(|old| old.schedule == task.schedule && old.enabled == task.enabled);
@@ -2911,32 +3033,103 @@ impl Engine {
     }
 
     pub fn delete_task(&mut self, id: &str, cx: &mut Cx<Self>) {
-        {
+        let remote = {
             let mut s = self.sm();
+            let remote = s
+                .store
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| {
+                    t.device
+                        .clone()
+                        .map(|m| (m.clone(), s.machine_name(&m, t.context.machine_name.as_deref())))
+                });
             s.store.tasks.retain(|task| task.id != id);
-            s.task_runs.retain(|_, run| run.0 != id);
-            // Its runs' records go with its row.
-            s.task_rows.remove(id);
-            s.store.save();
+            if remote.is_none() {
+                s.task_runs.retain(|_, run| run.0 != id);
+                // Its runs' records go with its row.
+                s.task_rows.remove(id);
+                s.store.save();
+            }
+            remote
+        };
+        if let Some((machine, name)) = remote {
+            Self::call_remote_task(machine, name, "tasks.delete", serde_json::json!({ "id": id }));
         }
         self.announce(HubEvent::TasksChanged, cx);
     }
 
     /// Pause a task or let it run again, from now.
     pub fn set_task_enabled(&mut self, id: &str, enabled: bool, cx: &mut Cx<Self>) {
-        {
+        let remote = {
             let mut s = self.sm();
+            let remote = s
+                .store
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| {
+                    t.device
+                        .clone()
+                        .map(|m| (m.clone(), s.machine_name(&m, t.context.machine_name.as_deref())))
+                });
             let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == id) else { return };
             task.enabled = enabled;
             task.reschedule(chrono::Local::now().timestamp());
-            s.store.save();
+            if remote.is_none() {
+                s.store.save();
+            }
+            remote
+        };
+        if let Some((machine, name)) = remote {
+            Self::call_remote_task(
+                machine,
+                name,
+                "tasks.update",
+                serde_json::json!({ "id": id, "enabled": enabled }),
+            );
         }
         self.announce(HubEvent::TasksChanged, cx);
     }
 
     /// Run a task now, whatever its schedule says; that stays as it is.
     pub fn run_task_now(&mut self, id: &str, cx: &mut Cx<Self>) {
+        let remote = {
+            let mut s = self.sm();
+            let remote = s
+                .store
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| {
+                    t.device
+                        .clone()
+                        .map(|m| (m.clone(), s.machine_name(&m, t.context.machine_name.as_deref())))
+                });
+            if remote.is_some()
+                && let Some(task) = s.store.tasks.iter_mut().find(|task| task.id == id)
+            {
+                task.last_status = RunStatus::Running;
+            }
+            remote
+        };
+        if let Some((machine, name)) = remote {
+            self.announce(HubEvent::TasksChanged, cx);
+            Self::call_remote_task(machine, name, "tasks.run", serde_json::json!({ "id": id }));
+            return;
+        }
         self.start_task_run(id, None, cx);
+    }
+
+    fn call_remote_task(machine: String, name: String, method: &'static str, params: serde_json::Value) {
+        agl_bridge::runtime().spawn(async move {
+            let backend = agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE);
+            if let Err(err) = backend.call(method, params).await {
+                eprintln!("codeany: remote {method} on {machine}: {err:#}");
+            }
+            crate::sync::refresh_tasks(machine, name);
+        });
     }
 
     /// Handle `tasks.list|create|update|delete|run` from the CLI, MCP, or another device.
@@ -2962,7 +3155,7 @@ impl Engine {
                     .store
                     .tasks
                     .iter()
-                    .filter(|task| all || scope.is_none_or(|t| task.concerns(t)))
+                    .filter(|task| task.device.is_none() && (all || scope.is_none_or(|t| task.concerns(t))))
                     .map(ScheduledTask::view)
                     .collect();
                 Ok(serde_json::Value::Array(list))
@@ -3029,10 +3222,15 @@ impl Engine {
                     s.store
                         .tasks
                         .iter()
-                        .find(|t| t.id == id)
+                        .find(|t| t.id == id && t.device.is_none())
                         .cloned()
                         .ok_or_else(|| format!("scheduled task {id} not found"))?
                 };
+                if let Some(target) = params.get("target").filter(|v| !v.is_null()) {
+                    let target: Target = serde_json::from_value(target.clone())
+                        .map_err(|e| format!("invalid target: {e}"))?;
+                    task.target = target;
+                }
                 if let Some(title) = params.get("title").filter(|v| !v.is_null()) {
                     let title = title
                         .as_str()
@@ -3089,7 +3287,7 @@ impl Engine {
                 {
                     let s = self.s();
                     check_writable(&s)?;
-                    if !s.store.tasks.iter().any(|t| t.id == id) {
+                    if !s.store.tasks.iter().any(|t| t.id == id && t.device.is_none()) {
                         return Err(format!("scheduled task {id} not found"));
                     }
                 }
@@ -3106,7 +3304,7 @@ impl Engine {
                 {
                     let s = self.s();
                     check_writable(&s)?;
-                    let Some(task) = s.store.tasks.iter().find(|t| t.id == id) else {
+                    let Some(task) = s.store.tasks.iter().find(|t| t.id == id && t.device.is_none()) else {
                         return Err(format!("scheduled task {id} not found"));
                     };
                     if task.last_status == RunStatus::Running {
@@ -3132,7 +3330,7 @@ impl Engine {
             reloaded = s.store.reload_tasks();
             let mut timed_out = Vec::new();
             let mut missed = Vec::new();
-            for task in &mut s.store.tasks {
+            for task in s.store.tasks.iter_mut().filter(|task| task.device.is_none()) {
                 if task.last_status == RunStatus::Running
                     && task.last_run_at.is_some_and(|at| now.timestamp() - at > TASK_RUN_TIMEOUT_SECS)
                 {
@@ -3564,6 +3762,86 @@ impl Engine {
                     cx.notify();
                 }
             }
+            Incoming::Tasks { machine, name, tasks } => {
+                let mut s = self.sm();
+                let mut changed = false;
+                let machine_name = s.machine_name(&machine, Some(&name));
+                // Reconcile route changes when a peer moves between direct link and relay.
+                for task in s.store.tasks.iter_mut() {
+                    if task.device.as_deref().is_some_and(|d| d != machine && !crate::ssh::is_ssh(d))
+                        && tasks.iter().any(|r| r.id == task.id)
+                    {
+                        task.device = Some(machine.clone());
+                        task.context.machine = Some(machine.clone());
+                        task.context.machine_name = Some(machine_name.clone());
+                        changed = true;
+                    }
+                }
+                for mut theirs in tasks.clone() {
+                    theirs.device = Some(machine.clone());
+                    // Older remote CodeAny builds omit `context` in `tasks.list`;
+                    // backfill from the mirrored target thread or bot when available.
+                    if theirs.context.agent.is_empty() {
+                        match &theirs.target {
+                            Target::Thread(tid) => {
+                                if let Some(thread) = s
+                                    .store
+                                    .threads
+                                    .iter()
+                                    .find(|t| t.id == *tid && t.machine.as_deref() == Some(machine.as_str()))
+                                {
+                                    theirs.context = tasks::RunContext::of_thread(thread);
+                                }
+                            }
+                            Target::Bot(bid) => {
+                                if let Some(bot) = s
+                                    .store
+                                    .bots
+                                    .iter()
+                                    .find(|b| b.id == *bid && b.device.as_deref() == Some(machine.as_str()))
+                                {
+                                    theirs.context = tasks::RunContext {
+                                        project: bot.folder.clone(),
+                                        workspace: bot.workspace.clone(),
+                                        agent: bot.agent.clone(),
+                                        access: bot.access.clone(),
+                                        model: bot.model.clone(),
+                                        effort: bot.effort.clone(),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    theirs.context.machine = Some(machine.clone());
+                    theirs.context.machine_name = Some(machine_name.clone());
+                    match s.store.tasks.iter_mut().find(|t| t.id == theirs.id) {
+                        Some(existing) if existing.device.as_deref() == Some(machine.as_str()) => {
+                            if *existing != theirs {
+                                *existing = theirs;
+                                changed = true;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            s.store.tasks.push(theirs);
+                            changed = true;
+                        }
+                    }
+                }
+                let before = s.store.tasks.len();
+                s.store.tasks.retain(|t| {
+                    t.device.as_deref() != Some(machine.as_str())
+                        || tasks.iter().any(|r| r.id == t.id)
+                });
+                changed |= s.store.tasks.len() != before;
+                if changed {
+                    drop(s);
+                    self.announce(HubEvent::TasksChanged, cx);
+                    cx.notify();
+                }
+            }
             Incoming::DeleteWorkspace(id) => {
                 let here = self.s().store.workspaces.iter().any(|w| w.id == id && w.device.is_none());
                 if here {
@@ -3669,7 +3947,10 @@ impl Engine {
             AgentEvent::Heartbeat { stalled: true, idle_ms, .. } => {
                 s.notes.insert(id, tf("No output for {n}s", &[("n", (idle_ms / 1000).to_string())]));
             }
-            AgentEvent::TextDelta { .. } | AgentEvent::ToolStart { .. } => {
+            AgentEvent::TextDelta { .. }
+            | AgentEvent::Reasoning { .. }
+            | AgentEvent::ToolStart { .. }
+            | AgentEvent::ToolEnd { .. } => {
                 s.notes.remove(&id);
             }
             AgentEvent::Tasks { tasks } => {
@@ -5183,6 +5464,86 @@ mod bot_tests {
                     .command("tasks.list", serde_json::json!({ "all": true }), cx)
                     .unwrap();
                 assert!(after.as_array().unwrap().is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn remote_tasks_mirror_for_overview_and_settings_without_reexporting() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use super::{Engine, Shared};
+        use crate::rt;
+        use crate::sync::Incoming;
+        use crate::tasks::{self, ScheduledTask, Target};
+        use crate::threads::{Store, Thread};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let mut store = Store::default();
+            let mut remote_thread = Thread::new(None, "antigravity".into(), "full".into());
+            remote_thread.id = 4242;
+            remote_thread.machine = Some("mini".into());
+            remote_thread.machine_name = Some("mini".into());
+            remote_thread.project = Some(PathBuf::from("/Users/mini/work"));
+            store.threads.push(remote_thread.clone());
+
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(Shared::new(store))),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            // Simulate a legacy remote `tasks.list` payload without `context`.
+            let mut remote_task = ScheduledTask::new(
+                "Joke every 5m".into(),
+                "Tell a joke".into(),
+                tasks::Schedule::every(300),
+                Target::Thread(4242),
+                tasks::RunContext::default(),
+            );
+            remote_task.id = "task_mini_1".into();
+
+            engine.update(|e, cx| {
+                e.apply_incoming(
+                    Incoming::Tasks {
+                        machine: "mini".into(),
+                        name: "mini".into(),
+                        tasks: vec![remote_task.clone()],
+                    },
+                    cx,
+                );
+            });
+
+            // 1. Mirrored task is present, tagged with `mini`, backfilled from the remote thread,
+            //    and concerns the remote thread (so thread overview & Settings → mini both show it).
+            engine.update(|e, cx| {
+                {
+                    let s = e.s();
+                    assert_eq!(s.store.tasks.len(), 1);
+                    let mirrored = &s.store.tasks[0];
+                    assert_eq!(mirrored.device.as_deref(), Some("mini"));
+                    assert_eq!(mirrored.context.machine.as_deref(), Some("mini"));
+                    assert_eq!(mirrored.context.agent, "antigravity");
+                    assert_eq!(mirrored.context.project.as_deref(), Some(std::path::Path::new("/Users/mini/work")));
+                    assert!(mirrored.concerns(&remote_thread));
+                }
+
+                // 2. Local `tasks.list` never re-exports mirrored remote tasks (no ping-pong loop).
+                let local_list = e
+                    .command("tasks.list", serde_json::json!({ "all": true }), cx)
+                    .unwrap();
+                assert!(local_list.as_array().unwrap().is_empty());
+
+                // 3. Disconnecting `mini` drops its mirrored tasks cleanly.
+                e.unload_machine("mini", cx);
+                assert!(e.s().store.tasks.is_empty());
             });
         });
     }

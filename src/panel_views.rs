@@ -38,8 +38,8 @@ fn observe<V: 'static>(panel: &Entity<AgentPanel>, cx: &mut Context<V>) -> [Subs
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.panel.update(cx, |panel, cx| panel.render_chat(cx))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.panel.update(cx, |panel, cx| panel.render_chat(window, cx))
     }
 }
 

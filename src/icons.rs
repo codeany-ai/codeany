@@ -15,6 +15,10 @@ pub fn qr_code() -> Icon {
     Icon::default().data(include_bytes!("../assets/icons/qr-code.svg"))
 }
 
+pub fn chat() -> Icon {
+    Icon::default().data(include_bytes!("../assets/icons/chat.svg"))
+}
+
 pub fn bot() -> Icon {
     Icon::default().data(include_bytes!("../assets/icons/bot.svg"))
 }

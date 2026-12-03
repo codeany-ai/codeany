@@ -445,6 +445,7 @@ impl BotDialog {
                 agent: (!self.agent.is_empty()).then(|| self.agent.clone()),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
+                access: None,
             }));
         }
     }

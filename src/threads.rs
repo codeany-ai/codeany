@@ -1099,6 +1099,46 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+/// Heuristic for raw shell commands placed directly in an ACP tool call title
+/// (e.g. `rg -n "secondary" src/style.rs`) when structured input is absent.
+pub(crate) fn looks_like_shell_command(text: &str) -> bool {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() || !first_line.contains(char::is_whitespace) {
+        return false;
+    }
+    let seg = first_line
+        .split("&&")
+        .next()
+        .unwrap_or(first_line)
+        .split(&['|', ';'][..])
+        .next()
+        .unwrap_or(first_line)
+        .trim();
+    let mut tokens = seg.split_whitespace();
+    let mut cmd = tokens.next().unwrap_or("");
+    while cmd.contains('=') && !cmd.starts_with('-') {
+        cmd = tokens.next().unwrap_or("");
+    }
+    let bin = std::path::Path::new(cmd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cmd);
+    matches!(
+        bin,
+        "rg" | "git" | "cargo" | "npm" | "npx" | "pnpm" | "yarn" | "bun"
+            | "python" | "python3" | "pip" | "uv" | "node" | "deno" | "go"
+            | "rustc" | "rustup" | "make" | "cmake" | "sh" | "bash" | "zsh"
+            | "ls" | "cat" | "head" | "tail" | "wc" | "find" | "grep" | "egrep"
+            | "sed" | "awk" | "cut" | "sort" | "uniq" | "tr" | "xargs" | "echo"
+            | "printf" | "pwd" | "cd" | "mkdir" | "rm" | "cp" | "mv" | "touch"
+            | "chmod" | "chown" | "ln" | "stat" | "file" | "which" | "env"
+            | "ps" | "kill" | "lsof" | "curl" | "wget" | "ssh" | "scp" | "tar"
+            | "zip" | "unzip" | "diff" | "patch" | "jq" | "sqlite3" | "xcrun"
+            | "xcodebuild" | "swift" | "brew" | "docker" | "kubectl" | "gh"
+            | "codeany"
+    )
+}
+
 /// A short title, detail and file path for a tool call from its name and input.
 pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String>, Option<PathBuf>) {
     if is_cua(name, input) {
@@ -1113,39 +1153,129 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
             .or_else(|| code.lines().next().map(String::from));
         return (kind.to_string(), detail, None);
     }
-    let path = ["file_path", "path", "filePath", "absolute_path", "notebook_path"]
+    let mut path = [
+        "file_path",
+        "path",
+        "filePath",
+        "Path",
+        "absolute_path",
+        "AbsolutePath",
+        "notebook_path",
+        "target_file",
+        "TargetFile",
+    ]
+    .iter()
+    .find_map(|key| str_field(input, key))
+    .or_else(|| {
+        input
+            .get("locations")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|loc| str_field(loc, "path"))
+    })
+    .map(PathBuf::from);
+    let mut detail = [
+        "command",
+        "cmd",
+        "CommandLine",
+        "Command",
+        "pattern",
+        "Pattern",
+        "query",
+        "Query",
+        "url",
+        "Url",
+        "URL",
+        "description",
+        "Description",
+        "prompt",
+        "Prompt",
+        "toolSummary",
+    ]
+    .iter()
+    .find_map(|key| match input.get(*key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        // Codex sends commands as argv.
+        Some(Value::Array(parts)) => {
+            let joined = parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.trim().is_empty()).then_some(joined)
+        }
+        _ => None,
+    })
+    .map(|d| {
+        d.strip_prefix("/bin/zsh -lc ")
+            .or_else(|| d.strip_prefix("/bin/bash -lc "))
+            .or_else(|| d.strip_prefix("bash -lc "))
+            .or_else(|| d.strip_prefix("zsh -lc "))
+            .unwrap_or(&d)
+            .trim_matches(['\'', '"'])
+            .to_string()
+    })
+    .or_else(|| path.as_ref().map(|p| p.display().to_string()));
+
+    let has_command = ["command", "cmd", "CommandLine", "Command"]
         .iter()
-        .find_map(|key| str_field(input, key))
-        .map(PathBuf::from);
-    let detail = ["command", "cmd", "pattern", "query", "url", "description", "prompt"]
-        .iter()
-        .find_map(|key| match input.get(*key) {
-            Some(Value::String(s)) => Some(s.clone()),
-            // Codex sends commands as argv.
-            Some(Value::Array(parts)) => Some(
-                parts
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            _ => None,
-        })
-        .map(|d| {
-            d.strip_prefix("/bin/zsh -lc ")
-                .or_else(|| d.strip_prefix("bash -lc "))
-                .unwrap_or(&d)
-                .trim_matches(['\'', '"'])
-                .to_string()
-        })
-        .or_else(|| path.as_ref().map(|p| p.display().to_string()));
+        .any(|key| input.get(*key).is_some());
+    let has_edit_input = [
+        "Replacement",
+        "Edits",
+        "Content",
+        "Target",
+        "old_string",
+        "new_string",
+        "content",
+        "changes",
+        "Overwrite",
+        "Append",
+    ]
+    .iter()
+    .any(|key| input.get(*key).is_some());
+    let acp_kind = str_field(input, "kind");
+
+    // Antigravity and other ACP agents often put "File <path>" (or "Read/Edit/Write <path>")
+    // directly into the tool title.
+    if let Some(rest) = name.strip_prefix("File ").map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        if path.is_none() {
+            path = Some(PathBuf::from(rest));
+        }
+        if detail.is_none() {
+            detail = Some(rest.to_string());
+        }
+        let title = if has_edit_input || acp_kind == Some("edit") {
+            "Edit"
+        } else if path.as_deref().is_some_and(is_image_path) {
+            "View image"
+        } else {
+            "Read"
+        };
+        return (title.to_string(), detail, path);
+    }
+    for prefix in ["Read ", "Edit ", "Write "] {
+        if let Some(rest) = name.strip_prefix(prefix).map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+            if path.is_none() {
+                path = Some(PathBuf::from(rest));
+            }
+            if detail.is_none() {
+                detail = Some(rest.to_string());
+            }
+            break;
+        }
+    }
 
     let lower = name.to_lowercase();
     let title = if lower.contains("bash")
         || lower.contains("shell")
         || lower.contains("command")
         || lower.contains("exec")
+        || has_command
     {
+        if detail.is_none() && !matches!(lower.as_str(), "bash" | "shell" | "command" | "exec" | "execute") {
+            detail = Some(name.to_string());
+        }
         "Run"
     } else if lower.contains("edit")
         || lower.contains("write")
@@ -1159,13 +1289,37 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
     } else if lower.contains("imageview") || lower.contains("view_image") {
         "View image"
     } else if lower.contains("read") || lower == "view" {
-        "Read"
-    } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") {
-        "Search"
+        if path.as_deref().is_some_and(is_image_path) {
+            "View image"
+        } else {
+            "Read"
+        }
     } else if lower.contains("fetch") || lower.contains("web") {
         "Web"
-    } else if lower.contains("todo") {
+    } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") {
+        "Search"
+    } else if lower.contains("todo") || lower.contains("update_steps") {
         "Update todos"
+    } else if acp_kind == Some("execute") {
+        if detail.is_none() && lower != "execute" {
+            detail = Some(name.to_string());
+        }
+        "Run"
+    } else if matches!(acp_kind, Some("edit" | "delete" | "move")) || (has_edit_input && path.is_some()) {
+        "Edit"
+    } else if acp_kind == Some("read") {
+        if path.as_deref().is_some_and(is_image_path) {
+            "View image"
+        } else {
+            "Read"
+        }
+    } else if acp_kind == Some("search") {
+        "Search"
+    } else if acp_kind == Some("fetch") {
+        "Web"
+    } else if detail.is_none() && looks_like_shell_command(name) {
+        detail = Some(name.to_string());
+        "Run"
     } else {
         name
     };
@@ -1221,6 +1375,10 @@ pub struct Store {
     /// stay installed but out of the way. Codex and Claude Code at first.
     #[serde(default = "default_enabled_agents")]
     pub enabled_agents: Vec<String>,
+    /// Per-device enabled agents for other machines, by device id. A device
+    /// without an entry here falls back to `enabled_agents`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub remote_enabled_agents: HashMap<String, Vec<String>>,
     /// Arguments appended to each agent's launch arguments on this machine,
     /// by agent id (Settings → Agents).
     #[serde(default)]
@@ -1504,6 +1662,7 @@ impl Default for Store {
             project_sort: ProjectSort::default(),
             agent_args: HashMap::new(),
             enabled_agents: default_enabled_agents(),
+            remote_enabled_agents: HashMap::new(),
             remote_dirs: Default::default(),
             workspaces: Vec::new(),
             active_workspace: None,
@@ -1637,6 +1796,7 @@ impl Store {
                 project_sort: db.setting("project_sort").unwrap_or_default(),
                 agent_args: db.setting("agent_args").unwrap_or_default(),
                 enabled_agents: db.setting("enabled_agents").unwrap_or_else(default_enabled_agents),
+                remote_enabled_agents: db.setting("remote_enabled_agents").unwrap_or_default(),
                 remote_dirs: db.setting("remote_dirs").unwrap_or_default(),
                 workspaces: db.setting("workspaces").unwrap_or_default(),
                 active_workspace: db.setting("active_workspace").flatten(),
@@ -1668,6 +1828,7 @@ impl Store {
     fn drop_other_devices(&mut self) {
         self.threads.retain(|t| kept_here(t.machine.as_deref()));
         self.workspaces.retain(|w| kept_here(w.device.as_deref()));
+        self.tasks.retain(|t| t.device.is_none());
         self.bots.retain(|b| b.device.is_none());
         self.groups.retain(|g| g.device.is_none());
     }
@@ -1738,7 +1899,9 @@ impl Store {
         if stamp == self.tasks_stamp {
             return false;
         }
-        let tasks = db.load_tasks();
+        let mut tasks = db.load_tasks();
+        let remote: Vec<_> = self.tasks.iter().filter(|t| t.device.is_some()).cloned().collect();
+        tasks.extend(remote);
         let changed = tasks != self.tasks;
         self.tasks = tasks;
         self.tasks_stamp = stamp;
@@ -1773,6 +1936,7 @@ impl Store {
         db.set_setting("project_sort", &self.project_sort);
         db.set_setting("agent_args", &self.agent_args);
         db.set_setting("enabled_agents", &self.enabled_agents);
+        db.set_setting("remote_enabled_agents", &self.remote_enabled_agents);
         db.set_setting("remote_dirs", &self.remote_dirs);
         let workspaces: Vec<&Workspace> = self.workspaces.iter().filter(|w| kept_here(w.device.as_deref())).collect();
         db.set_setting("workspaces", &workspaces);
@@ -1783,7 +1947,9 @@ impl Store {
         db.set_setting("bots", &bots);
         let groups: Vec<&crate::bots::Group> = self.groups.iter().filter(|g| g.device.is_none()).collect();
         db.set_setting("groups", &groups);
-        if let Err(err) = db.save_tasks(&self.tasks) {
+        let local_tasks: Vec<crate::tasks::ScheduledTask> =
+            self.tasks.iter().filter(|t| t.device.is_none()).cloned().collect();
+        if let Err(err) = db.save_tasks(&local_tasks) {
             eprintln!("codeany: saving scheduled tasks failed: {err}");
         }
         // A copy is cheap next to serializing every item to see what changed;
@@ -1805,6 +1971,37 @@ impl Store {
         crate::sync::saved(&self.threads);
         crate::sync::saved_workspaces(&self.workspaces);
         crate::sync::saved_bots(&self.bots, &self.groups);
+    }
+
+    /// Enabled agent ids for `machine` (`None` is this device). Remote devices
+    /// that haven't been customized yet inherit this device's `enabled_agents`.
+    pub fn enabled_agents_for(&self, machine: Option<&str>) -> &[String] {
+        match machine {
+            Some(id) => self
+                .remote_enabled_agents
+                .get(id)
+                .map(Vec::as_slice)
+                .unwrap_or(&self.enabled_agents),
+            None => &self.enabled_agents,
+        }
+    }
+
+    pub fn is_agent_enabled_for(&self, machine: Option<&str>, agent: &str) -> bool {
+        self.enabled_agents_for(machine).iter().any(|a| a == agent)
+    }
+
+    pub fn set_agent_enabled_for(&mut self, machine: Option<&str>, agent: &str, enabled: bool) {
+        let list = match machine {
+            Some(id) => self
+                .remote_enabled_agents
+                .entry(id.to_owned())
+                .or_insert_with(|| self.enabled_agents.clone()),
+            None => &mut self.enabled_agents,
+        };
+        list.retain(|a| a != agent);
+        if enabled {
+            list.push(agent.to_owned());
+        }
     }
 }
 
@@ -1956,6 +2153,100 @@ mod cua_tests {
         assert_eq!(title, "Browser");
         assert_eq!(detail.as_deref(), Some("Open example.com"));
         assert!(code.as_deref().unwrap().contains("createBrowserTab"));
+    }
+
+    #[test]
+    fn acp_and_antigravity_tool_calls_normalize_cleanly() {
+        // Antigravity read_file with PascalCase `Path` and "File <path>" title.
+        let (title, detail, path) = describe_tool(
+            "File src/agent_panel.rs",
+            &serde_json::json!({"Path": "/repo/src/agent_panel.rs", "StartLine": 1}),
+        );
+        assert_eq!(title, "Read");
+        assert_eq!(detail.as_deref(), Some("/repo/src/agent_panel.rs"));
+        assert_eq!(path.as_deref(), Some(std::path::Path::new("/repo/src/agent_panel.rs")));
+
+        // Image read becomes View image.
+        let (title, detail, _) = describe_tool(
+            "File ../../.codeany/images/paste-1.png",
+            &serde_json::json!({}),
+        );
+        assert_eq!(title, "View image");
+        assert_eq!(detail.as_deref(), Some("../../.codeany/images/paste-1.png"));
+
+        // Edit with "File <path>" title and Replacement/Target keys becomes Edit.
+        let (title, detail, _) = describe_tool(
+            "File src/themes.rs",
+            &serde_json::json!({"Path": "src/themes.rs", "Target": "a", "Replacement": "b"}),
+        );
+        assert_eq!(title, "Edit");
+        assert_eq!(detail.as_deref(), Some("src/themes.rs"));
+
+        // Bare "Read" with ACP `locations` fallback still gets its path.
+        let (title, detail, path) = describe_tool(
+            "read",
+            &serde_json::json!({"kind": "read", "locations": [{"path": "src/style.rs"}]}),
+        );
+        assert_eq!(title, "Read");
+        assert_eq!(detail.as_deref(), Some("src/style.rs"));
+        assert_eq!(path.as_deref(), Some(std::path::Path::new("src/style.rs")));
+
+        // Antigravity run_command with CommandLine and raw command title.
+        let (title, detail, _) = describe_tool(
+            "rg -n \"secondary\" src/style.rs",
+            &serde_json::json!({"CommandLine": "rg -n \"secondary\" src/style.rs"}),
+        );
+        assert_eq!(title, "Run");
+        assert_eq!(detail.as_deref(), Some("rg -n \"secondary\" src/style.rs"));
+
+        // Raw shell command title even when rawInput is empty.
+        let (title, detail, _) = describe_tool(
+            "rg -n -B 35 \"render_bot_composer_box\" src/agent_panel.rs",
+            &serde_json::json!({}),
+        );
+        assert_eq!(title, "Run");
+        assert_eq!(
+            detail.as_deref(),
+            Some("rg -n -B 35 \"render_bot_composer_box\" src/agent_panel.rs"),
+        );
+
+        // Generic ACP tool title "Run manage_task" is not misclassified as shell Run.
+        let (title, _, _) = describe_tool("Run manage_task", &serde_json::json!({"Action": "list"}));
+        assert_eq!(title, "Run manage_task");
+
+        // search_web maps to Web rather than Search.
+        let (title, detail, _) = describe_tool("search_web", &serde_json::json!({"query": "gpui list"}));
+        assert_eq!(title, "Web");
+        assert_eq!(detail.as_deref(), Some("gpui list"));
+
+        // update_steps maps to Update todos.
+        let (title, _, _) = describe_tool("update_steps", &serde_json::json!({"steps": []}));
+        assert_eq!(title, "Update todos");
+    }
+
+    #[test]
+    fn remote_enabled_agents_inherit_until_customized_per_device() {
+        let mut store = Store::default();
+        assert!(store.is_agent_enabled_for(None, "codex"));
+        assert!(store.is_agent_enabled_for(Some("mini"), "codex"));
+        assert!(!store.is_agent_enabled_for(Some("mini"), "antigravity"));
+
+        // Enabling on mini does not affect local or other untouched devices.
+        store.set_agent_enabled_for(Some("mini"), "antigravity", true);
+        assert!(store.is_agent_enabled_for(Some("mini"), "antigravity"));
+        assert!(store.is_agent_enabled_for(Some("mini"), "codex"));
+        assert!(!store.is_agent_enabled_for(None, "antigravity"));
+        assert!(!store.is_agent_enabled_for(Some("alius"), "antigravity"));
+
+        // Disabling on mini keeps codex enabled locally.
+        store.set_agent_enabled_for(Some("mini"), "codex", false);
+        assert!(!store.is_agent_enabled_for(Some("mini"), "codex"));
+        assert!(store.is_agent_enabled_for(None, "codex"));
+
+        // Changing local still propagates to untouched devices (alius), not mini.
+        store.set_agent_enabled_for(None, "gemini", true);
+        assert!(store.is_agent_enabled_for(Some("alius"), "gemini"));
+        assert!(!store.is_agent_enabled_for(Some("mini"), "gemini"));
     }
 }
 

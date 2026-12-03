@@ -475,10 +475,6 @@ impl Settings {
             }))
     }
 
-    pub(crate) fn show_devices(&mut self, cx: &mut Context<Self>) {
-        self.select_section(Section::Devices, cx);
-    }
-
     pub(crate) fn show_agents(&mut self, cx: &mut Context<Self>) {
         self.select_section(Section::Agents, cx);
     }
@@ -1394,6 +1390,7 @@ impl Settings {
             None => t("Detecting agents…").to_owned(),
         };
         let machine = machine.to_owned();
+        let retry_machine = machine.clone();
         let mut section = div().child(self.device_heading("Agents", DeviceFilter::Agents, cx))
             .child(self.agents_description(cx))
             .child(div().flex().items_center().gap_2().py_3()
@@ -1403,24 +1400,78 @@ impl Settings {
                 .child(Button::new("remote-agents-retry").outline().app_icon(IconName::RefreshCw)
                     .app_label(t("Detect again")).disabled(result.is_none())
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        panel.update(cx, |panel, cx| panel.load_device_agents(machine.clone(), true, cx)).ok();
+                        panel.update(cx, |panel, cx| panel.load_device_agents(retry_machine.clone(), true, cx)).ok();
                         cx.notify();
                     }))));
-        if let Some(Ok(agents)) = result
+        if let Some(Ok(mut agents)) = result
             && !agents.is_empty()
         {
-            section = section.child(Self::card(div().children(agents.into_iter().map(|agent| {
-                let detail = if agent.available {
-                    agent.version.unwrap_or_else(|| t("Version unknown").into())
-                } else {
-                    t("Not installed").into()
-                };
-                div().flex().items_center().gap_3().py_3().border_b_1().border_color(theme.border)
-                    .child(agent_icon(&agent.id, px(24.), cx))
-                    .child(div().flex().flex_col().min_w_0().text_size(TEXT)
-                        .child(agent.name)
-                        .child(div().text_color(theme.muted_foreground).child(detail)))
-            })), cx));
+            agents.sort_by_key(|agent| {
+                let builtin = crate::agl_bridge::builtin_agent_ids().contains(&agent.id);
+                (builtin, builtin && !agent.available)
+            });
+            section = section.child(Self::card(
+                div().children(agents.into_iter().map(|agent| {
+                    let id = agent.id.clone();
+                    let enabled = self
+                        .agent_panel
+                        .upgrade()
+                        .is_some_and(|p| p.read(cx).agent_enabled_on(Some(&machine), &id));
+                    let detail = if agent.available {
+                        agent.version.unwrap_or_else(|| t("Version unknown").into())
+                    } else {
+                        t("Not installed").into()
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .child(
+                            div()
+                                .when(!agent.available, |this| this.opacity(0.55))
+                                .child(agent_icon(&id, px(32.), cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(agent.name))
+                                .child(
+                                    div()
+                                        .text_size(TEXT)
+                                        .text_color(theme.muted_foreground)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            Switch::new(SharedString::from(format!("enable-remote-agent-{machine}-{id}")))
+                                .checked(enabled)
+                                .disabled(!agent.available)
+                                .on_click(cx.listener({
+                                    let machine = machine.clone();
+                                    let id = id.clone();
+                                    move |this, on: &bool, _, cx| {
+                                        if let Some(panel) = this.agent_panel.upgrade() {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.set_agent_enabled_on(Some(&machine), &id, *on, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                })),
+                cx,
+            ));
         }
         section.into_any_element()
     }
