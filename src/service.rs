@@ -213,7 +213,7 @@ fn install() -> Result<()> {
     }
     let unit = format!(
         "[Unit]\nDescription=CodeAny\nAfter=network-online.target\nWants=network-online.target\n\n\
-         [Service]\nExecStart=\"{}\" serve\n{env}Restart=on-failure\nRestartSec=5\n\n\
+         [Service]\nExecStart=\"{}\" serve\n{env}LimitNOFILE=16384\nRestart=on-failure\nRestartSec=5\n\n\
          [Install]\nWantedBy=default.target\n",
         quote(&exe)?.replace('$', "$$")
     );
@@ -221,12 +221,16 @@ fn install() -> Result<()> {
     std::fs::write(&path, unit)?;
     systemctl(&["daemon-reload"])?;
     let name = path.file_name().unwrap().to_str().unwrap();
-    let args = if running() {
-        vec!["enable", name]
+    if running() {
+        systemctl(&["enable", name])?;
+    } else if crate::serve::lock().is_ok() {
+        // Use `restart` when engine.lock is free so a still-deactivating unit
+        // is reliably started again instead of being treated as a no-op.
+        systemctl(&["enable", name])?;
+        systemctl(&["restart", name])?;
     } else {
-        vec!["enable", "--now", name]
-    };
-    systemctl(&args)?;
+        systemctl(&["enable", "--now", name])?;
+    }
     // Keep running with no one logged in (a server).
     let user = std::env::var("USER").unwrap_or_default();
     let linger = crate::command("loginctl")
@@ -329,6 +333,7 @@ fn install() -> Result<()> {
 <key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>
 {env}<key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>16384</integer></dict>
 <key>StandardOutPath</key><string>{log}</string>
 <key>StandardErrorPath</key><string>{log}</string>
 </dict></plist>
@@ -346,9 +351,14 @@ fn install() -> Result<()> {
             .success()
     {
         if !running() {
-            let result = crate::command("launchctl")
-                .args(["kickstart", &job])
-                .output()?;
+            // When no engine holds engine.lock, pass `-k` so launchd does not
+            // silently no-op while an exiting process is still being reaped.
+            let mut args = vec!["kickstart"];
+            if crate::serve::lock().is_ok() {
+                args.push("-k");
+            }
+            args.push(&job);
+            let result = crate::command("launchctl").args(&args).output()?;
             anyhow::ensure!(
                 result.status.success(),
                 "launchctl kickstart: {}",

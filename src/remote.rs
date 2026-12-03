@@ -86,6 +86,9 @@ pub enum HostStatus {
 
 struct State {
     account: Option<Account>,
+    /// Cached `NexClient` for the current `(server, device_id, device_token)`
+    /// so repeated relay calls share one `reqwest::Client` connection pool.
+    cached_client: Option<(String, String, String, NexClient)>,
     host: HostStatus,
     host_cancel: Option<CancellationToken>,
     /// The task holding (or that last held) the relay connection. The next
@@ -95,6 +98,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     account: None,
+    cached_client: None,
     host: HostStatus::Off,
     host_cancel: None,
     host_task: None,
@@ -169,12 +173,30 @@ pub fn account() -> Option<(String, String)> {
 }
 
 pub fn client() -> Result<NexClient, String> {
-    let state = STATE.lock().unwrap();
+    let mut state = STATE.lock().unwrap();
     let account = state
         .account
         .as_ref()
         .ok_or_else(|| t("this CodeAny is not signed in (Settings → Devices)").to_string())?;
-    NexClient::new(&account.server, account.credential.clone()).map_err(|e| format!("{e:#}"))
+    let key = (
+        account.server.as_str(),
+        account.credential.device_id.as_str(),
+        account.credential.device_token.as_str(),
+    );
+    if let Some((s, id, tok, client)) = &state.cached_client
+        && (s.as_str(), id.as_str(), tok.as_str()) == key
+    {
+        return Ok(client.clone());
+    }
+    let client = NexClient::new(&account.server, account.credential.clone())
+        .map_err(|e| format!("{e:#}"))?;
+    state.cached_client = Some((
+        account.server.clone(),
+        account.credential.device_id.clone(),
+        account.credential.device_token.clone(),
+        client.clone(),
+    ));
+    Ok(client)
 }
 
 /// A nex error as the person can act on it.
@@ -473,7 +495,11 @@ pub async fn sign_out() -> Result<()> {
         let id = client.device_id().to_string();
         let _ = agl_bridge::spawn(async move { client.revoke(&id).await }).await;
     }
-    STATE.lock().unwrap().account = None;
+    {
+        let mut state = STATE.lock().unwrap();
+        state.account = None;
+        state.cached_client = None;
+    }
     let _ = std::fs::remove_file(path());
     peer::reset_tickets();
     DIRECT_CAPABLE.lock().unwrap().clear();

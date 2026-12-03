@@ -881,6 +881,30 @@ fn prologue(mode: u8) -> Vec<u8> {
     p
 }
 
+const TRANSPORT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSPORT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn configure_tcp(socket: &TcpStream) {
+    let _ = socket.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let enable: libc::c_int = 1;
+        // SAFETY: valid file descriptor and c_int option value for SO_KEEPALIVE.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&raw const enable).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 /// Run an established session's transport: plaintext on the returned
 /// stream, ciphertext frames on `io`.
 fn spawn_transport<S>(io: S, transport: snow::StatelessTransportState) -> DuplexStream
@@ -893,33 +917,47 @@ where
     let (mut in_rd, mut in_wr) = tokio::io::split(inner);
     let t = transport.clone();
     tokio::spawn(async move {
-        let mut nonce = 0u64;
-        let mut out = vec![0u8; MAX_FRAME];
-        while let Ok(frame) = read_frame(&mut net_rd).await {
-            let Ok(n) = t.read_message(nonce, &frame, &mut out) else { break };
-            nonce += 1;
-            if in_wr.write_all(&out[..n]).await.is_err() {
-                break;
+        let net_to_app = async move {
+            let mut nonce = 0u64;
+            let mut out = vec![0u8; MAX_FRAME];
+            while let Ok(frame) = read_frame(&mut net_rd).await {
+                let Ok(n) = t.read_message(nonce, &frame, &mut out) else { break };
+                nonce += 1;
+                if in_wr.write_all(&out[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = in_wr.shutdown().await;
+        };
+        let app_to_net = async move {
+            let mut nonce = 0u64;
+            let mut buf = vec![0u8; CHUNK];
+            let mut out = vec![0u8; MAX_FRAME];
+            loop {
+                let n = match in_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let Ok(m) = transport.write_message(nonce, &buf[..n], &mut out) else { break };
+                nonce += 1;
+                if !matches!(
+                    tokio::time::timeout(TRANSPORT_WRITE_TIMEOUT, write_frame(&mut net_wr, &out[..m])).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(TRANSPORT_DRAIN_TIMEOUT, net_wr.shutdown()).await;
+        };
+        tokio::pin!(net_to_app, app_to_net);
+        tokio::select! {
+            // Once the local side closes and finishes flushing buffered writes,
+            // drop the reader half immediately so `io` cannot leak on a half-open peer.
+            _ = &mut app_to_net => {}
+            _ = &mut net_to_app => {
+                let _ = tokio::time::timeout(TRANSPORT_DRAIN_TIMEOUT, &mut app_to_net).await;
             }
         }
-        let _ = in_wr.shutdown().await;
-    });
-    tokio::spawn(async move {
-        let mut nonce = 0u64;
-        let mut buf = vec![0u8; CHUNK];
-        let mut out = vec![0u8; MAX_FRAME];
-        loop {
-            let n = match in_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let Ok(m) = transport.write_message(nonce, &buf[..n], &mut out) else { break };
-            nonce += 1;
-            if write_frame(&mut net_wr, &out[..m]).await.is_err() {
-                break;
-            }
-        }
-        let _ = net_wr.shutdown().await;
     });
     app
 }
@@ -1100,7 +1138,7 @@ pub fn start() {
 }
 
 async fn serve(mut socket: TcpStream, from: SocketAddr) -> Result<()> {
-    let _ = socket.set_nodelay(true);
+    configure_tcp(&socket);
     let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let mode = socket.read_u8().await?;
         let mut prologue = prologue(mode);
@@ -1228,8 +1266,98 @@ async fn serve_request(mut stream: DuplexStream, request: Value) -> Result<()> {
     };
     reply(&mut stream, json!({ "ok": true })).await?;
     let ws = tokio_tungstenite::accept_async(stream).await?;
-    nex::pipe::ws_ws(ws, local).await;
+    pipe_ws_keepalive(ws, local, WS_PING_INTERVAL, WS_IDLE_TIMEOUT).await;
     Ok(())
+}
+
+/// Pipe a remote WebSocket to a local service WebSocket while probing the
+/// remote leg with periodic pings so half-open peers do not leak local
+/// service sockets (`agl`, `codeany`, `pty`) or remote tunnels forever.
+async fn pipe_ws_keepalive<A, B>(
+    remote: tokio_tungstenite::WebSocketStream<A>,
+    local: tokio_tungstenite::WebSocketStream<B>,
+    ping_interval: Duration,
+    idle_timeout: Duration,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut remote_tx, mut remote_rx) = remote.split();
+    let (mut local_tx, mut local_rx) = local.split();
+    let (remote_out_tx, mut remote_out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+
+    let remote_writer = async {
+        while let Some(msg) = remote_out_rx.recv().await {
+            if !matches!(
+                tokio::time::timeout(TRANSPORT_WRITE_TIMEOUT, remote_tx.send(msg)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+    };
+
+    let local_to_remote = async {
+        while let Some(Ok(msg)) = local_rx.next().await {
+            match msg {
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+                data => {
+                    if remote_out_tx.send(data).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let remote_reader = async {
+        let mut ticker = tokio::time::interval(ping_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        let mut last_seen = Instant::now();
+        loop {
+            tokio::select! {
+                item = remote_rx.next() => {
+                    let Some(Ok(msg)) = item else { break };
+                    last_seen = Instant::now();
+                    match msg {
+                        Message::Close(_) => break,
+                        Message::Ping(data) => {
+                            if remote_out_tx.send(Message::Pong(data)).is_err() {
+                                break;
+                            }
+                        }
+                        Message::Pong(_) | Message::Frame(_) => {}
+                        data => {
+                            if !matches!(
+                                tokio::time::timeout(TRANSPORT_WRITE_TIMEOUT, local_tx.send(data)).await,
+                                Ok(Ok(()))
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    if last_seen.elapsed() >= idle_timeout {
+                        break;
+                    }
+                    if remote_out_tx.send(Message::Ping(Vec::new().into())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = remote_writer => {}
+        _ = local_to_remote => {}
+        _ = remote_reader => {}
+    }
+    let _ = tokio::time::timeout(TRANSPORT_DRAIN_TIMEOUT, remote_tx.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(TRANSPORT_DRAIN_TIMEOUT, local_tx.send(Message::Close(None))).await;
 }
 
 /// A pairing request, authenticated by the secret in our authorization code.
@@ -1305,7 +1433,7 @@ where
                         std::io::ErrorKind::PermissionDenied => anyhow!("blocked"),
                         _ => anyhow!("{err}"),
                     })?;
-                let _ = socket.set_nodelay(true);
+                configure_tcp(&socket);
                 let found = talk(socket).await?;
                 anyhow::Ok((found, e))
             }
@@ -1333,32 +1461,50 @@ fn relay_bytes(ws: nex::WsStream) -> DuplexStream {
     let (mut sink, mut stream) = ws.split();
     let (mut rd, mut wr) = tokio::io::split(inner);
     tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
-            let written = match msg {
-                Message::Binary(bytes) => wr.write_all(&bytes).await,
-                Message::Text(text) => wr.write_all(text.as_bytes()).await,
-                Message::Close(_) => break,
-                _ => Ok(()),
-            };
-            if written.is_err() {
-                break;
+        let ws_to_app = async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let written = match msg {
+                    Message::Binary(bytes) => wr.write_all(&bytes).await,
+                    Message::Text(text) => wr.write_all(text.as_bytes()).await,
+                    Message::Close(_) => break,
+                    _ => Ok(()),
+                };
+                if written.is_err() {
+                    break;
+                }
             }
-        }
-        let _ = wr.shutdown().await;
-    });
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if sink.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
-                        return;
+            let _ = wr.shutdown().await;
+        };
+        let app_to_ws = async move {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                TRANSPORT_WRITE_TIMEOUT,
+                                sink.send(Message::Binary(buf[..n].to_vec().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            return;
+                        }
                     }
                 }
             }
+            let _ = tokio::time::timeout(TRANSPORT_DRAIN_TIMEOUT, sink.send(Message::Close(None))).await;
+        };
+        tokio::pin!(ws_to_app, app_to_ws);
+        tokio::select! {
+            // Drop the read half as soon as the local caller closes so the
+            // underlying 443 relay WebSocket FD is released immediately.
+            _ = &mut app_to_ws => {}
+            _ = &mut ws_to_app => {
+                let _ = tokio::time::timeout(TRANSPORT_DRAIN_TIMEOUT, &mut app_to_ws).await;
+            }
         }
-        let _ = sink.send(Message::Close(None)).await;
     });
     app
 }
@@ -2251,6 +2397,98 @@ mod tests {
             let (answer, used) = dial_with(&endpoints, talk).await.unwrap();
             assert_eq!(answer, b'!');
             assert_eq!(used, endpoints[1]);
+        });
+    }
+
+    #[test]
+    fn transport_closes_underlying_socket_when_app_drops() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+            let psk = [7u8; 32];
+            let server_task = tokio::spawn(async move {
+                let mut hs = snow::Builder::new(PATTERN_ACCOUNT.parse().unwrap())
+                    .psk(0, &psk)
+                    .build_responder()
+                    .unwrap();
+                let mut buf = vec![0u8; MAX_FRAME];
+                let first = read_frame(&mut server_io).await.unwrap();
+                hs.read_message(&first, &mut buf).unwrap();
+                let n = hs.write_message(&[], &mut buf).unwrap();
+                write_frame(&mut server_io, &buf[..n]).await.unwrap();
+                let _transport = hs.into_stateless_transport_mode().unwrap();
+                // Keep reading without ever closing the server write half:
+                // dropping the client `app` stream must still close `client_io`
+                // instead of leaving a detached reader task holding it open.
+                let mut sink = [0u8; 64];
+                tokio::time::timeout(Duration::from_secs(2), server_io.read(&mut sink))
+                    .await
+                    .expect("underlying socket should close promptly after app drops")
+            });
+
+            let mut hs = snow::Builder::new(PATTERN_ACCOUNT.parse().unwrap())
+                .psk(0, &psk)
+                .build_initiator()
+                .unwrap();
+            let mut client_io = client_io;
+            let mut buf = vec![0u8; MAX_FRAME];
+            let n = hs.write_message(&[], &mut buf).unwrap();
+            write_frame(&mut client_io, &buf[..n]).await.unwrap();
+            let reply = read_frame(&mut client_io).await.unwrap();
+            hs.read_message(&reply, &mut buf).unwrap();
+            let app = spawn_transport(client_io, hs.into_stateless_transport_mode().unwrap());
+            drop(app);
+
+            let read = server_task.await.unwrap().unwrap();
+            assert_eq!(read, 0);
+        });
+    }
+
+    #[test]
+    fn pipe_ws_keepalive_closes_silent_remote_and_local() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (remote_client_io, remote_server_io) = tokio::io::duplex(16 * 1024);
+            let (local_client_io, local_server_io) = tokio::io::duplex(16 * 1024);
+
+            let (remote_ws, local_ws) = tokio::join!(
+                async {
+                    let (server, client) = tokio::join!(
+                        tokio_tungstenite::accept_async(remote_server_io),
+                        tokio_tungstenite::client_async("ws://remote/", remote_client_io),
+                    );
+                    (server.unwrap(), client.unwrap().0)
+                },
+                async {
+                    let (server, client) = tokio::join!(
+                        tokio_tungstenite::accept_async(local_server_io),
+                        tokio_tungstenite::client_async("ws://local/", local_client_io),
+                    );
+                    (server.unwrap(), client.unwrap().0)
+                }
+            );
+            // Keep the remote client handle alive without polling it (simulating
+            // a half-open / frozen remote peer that never replies to pings).
+            let _silent_remote_client = remote_ws.1;
+            let mut local_service = local_ws.0;
+
+            let pipe_task = tokio::spawn(pipe_ws_keepalive(
+                remote_ws.0,
+                local_ws.1,
+                Duration::from_millis(40),
+                Duration::from_millis(120),
+            ));
+
+            tokio::time::timeout(Duration::from_secs(2), pipe_task)
+                .await
+                .expect("keepalive should close a silent remote tunnel")
+                .unwrap();
+
+            // The local service socket must also see Close / EOF promptly.
+            let next = tokio::time::timeout(Duration::from_secs(1), local_service.next())
+                .await
+                .expect("local service socket should close");
+            assert!(matches!(next, None | Some(Ok(Message::Close(_))) | Some(Err(_))));
         });
     }
 }

@@ -31,8 +31,43 @@ pub fn lock() -> Result<std::fs::File, String> {
     }
 }
 
+/// macOS LaunchAgents inherit a 256-FD soft limit by default, which is easily
+/// exhausted by local/remote sockets, SQLite WAL files, and agent subprocesses.
+#[cfg(unix)]
+pub fn raise_nofile_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `rlimit` struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    for wanted in [16384u64, 10240, 4096] {
+        let mut target = wanted as libc::rlim_t;
+        if limit.rlim_max != libc::RLIM_INFINITY && target > limit.rlim_max {
+            target = limit.rlim_max;
+        }
+        if limit.rlim_cur >= target {
+            return;
+        }
+        let next = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: `next` is a valid `rlimit` struct.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+            return;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn raise_nofile_limit() {}
+
 /// Run until Ctrl-C; the exit code.
 pub fn run() -> i32 {
+    raise_nofile_limit();
     let _lock = match lock() {
         Ok(lock) => lock,
         Err(err) => {
@@ -99,6 +134,7 @@ pub fn run() -> i32 {
     remote::stop_hosting();
     agl_bridge::shutdown();
     crate::sync::remove_core_file();
+    device_cli::stop_headless();
     drop(_lock);
     if server_updater::is_restarting() {
         #[cfg(unix)]
@@ -107,4 +143,19 @@ pub fn run() -> i32 {
         server_updater::finish_windows_restart();
     }
     code
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::raise_nofile_limit;
+
+    #[test]
+    fn raise_nofile_limit_keeps_or_raises_soft_limit() {
+        let mut before = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
+        raise_nofile_limit();
+        let mut after = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) }, 0);
+        assert!(after.rlim_cur >= before.rlim_cur);
+    }
 }

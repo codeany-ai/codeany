@@ -627,7 +627,15 @@ pub async fn local_endpoint() -> Result<Endpoint> {
         let path = format!("/ws?token={}", published.token);
         let upstream = endpoint.url();
         let listener = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
+            loop {
+                let (socket, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(err) => {
+                        eprintln!("codeany: agent proxy listener accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let path = path.clone();
                 let upstream = upstream.clone();
                 tokio::spawn(async move {
@@ -870,7 +878,13 @@ pub async fn desktop_request(method: &str, params: Value) -> Result<Value> {
     tokio::spawn(async move {
         let accept = async {
             loop {
-                let (socket, _) = listener.accept().await?;
+                let (socket, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 if let Ok(ws) = accept_socket(socket, &route).await {
                     return std::io::Result::Ok(ws);
                 }
@@ -1194,6 +1208,7 @@ impl Shared {
     async fn serve(self: &Arc<Self>, ws: crate::remote::Ws) {
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
         *self.out.lock().unwrap() = Some(out_tx);
         let followed: Vec<_> = self.subs.lock().unwrap().iter_mut()
             .filter(|(_, sub)| sub.ready.initialized())
@@ -1218,21 +1233,52 @@ impl Shared {
         }
 
         let writer = async {
-            while let Some(text) = out_rx.recv().await {
-                if sink.send(Message::Text(text.into())).await.is_err() {
+            loop {
+                let msg = tokio::select! {
+                    Some(msg) = ctrl_rx.recv() => msg,
+                    Some(text) = out_rx.recv() => Message::Text(text.into()),
+                    else => break,
+                };
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(30), sink.send(msg)).await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
         };
+        let remote = self.machine.is_some();
         let reader = async {
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(Message::Text(text)) => self.handle(&text),
-                    Ok(Message::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!("codeany: {} ({}) stream closed: {err}", self.label(), self.service);
-                        break;
+            let mut ping = tokio::time::interval(Duration::from_secs(30));
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping.tick().await;
+            let mut last_seen = std::time::Instant::now();
+            loop {
+                tokio::select! {
+                    item = stream.next() => {
+                        let Some(item) = item else { break };
+                        last_seen = std::time::Instant::now();
+                        match item {
+                            Ok(Message::Text(text)) => self.handle(&text),
+                            Ok(Message::Ping(data)) => {
+                                let _ = ctrl_tx.send(Message::Pong(data));
+                            }
+                            Ok(Message::Close(_)) => break,
+                            Ok(_) => {}
+                            Err(err) => {
+                                eprintln!("codeany: {} ({}) stream closed: {err}", self.label(), self.service);
+                                break;
+                            }
+                        }
+                    }
+                    _ = ping.tick(), if remote => {
+                        if last_seen.elapsed() >= Duration::from_secs(90) {
+                            eprintln!("codeany: {} ({}) timed out waiting for pong", self.label(), self.service);
+                            break;
+                        }
+                        if ctrl_tx.send(Message::Ping(Vec::new().into())).is_err() {
+                            break;
+                        }
                     }
                 }
             }

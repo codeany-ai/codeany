@@ -924,12 +924,85 @@ fn use_running_build(info: &Value, current: &str, build: &str) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(any(feature = "app", test))]
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(any(feature = "app", test))]
+const SERVICE_RETRY_DELAY: Duration = Duration::from_millis(1500);
+#[cfg(any(feature = "app", test))]
+const SERVICE_FALLBACK_DELAY: Duration = Duration::from_millis(2500);
+
+#[cfg(any(feature = "app", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceStart {
+    Idle,
+    /// Started via the OS service manager (LaunchAgent / systemd / Task Scheduler).
+    Managed {
+        started_at: std::time::Instant,
+        retried: bool,
+    },
+    /// Spawned directly by this desktop process.
+    Direct,
+}
+
+#[cfg(any(feature = "app", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartAction {
+    Wait,
+    StartManaged,
+    RetryManaged,
+    FallbackDirect,
+}
+
+#[cfg(any(feature = "app", test))]
+fn next_start_action(
+    state: ServiceStart,
+    lock_free: bool,
+    now: std::time::Instant,
+) -> StartAction {
+    if !lock_free {
+        return StartAction::Wait;
+    }
+    match state {
+        ServiceStart::Idle => StartAction::StartManaged,
+        ServiceStart::Managed {
+            started_at,
+            retried,
+        } => {
+            let elapsed = now.saturating_duration_since(started_at);
+            if !retried && elapsed >= SERVICE_RETRY_DELAY {
+                StartAction::RetryManaged
+            } else if retried && elapsed >= SERVICE_FALLBACK_DELAY {
+                StartAction::FallbackDirect
+            } else {
+                StartAction::Wait
+            }
+        }
+        ServiceStart::Direct => StartAction::Wait,
+    }
+}
+
+#[cfg(feature = "app")]
+fn spawn_serve_directly() -> Result<std::process::Child> {
+    use std::process::Stdio;
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(crate::paths::home().join("serve.log"))?;
+    let exe = std::env::current_exe()?;
+    Ok(crate::command(exe)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?)
+}
+
 #[cfg(feature = "app")]
 pub fn attach() -> Result<()> {
-    use std::{process::Stdio, time::Instant};
+    use std::time::Instant;
     CLIENT.store(true, Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let mut started = false;
+    let mut deadline = Instant::now() + ATTACH_TIMEOUT;
+    let mut state = ServiceStart::Idle;
     let mut child: Option<std::process::Child> = None;
     loop {
         if let Some(process) = child.as_mut()
@@ -944,40 +1017,88 @@ pub fn attach() -> Result<()> {
             if use_running_build(&info, env!("CARGO_PKG_VERSION"), BUILD_ID)? {
                 crate::device_cli::use_desktop_endpoint(endpoint);
                 if let Some(mut child) = child.take() {
-                    std::thread::spawn(move || { let _ = child.wait(); });
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
                 }
                 return Ok(());
             }
-            if !started {
-                endpoint.stop_core()?;
+            if matches!(state, ServiceStart::Idle) {
+                let pid = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                endpoint.stop_core_with_pid(pid)?;
+                // Give the replacement service its own full startup budget after
+                // waiting for the older service to drain and exit.
+                deadline = Instant::now() + ATTACH_TIMEOUT;
             }
         }
-        if !started && let Ok(lock) = crate::serve::lock() {
-            drop(lock);
-            match crate::service::start_for_desktop() {
-                Ok(true) => {
-                    started = true;
-                    continue;
-                }
-                Ok(false) => {}
-                Err(err) => eprintln!(
-                    "codeany: could not start the login service: {err:#}; starting CodeAny directly"
-                ),
+        let now = Instant::now();
+        let should_probe_lock = match state {
+            ServiceStart::Idle => true,
+            ServiceStart::Managed {
+                started_at,
+                retried,
+            } => {
+                let threshold = if retried {
+                    SERVICE_FALLBACK_DELAY
+                } else {
+                    SERVICE_RETRY_DELAY
+                };
+                now.saturating_duration_since(started_at) >= threshold
             }
-            let log = std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(crate::paths::home().join("serve.log"))?;
-            let exe = std::env::current_exe()?;
-            child = Some(
-                crate::command(exe)
-                    .arg("serve")
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone()?)
-                    .stderr(log)
-                    .spawn()?,
-            );
-            started = true;
+            ServiceStart::Direct => false,
+        };
+        if should_probe_lock && let Ok(lock) = crate::serve::lock() {
+            drop(lock);
+            match next_start_action(state, true, now) {
+                StartAction::StartManaged => match crate::service::start_for_desktop() {
+                    Ok(true) => {
+                        state = ServiceStart::Managed {
+                            started_at: Instant::now(),
+                            retried: false,
+                        };
+                        continue;
+                    }
+                    Ok(false) => {
+                        child = Some(spawn_serve_directly()?);
+                        state = ServiceStart::Direct;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "codeany: could not start the login service: {err:#}; starting CodeAny directly"
+                        );
+                        child = Some(spawn_serve_directly()?);
+                        state = ServiceStart::Direct;
+                    }
+                },
+                StartAction::RetryManaged => match crate::service::start_for_desktop() {
+                    Ok(true) => {
+                        state = ServiceStart::Managed {
+                            started_at: Instant::now(),
+                            retried: true,
+                        };
+                        continue;
+                    }
+                    Ok(false) => {
+                        child = Some(spawn_serve_directly()?);
+                        state = ServiceStart::Direct;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "codeany: could not restart the login service: {err:#}; starting CodeAny directly"
+                        );
+                        child = Some(spawn_serve_directly()?);
+                        state = ServiceStart::Direct;
+                    }
+                },
+                StartAction::FallbackDirect => {
+                    eprintln!(
+                        "codeany: login service did not start; starting CodeAny directly"
+                    );
+                    child = Some(spawn_serve_directly()?);
+                    state = ServiceStart::Direct;
+                }
+                StartAction::Wait => {}
+            }
         }
         if Instant::now() >= deadline {
             bail!(
@@ -1014,6 +1135,38 @@ mod tests {
         assert!(!use_running_build(&hello, "1.0.0", "new").unwrap());
         assert!(use_running_build(&hello, "1.0.0-beta.1", "old").unwrap());
         assert!(use_running_build(&json!({"version":"0.9.0", "protocol":PROTOCOL+1}), "1.0.0", "new").is_err());
+    }
+
+    #[test]
+    fn attach_retries_managed_service_and_falls_back_when_lock_stays_free() {
+        let t0 = std::time::Instant::now();
+        assert_eq!(next_start_action(ServiceStart::Idle, false, t0), StartAction::Wait);
+        assert_eq!(next_start_action(ServiceStart::Idle, true, t0), StartAction::StartManaged);
+
+        let managed = ServiceStart::Managed { started_at: t0, retried: false };
+        assert_eq!(next_start_action(managed, true, t0 + Duration::from_millis(500)), StartAction::Wait);
+        // Once the service holds engine.lock, never retry or double-spawn.
+        assert_eq!(next_start_action(managed, false, t0 + SERVICE_RETRY_DELAY), StartAction::Wait);
+        // If engine.lock is still free past the retry delay, retry the managed service.
+        assert_eq!(next_start_action(managed, true, t0 + SERVICE_RETRY_DELAY), StartAction::RetryManaged);
+
+        let retried = ServiceStart::Managed { started_at: t0 + SERVICE_RETRY_DELAY, retried: true };
+        assert_eq!(
+            next_start_action(retried, true, t0 + SERVICE_RETRY_DELAY + Duration::from_millis(500)),
+            StartAction::Wait
+        );
+        assert_eq!(
+            next_start_action(retried, false, t0 + SERVICE_RETRY_DELAY + SERVICE_FALLBACK_DELAY),
+            StartAction::Wait
+        );
+        assert_eq!(
+            next_start_action(retried, true, t0 + SERVICE_RETRY_DELAY + SERVICE_FALLBACK_DELAY),
+            StartAction::FallbackDirect
+        );
+        assert_eq!(
+            next_start_action(ServiceStart::Direct, true, t0 + Duration::from_secs(60)),
+            StartAction::Wait
+        );
     }
 
     #[test]

@@ -38,7 +38,15 @@ pub async fn server_url() -> Result<String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let url = format!("ws://127.0.0.1:{port}/pty?token={token}");
     runtime.spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
+        loop {
+            let (socket, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    eprintln!("codeany: pty listener accept error: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let token = token.clone();
             tokio::spawn(async move {
                 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};

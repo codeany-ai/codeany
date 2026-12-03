@@ -215,15 +215,48 @@ impl Socket {
     }
 
     pub(crate) fn stop_core(&self) -> Result<()> {
+        self.stop_core_with_pid(None)
+    }
+
+    pub(crate) fn stop_core_with_pid(&self, pid: Option<u32>) -> Result<()> {
+        let pid = pid.or_else(|| {
+            self.request(
+                None,
+                Command::Desktop {
+                    method: "hello".into(),
+                    params: Value::Null,
+                },
+            )
+            .ok()
+            .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
+            .and_then(|info| info["pid"].as_u64())
+            .and_then(|p| u32::try_from(p).ok())
+        });
         self.request(None, Command::Shutdown)?;
-        // Acknowledging the request precedes draining the SDK and the DB writer.
-        // A script can start a replacement as soon as this command returns.
+        // Acknowledging the request precedes draining the SDK, flushing the DB,
+        // and final process exit. Wait until the engine lock is released AND the
+        // old process exits so launchd/systemd do not treat a subsequent restart
+        // as a no-op while the previous process is still tearing down.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut unlocked_at: Option<std::time::Instant> = None;
         loop {
-            if crate::serve::lock().is_ok() || Socket::read(&socket_file()).ok().as_ref() != Some(self) {
+            // A replacement service has already started and published its own socket.
+            if Socket::read(&socket_file()).is_ok_and(|current| current != *self) {
                 return Ok(());
             }
-            if std::time::Instant::now() >= deadline { bail!("CodeAny has not finished shutting down"); }
+            if crate::serve::lock().is_ok() {
+                if pid.is_none_or(|pid| !pid_alive(pid)) {
+                    return Ok(());
+                }
+                let since = *unlocked_at.get_or_insert_with(std::time::Instant::now);
+                // Guard against an unreaped zombie or PID reuse keeping kill(0) alive.
+                if since.elapsed() >= Duration::from_secs(3) {
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("CodeAny has not finished shutting down");
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -245,6 +278,26 @@ impl Socket {
         let reply: Reply = serde_json::from_str(&reply).map_err(|_| anyhow!("CodeAny closed the connection"))?;
         if reply.ok { Ok(reply.text) } else { Err(anyhow!(reply.text)) }
     }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 checks process existence without delivering a signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(feature = "app")]
@@ -441,6 +494,26 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
     });
 }
 
+static HEADLESS_SOCKET: Mutex<Option<Socket>> = Mutex::new(None);
+static HEADLESS_TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+fn remove_socket_if_matching(path: &Path, expected: &Socket) {
+    if Socket::read(path).ok().as_ref() == Some(expected) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Stop accepting local CLI/desktop connections and remove `cli.json` if it
+/// still points to this service.
+pub fn stop_headless() {
+    if let Some(task) = HEADLESS_TASK.lock().unwrap().take() {
+        task.abort();
+    }
+    if let Some(socket) = HEADLESS_SOCKET.lock().unwrap().take() {
+        remove_socket_if_matching(&socket_file(), &socket);
+    }
+}
+
 /// Serve the command; the person's say on moving files comes through the
 /// receiver.
 fn listen(window: bool) -> Option<mpsc::UnboundedReceiver<Ask>> {
@@ -448,11 +521,14 @@ fn listen(window: bool) -> Option<mpsc::UnboundedReceiver<Ask>> {
     if ASKS.set(tx).is_err() {
         return None;
     }
-    agl_bridge::runtime().spawn(async move {
+    let handle = agl_bridge::runtime().spawn(async move {
         if let Err(err) = serve(window).await {
             eprintln!("codeany: the device command is unavailable: {err:#}");
         }
     });
+    if !window {
+        *HEADLESS_TASK.lock().unwrap() = Some(handle);
+    }
     Some(rx)
 }
 
@@ -462,8 +538,21 @@ async fn serve(window: bool) -> Result<()> {
     let socket = Socket { port: listener.local_addr()?.port(), token: token.clone() };
     let path = if window { window_file() } else { socket_file() };
     agl::config::write_private(&path, &serde_json::to_vec(&socket)?)?;
+    if !window {
+        *HEADLESS_SOCKET.lock().unwrap() = Some(socket);
+    }
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                // Transient resource exhaustion (e.g. EMFILE/ENFILE) must not
+                // permanently kill the control listener while the engine holds
+                // engine.lock.
+                eprintln!("codeany: local control listener accept error: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let token = token.clone();
         tokio::spawn(async move {
             let (read, mut write) = stream.into_split();
@@ -815,7 +904,7 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::remote_destination;
+    use super::{Socket, pid_alive, remote_destination, remove_socket_if_matching};
 
     #[test]
     fn sent_files_land_in_folders() {
@@ -825,5 +914,33 @@ mod tests {
         assert_eq!(remote_destination(Some("~"), "a.apk").unwrap(), "~/a.apk");
         assert_eq!(remote_destination(Some("~/b.apk"), "a.apk").unwrap(), "~/b.apk");
         assert!(remote_destination(Some("rel/path"), "a.apk").is_err());
+    }
+
+    #[test]
+    fn socket_cleanup_only_removes_matching_entry() {
+        let dir = std::env::temp_dir().join(format!("codeany-cli-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cli.json");
+        let ours = Socket { port: 12345, token: "old-token".into() };
+        let newer = Socket { port: 12346, token: "new-token".into() };
+
+        std::fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        remove_socket_if_matching(&path, &ours);
+        assert_eq!(Socket::read(&path).unwrap().token, "new-token");
+
+        remove_socket_if_matching(&path, &newer);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_alive_tracks_current_and_exited_process() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(0));
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let child_pid = child.id();
+        let _ = child.wait().unwrap();
+        assert!(!pid_alive(child_pid));
     }
 }

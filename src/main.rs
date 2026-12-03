@@ -326,6 +326,7 @@ fn desktop_startup_error(detail: String) -> ! {
 /// The app: windows over the engine.
 #[cfg(feature = "app")]
 fn run_app() {
+    serve::raise_nofile_limit();
     // Only the background service owns the database writer, agent sessions
     // and device listeners. A second desktop launch reopens the first GUI.
     let window_lock = match device_cli::window_lock() {
