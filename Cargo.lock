@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "codeany"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "agl",
  "alacritty_terminal",
