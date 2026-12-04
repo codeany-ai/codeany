@@ -322,10 +322,12 @@ impl AgentPanel {
             .collect()
     }
 
-    /// Whether the workspace shown supports bots: this device's workspaces,
-    /// or another device's workspace whose CodeAny mirrors its own bots.
+    /// Whether the workspace shown supports bots and Bots are enabled in Settings.
     pub(crate) fn workspace_has_bots(&self) -> bool {
         let s = self.s();
+        if !s.store.sidebar_tabs.bots {
+            return false;
+        }
         let Some(ws) = s.store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()) else {
             return false;
         };

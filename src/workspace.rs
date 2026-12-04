@@ -1720,7 +1720,10 @@ impl Workspace {
         let theme = cx.theme().clone();
         let panel = self.agent_panel.read(cx);
         let current = panel.sidebar_tab();
-        let has_bots = panel.workspace_has_bots();
+        let show_projects = panel.is_sidebar_tab_visible(SidebarTab::Projects);
+        let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
+        let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
+        let visible_tab_count = usize::from(show_projects) + usize::from(show_chats) + usize::from(show_bots);
         let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
         let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
         let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
@@ -1791,38 +1794,26 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(layout::SPACE_2)
-            .child(
-                pill()
-                    .flex_1()
-                    .min_w_0()
-                    .child(tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
-                    .child(tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
-                    .when(has_bots, |this| {
-                        this.child(tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
-                    }),
-            )
+            .when(visible_tab_count >= 2, |this| {
+                this.child(
+                    pill()
+                        .flex_1()
+                        .min_w_0()
+                        .when(show_projects, |this| {
+                            this.child(tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
+                        })
+                        .when(show_chats, |this| {
+                            this.child(tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
+                        })
+                        .when(show_bots, |this| {
+                            this.child(tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
+                        }),
+                )
+            })
+            .when(visible_tab_count < 2, |this| this.child(div().flex_1()))
             .child(
                 pill()
                     .flex_none()
-                    .when_some(update, |this, version| {
-                        let size = crate::style::size::icon_pixels(cx);
-                        this.child(
-                            chrome_button("install-update")
-                                .rounded(layout::CONTROL)
-                                .child(
-                                    div()
-                                        .size(size)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(theme.foreground)
-                                        .child(Icon::new(IconName::Download).size(size * 0.62).text_color(theme.background)),
-                                )
-                                .on_click(|_, _, cx| crate::updater::check(cx))
-                                .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)])),
-                        )
-                    })
                     .child(
                         chrome_button("open-settings")
                             .rounded(layout::CONTROL)
@@ -1831,7 +1822,73 @@ impl Workspace {
                             .accessibility_label(t("Settings"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)))
                             .app_tooltip(t("Settings (⌘,)")),
-                    ),
+                    )
+                    .when_some(update, |this, version| {
+                        let size = crate::style::size::icon_pixels(cx);
+                        let badge = size + px(5.);
+                        let icon_size = size * 0.72;
+                        let fg = theme.foreground;
+                        let bg = theme.background;
+                        this.child(
+                            chrome_button("install-update")
+                                .rounded(layout::CONTROL)
+                                .accessibility_label(crate::i18n::tf("Update to v{version}", &[("version", version.clone())]))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size(layout::CONTROL)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .rounded_full()
+                                                .with_animation(
+                                                    "install-update-pulse",
+                                                    Animation::new(std::time::Duration::from_millis(2200)).repeat(),
+                                                    move |ring, delta| {
+                                                        let t = (delta / 0.65).min(1.0);
+                                                        let ease = 1.0 - (1.0 - t).powi(2);
+                                                        let ring_size = badge + px(6. * ease);
+                                                        ring.size(ring_size).bg(fg.opacity((1.0 - ease) * 0.30))
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .size(badge)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .bg(fg)
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(Icon::new(IconName::Download).size(icon_size).text_color(bg))
+                                                        .with_animation(
+                                                            "install-update-nudge",
+                                                            Animation::new(std::time::Duration::from_millis(2200)).repeat(),
+                                                            |el, delta| {
+                                                                let nudge = if delta < 0.45 {
+                                                                    ((delta / 0.45) * std::f32::consts::PI).sin() * 1.4
+                                                                } else {
+                                                                    0.0
+                                                                };
+                                                                el.mt(px(nudge))
+                                                            },
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .on_click(|_, _, cx| crate::updater::check(cx))
+                                .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)])),
+                        )
+                    }),
             )
     }
 

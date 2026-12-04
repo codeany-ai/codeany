@@ -702,6 +702,7 @@ macro_rules! preference_fields {
             projects,
             last_project,
             tab,
+            sidebar_tabs,
             theme,
             typography,
             machine,
@@ -729,6 +730,7 @@ pub fn set_preferences(s: &mut Store, values: &Value) -> Result<()> {
         s.$field = serde_json::from_value(v.clone())?;
     })* }; }
     preference_fields!(set);
+    s.sidebar_tabs = s.sidebar_tabs.normalized();
     Ok(())
 }
 
@@ -1470,10 +1472,11 @@ mod tests {
         store.threads.push(t);
         set_preferences(
             &mut store,
-            &json!({"theme":"daylight","threads":[],"tasks":[]}),
+            &json!({"theme":"daylight","sidebar_tabs":{"projects":false,"chats":false,"bots":false},"threads":[],"tasks":[]}),
         )
         .unwrap();
         assert_eq!(store.theme.as_deref(), Some("daylight"));
+        assert!(store.sidebar_tabs.projects && !store.sidebar_tabs.chats && !store.sidebar_tabs.bots);
         assert_eq!(store.threads.len(), 1);
         let fields = preferences(&store);
         assert!(fields.get("threads").is_none());

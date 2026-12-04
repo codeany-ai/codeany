@@ -3179,19 +3179,39 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    pub(crate) fn sidebar_tabs(&self) -> crate::threads::SidebarTabs {
+        self.s().store.sidebar_tabs.normalized()
+    }
+
+    pub(crate) fn is_sidebar_tab_visible(&self, tab: SidebarTab) -> bool {
+        let tabs = self.sidebar_tabs();
+        match tab {
+            SidebarTab::Projects => tabs.projects,
+            SidebarTab::Chats => tabs.chats,
+            SidebarTab::Bots => self.workspace_has_bots(),
+        }
+    }
+
+    fn fallback_sidebar_tab(&self) -> SidebarTab {
+        [SidebarTab::Projects, SidebarTab::Chats, SidebarTab::Bots]
+            .into_iter()
+            .find(|&tab| self.is_sidebar_tab_visible(tab))
+            .unwrap_or(SidebarTab::Projects)
+    }
+
     pub(crate) fn sidebar_tab(&self) -> SidebarTab {
-        if self.sidebar_tab == SidebarTab::Bots && !self.workspace_has_bots() {
-            SidebarTab::Projects
-        } else {
+        if self.is_sidebar_tab_visible(self.sidebar_tab) {
             self.sidebar_tab
+        } else {
+            self.fallback_sidebar_tab()
         }
     }
 
     pub(crate) fn set_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
-        let tab = if tab == SidebarTab::Bots && !self.workspace_has_bots() {
-            SidebarTab::Projects
-        } else {
+        let tab = if self.is_sidebar_tab_visible(tab) {
             tab
+        } else {
+            self.fallback_sidebar_tab()
         };
         if self.sidebar_tab != tab {
             self.sidebar_tab = tab;
@@ -3200,6 +3220,32 @@ impl AgentPanel {
             self.s().store.save();
             cx.notify();
         }
+    }
+
+    pub(crate) fn set_sidebar_tab_enabled(
+        &mut self,
+        tab: SidebarTab,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.sidebar_tabs();
+        match tab {
+            SidebarTab::Projects => next.projects = enabled,
+            SidebarTab::Chats => next.chats = enabled,
+            SidebarTab::Bots => next.bots = enabled,
+        }
+        if next.enabled_count() == 0 {
+            return;
+        }
+        self.sm().store.sidebar_tabs = next;
+        let resolved = self.sidebar_tab();
+        if self.sidebar_tab != resolved {
+            self.sidebar_tab = resolved;
+            self.project_filter_open = false;
+            self.sm().store.tab = Some(resolved.as_setting().into());
+        }
+        self.s().store.save();
+        cx.notify();
     }
 
     /// `(running, unread)` state for a sidebar tab in the active workspace.

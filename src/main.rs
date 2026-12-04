@@ -66,6 +66,8 @@ mod serve;
 mod server_updater;
 mod service;
 #[cfg(feature = "app")]
+mod products;
+#[cfg(feature = "app")]
 mod search_palette;
 #[cfg(feature = "app")]
 mod style;

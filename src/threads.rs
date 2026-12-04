@@ -1339,6 +1339,44 @@ pub enum ProjectSort {
     Recent,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Which sections appear in the Agent sidebar's bottom tabbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarTabs {
+    #[serde(default = "default_true")]
+    pub projects: bool,
+    #[serde(default = "default_true")]
+    pub chats: bool,
+    #[serde(default = "default_true")]
+    pub bots: bool,
+}
+
+impl Default for SidebarTabs {
+    fn default() -> Self {
+        Self {
+            projects: true,
+            chats: true,
+            bots: true,
+        }
+    }
+}
+
+impl SidebarTabs {
+    pub fn normalized(mut self) -> Self {
+        if !self.projects && !self.chats && !self.bots {
+            self.projects = true;
+        }
+        self
+    }
+
+    pub fn enabled_count(self) -> usize {
+        usize::from(self.projects) + usize::from(self.chats) + usize::from(self.bots)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -1383,6 +1421,9 @@ pub struct Store {
     /// by agent id (Settings → Agents).
     #[serde(default)]
     pub agent_args: HashMap<String, Vec<String>>,
+    /// Which sidebar tabs (Projects, Chats, Bots) are shown.
+    #[serde(default)]
+    pub sidebar_tabs: SidebarTabs,
     /// The interface language's tag, or `None` to follow the system.
     #[serde(default)]
     pub language: Option<String>,
@@ -1657,6 +1698,7 @@ impl Default for Store {
             threads: Vec::new(),
             machine: None,
             tabs: Vec::new(),
+            sidebar_tabs: SidebarTabs::default(),
             language: None,
             flat_project_threads: false,
             project_sort: ProjectSort::default(),
@@ -1786,6 +1828,7 @@ impl Store {
                 projects: db.setting("projects").unwrap_or_default(),
                 last_project: db.setting("last_project").flatten(),
                 tab: db.setting("sidebar_tab").flatten(),
+                sidebar_tabs: db.setting::<SidebarTabs>("sidebar_tabs").unwrap_or_default().normalized(),
                 theme: db.setting("theme").flatten(),
                 typography: db.setting("typography").unwrap_or_default(),
                 threads: db.load_threads(),
@@ -1927,6 +1970,7 @@ impl Store {
         db.set_setting("projects", &self.projects);
         db.set_setting("last_project", &self.last_project);
         db.set_setting("sidebar_tab", &self.tab);
+        db.set_setting("sidebar_tabs", &self.sidebar_tabs);
         db.set_setting("theme", &self.theme);
         db.set_setting("typography", &self.typography);
         db.set_setting("machine", &self.machine);

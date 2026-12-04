@@ -68,6 +68,7 @@ enum Section {
     Workspaces,
     Shortcuts,
     About,
+    Products,
 }
 
 /// The tabs of Settings → Devices.
@@ -105,7 +106,7 @@ enum DeviceFilter {
 impl Section {
     /// The sidebar's groups: the app itself, then what spans devices.
     const GROUPS: [(Option<&'static str>, &'static [Section]); 2] = [
-        (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About]),
+        (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About, Section::Products]),
         (
             Some("Multi-device sync"),
             &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks],
@@ -122,6 +123,7 @@ impl Section {
             Section::Workspaces => "Workspaces",
             Section::Shortcuts => "Shortcuts",
             Section::About => "About",
+            Section::Products => "More from Us",
         }
     }
 
@@ -135,6 +137,7 @@ impl Section {
             Section::Workspaces => IconName::Layers,
             Section::Shortcuts => IconName::Keyboard,
             Section::About => IconName::Info,
+            Section::Products => IconName::LayoutGrid,
         }
     }
 }
@@ -314,6 +317,9 @@ pub struct Settings {
     /// The shortcut waiting for its new keystroke.
     recording: Option<&'static str>,
     _recorder: Option<Subscription>,
+    products: Vec<crate::products::Product>,
+    product_icons: HashMap<String, PathBuf>,
+    products_loaded: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -349,6 +355,8 @@ enum Link {
 impl Settings {
     pub fn new(agent_panel: &Entity<AgentPanel>, cx: &mut Context<Self>) -> Self {
         cx.observe(agent_panel, |_, _, cx| cx.notify()).detach();
+        let products = crate::products::load_cached_or_builtin();
+        let product_icons = crate::products::cached_icons(&products);
         Self {
             section: Section::Appearance,
             agent_panel: agent_panel.downgrade(),
@@ -398,6 +406,9 @@ impl Settings {
             _update_activity_watch: None,
             recording: None,
             _recorder: None,
+            products,
+            product_icons,
+            products_loaded: false,
         }
     }
 
@@ -488,6 +499,21 @@ impl Settings {
         self.stop_recording(cx);
         if matches!(section, Section::Devices | Section::General) {
             self.watch_devices(cx);
+        }
+        if section == Section::Products && !self.products_loaded {
+            self.products_loaded = true;
+            cx.spawn(async move |this, cx| {
+                let handle = crate::agl_bridge::runtime().spawn(crate::products::refresh());
+                if let Ok((products, icons)) = handle.await {
+                    this.update(cx, |this, cx| {
+                        this.products = products;
+                        this.product_icons = icons;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -673,6 +699,55 @@ impl Settings {
                     menu
                 }
             });
+        let sidebar_tabs = panel.read(cx).sidebar_tabs();
+        let enabled_count = sidebar_tabs.enabled_count();
+        let sidebar_toggle = |id: &'static str,
+                              label: &'static str,
+                              hint: &'static str,
+                              tab: crate::agent_panel::SidebarTab,
+                              checked: bool| {
+            let weak = panel.downgrade();
+            Self::row(
+                label,
+                Some(t(hint).into()),
+                Switch::new(id)
+                    .checked(checked)
+                    .disabled(checked && enabled_count <= 1)
+                    .on_click(cx.listener(move |_, enabled: &bool, _, cx| {
+                        let enabled = *enabled;
+                        weak.update(cx, |panel, cx| panel.set_sidebar_tab_enabled(tab, enabled, cx))
+                            .ok();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                cx,
+            )
+        };
+        let sidebar = Self::card(
+            div()
+                .child(sidebar_toggle(
+                    "sidebar-show-projects",
+                    "Projects",
+                    "Show project folders and their threads in the sidebar.",
+                    crate::agent_panel::SidebarTab::Projects,
+                    sidebar_tabs.projects,
+                ))
+                .child(sidebar_toggle(
+                    "sidebar-show-chats",
+                    "Chats",
+                    "Show standalone chats without a project folder in the sidebar.",
+                    crate::agent_panel::SidebarTab::Chats,
+                    sidebar_tabs.chats,
+                ))
+                .child(sidebar_toggle(
+                    "sidebar-show-bots",
+                    "Bots",
+                    "Show Bots in the sidebar and picker. Scheduled tasks keep running when turned off.",
+                    crate::agent_panel::SidebarTab::Bots,
+                    sidebar_tabs.bots,
+                )),
+            cx,
+        );
         let startup = self.render_startup(window, cx);
         let language = Self::row(
             "Language",
@@ -683,6 +758,8 @@ impl Settings {
         div()
             .child(Self::heading("General", cx))
             .child(Self::card(language, cx))
+            .child(div().mt_6().child(Self::heading("Sidebar", cx)))
+            .child(sidebar)
             .child(startup)
             .into_any_element()
     }
@@ -2427,6 +2504,105 @@ impl Settings {
             )
             .into_any_element()
     }
+
+    fn render_products(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let total = self.products.len();
+        let rows = self.products.iter().enumerate().map(|(ix, product)| {
+            let url = crate::products::product_link(product, "codeany-desktop");
+            let icon: AnyElement = if let Some(path) = self.product_icons.get(&product.id) {
+                img(path.clone())
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .object_fit(ObjectFit::Cover)
+                    .flex_none()
+                    .into_any_element()
+            } else {
+                let initial = product
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_ascii_uppercase()
+                    .to_string();
+                div()
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.primary.opacity(0.14))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.primary)
+                    .child(initial)
+                    .into_any_element()
+            };
+            div()
+                .id(("product-link", ix))
+                .px(px(16.))
+                .py(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .cursor_pointer()
+                .when(ix + 1 < total, |this| {
+                    this.border_b_1().border_color(theme.border.opacity(0.6))
+                })
+                .hover(|this| this.bg(theme.list_hover))
+                .child(icon)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(product.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(product.localized_summary().to_string()),
+                        ),
+                )
+                .child(
+                    Icon::new(IconName::SquareArrowOutUpRight)
+                        .size(ICON)
+                        .text_color(theme.muted_foreground)
+                        .flex_none(),
+                )
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        });
+
+        div()
+            .child(Self::heading("More from Us", cx))
+            .child(
+                div()
+                    .mb_3()
+                    .text_size(TEXT)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(t("Our Other Apps")),
+            )
+            .child(
+                div()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_xl()
+                    .bg(theme.secondary.opacity(0.35))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Settings {
@@ -2467,6 +2643,7 @@ impl Render for Settings {
             Section::Workspaces => self.render_workspaces(window, cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),
+            Section::Products => self.render_products(cx),
         };
         div()
             .w_full()
