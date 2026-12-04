@@ -134,6 +134,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agc-core"
+version = "0.1.0"
+source = "git+https://github.com/thinkany-ai/agc?tag=v0.1.0#55d6072549aa8696d7c75db2f2443fe2c92006f5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "agl"
 version = "0.3.26"
 source = "git+https://github.com/thinkany-ai/agl?tag=v0.3.26#99af81a857b0edc481d839f27af22bc5ef781bdd"
@@ -1186,6 +1201,7 @@ dependencies = [
 name = "codeany"
 version = "0.1.28"
 dependencies = [
+ "agc-core",
  "agl",
  "alacritty_terminal",
  "anyhow",

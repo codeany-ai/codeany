@@ -503,28 +503,34 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &Ap
 /// (`/Users/me/out/cat.png`, `~/notes.md`, `file:///…`, `src/main.rs:12`);
 /// those open in their default app, as the system cannot open them as URLs.
 pub fn open_link(url: &str, cx: &mut App) {
-    match local_path(url) {
+    open_link_from(url, None, cx);
+}
+
+pub(crate) fn open_link_from(url: &str, workspace: Option<&std::path::Path>, cx: &mut App) {
+    match local_path(url, workspace) {
         Some(path) => cx.open_with_system(&path),
         None => cx.open_url(url),
     }
 }
 
 /// The existing local file or folder a link points to, if it is one.
-fn local_path(url: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn local_path(url: &str, workspace: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
-    let raw = if let Some(rest) = url.strip_prefix("file://") {
-        percent_decode(rest)
-    } else if url.contains("://") || url.starts_with("mailto:") {
-        return None;
+    let mut path = if url.starts_with("file://") {
+        url::Url::parse(url).ok()?.to_file_path().ok()?
     } else {
-        percent_decode(url)
-    };
-    let path = match raw.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
-        None => PathBuf::from(&raw),
+        let raw = percent_decode(url);
+        let path = match raw.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+            None => PathBuf::from(&raw),
+        };
+        if !path.is_absolute() && url::Url::parse(url).is_ok() {
+            return None;
+        }
+        path
     };
     if !path.is_absolute() {
-        return None;
+        path = workspace?.join(path);
     }
     if path.exists() {
         return Some(path);
@@ -567,14 +573,16 @@ mod link_tests {
 
     #[test]
     fn finds_local_files_behind_links() {
-        let manifest = env!("CARGO_MANIFEST_DIR");
-        let cargo = format!("{manifest}/Cargo.toml");
-        assert_eq!(local_path(&cargo).unwrap().to_string_lossy(), cargo);
-        assert_eq!(local_path(&format!("{cargo}:12:5")).unwrap().to_string_lossy(), cargo);
-        assert_eq!(local_path(&format!("file://{}", cargo.replace(' ', "%20"))).unwrap().to_string_lossy(), cargo);
-        assert!(local_path("https://example.com/a.png").is_none());
-        assert!(local_path("/no/such/file.png").is_none());
-        assert!(local_path("relative/file.md").is_none());
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cargo = manifest.join("Cargo.toml");
+        let cargo_url = url::Url::from_file_path(&cargo).unwrap();
+        assert_eq!(local_path(cargo.to_str().unwrap(), None).unwrap(), cargo);
+        assert_eq!(local_path(&format!("{}:12:5", cargo.display()), None).unwrap(), cargo);
+        assert_eq!(local_path(cargo_url.as_str(), None).unwrap(), cargo);
+        assert_eq!(local_path("Cargo.toml", Some(manifest)).unwrap(), cargo);
+        assert!(local_path("https://example.com/a.png", Some(manifest)).is_none());
+        assert!(local_path("/no/such/file.png", None).is_none());
+        assert!(local_path("relative/file.md", None).is_none());
         assert_eq!(percent_decode("%E7%8C%AB.png"), "猫.png");
     }
 }

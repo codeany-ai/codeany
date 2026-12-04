@@ -234,6 +234,18 @@ pub(crate) struct Shared {
     /// How many more replies the bots of each group chat may set off in one
     /// another before the user writes again, by group thread.
     group_hops: HashMap<u64, u32>,
+    /// Queued targets waiting their turn in a sequential group turn.
+    group_queue: HashMap<u64, VecDeque<agc_core::RouteTarget>>,
+    /// Global bot availability / circuit-breaker state shared across groups.
+    bot_health: HashMap<String, agc_core::MemberHealth>,
+    /// Acting leaders that already failed during the current user turn's planning phase.
+    group_planning_tried: HashMap<u64, Vec<String>>,
+    /// Whether an in-flight member thread turn has silent `<agc-plan>` planning rights.
+    group_turn_can_plan: HashMap<u64, bool>,
+    /// Snapshot of a member's `seen` index before its turn started (for silent plan rewind / failover).
+    group_seen_backup: HashMap<u64, usize>,
+    /// In-flight private peer exchanges initiated by an active member thread turn (keyed by member thread id).
+    pub active_peer_exchanges: HashMap<u64, Vec<bots::PeerExchange>>,
     /// Remote threads whose metadata is in memory but whose transcript `items`
     /// have not been fetched yet (or were evicted to cap memory).
     pub unloaded_remote: HashMap<u64, RemoteTranscript>,
@@ -272,6 +284,12 @@ impl Shared {
             tasks_seen_at: HashMap::new(),
             recent_ends: HashMap::new(),
             group_hops: HashMap::new(),
+            group_queue: HashMap::new(),
+            bot_health: HashMap::new(),
+            group_planning_tried: HashMap::new(),
+            group_turn_can_plan: HashMap::new(),
+            group_seen_backup: HashMap::new(),
+            active_peer_exchanges: HashMap::new(),
             unloaded_remote: HashMap::new(),
             loading_remote: HashSet::new(),
             load_errors: HashMap::new(),
@@ -994,8 +1012,13 @@ impl Engine {
             resume: if fresh.is_some() { None } else { thread.native_ids.get(&thread.agent).cloned() },
             // Only this machine's agents take the arguments set here.
             extra_args: if thread.machine.is_none() {
+                let from_agent = thread
+                    .bot
+                    .as_deref()
+                    .and_then(|bot_id| s.store.bot(bot_id).map(|b| b.name.clone()))
+                    .unwrap_or_else(|| thread.agent.clone());
                 let mut args = agl_bridge::agent_protocol(&thread.agent)
-                    .and_then(|protocol| crate::mcp::session_extra_args(protocol, id, &thread.access))
+                    .and_then(|protocol| crate::mcp::session_extra_args(protocol, id, &thread.access, Some(&from_agent)))
                     .unwrap_or_default();
                 if let Some(user_args) = s.store.agent_args.get(&thread.agent) {
                     args.extend(user_args.iter().cloned());
@@ -1164,7 +1187,17 @@ impl Engine {
                 .and_then(|t| agl_bridge::agent_protocol(&t.agent))
                 .is_some_and(crate::mcp::supports_auto_inject);
             let tasks = crate::task_cli::briefing(id, has_mcp).unwrap_or_default();
-            devices + &tasks
+            let from_name = s
+                .thread(id)
+                .and_then(|t| {
+                    t.bot
+                        .as_deref()
+                        .and_then(|bid| s.store.bot(bid).map(|b| b.name.clone()))
+                        .or_else(|| Some(t.agent.clone()))
+                })
+                .unwrap_or_else(|| "agent".to_string());
+            let peers = crate::peer_cli::briefing(id, &from_name, has_mcp).unwrap_or_default();
+            devices + &tasks + &peers
         } else {
             String::new()
         };
@@ -1385,12 +1418,19 @@ impl Engine {
                 };
                 (agent, model, effort, cached.is_none(), workspace)
             };
+            let avatar = if profile.avatar.trim().is_empty() {
+                let (shape, color) = crate::bot_avatars::pick_default(self.s().store.bots.len());
+                crate::bot_avatars::encode(shape.id, color.id)
+            } else {
+                profile.avatar
+            };
             let bot = Bot {
                 description: profile.description,
+                instructions: profile.instructions.unwrap_or_default(),
                 model,
                 effort,
                 workspace,
-                ..Bot::new(profile.name, profile.avatar, agent, access)
+                ..Bot::new(profile.name, avatar, agent, access)
             };
             if self.s().store.bot(&bot.id).is_some() {
                 return Err("bot ID is already in use".into());
@@ -1415,8 +1455,13 @@ impl Engine {
                 .cloned()
                 .ok_or("bot is gone")?;
             bot.name = profile.name;
-            bot.avatar = profile.avatar;
+            if !profile.avatar.trim().is_empty() {
+                bot.avatar = profile.avatar;
+            }
             bot.description = profile.description;
+            if let Some(instructions) = profile.instructions {
+                bot.instructions = instructions;
+            }
             let set_model = if let Some(agent) = profile.agent.filter(|a| !a.is_empty()) {
                 bot.agent = agent;
                 bot.model = profile.model.filter(|m| m != "default");
@@ -1479,6 +1524,117 @@ impl Engine {
             self.stop_group(id, cx);
             return Ok(serde_json::json!({ "ok": true }));
         }
+        if method == "bots.peer_message" {
+            let bot_id = params["bot_id"].as_str().ok_or("bot_id is required")?;
+            crate::desktop_core::check_profile_id(bot_id).map_err(|e| format!("{e:#}"))?;
+            let from_name = params["from_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Teammate")
+                .to_string();
+            let query = params["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("query is required")?
+                .to_string();
+            let context = params["context"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let target_bot = self
+                .s()
+                .store
+                .bot(bot_id)
+                .filter(|b| b.device.is_none())
+                .cloned()
+                .ok_or("target bot is gone")?;
+            let peer_sender = {
+                let s = self.s();
+                let matched = params["from_bot_id"]
+                    .as_str()
+                    .and_then(|id| s.store.bot(id))
+                    .or_else(|| s.store.bots.iter().find(|b| b.name.eq_ignore_ascii_case(&from_name)));
+                bots::PeerSender {
+                    name: matched.map(|b| b.name.clone()).unwrap_or(from_name),
+                    bot_id: matched.map(|b| b.id.clone()),
+                    avatar: matched.map(|b| b.avatar.clone()),
+                }
+            };
+            let chat_id = self.bot_chat(bot_id, cx).ok_or("target bot chat could not be opened")?;
+            let full_text = match context {
+                Some(ctx) => format!("{query}\n\nContext: {ctx}"),
+                None => query,
+            };
+            {
+                let mut s = self.sm();
+                let thread = s.thread_mut(chat_id).ok_or("target chat is gone")?;
+                thread
+                    .group
+                    .as_mut()
+                    .ok_or("target chat has no group state")?
+                    .messages
+                    .push(bots::GroupMessage::from_peer(peer_sender, full_text));
+                thread.updated_at = crate::threads::now_secs();
+                if !s.is_shown(chat_id) {
+                    s.unread.insert(chat_id);
+                }
+            }
+            let turn_id = self
+                .wake_member(chat_id, bot_id, true, false, cx)
+                .ok_or("failed to wake target bot")?;
+            let member_thread_id = self
+                .s()
+                .thread(chat_id)
+                .and_then(|t| t.group.as_ref()?.topics.last().map(|topic| topic.thread))
+                .ok_or("target bot topic thread missing")?;
+            self.s().store.save();
+            cx.emit(HubEvent::ThreadChanged(chat_id));
+            cx.notify();
+            return Ok(serde_json::json!({
+                "chat_id": chat_id,
+                "member_thread_id": member_thread_id,
+                "turn_id": turn_id,
+                "to_bot_id": target_bot.id,
+                "to_name": target_bot.name,
+                "to_avatar": target_bot.avatar,
+            }));
+        }
+        if method == "bots.record_peer_exchange" {
+            let source_thread = params["source_thread"]
+                .as_u64()
+                .ok_or("source_thread is required")?;
+            let exchange: bots::PeerExchange =
+                serde_json::from_value(params["exchange"].clone()).map_err(|e| e.to_string())?;
+            let changed_chat = {
+                let mut s = self.sm();
+                let parent_chat = s.thread(source_thread).and_then(|t| t.member_of);
+                let list = s.active_peer_exchanges.entry(source_thread).or_default();
+                if let Some(existing) = list.iter_mut().find(|e| e.id == exchange.id) {
+                    *existing = exchange.clone();
+                } else {
+                    list.push(exchange.clone());
+                }
+                // Also patch an already-persisted message if the parent turn already closed.
+                if let Some(chat_id) = parent_chat
+                    && let Some(group) = s.thread_mut(chat_id).and_then(|t| t.group.as_mut())
+                {
+                    for msg in group.messages.iter_mut().rev() {
+                        if let Some(existing) = msg.direct_messages.iter_mut().find(|e| e.id == exchange.id) {
+                            *existing = exchange.clone();
+                            s.store.save();
+                            break;
+                        }
+                    }
+                }
+                parent_chat.unwrap_or(source_thread)
+            };
+            cx.emit(HubEvent::ThreadChanged(changed_chat));
+            cx.notify();
+            return Ok(serde_json::json!({ "ok": true }));
+        }
         if method == "groups.save" {
             let mut group: bots::Group =
                 serde_json::from_value(params["group"].clone()).map_err(|e| e.to_string())?;
@@ -1499,6 +1655,20 @@ impl Engine {
             let chat_id = self.save_group(group, workspace, cx);
             let thread = self.s().thread(chat_id).map(Thread::meta_clone);
             return Ok(serde_json::json!({ "id": chat_id, "group": saved_group, "thread": thread }));
+        }
+        if method == "groups.current" {
+            let tid = params["thread"].as_u64().ok_or("thread is required")?;
+            let s = self.s();
+            let chat_id = s
+                .thread(tid)
+                .and_then(|t| t.member_of.or(Some(t.id)))
+                .ok_or("thread not found")?;
+            let group = s
+                .thread(chat_id)
+                .filter(|t| t.is_group_chat())
+                .and_then(|t| s.store.group_of(t))
+                .cloned();
+            return Ok(serde_json::json!({ "chat_id": chat_id, "group": group }));
         }
         if method.starts_with("tasks.") {
             return self.task_command(method, params, cx);
@@ -2265,6 +2435,11 @@ impl Engine {
             cx.emit(HubEvent::ThreadChanged(group));
         }
         self.sm().group_hops.remove(&id);
+        self.sm().group_queue.remove(&id);
+        self.sm().group_planning_tried.remove(&id);
+        self.sm().group_turn_can_plan.remove(&id);
+        self.sm().group_seen_backup.remove(&id);
+        self.sm().active_peer_exchanges.remove(&id);
         let mut s = self.sm();
         if let Some(session) = s.sessions.remove(&id) {
             agl_bridge::backend(session.machine.as_deref()).close(session.id);
@@ -2728,42 +2903,137 @@ impl Engine {
     }
 
     /// The user (or a scheduled task, for them) writes in chat `id`: a bot's
-    /// chat has its bot answer; a group's, the bots it mentions, or with
-    /// none mentioned, each bot that has something to say. The turns asked
-    /// of them, by id.
+    /// chat has its bot answer; a group's is routed by `agc-core` (deterministic
+    /// `@mention`/`@all`/bare-name fast-path, else elected healthy Acting Leader
+    /// with single-shot `<agc-plan>` semantic scheduling and automatic failover).
     pub fn send_to_group(&mut self, id: u64, message: UserMessage, cx: &mut Cx<Self>) -> Vec<String> {
-        let targets = {
+        let (targets, dispatch_order) = {
             let mut s = self.sm();
             let Some(thread) = s.thread(id) else { return Vec::new() };
             let Some(group) = &thread.group else { return Vec::new() };
             let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
-            let mentioned = bots::mentions(&message.text, &members);
-            let targets: Vec<(String, bool)> = if thread.bot.is_some() {
+            let (targets, dispatch_order): (Vec<agc_core::RouteTarget>, bots::DispatchOrder) = if thread.bot.is_some() {
                 // A private chat: the bot answers whatever is said.
-                group.bots.iter().map(|b| (b.clone(), true)).collect()
-            } else if mentioned.is_empty() {
-                members.iter().map(|b| (b.id.clone(), false)).collect()
+                (
+                    group
+                        .bots
+                        .iter()
+                        .map(|b| agc_core::RouteTarget {
+                            member_id: b.clone(),
+                            addressed: true,
+                            can_plan: false,
+                            reason: agc_core::RouteReason::PrivateChat,
+                        })
+                        .collect(),
+                    bots::DispatchOrder::Sequential,
+                )
             } else {
-                mentioned.into_iter().map(|b| (b, true)).collect()
+                let group_def = group.group.as_deref().and_then(|gid| s.store.group(gid));
+                let hops = s.group_hops.get(&id).copied().unwrap_or(bots::MAX_BOT_HOPS);
+                let agc_room = bots::build_agc_room(
+                    &thread.title,
+                    group_def,
+                    group,
+                    &members,
+                    hops,
+                    thread.chat_workspace(),
+                    &s.bot_health,
+                );
+                let agc_msg = agc_core::RoomMessage::user(message.text.clone())
+                    .with_attachments(message.images.clone());
+                let decision = agc_core::Router::route_user_message(&agc_room, &agc_msg);
+                (decision.targets, decision.dispatch_order)
             };
             let thread = s.thread_mut(id).expect("the thread is there");
             let mut said = GroupMessage::user(message.text, message.images);
             said.task = message.task;
-            thread.group.as_mut().expect("a group").messages.push(said);
+            let chat = thread.group.as_mut().expect("a group");
+            chat.messages.push(said);
+            chat.last_question_by = None;
             thread.updated_at = crate::threads::now_secs();
             s.group_hops.insert(id, bots::MAX_BOT_HOPS);
-            targets
+            s.group_planning_tried.remove(&id);
+            (targets, dispatch_order)
         };
-        let turns = targets.into_iter().filter_map(|(bot, mentioned)| self.wake_member(id, &bot, mentioned, cx)).collect();
+        let turns = self.dispatch_group_targets(id, targets, dispatch_order, true, cx);
         self.s().store.save();
         cx.emit(HubEvent::ThreadChanged(id));
         cx.notify();
         turns
     }
 
+    fn has_queued_group_members(&self, id: u64) -> bool {
+        self.s().group_queue.get(&id).is_some_and(|q| !q.is_empty())
+    }
+
+    /// Dispatch a set of [`agc_core::RouteTarget`]s either sequentially (via `group_queue`)
+    /// or concurrently (`DispatchOrder::Parallel`).
+    fn dispatch_group_targets(
+        &mut self,
+        id: u64,
+        targets: Vec<agc_core::RouteTarget>,
+        dispatch_order: bots::DispatchOrder,
+        replace_queue: bool,
+        cx: &mut Cx<Self>,
+    ) -> Vec<String> {
+        if dispatch_order == bots::DispatchOrder::Parallel {
+            if replace_queue {
+                self.sm().group_queue.remove(&id);
+            }
+            return targets
+                .into_iter()
+                .filter_map(|t| self.wake_member(id, &t.member_id, t.addressed, t.can_plan, cx))
+                .collect();
+        }
+        if targets.len() <= 1 && replace_queue {
+            self.sm().group_queue.remove(&id);
+            return targets
+                .into_iter()
+                .filter_map(|t| self.wake_member(id, &t.member_id, t.addressed, t.can_plan, cx))
+                .collect();
+        }
+        {
+            let mut s = self.sm();
+            let queue = s.group_queue.entry(id).or_default();
+            if replace_queue {
+                queue.clear();
+                for target in targets {
+                    if !queue.iter().any(|q| q.member_id == target.member_id) {
+                        queue.push_back(target);
+                    }
+                }
+            } else {
+                for target in targets.into_iter().rev() {
+                    queue.retain(|q| q.member_id != target.member_id);
+                    queue.push_front(target);
+                }
+            }
+        }
+        self.advance_group_queue(id, cx).into_iter().collect()
+    }
+
+    /// Wake the next queued member in a sequential group chat, skipping any
+    /// entry that has nothing new to read.
+    fn advance_group_queue(&mut self, id: u64, cx: &mut Cx<Self>) -> Option<String> {
+        loop {
+            let next = {
+                let mut s = self.sm();
+                let popped = s.group_queue.get_mut(&id).and_then(VecDeque::pop_front);
+                if s.group_queue.get(&id).is_some_and(VecDeque::is_empty) {
+                    s.group_queue.remove(&id);
+                }
+                popped
+            };
+            let target = next?;
+            if let Some(turn_id) = self.wake_member(id, &target.member_id, target.addressed, target.can_plan, cx) {
+                return Some(turn_id);
+            }
+        }
+    }
+
     /// Give `bot` the messages of group `id` it has not seen, in its member
     /// thread (made on first use), for it to answer; the turn asked of it.
-    fn wake_member(&mut self, id: u64, bot: &str, mentioned: bool, cx: &mut Cx<Self>) -> Option<String> {
+    fn wake_member(&mut self, id: u64, bot: &str, mentioned: bool, can_plan: bool, cx: &mut Cx<Self>) -> Option<String> {
         let (member, message) = {
             let mut s = self.sm();
             let Some(me) = s.store.bot(bot).cloned() else { return None };
@@ -2790,7 +3060,19 @@ impl Engine {
                 let current = group.members.get(bot).copied().filter(|m| s.thread(*m).is_some());
                 let current = current.filter(|m| at_work(&s, *m) || !worn(&s, *m));
                 let earlier = if current.is_none() { &group.messages[..from] } else { &[][..] };
-                let text = bots::group_prompt(&title, &me, &refs, earlier, new, mentioned, &shared);
+                let group_def = group.group.as_deref().and_then(|gid| s.store.group(gid));
+                let text = bots::group_prompt_with_agc(
+                    &title,
+                    group_def,
+                    &me,
+                    &refs,
+                    earlier,
+                    new,
+                    mentioned,
+                    can_plan,
+                    &s.bot_health,
+                    &shared,
+                );
                 let member = match current {
                     Some(member) => member,
                     None => {
@@ -2808,6 +3090,8 @@ impl Engine {
                 let group = thread.group.as_mut().expect("a group");
                 group.members.insert(bot.to_string(), member);
                 group.seen.insert(bot.to_string(), group.messages.len());
+                s.group_turn_can_plan.insert(member, can_plan);
+                s.group_seen_backup.insert(member, from);
                 (member, UserMessage { text, images, ..Default::default() })
             }
         };
@@ -2849,50 +3133,270 @@ impl Engine {
         s.store.save();
     }
 
-    /// Member thread `id` finished a turn: post its answer to its group,
-    /// and wake the bots it mentions.
+    /// Member thread `id` finished a turn: handle silent `<agc-plan>` directives,
+    /// health tracking & leader failover, attach any private peer exchanges, post replies,
+    /// or advance the turn queue on `[PASS]`.
     fn member_turn_ended(&mut self, id: u64, start: usize, cx: &mut Cx<Self>) {
-        let (chat, bot, message) = {
-            let s = self.s();
+        let (chat, bot, private, message, can_plan, prev_seen, exchanges) = {
+            let mut s = self.sm();
+            let can_plan = s.group_turn_can_plan.remove(&id).unwrap_or(false);
+            let prev_seen = s.group_seen_backup.remove(&id);
+            let exchanges = s.active_peer_exchanges.remove(&id).unwrap_or_default();
             let Some(member) = s.thread(id) else { return };
             let (Some(chat), Some(bot)) = (member.member_of, member.bot.as_deref()) else { return };
             let private = s.thread(chat).is_some_and(Thread::is_bot_chat);
-            let Some(message) = member_reply(&member.items, member.id, start..member.items.len(), bot, private) else { return };
-            (chat, bot.to_owned(), message)
+            let mut message = member_reply(&member.items, member.id, start..member.items.len(), bot, private);
+            if message.is_none() && !exchanges.is_empty() {
+                let mut m = GroupMessage::bot(bot, String::new(), false);
+                m.thread = Some(member.id);
+                m.work = Some(start..member.items.len());
+                message = Some(m);
+            }
+            if let Some(m) = message.as_mut() {
+                m.direct_messages = exchanges.clone();
+            }
+            (chat, bot.to_owned(), private, message, can_plan, prev_seen, exchanges)
         };
-        self.post_to_group(chat, &bot, message, cx);
+        let _ = exchanges;
+        match message {
+            Some(mut message) => {
+                if message.error {
+                    if private {
+                        self.post_to_group(chat, &bot, message, cx);
+                    } else {
+                        self.handle_group_member_failure(chat, &bot, can_plan, prev_seen, message.text, cx);
+                    }
+                    return;
+                }
+
+                // Mark healthy on any successful non-error turn.
+                agc_core::mark_healthy(&mut self.sm().bot_health, &bot);
+
+                // Check for acting leader's silent `<agc-plan ... />` directive.
+                if !private && can_plan {
+                    let parsed = {
+                        let s = self.s();
+                        s.thread(chat).and_then(|t| {
+                            let group = t.group.as_ref()?;
+                            let group_def = group.group.as_deref().and_then(|gid| s.store.group(gid));
+                            let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                            let agc_room = bots::build_agc_room(
+                                &t.title,
+                                group_def,
+                                group,
+                                &members,
+                                bots::MAX_BOT_HOPS,
+                                t.chat_workspace(),
+                                &s.bot_health,
+                            );
+                            agc_core::extract_plan(&message.text, &agc_room.members, &s.bot_health, agc_core::now_secs())
+                        })
+                    };
+                    if let Some(plan) = parsed {
+                        if plan.cleaned_text.is_empty() {
+                            // Pure silent scheduling: rewind `seen` so the leader can still participate
+                            // if `@all` includes itself, and suppress posting any leader relay bubble.
+                            if let Some(prev) = prev_seen {
+                                let mut s = self.sm();
+                                if let Some(group) = s.thread_mut(chat).and_then(|t| t.group.as_mut()) {
+                                    group.seen.insert(bot.clone(), prev);
+                                }
+                            }
+                            let _ = self.dispatch_group_targets(chat, plan.targets, plan.dispatch_order, true, cx);
+                            self.s().store.save();
+                            cx.emit(HubEvent::ThreadChanged(chat));
+                            cx.notify();
+                            return;
+                        } else {
+                            message.text = plan.cleaned_text;
+                            {
+                                let mut s = self.sm();
+                                if let Some(thread) = s.thread_mut(chat) {
+                                    thread.updated_at = crate::threads::now_secs();
+                                    if let Some(group) = thread.group.as_mut() {
+                                        group.messages.push(message);
+                                        if group.seen.get(&bot).copied() == Some(group.messages.len() - 1) {
+                                            group.seen.insert(bot.clone(), group.messages.len());
+                                        }
+                                    }
+                                }
+                                save_group_transcript(&s, chat);
+                            }
+                            let _ = self.dispatch_group_targets(chat, plan.targets, plan.dispatch_order, false, cx);
+                            self.s().store.save();
+                            cx.emit(HubEvent::ThreadChanged(chat));
+                            cx.emit(HubEvent::TurnFinished);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+
+                self.post_to_group(chat, &bot, message, cx);
+            }
+            None => {
+                agc_core::mark_healthy(&mut self.sm().bot_health, &bot);
+                // The member replied `[PASS]` (or stayed silent): still advance
+                // any queued members waiting their turn.
+                if self.has_queued_group_members(chat) {
+                    let _ = self.advance_group_queue(chat, cx);
+                }
+            }
+        }
     }
 
-    /// A member's prompt could not be sent: say so in the group, and drop
-    /// it so the bot's next turn is not held up behind it.
+    /// A member's prompt could not be sent: update health, perform leader failover if applicable,
+    /// or post the failure to the group and continue the queue.
     fn member_failed(&mut self, id: u64, turn_id: &str, error: String, cx: &mut Cx<Self>) {
-        let Some((group_id, bot)) = self.s().thread(id).and_then(|t| Some((t.member_of?, t.bot.clone()?))) else { return };
-        {
+        let (group_id, bot, private, can_plan, prev_seen) = {
             let mut s = self.sm();
+            let can_plan = s.group_turn_can_plan.remove(&id).unwrap_or(false);
+            let prev_seen = s.group_seen_backup.remove(&id);
             if let Some(prompts) = s.pending_prompts.get_mut(&id) {
                 prompts.retain(|p| p.turn_id != turn_id);
                 if prompts.is_empty() {
                     s.pending_prompts.remove(&id);
                 }
             }
+            let Some((group_id, bot)) = s.thread(id).and_then(|t| Some((t.member_of?, t.bot.clone()?))) else {
+                return;
+            };
+            let private = s.thread(group_id).is_some_and(Thread::is_bot_chat);
+            (group_id, bot, private, can_plan, prev_seen)
+        };
+        if private {
+            let message = GroupMessage::bot(&bot, error, true);
+            self.post_to_group(group_id, &bot, message, cx);
+        } else {
+            self.handle_group_member_failure(group_id, &bot, can_plan, prev_seen, error, cx);
         }
-        let message = GroupMessage::bot(&bot, error, true);
-        self.post_to_group(group_id, &bot, message, cx);
         self.dispatch_prompt(id, false, cx);
     }
 
-    fn post_to_group(&mut self, group_id: u64, bot: &str, message: GroupMessage, cx: &mut Cx<Self>) {
-        let wake: Vec<String> = {
+    /// Circuit-break a failed group member and automatically fail over to the next
+    /// healthy acting leader when a planning turn fails.
+    fn handle_group_member_failure(
+        &mut self,
+        group_id: u64,
+        bot: &str,
+        can_plan: bool,
+        prev_seen: Option<usize>,
+        error: String,
+        cx: &mut Cx<Self>,
+    ) {
+        let now = agc_core::now_secs();
+        let next_leader: Option<String> = {
             let mut s = self.sm();
-            let members: Vec<Bot> = match s.thread(group_id).and_then(|t| t.group.as_ref()) {
-                Some(group) => group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect(),
-                None => return,
-            };
-            let mentioned: Vec<String> = if message.error || message.work_only() {
-                Vec::new()
+            agc_core::mark_failed(&mut s.bot_health, bot, &error, now);
+            if can_plan {
+                let tried = s.group_planning_tried.entry(group_id).or_default();
+                if !tried.iter().any(|b| b == bot) {
+                    tried.push(bot.to_string());
+                }
+                let excluded = tried.clone();
+                if let Some(prev) = prev_seen
+                    && let Some(group) = s.thread_mut(group_id).and_then(|t| t.group.as_mut())
+                {
+                    group.seen.insert(bot.to_string(), prev);
+                }
+                s.thread(group_id).and_then(|t| {
+                    let group = t.group.as_ref()?;
+                    let group_def = group.group.as_deref().and_then(|gid| s.store.group(gid));
+                    let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                    let agc_room = bots::build_agc_room(
+                        &t.title,
+                        group_def,
+                        group,
+                        &members,
+                        bots::MAX_BOT_HOPS,
+                        t.chat_workspace(),
+                        &s.bot_health,
+                    );
+                    agc_room.elect_leader(now, &excluded, false).map(str::to_string)
+                })
             } else {
-                bots::mentions(&message.text, &members).into_iter().filter(|b| b != bot).collect()
+                None
+            }
+        };
+
+        if let Some(next_id) = next_leader {
+            // Silent leader failover: hand off scheduling/answering to the next healthy member.
+            let _ = self.wake_member(group_id, &next_id, true, true, cx);
+            cx.emit(HubEvent::ThreadChanged(group_id));
+            cx.notify();
+            return;
+        }
+
+        let message = GroupMessage::bot(bot, error, true);
+        self.post_to_group(group_id, bot, message, cx);
+
+        // If a non-leader worker failed and the queue is empty, let the healthy acting
+        // leader step in once (if hop budget allows) so the user isn't left stranded.
+        if !can_plan && !self.has_queued_group_members(group_id) {
+            let fallback_leader: Option<String> = {
+                let mut s = self.sm();
+                let hops = s.group_hops.get(&group_id).copied().unwrap_or(0);
+                if hops == 0 {
+                    None
+                } else {
+                    let leader = s.thread(group_id).and_then(|t| {
+                        let group = t.group.as_ref()?;
+                        let group_def = group.group.as_deref().and_then(|gid| s.store.group(gid));
+                        let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                        let agc_room = bots::build_agc_room(
+                            &t.title,
+                            group_def,
+                            group,
+                            &members,
+                            hops,
+                            t.chat_workspace(),
+                            &s.bot_health,
+                        );
+                        agc_room
+                            .elect_leader(now, &[bot.to_string()], false)
+                            .map(str::to_string)
+                    });
+                    if leader.is_some()
+                        && let Some(h) = s.group_hops.get_mut(&group_id)
+                    {
+                        *h = h.saturating_sub(1);
+                    }
+                    leader
+                }
             };
+            if let Some(leader_id) = fallback_leader {
+                let _ = self.wake_member(group_id, &leader_id, true, false, cx);
+            }
+        }
+    }
+
+    fn post_to_group(&mut self, group_id: u64, bot: &str, message: GroupMessage, cx: &mut Cx<Self>) {
+        let (wake, dispatch_order): (Vec<agc_core::RouteTarget>, bots::DispatchOrder) = {
+            let mut s = self.sm();
+            let Some(thread) = s.thread(group_id) else { return };
+            let Some(group) = thread.group.as_ref() else { return };
+            let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+            let group_def = group.group.as_deref().and_then(|gid| s.store.group(gid));
+            let hops = s.group_hops.get(&group_id).copied().unwrap_or(0);
+            let decision = if message.error || message.work_only() {
+                agc_core::RouteDecision::default()
+            } else {
+                let agc_room = bots::build_agc_room(
+                    &thread.title,
+                    group_def,
+                    group,
+                    &members,
+                    hops,
+                    thread.chat_workspace(),
+                    &s.bot_health,
+                );
+                let agc_msg = bots::to_agc_message(&message);
+                agc_core::Router::route_agent_message(&agc_room, bot, &agc_msg)
+            };
+            let is_question = !message.error
+                && !message.work_only()
+                && decision.targets.is_empty()
+                && agc_core::looks_like_question(&message.text);
             let thread = s.thread_mut(group_id).expect("the group is there");
             thread.updated_at = crate::threads::now_secs();
             let group = thread.group.as_mut().expect("a group");
@@ -2901,17 +3405,23 @@ impl Engine {
             if group.seen.get(bot).copied() == Some(group.messages.len() - 1) {
                 group.seen.insert(bot.to_string(), group.messages.len());
             }
+            if is_question {
+                group.last_question_by = Some(bot.to_string());
+            } else if !decision.targets.is_empty() {
+                group.last_question_by = None;
+            }
             if !s.is_shown(group_id) {
                 s.unread.insert(group_id);
             }
             save_group_transcript(&s, group_id);
-            let hops = s.group_hops.entry(group_id).or_insert(0);
-            let take = (*hops as usize).min(mentioned.len());
-            *hops -= take as u32;
-            mentioned.into_iter().take(take).collect()
+            let hops_entry = s.group_hops.entry(group_id).or_insert(0);
+            *hops_entry = hops_entry.saturating_sub(decision.hops_consumed);
+            (decision.targets, decision.dispatch_order)
         };
-        for other in wake {
-            let _ = self.wake_member(group_id, &other, true, cx);
+        if !wake.is_empty() {
+            let _ = self.dispatch_group_targets(group_id, wake, dispatch_order, false, cx);
+        } else if self.has_queued_group_members(group_id) {
+            let _ = self.advance_group_queue(group_id, cx);
         }
         self.s().store.save();
         cx.emit(HubEvent::ThreadChanged(group_id));
@@ -2928,6 +3438,8 @@ impl Engine {
             .map(|g| g.members.values().copied().collect())
             .unwrap_or_default();
         self.sm().group_hops.insert(id, 0);
+        self.sm().group_queue.remove(&id);
+        self.sm().group_planning_tried.remove(&id);
         for member in members {
             let waiting: Vec<String> = self
                 .s()

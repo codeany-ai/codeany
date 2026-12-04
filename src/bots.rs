@@ -33,10 +33,13 @@ pub const GROUP_MAX: usize = 6;
 
 /// How many replies bots may trigger in each other, by mentioning one
 /// another, after one message of the user's: so two bots cannot talk forever.
-pub const MAX_BOT_HOPS: u32 = 8;
+pub const MAX_BOT_HOPS: u32 = agc_core::DEFAULT_MAX_HOPS;
 
 /// What a bot answers in a group when it has nothing to add.
-pub const PASS: &str = "[PASS]";
+#[allow(dead_code)]
+pub const PASS: &str = agc_core::PASS_TOKEN;
+
+pub use agc_core::{DispatchOrder, RoutingMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bot {
@@ -135,6 +138,17 @@ pub struct Group {
     pub rules: String,
     /// Its bots, by id, in the order they were added.
     pub bots: Vec<String>,
+    /// How unmentioned user messages are coordinated in this group.
+    /// CodeAny always uses `RoutingMode::Auto` (per-turn dynamic planning in `agc-core`),
+    /// ignoring any legacy static values saved before Auto mode was introduced.
+    #[serde(skip)]
+    pub routing_mode: RoutingMode,
+    /// Turn dispatch order (`DispatchOrder::Auto` selects Sequential vs Parallel per message).
+    #[serde(skip)]
+    pub dispatch_order: DispatchOrder,
+    /// Optional lead/coordinator bot id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_bot: Option<String>,
     /// The folder its bots share; `None`: its own workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
@@ -151,6 +165,9 @@ impl Group {
             name,
             description: String::new(),
             rules: String::new(),
+            lead_bot: bots.first().cloned(),
+            routing_mode: RoutingMode::Auto,
+            dispatch_order: DispatchOrder::Auto,
             bots,
             folder,
             device: None,
@@ -187,6 +204,9 @@ pub struct Chat {
     /// The bot asked for its next message to start a new topic.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_topic: bool,
+    /// Last bot that asked the user a direct clarifying question (used by AGC sticky routing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_question_by: Option<String>,
 }
 
 /// A topic of a bot's private chat.
@@ -198,9 +218,41 @@ pub struct Topic {
     pub from: usize,
 }
 
+/// Who sent a private peer message into a bot's 1-on-1 chat (another bot/agent rather than the user).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSender {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+/// A private agent-to-agent message exchange initiated during a bot's turn,
+/// rendered as a collapsible DouChat-style card in both private and group chats.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerExchange {
+    pub id: String,
+    pub from_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_bot_id: Option<String>,
+    pub to_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_avatar: Option<String>,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Target bot's 1-on-1 chat thread id so the UI can link directly to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<u64>,
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroupMessage {
-    /// The bot that wrote it; `None` is the user.
+    /// The bot that wrote it; `None` is the user (or another bot via `peer_from`).
     pub from: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -218,62 +270,150 @@ pub struct GroupMessage {
     /// The scheduled task that sent it, by id: a run of it, in the user's place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// Present when another bot/agent privately sent this message into this bot's chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_from: Option<PeerSender>,
+    /// Private peer exchanges initiated by this bot while producing this reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_messages: Vec<PeerExchange>,
 }
 
 impl GroupMessage {
     pub fn user(text: String, images: Vec<PathBuf>) -> Self {
-        Self { from: None, text, images, at: crate::threads::now_secs(), error: false, thread: None, work: None, task: None }
+        Self {
+            from: None,
+            text,
+            images,
+            at: crate::threads::now_secs(),
+            error: false,
+            thread: None,
+            work: None,
+            task: None,
+            peer_from: None,
+            direct_messages: Vec::new(),
+        }
+    }
+
+    pub fn from_peer(peer: PeerSender, text: String) -> Self {
+        Self {
+            from: None,
+            text,
+            images: Vec::new(),
+            at: crate::threads::now_secs(),
+            error: false,
+            thread: None,
+            work: None,
+            task: None,
+            peer_from: Some(peer),
+            direct_messages: Vec::new(),
+        }
     }
 
     pub fn work_only(&self) -> bool {
-        self.from.is_some() && self.text.is_empty() && self.work.as_ref().is_some_and(|r| !r.is_empty())
+        self.from.is_some()
+            && self.text.is_empty()
+            && self.direct_messages.is_empty()
+            && self.work.as_ref().is_some_and(|r| !r.is_empty())
     }
 
     pub fn bot(bot: &str, text: String, error: bool) -> Self {
-        Self { from: Some(bot.to_string()), text, images: Vec::new(), at: crate::threads::now_secs(), error, thread: None, work: None, task: None }
+        Self {
+            from: Some(bot.to_string()),
+            text,
+            images: Vec::new(),
+            at: crate::threads::now_secs(),
+            error,
+            thread: None,
+            work: None,
+            task: None,
+            peer_from: None,
+            direct_messages: Vec::new(),
+        }
     }
 }
 
+/// Convert a CodeAny [`Bot`] into an [`agc_core::Member`].
+pub fn to_agc_member(bot: &Bot, is_lead: bool) -> agc_core::Member {
+    agc_core::Member::new(bot.id.clone(), bot.name.clone())
+        .with_description(bot.description.clone())
+        .with_role(if is_lead {
+            agc_core::MemberRole::Lead
+        } else {
+            agc_core::MemberRole::Member
+        })
+        .with_endpoint(agc_core::AgentEndpoint::Agl {
+            agent: bot.agent.clone(),
+            model: bot.model.clone(),
+            effort: bot.effort.clone(),
+            access: bot.access.clone(),
+            daemon_url: None,
+        })
+}
+
+/// Convert a CodeAny [`GroupMessage`] into an [`agc_core::RoomMessage`].
+pub fn to_agc_message(msg: &GroupMessage) -> agc_core::RoomMessage {
+    let mut out = match &msg.from {
+        None => agc_core::RoomMessage::user(msg.text.clone()),
+        Some(bot_id) => agc_core::RoomMessage::agent(bot_id.clone(), msg.text.clone(), msg.error),
+    };
+    out.attachments = msg.images.clone();
+    out.at = msg.at;
+    out
+}
+
+/// Build an [`agc_core::Room`] view from CodeAny's persisted group chat state
+/// and live member health table so routing, leader election, hop budgets, and
+/// context projection are handled by `agc-core`.
+pub fn build_agc_room(
+    title: &str,
+    group_def: Option<&Group>,
+    chat: &Chat,
+    members: &[Bot],
+    hops_remaining: u32,
+    workspace: Option<PathBuf>,
+    member_health: &HashMap<String, agc_core::MemberHealth>,
+) -> agc_core::Room {
+    let routing_mode = group_def.map(|g| g.routing_mode).unwrap_or(RoutingMode::Auto);
+    let dispatch_order = group_def.map(|g| g.dispatch_order).unwrap_or(DispatchOrder::Auto);
+    let lead_member_id = group_def
+        .and_then(|g| g.lead_bot.clone())
+        .or_else(|| members.first().map(|b| b.id.clone()));
+    let agc_members: Vec<agc_core::Member> = members
+        .iter()
+        .map(|b| to_agc_member(b, lead_member_id.as_deref() == Some(b.id.as_str())))
+        .collect();
+    let config = agc_core::RoomConfig {
+        routing_mode,
+        dispatch_order,
+        lead_member_id,
+        max_hops: MAX_BOT_HOPS,
+        rules: group_def.map(|g| g.rules.clone()).unwrap_or_default(),
+        workspace,
+        ..Default::default()
+    };
+    let mut room = agc_core::Room::new(title, agc_members, config);
+    room.messages = chat.messages.iter().map(to_agc_message).collect();
+    room.seen = chat.seen.clone();
+    room.hops_remaining = hops_remaining;
+    room.last_question_by = chat.last_question_by.clone();
+    room.member_health = member_health.clone();
+    room
+}
+
 /// The bots `text` mentions by `@name`, of `among`, in the order given.
-/// The longest name wins where one is the start of another ("@Ann" in
-/// "@Anna").
+/// Delegated to `agc-core` so all products share identical mention parsing.
+#[allow(dead_code)]
 pub fn mentions<'a>(text: &str, among: impl IntoIterator<Item = &'a Bot>) -> Vec<String> {
-    let lower = text.to_lowercase();
-    let mut bots: Vec<&Bot> = among.into_iter().collect();
-    bots.sort_by_key(|b| std::cmp::Reverse(b.name.chars().count()));
-    let mut taken: Vec<(usize, usize)> = Vec::new();
-    let mut found: Vec<(usize, String)> = Vec::new();
-    for bot in bots {
-        let handle = bot.handle().to_lowercase();
-        if handle.len() < 2 {
-            continue;
-        }
-        let mut from = 0;
-        while let Some(at) = lower[from..].find(&handle).map(|at| at + from) {
-            let end = at + handle.len();
-            from = end;
-            // Not the start of a longer word: "@Ann" is not in "@Annie".
-            let next = lower[end..].chars().next();
-            if next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-') {
-                continue;
-            }
-            if taken.iter().any(|&(s, e)| at < e && s < end) {
-                continue;
-            }
-            taken.push((at, end));
-            if !found.iter().any(|(_, id)| id == &bot.id) {
-                found.push((at, bot.id.clone()));
-            }
-        }
-    }
-    found.sort_by_key(|(at, _)| *at);
-    found.into_iter().map(|(_, id)| id).collect()
+    let members: Vec<agc_core::Member> = among
+        .into_iter()
+        .map(|b| to_agc_member(b, false))
+        .collect();
+    agc_core::parse_mentions(text, &members).member_ids
 }
 
 /// Whether a bot's answer in a group means it stays quiet.
 pub fn is_pass(text: &str) -> bool {
-    let text = text.trim();
-    text.is_empty() || text.eq_ignore_ascii_case(PASS) || text.trim_matches(|c| c == '`' || c == '*').eq_ignore_ascii_case(PASS)
+    agc_core::is_pass(text)
 }
 
 /// Where a bot's session is: what its memory notes are for.
@@ -648,10 +788,23 @@ fn recap(earlier: &[GroupMessage], name: impl Fn(&Option<String>) -> String) -> 
         .collect()
 }
 
-/// The prompt that gives `me` the user's `new` messages in its private
+/// The prompt that gives `me` the user's (or a peer's) `new` messages in its private
 /// chat; a new topic also gets the chat's `earlier` messages to go on from.
 pub fn chat_prompt(me: &Bot, earlier: &[GroupMessage], new: &[GroupMessage], fresh: bool) -> String {
-    let said: Vec<String> = new.iter().filter(|m| m.from.is_none()).map(|m| m.text.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let said: Vec<String> = new
+        .iter()
+        .filter(|m| m.from.is_none())
+        .filter_map(|m| {
+            let trimmed = m.text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match &m.peer_from {
+                Some(peer) => Some(agc_core::build_direct_prompt(&peer.name, &me.name, trimmed, None, None)),
+                None => Some(trimmed.to_string()),
+            }
+        })
+        .collect();
     let said = said.join("\n\n");
     if !fresh {
         return said;
@@ -864,8 +1017,57 @@ pub fn transcript_name(prefix: &str, id: u64, started: u64) -> String {
     format!("{date}-{prefix}{id}")
 }
 
+/// Build a group prompt via `agc-core`, injecting Acting Lead `<agc-plan>`
+/// scheduling instructions (when `can_plan`), member availability status,
+/// peer direct-messaging tools (`list_peers` / `ask_peer`), group rules,
+/// incremental unread messages, and the `[PASS]` silence protocol.
+#[allow(clippy::too_many_arguments)]
+pub fn group_prompt_with_agc(
+    title: &str,
+    group_def: Option<&Group>,
+    me: &Bot,
+    bots: &[&Bot],
+    earlier: &[GroupMessage],
+    messages: &[GroupMessage],
+    addressed: bool,
+    can_plan: bool,
+    member_health: &HashMap<String, agc_core::MemberHealth>,
+    folder: &std::path::Path,
+) -> String {
+    let routing_mode = group_def.map(|g| g.routing_mode).unwrap_or(RoutingMode::Auto);
+    let lead_id = group_def
+        .and_then(|g| g.lead_bot.clone())
+        .or_else(|| bots.first().map(|b| b.id.clone()));
+    let agc_members: Vec<agc_core::Member> = bots
+        .iter()
+        .map(|b| to_agc_member(b, lead_id.as_deref() == Some(b.id.as_str())))
+        .collect();
+    let agc_me = to_agc_member(me, lead_id.as_deref() == Some(me.id.as_str()));
+    let agc_earlier: Vec<agc_core::RoomMessage> = earlier.iter().map(to_agc_message).collect();
+    let agc_new: Vec<agc_core::RoomMessage> = messages.iter().map(to_agc_message).collect();
+    let rules = group_def.map(|g| g.rules.as_str()).unwrap_or("");
+
+    agc_core::build_group_prompt(&agc_core::GroupPromptOptions {
+        room_name: title,
+        routing_mode,
+        me: &agc_me,
+        members: &agc_members,
+        lead_member_id: lead_id.as_deref(),
+        earlier: &agc_earlier,
+        new_messages: &agc_new,
+        addressed,
+        can_plan,
+        member_health: Some(member_health),
+        now_secs: agc_core::now_secs(),
+        rules,
+        workspace: Some(folder),
+        direct_messaging_available: true,
+    })
+}
+
 /// The prompt that gives `me` a group's messages from `from` on: who is
 /// there, what was said since it last took part, and how to answer.
+#[allow(dead_code)]
 pub fn group_prompt(
     title: &str,
     me: &Bot,
@@ -1195,6 +1397,27 @@ mod tests {
     fn mentions_take_names_with_spaces() {
         let bots = [bot("a", "Code Reviewer"), bot("b", "Code")];
         assert_eq!(mentions("hey @code reviewer, and @Code.", &bots), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn auto_routes_bare_name_without_at_sign() {
+        let ali = bot("ali", "阿狸");
+        let aqiang = bot("aqiang", "阿强");
+        let group = Group::new("Team".into(), vec![ali.id.clone(), aqiang.id.clone()], None);
+        let chat = super::Chat::default();
+        let room = super::build_agc_room(
+            "Team",
+            Some(&group),
+            &chat,
+            &[ali, aqiang],
+            super::MAX_BOT_HOPS,
+            None,
+            &std::collections::HashMap::new(),
+        );
+        let decision = agc_core::Router::route_user_message(&room, &agc_core::RoomMessage::user("阿强可以创建新的 bot 吗"));
+        assert_eq!(decision.targets.len(), 1);
+        assert_eq!(decision.targets[0].member_id, "aqiang");
+        assert_eq!(decision.targets[0].reason, agc_core::RouteReason::NameAddressed);
     }
 
     #[test]

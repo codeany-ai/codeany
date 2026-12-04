@@ -100,7 +100,7 @@ impl SurfaceHost {
     }
 
     fn extension_allowed(&self, id: &str) -> bool {
-        if self.ctx.bot.is_some() {
+        if self.ctx.bot_chat {
             return matches!(id, "terminal" | "files");
         }
         true
@@ -118,44 +118,30 @@ impl SurfaceHost {
                 .is_none_or(|o| !self.extension_allowed(o.extension.manifest().id))
     }
 
-    /// Show `project` on `machine` (`None`: this one): every surface follows
-    /// the workspace to the device it is on.
-    pub fn set_location(
-        &mut self,
-        machine: Option<String>,
-        project: Option<PathBuf>,
-        project_folder: Option<PathBuf>,
-        bot: Option<String>,
-        thread: Option<u64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(device) = machine.clone() else {
-            let git_root = if bot.is_some() {
-                None
-            } else {
-                project.as_deref().and_then(|p| git::toplevel(None, p))
-            };
-            self.set_context(SurfaceContext { machine, project, project_folder, git_root, bot, thread }, window, cx);
+    /// Every surface follows the conversation to its folder and device.
+    pub fn set_location(&mut self, mut location: SurfaceContext, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(device) = location.machine.clone() else {
+            if !location.bot_chat {
+                location.git_root = location.project.as_deref().and_then(|p| git::toplevel(None, p));
+            }
+            self.set_context(location, window, cx);
             return;
         };
-        if self.ctx.machine == machine && self.ctx.project == project && self.ctx.bot == bot && self.ctx.thread == thread {
-            if self.ctx.project_folder != project_folder {
-                self.set_context(SurfaceContext { project_folder, ..self.ctx.clone() }, window, cx);
+        if self.ctx.machine == location.machine
+            && self.ctx.project == location.project
+            && self.ctx.bot == location.bot
+            && self.ctx.thread == location.thread
+            && self.ctx.bot_chat == location.bot_chat
+        {
+            if self.ctx.project_folder != location.project_folder {
+                self.set_context(SurfaceContext { project_folder: location.project_folder, ..self.ctx.clone() }, window, cx);
             }
             return;
         }
         // Its work tree is a round trip away: surfaces open without it and
         // hear of it when it is known.
-        let is_bot = bot.is_some();
-        self.set_context(
-            SurfaceContext { machine, project: project.clone(), project_folder, git_root: None, bot, thread },
-            window,
-            cx,
-        );
-        if is_bot {
-            return;
-        }
+        let project = (!location.bot_chat).then(|| location.project.clone()).flatten();
+        self.set_context(location, window, cx);
         let Some(project) = project else { return };
         cx.spawn_in(window, async move |this, cx| {
             let git_root = cx
@@ -169,7 +155,7 @@ impl SurfaceHost {
                 // Moved on meanwhile.
                 if this.ctx.machine.as_ref() == Some(&device)
                     && this.ctx.project.as_ref() == Some(&project)
-                    && this.ctx.bot.is_none()
+                    && !this.ctx.bot_chat
                     && git_root.is_some()
                 {
                     let ctx = SurfaceContext { git_root, ..this.ctx.clone() };

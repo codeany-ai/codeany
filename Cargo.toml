@@ -22,7 +22,7 @@ assets = [
 ]
 
 [features]
-default = ["app"]
+default = ["app", "bot-groups"]
 # The app's windows. Without it (`--no-default-features`), the binary is
 # CodeAny for a server: `codeany serve`, the thread commands and `codeany mcp`.
 app = ["dep:gpui-kit", "dep:gpui-webview", "dep:wry"]
@@ -67,6 +67,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
 agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.26" }
+agc-core = { git = "https://github.com/thinkany-ai/agc", tag = "v0.1.0" }
 nex = { git = "https://github.com/thinkany-ai/nex", rev = "12ea252" }
 tokio-tungstenite = "0.26"
 tokio-util = "0.7"

@@ -3,6 +3,11 @@
 //! Bots: making them, their chats and group chats.
 
 pub const ZH_CN: &[(&str, &str)] = &[
+    ("Everyone", "所有人"),
+    ("and others ({n} members)", "等 {n} 个成员"),
+    ("{n} members", "{n} 个成员"),
+    ("{n} member", "{n} 个成员"),
+    ("Permissions by member", "权限按成员设置"),
     ("Model", "模型"),
     ("What it runs on unless a chat picks another.", "Bot 默认使用这个 Agent 和模型，可在对话里另选。"),
     ("Description", "描述"),
@@ -71,6 +76,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
+    ("Everyone", "所有人"),
+    ("and others ({n} members)", "等 {n} 個成員"),
+    ("{n} members", "{n} 個成員"),
+    ("{n} member", "{n} 個成員"),
+    ("Permissions by member", "權限依成員設定"),
     ("Model", "模型"),
     ("What it runs on unless a chat picks another.", "Bot 預設使用這個 Agent 和模型，可在對話裡另選。"),
     ("Description", "描述"),
@@ -139,6 +149,11 @@ pub const ZH_TW: &[(&str, &str)] = &[
 ];
 
 pub const JA: &[(&str, &str)] = &[
+    ("Everyone", "全員"),
+    ("and others ({n} members)", "ほか全 {n} 体"),
+    ("{n} members", "メンバー {n} 体"),
+    ("{n} member", "メンバー {n} 体"),
+    ("Permissions by member", "メンバーごとの権限"),
     ("Model", "モデル"),
     ("What it runs on unless a chat picks another.", "Bot が標準で使う Agent とモデルです。チャットで別のものも選べます。"),
     ("Description", "説明"),
@@ -207,6 +222,11 @@ pub const JA: &[(&str, &str)] = &[
 ];
 
 pub const KO: &[(&str, &str)] = &[
+    ("Everyone", "모두"),
+    ("and others ({n} members)", "외 총 {n}명"),
+    ("{n} members", "멤버 {n}명"),
+    ("{n} member", "멤버 {n}명"),
+    ("Permissions by member", "멤버별 권한"),
     ("Model", "모델"),
     ("What it runs on unless a chat picks another.", "봇이 기본으로 쓰는 Agent와 모델입니다. 대화에서 다른 것을 고를 수 있습니다."),
     ("Description", "설명"),

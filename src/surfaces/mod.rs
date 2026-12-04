@@ -37,7 +37,9 @@ pub struct SurfaceContext {
     pub project_folder: Option<PathBuf>,
     /// The project's git work tree, if it is in one.
     pub git_root: Option<PathBuf>,
-    /// The active bot id when showing a bot conversation.
+    /// The active conversation is a private bot chat or a group chat.
+    pub bot_chat: bool,
+    /// The active bot id in a private chat, used to locate its workspace.
     pub bot: Option<String>,
     /// The active plain chat thread id on another device, used to find its working directory.
     pub thread: Option<u64>,

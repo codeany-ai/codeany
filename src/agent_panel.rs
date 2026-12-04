@@ -111,10 +111,22 @@ pub struct ChatTab {
     pub running: bool,
 }
 
+#[derive(Clone)]
 pub enum ChatTabIcon {
     New,
     Agent(String),
     Bot { id: String, avatar: String },
+    Group(u64),
+}
+
+pub(crate) struct GroupOverview {
+    pub thread: u64,
+    pub title: String,
+    pub member_names: Vec<String>,
+    pub member_count: usize,
+    pub shared_access: Option<String>,
+    pub folder: Option<PathBuf>,
+    pub editable: bool,
 }
 
 impl ChatTab {
@@ -130,6 +142,14 @@ impl ChatTab {
                 id,
                 title: bot.name.clone(),
                 icon: ChatTabIcon::Bot { id: bot.id.clone(), avatar: bot.avatar.clone() },
+                running: running || !state.group_busy(thread.id).is_empty(),
+            };
+        }
+        if thread.is_group_chat() {
+            return Self {
+                id,
+                title: state.store.group_of(thread).map_or(&thread.title, |group| &group.name).clone(),
+                icon: ChatTabIcon::Group(thread.id),
                 running: running || !state.group_busy(thread.id).is_empty(),
             };
         }
@@ -266,6 +286,8 @@ pub struct AgentPanel {
     /// The answer last copied, to show a check.
     copied: Option<(u64, usize)>,
     composer: Entity<TextareaState>,
+    /// The highlighted mention suggestion, if enabled for the current edit.
+    mention_selection: Option<usize>,
     /// Whether `composer` is configured to start at a single row (for bot chats).
     composer_single_line: bool,
     /// Whether the bot composer has expanded from its single-line pill into a
@@ -306,6 +328,7 @@ pub struct AgentPanel {
     group_scroll: ScrollHandle,
     group_shown: Option<(u64, usize, usize)>,
     group_follow: bool,
+    collapsed_peer_cards: HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -358,11 +381,28 @@ impl AgentPanel {
                     match event {
                         InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                         // Re-render so the send button follows whether there is text.
-                        InputEvent::Change => cx.notify(),
+                        InputEvent::Change => {
+                            let group_chat = this.active_thread().is_some_and(|t| t.is_group_chat());
+                            this.mention_selection = group_chat.then_some(0);
+                            cx.notify();
+                        }
+                        InputEvent::Blur if this.mention_selection.take().is_some() => cx.notify(),
                         _ => {}
                     }
                 },
             ),
+            cx.observe(&composer, {
+                let mut last_selection = 0..0;
+                move |this, composer, cx| {
+                    let selection = composer.read(cx).selected_range();
+                    if selection != last_selection {
+                        last_selection = selection;
+                        if this.mention_selection.is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+            }),
             cx.subscribe_in(&picker, window, Self::on_picker_event),
             cx.subscribe_in(&project_picker, window, Self::on_project_picker),
             // Model names and efforts arrive as the picker loads them.
@@ -482,6 +522,7 @@ impl AgentPanel {
             worked: HashSet::new(),
             copied: None,
             composer,
+            mention_selection: None,
             composer_single_line: false,
             bot_composer_expanded: false,
             attachments: Vec::new(),
@@ -503,6 +544,7 @@ impl AgentPanel {
             group_scroll: ScrollHandle::new(),
             group_shown: None,
             group_follow: true,
+            collapsed_peer_cards: HashSet::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -1787,6 +1829,7 @@ impl AgentPanel {
                         name: bot.name,
                         avatar: bot.avatar,
                         description: bot.description,
+                        instructions: None,
                         agent: Some(agent.clone()),
                         model: model.clone(),
                         effort: thread.effort.clone(),
@@ -1849,6 +1892,39 @@ impl AgentPanel {
         let thread = self.active_thread().filter(|t| t.is_bot_chat())?;
         let id = thread.bot.as_deref()?;
         self.s().store.bot(id).cloned()
+    }
+
+    pub(crate) fn active_chat_has_bots(&self) -> bool {
+        self.active_thread().is_some_and(|thread| thread.is_bot_chat() || thread.is_group_chat())
+    }
+
+    pub(crate) fn active_group_overview(&self) -> Option<GroupOverview> {
+        let state = self.s();
+        let thread = state.thread(self.active?).filter(|thread| thread.is_group_chat())?;
+        let chat = thread.group.as_ref()?;
+        let profile = state.store.group_of(thread);
+        let member_names = chat.bots.iter()
+            .filter_map(|id| state.store.bot(id).map(|bot| bot.name.clone()))
+            .take(2)
+            .collect();
+        let mut member_access = chat.bots.iter().map(|id| {
+            chat.members.get(id)
+                .and_then(|id| state.thread(*id))
+                .map(|member| member.access.as_str())
+                .or_else(|| state.store.bot(id).map(|bot| bot.access.as_str()))
+        });
+        let shared_access = member_access.next().flatten()
+            .filter(|&access| member_access.all(|other| other == Some(access)))
+            .map(str::to_owned);
+        Some(GroupOverview {
+            thread: thread.id,
+            title: profile.map_or(&thread.title, |group| &group.name).clone(),
+            member_names,
+            member_count: chat.bots.len(),
+            shared_access,
+            folder: chat.folder.clone(),
+            editable: profile.is_some(),
+        })
     }
 
     /// A plain chat on another device needs its thread id to find its working directory there.
@@ -1962,6 +2038,7 @@ impl AgentPanel {
                         name: bot.name,
                         avatar: bot.avatar,
                         description: bot.description,
+                        instructions: None,
                         agent: None,
                         model: None,
                         effort: None,
@@ -5230,11 +5307,11 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// The worktree folder the active thread works in, once it exists; the
-    /// workspace shows it in place of the project.
+    /// A bot chat's working folder or the active thread's worktree, shown
+    /// in place of the project.
     pub fn work_dir(&self) -> Option<PathBuf> {
         let thread = self.active_thread().filter(|t| t.machine.is_none())?;
-        if thread.is_bot_chat() {
+        if thread.is_bot_chat() || thread.is_group_chat() {
             let dir = thread.chat_workspace()?;
             let _ = std::fs::create_dir_all(&dir);
             return dir.exists().then_some(dir);
@@ -5707,9 +5784,8 @@ impl AgentPanel {
             .flex_col()
             .when_some(thread.and_then(|t| self.render_background_tasks(t.id, cx)), |this, tasks| this.child(tasks))
             .when_some(thread.and_then(|t| self.render_pending_prompts(t.id, cx)), |this, queue| this.child(queue))
-            .when_some(group.and_then(|t| self.render_mention_bar(t, cx)), |this, bar| this.child(div().mb(layout::SPACE_2).child(bar)))
             .children(stale_notice)
-            .child(input_box)
+            .child(self.with_mention_menu(thread, input_box, window, cx))
             .when(!bar_empty, |this| this.child(context_bar))
             .into_any_element()
     }
@@ -6452,21 +6528,21 @@ fn cache_miss_text(sent: u64, why: CacheMiss) -> String {
 /// renders do not hit the filesystem.
 fn cached_image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<(u32, u32)>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u32, u32)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(dims) = guard.get(path)
     {
-        return *dims;
+        return Some(*dims);
     }
-    let dims = image::image_dimensions(path).ok().filter(|&(w, h)| w > 0 && h > 0);
+    let dims = image::image_dimensions(path).ok().filter(|&(w, h)| w > 0 && h > 0)?;
     if let Ok(mut guard) = cache.lock() {
         if guard.len() > 512 {
             guard.clear();
         }
         guard.insert(path.to_path_buf(), dims);
     }
-    dims
+    Some(dims)
 }
 
 fn fit_image_dimensions(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
@@ -7076,6 +7152,43 @@ mod group_tests {
     }
 
     #[test]
+    fn group_chat_tab_keeps_the_group_identity_while_a_member_runs() {
+        use super::{ChatTab, ChatTabIcon, Shared};
+        use crate::bots::{Chat, Group};
+        use crate::threads::{Store, Thread};
+
+        let bot = "reviewer".to_string();
+        let group = Group::new("Review team".into(), vec![bot.clone()], None);
+        let mut chat = Thread::new(None, String::new(), "ask".into());
+        let mut member = Thread::new(None, "codex".into(), "ask".into());
+        let chat_id = chat.id;
+        let member_id = member.id;
+        chat.title = "Old group name".into();
+        chat.group = Some(Chat {
+            group: Some(group.id.clone()),
+            bots: group.bots.clone(),
+            members: [(bot.clone(), member_id)].into(),
+            ..Default::default()
+        });
+        member.bot = Some(bot);
+        member.member_of = Some(chat_id);
+        let mut state = Shared::new(Store::default());
+        state.store.groups.push(group);
+        state.store.threads.extend([chat, member]);
+
+        let tab = ChatTab::from_thread(Some(chat_id), &state);
+        assert_eq!(tab.title, "Review team");
+        assert!(!tab.running);
+
+        state.store.groups[0].name = "Design review".into();
+        state.running.insert(member_id);
+        let tab = ChatTab::from_thread(Some(chat_id), &state);
+        assert_eq!(tab.title, "Design review");
+        assert!(tab.running);
+        assert!(matches!(tab.icon, ChatTabIcon::Group(id) if id == chat_id));
+    }
+
+    #[test]
     fn message_bold_before_chinese_prose() {
         use super::normalize_message_bold;
 
@@ -7432,6 +7545,9 @@ fn without_control_lines_for_bubbles(text: &str) -> std::borrow::Cow<'_, str> {
     }
     if text.contains(crate::bots::NEW_TOPIC) {
         text = Cow::Owned(crate::bots::take_new_topic(&text).0);
+    }
+    if text.to_ascii_lowercase().contains("<agc-plan") {
+        text = Cow::Owned(agc_core::strip_plan_tags(&text));
     }
     const MARKERS: [&str; 1] = ["[MODE_UPDATE]"];
     let is_control = |line: &str| MARKERS.iter().any(|m| line.trim_start().starts_with(m));

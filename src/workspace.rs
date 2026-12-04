@@ -26,7 +26,7 @@ use crate::{
     CloseTab, NewTab, NewThread, NextTab, OpenFolder, PrevTab, ReopenTab, SelectLastTab,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, OpenSettings, OpenSurface, RefreshProject, Save, Search,
     OpenEditor, ToggleGitPanel, ToggleSidebar, ToggleTerminal,
-    agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon, SidebarTab},
+    agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon, GroupOverview, SidebarTab},
     search_palette::{self, SearchPalette, SearchPaletteEvent, Target},
     file_tree::{FileTree, FileTreeEvent},
     git::{self, RepoSnapshot},
@@ -170,6 +170,7 @@ pub struct Workspace {
     remote: Option<(String, Option<PathBuf>)>,
     /// The active bot id when showing a bot private chat.
     active_bot: Option<String>,
+    active_bot_chat: bool,
     /// The active plain chat thread id on another device.
     active_remote_chat_thread: Option<u64>,
     /// The main window shows the agent; an editor window, opened from it, the editor.
@@ -375,6 +376,7 @@ impl Workspace {
             work_dir: None,
             remote: None,
             active_bot: None,
+            active_bot_chat: false,
             active_remote_chat_thread: None,
             renaming_tab: None,
             _rename_subscription: None,
@@ -416,16 +418,25 @@ impl Workspace {
     /// folder on its device, or this one's project.
     fn sync_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (machine, dir) = self.conversation_location();
-        let (project, bot, thread) = match self.mode {
+        let (project, bot, thread, bot_chat) = match self.mode {
             Mode::Agent => (
                 self.agent_panel.read(cx).conversation_project(),
                 self.active_bot.clone(),
                 self.active_remote_chat_thread,
+                self.active_bot_chat,
             ),
-            Mode::Editor => (self.root.clone(), None, None),
+            Mode::Editor => (self.root.clone(), None, None, false),
         };
-        self.surfaces
-            .update(cx, |surfaces, cx| surfaces.set_location(machine, dir, project, bot, thread, window, cx));
+        let location = crate::surfaces::SurfaceContext {
+            machine,
+            project: dir,
+            project_folder: project,
+            bot,
+            thread,
+            bot_chat,
+            ..Default::default()
+        };
+        self.surfaces.update(cx, |surfaces, cx| surfaces.set_location(location, window, cx));
     }
 
     fn conversation_location(&self) -> (Option<String>, Option<PathBuf>) {
@@ -790,13 +801,14 @@ impl Workspace {
         if self.mode != Mode::Agent {
             return;
         }
-        let (work_dir, remote, active_bot, active_remote_chat_thread) = {
+        let (work_dir, remote, active_bot, active_remote_chat_thread, bot_chat) = {
             let panel = self.agent_panel.read(cx);
             (
                 panel.work_dir(),
                 panel.remote_location(),
                 panel.active_bot().map(|b| b.id),
                 panel.active_remote_chat_thread_id(),
+                panel.active_chat_has_bots(),
             )
         };
         let mut sync = false;
@@ -804,8 +816,9 @@ impl Workspace {
             self.remote = remote;
             sync = true;
         }
-        if active_bot != self.active_bot {
+        if active_bot != self.active_bot || bot_chat != self.active_bot_chat {
             self.active_bot = active_bot;
+            self.active_bot_chat = bot_chat;
             self.overview_model_picker = false;
             self.overview_access_picker = false;
             sync = true;
@@ -1901,29 +1914,19 @@ impl Workspace {
                 let selected = ix == active;
                 // Rules split two inactive tabs; none touches the active one.
                 let rule = ix + 1 < count && !selected && ix + 1 != active;
-                let edit_label = if matches!(tab.icon, ChatTabIcon::Bot { .. }) { t("Edit bot…") } else { t("Rename") };
-                let edit_tab = {
-                    let id = tab.id;
-                    let title = tab.title.clone();
-                    let bot_id = match &tab.icon {
-                        ChatTabIcon::Bot { id, .. } => Some(id.clone()),
-                        _ => None,
-                    };
-                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                        if let Some(bot_id) = &bot_id {
-                            this.agent_panel.update(cx, |panel, cx| panel.open_bot_dialog(Some(bot_id.clone()), window, cx));
-                        } else if let Some(id) = id {
-                            this.start_tab_rename(id, title.clone(), window, cx);
-                        }
-                    }
-                };
-                let icon = match &tab.icon {
-                    ChatTabIcon::Bot { id, avatar } => crate::bots::avatar(avatar, id, px(22.), cx)
+                let avatar_size = px(22.);
+                let chat_avatar = |avatar: AnyElement| {
+                    div()
                         .relative()
+                        .child(avatar)
                         .when(tab.running, |face| face.child(
                             div().absolute().bottom_0().right_0().size(px(7.)).rounded_full().bg(theme.primary)
                         ))
-                        .into_any_element(),
+                        .into_any_element()
+                };
+                let icon = match &tab.icon {
+                    ChatTabIcon::Bot { id, avatar } => chat_avatar(crate::bots::avatar(avatar, id, avatar_size, cx).into_any_element()),
+                    ChatTabIcon::Group(id) => chat_avatar(self.agent_panel.read(cx).render_group_avatar(*id, avatar_size, cx)),
                     ChatTabIcon::Agent(_) if tab.running => Icon::new(IconName::LoaderCircle)
                         .size(ICON)
                         .text_color(theme.primary)
@@ -1935,6 +1938,29 @@ impl Workspace {
                         .into_any_element(),
                     ChatTabIcon::Agent(agent) => crate::agent_icons::agent_icon(agent, icon_size, cx),
                     ChatTabIcon::New => Icon::new(IconName::MessageCirclePlus).size(TAB_ACTION_ICON).into_any_element(),
+                };
+                let edit_label = match &tab.icon {
+                    ChatTabIcon::Bot { .. } => t("Edit bot…"),
+                    ChatTabIcon::Group(_) => t("Edit group chat…"),
+                    _ => t("Rename"),
+                };
+                let edit_tab = {
+                    let id = tab.id;
+                    let title = tab.title.clone();
+                    let icon = tab.icon;
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match &icon {
+                        ChatTabIcon::Bot { id, .. } => {
+                            this.agent_panel.update(cx, |panel, cx| panel.open_bot_dialog(Some(id.clone()), window, cx));
+                        }
+                        ChatTabIcon::Group(id) => {
+                            this.agent_panel.update(cx, |panel, cx| panel.open_group_dialog(Some(*id), window, cx));
+                        }
+                        _ => {
+                            if let Some(id) = id {
+                                this.start_tab_rename(id, title.clone(), window, cx);
+                            }
+                        }
+                    }
                 };
                 div()
                     .id(("chat-tab", ix))
@@ -2100,7 +2126,8 @@ impl Workspace {
             self.agent_panel.update(cx, |panel, _| panel.close_overview_picker());
         }
         self.overview_git = None;
-        self.overview_poll = (open && self.active_bot.is_none()).then(|| cx.spawn(async move |this, cx| {
+        let poll_project = open && !self.active_bot_chat;
+        self.overview_poll = poll_project.then(|| cx.spawn(async move |this, cx| {
             loop {
                 let Ok((machine, dir)) = this.read_with(cx, |this, _| this.conversation_location()) else {
                     break;
@@ -2212,6 +2239,69 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn bot_overview_row(
+        id: &'static str,
+        leading: AnyElement,
+        label: AnyElement,
+        trailing: Option<IconName>,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        div()
+            .id(id)
+            .h(layout::CONTROL)
+            .px(layout::SPACE_2)
+            .rounded(layout::RADIUS)
+            .flex()
+            .items_center()
+            .gap(layout::SPACE_2)
+            .min_w_0()
+            .child(leading)
+            .child(label)
+            .when_some(trailing, |this, icon| {
+                this.child(Icon::new(icon).size(ICON).flex_none().text_color(theme.muted_foreground))
+            })
+    }
+
+    fn bot_overview_label(text: String) -> AnyElement {
+        div().flex_1().min_w_0().truncate().child(text).into_any_element()
+    }
+
+    fn bot_overview_panel() -> Div {
+        div().w(px(320.)).p(layout::SPACE_2).flex().flex_col().gap(layout::SPACE_1).text_size(TEXT)
+    }
+
+    fn bot_overview_folder_row(
+        folder: Option<&Path>,
+        can_open: bool,
+        workspace: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let label = folder.map_or_else(|| "workspace".to_string(), crate::threads::project_label);
+        Self::bot_overview_row(
+            "overview-bot-folder",
+            Icon::new(IconName::FolderRoot).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element(),
+            Self::bot_overview_label(label),
+            can_open.then_some(IconName::FolderTree),
+            cx,
+        )
+        .when(can_open, |row| {
+            row.cursor_pointer().hover(|this| this.bg(theme.list_hover)).on_click(move |_, window, cx| {
+                let _ = workspace.update(cx, |this, cx| {
+                    this.sync_agent_surface_location(window, cx);
+                    this.sync_surfaces(window, cx);
+                    if this.surfaces.update(cx, |host, cx| {
+                        host.open("files", window, cx) || host.open("terminal", window, cx)
+                    }) {
+                        this.set_overview_open(false, cx);
+                    }
+                });
+            })
+        })
+        .into_any_element()
+    }
+
     fn bot_overview_content(
         &self,
         bot: crate::bots::Bot,
@@ -2222,32 +2312,8 @@ impl Workspace {
         let theme = cx.theme().clone();
         let icon_px = crate::style::size::icon_pixels(cx);
         let ws = self.agent_panel.read(cx).active_bot_workspace();
-        let custom_row = |id: &'static str, leading: AnyElement, label: AnyElement, trailing: Option<IconName>| {
-            div()
-                .id(id)
-                .h(layout::CONTROL)
-                .px(layout::SPACE_2)
-                .rounded(layout::RADIUS)
-                .flex()
-                .items_center()
-                .gap(layout::SPACE_2)
-                .min_w_0()
-                .child(leading)
-                .child(label)
-                .when_some(trailing, |this, icon| {
-                    this.child(Icon::new(icon).size(ICON).flex_none().text_color(theme.muted_foreground))
-                })
-        };
-        let ellipsis = |text: String| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(text)
-                .into_any_element()
-        };
+        let custom_row = |id, leading, label, trailing| Self::bot_overview_row(id, leading, label, trailing, cx);
+        let ellipsis = Self::bot_overview_label;
 
         let bot_workspace = workspace.clone();
         let bot_id_for_edit = bot.id.clone();
@@ -2405,48 +2471,69 @@ impl Workspace {
             });
         });
 
-        let terminal_workspace = workspace.clone();
-        let workspace_dir_label = bot
-            .folder
-            .as_deref()
-            .map(crate::threads::project_label)
-            .unwrap_or_else(|| "workspace".to_string());
-        let bot_id_row = custom_row(
-            "overview-bot-id",
-            Icon::new(IconName::FolderRoot)
-                .size(ICON)
-                .flex_none()
-                .text_color(theme.muted_foreground)
-                .into_any_element(),
-            ellipsis(workspace_dir_label),
-            Some(IconName::FolderTree),
-        )
-        .cursor_pointer()
-        .hover(|this| this.bg(theme.list_hover))
-        .on_click(move |_, window, cx| {
-            let _ = terminal_workspace.update(cx, |this, cx| {
-                this.sync_agent_surface_location(window, cx);
-                this.sync_surfaces(window, cx);
-                if this.surfaces.update(cx, |host, cx| {
-                    host.open("files", window, cx) || host.open("terminal", window, cx)
-                }) {
-                    this.set_overview_open(false, cx);
-                }
-            });
-        });
-
-        div()
-            .w(px(320.))
-            .p(layout::SPACE_2)
-            .flex()
-            .flex_col()
-            .gap(layout::SPACE_1)
-            .text_size(TEXT)
+        Self::bot_overview_panel()
             .child(Self::overview_workspace_row(workspace.clone(), ws.as_ref(), cx))
             .child(bot_row)
             .child(model_row)
             .child(access_row)
-            .child(bot_id_row)
+            .child(Self::bot_overview_folder_row(bot.folder.as_deref(), true, workspace.clone(), cx))
+            .children(self.overview_tasks(workspace, cx))
+            .into_any_element()
+    }
+
+    fn group_overview_content(&self, group: GroupOverview, workspace: WeakEntity<Self>, cx: &App) -> AnyElement {
+        let panel = self.agent_panel.read(cx);
+        let ws = panel.active_workspace();
+        let theme = cx.theme();
+        let id = group.thread;
+        let edit = workspace.clone();
+        let group_row = Self::bot_overview_row(
+            "overview-group",
+            panel.render_group_avatar(id, px(18.), cx),
+            Self::bot_overview_label(group.title),
+            group.editable.then_some(IconName::ChevronRight),
+            cx,
+        )
+        .when(group.editable, |row| {
+            row.cursor_pointer().hover(|this| this.bg(theme.list_hover)).on_click(move |_, window, cx| {
+                let _ = edit.update(cx, |this, cx| {
+                    this.set_overview_open(false, cx);
+                    this.agent_panel.update(cx, |panel, cx| panel.open_group_dialog(Some(id), window, cx));
+                });
+            })
+        });
+
+        let count_key = if !group.member_names.is_empty() && group.member_count > group.member_names.len() {
+            "and others ({n} members)"
+        } else if group.member_count == 1 {
+            "{n} member"
+        } else {
+            "{n} members"
+        };
+        let member_count = tf(count_key, &[("n", group.member_count.to_string())]);
+        let members = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(layout::SPACE_1)
+            .when(!group.member_names.is_empty(), |row| {
+                row.child(div().min_w_0().truncate().child(group.member_names.join(t(", "))))
+            })
+            .child(div().flex_none().text_color(theme.muted_foreground).child(member_count));
+        let icon = |name| Icon::new(name).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element();
+        let (access_icon, access_label) = group.shared_access.as_deref().map_or(
+            (IconName::Shield, t("Permissions by member")),
+            |access| (Self::access_icon(access), crate::threads::access_name(access)),
+        );
+        let can_open_folder = self.remote.as_ref().map_or(self.work_dir.is_some(), |(_, folder)| folder.is_some());
+
+        Self::bot_overview_panel()
+            .child(Self::overview_workspace_row(workspace.clone(), ws.as_deref(), cx))
+            .child(group_row)
+            .child(Self::bot_overview_row("overview-group-members", icon(IconName::Users), members.into_any_element(), None, cx))
+            .child(Self::bot_overview_row("overview-group-access", icon(access_icon), Self::bot_overview_label(access_label.into()), None, cx))
+            .child(Self::bot_overview_folder_row(group.folder.as_deref(), can_open_folder, workspace.clone(), cx))
             .children(self.overview_tasks(workspace, cx))
             .into_any_element()
     }
@@ -2530,6 +2617,9 @@ impl Workspace {
     fn project_overview_content(&self, workspace: WeakEntity<Self>, cx: &App) -> AnyElement {
         if let Some(bot) = self.agent_panel.read(cx).active_bot() {
             return self.bot_overview_content(bot, workspace, cx);
+        }
+        if let Some(group) = self.agent_panel.read(cx).active_group_overview() {
+            return self.group_overview_content(group, workspace, cx);
         }
         let theme = cx.theme();
         let (machine, dir) = self.conversation_location();
@@ -2866,7 +2956,7 @@ impl Workspace {
                         .app_icon(IconName::PanelRight)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sync_agent_surface_location(window, cx);
-                            if this.active_bot.is_some() && !this.surfaces.read(cx).has_open_allowed() {
+                            if this.active_bot_chat && !this.surfaces.read(cx).has_open_allowed() {
                                 this.surfaces.update(cx, |surfaces, cx| {
                                     if !surfaces.open("terminal", window, cx) {
                                         surfaces.set_visible(true, window, cx);

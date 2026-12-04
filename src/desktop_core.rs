@@ -130,6 +130,8 @@ pub struct BotProfile {
     pub avatar: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -423,6 +425,7 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
             };
             let bot = Bot {
                 description: profile.description,
+                instructions: profile.instructions.unwrap_or_default(),
                 model,
                 effort,
                 workspace,
@@ -438,6 +441,9 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
             bot.name = profile.name;
             bot.avatar = profile.avatar;
             bot.description = profile.description;
+            if let Some(instructions) = profile.instructions {
+                bot.instructions = instructions;
+            }
             let set_model = if let Some(agent) = profile.agent.filter(|a| !a.is_empty()) {
                 bot.agent = agent;
                 bot.model = profile.model.filter(|m| m != "default");
@@ -530,6 +536,8 @@ pub struct Snapshot {
     pub running: HashSet<u64>,
     #[serde(default)]
     pub member_turns: HashMap<u64, (String, usize)>,
+    #[serde(default)]
+    pub active_peer_exchanges: HashMap<u64, Vec<crate::bots::PeerExchange>>,
     pub pending: HashMap<u64, VecDeque<PendingPrompt>>,
     pub notes: HashMap<u64, String>,
     pub unread: HashSet<u64>,
@@ -655,6 +663,7 @@ fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory) -> Result<
         groups: s.store.groups.clone(),
         running: s.running.clone(),
         member_turns: s.member_turns.clone(),
+        active_peer_exchanges: s.active_peer_exchanges.clone(),
         pending: s.pending_prompts.clone(),
         notes: s.notes.clone(),
         unread: s.unread.clone(),

@@ -1,7 +1,10 @@
 //! Bots in the agent panel: the Bots section of the sidebar, the dialogs
 //! that make bots and group chats, and the bot/group chat view.
 
+use std::{ops::Range, path::{Path, PathBuf}};
+
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::{Enter, Escape, MoveDown, MoveUp};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -206,11 +209,15 @@ impl AgentPanel {
 
     /// Start a group chat, or edit group chat `id`.
     pub(crate) fn open_group_dialog(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let group = match id {
+            Some(id) => {
+                let s = self.s();
+                let Some(group) = s.thread(id).and_then(|t| s.store.group_of(t)) else { return };
+                Some(group.clone())
+            }
+            None => None,
+        };
         let all = self.workspace_bots();
-        let group = id.and_then(|id| {
-            let s = self.s();
-            s.thread(id).and_then(|t| s.store.group_of(t)).cloned()
-        });
         let editing = group.is_some();
         let dialog = cx.new(|cx| GroupDialog::new(all, group, window, cx));
         let subscription = cx.subscribe_in(&dialog, window, move |this: &mut Self, _, event: &GroupDialogEvent, window, cx| {
@@ -489,7 +496,7 @@ impl AgentPanel {
                 ),
                 BotEntry::Group(id, title, members, preview, _) => (
                     format!("group-{id}").into(),
-                    stacked_avatars(members, px(36.), cx),
+                    stacked_avatars(members.iter(), px(36.), cx),
                     title.clone(),
                     preview.clone(),
                     shown == Some(*id),
@@ -612,7 +619,18 @@ impl AgentPanel {
 
     // ---- Conversation -------------------------------------------------------
 
-    /// A group chat: its members, what was said, who is answering, and the composer.
+    pub(crate) fn render_group_avatar(&self, id: u64, size: Pixels, cx: &App) -> AnyElement {
+        let s = self.s();
+        let members = s
+            .thread(id)
+            .and_then(|thread| thread.group.as_ref())
+            .into_iter()
+            .flat_map(|chat| &chat.bots)
+            .filter_map(|id| s.store.bot(id));
+        stacked_avatars(members, size, cx)
+    }
+
+    /// A bot or group chat: what was said, who is answering, and the composer.
     pub(crate) fn render_group_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(thread) = self.s().thread(id).cloned() else { return div().into_any_element() };
@@ -655,45 +673,9 @@ impl AgentPanel {
         }
 
         let is_group = thread.is_group_chat();
+        let local_workspace = thread.machine.is_none().then(|| thread.chat_workspace()).flatten();
         let private_bot = (!is_group).then(|| members.first()).flatten();
         let (user_bg, user_fg) = user_bubble_palette(private_bot, theme.is_dark());
-
-        let group_header = is_group.then(|| {
-            div()
-                .flex_none()
-                .w_full()
-                .h(px(44.))
-                .px(layout::SPACE_6)
-                .flex()
-                .items_center()
-                .gap(layout::SPACE_2)
-                .border_b_1()
-                .border_color(theme.border)
-                .child(stacked_avatars(&members, px(24.), cx))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(TEXT)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(display_title(&thread.title)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(tf("{n} bots", &[("n", members.len().to_string())])),
-                )
-                .child(div().flex_1())
-                .child(
-                    crate::style::chrome_button("edit-group")
-                        .child(Icon::new(IconName::UserPlus).size(ICON))
-                        .text_color(theme.muted_foreground)
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_group_dialog(Some(id), window, cx)))
-                        .app_tooltip(t("Edit group chat")),
-                )
-        });
 
         let mut messages = div()
             .w_full()
@@ -708,7 +690,12 @@ impl AgentPanel {
             messages = messages.child(self.render_group_intro(&thread.title, &description, &members, cx));
         }
         let mut previous: Option<&GroupMessage> = None;
+        let mut skip_next = false;
         for (ix, message) in group.messages.iter().enumerate() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             // Where a private chat's next topic starts, with a fresh context.
             if ix > 0 && group.topics.iter().skip(1).any(|topic| topic.from == ix) {
                 messages = messages.child(
@@ -728,21 +715,41 @@ impl AgentPanel {
             let follows = previous.is_some_and(|p| p.from == message.from && message.at.saturating_sub(p.at) < 300);
             let gap = if follows { px(8.) } else { px(18.) };
             let element = match &message.from {
-                None => self.render_bot_user_message(id, ix, message, user_bg, user_fg, cx),
+                None if message.peer_from.is_some() => {
+                    let peer = message.peer_from.as_ref().unwrap();
+                    let next_reply = group.messages.get(ix + 1).filter(|next| {
+                        next.from.is_some()
+                            && next.direct_messages.is_empty()
+                            && next.images.is_empty()
+                    });
+                    if next_reply.is_some() {
+                        skip_next = true;
+                    }
+                    let responder_name = next_reply
+                        .and_then(|r| r.from.as_deref())
+                        .and_then(|bid| members.iter().find(|b| b.id == bid).map(|b| b.name.as_str()))
+                        .or_else(|| members.first().map(|b| b.name.as_str()))
+                        .unwrap_or("Bot");
+                    Some(self.render_incoming_peer_card(id, ix, peer, message, next_reply, responder_name, cx))
+                }
+                None if message.text.trim().is_empty() && message.images.is_empty() => None,
+                None => Some(self.render_bot_user_message(id, ix, message, user_bg, user_fg, cx)),
                 Some(bot) => self.render_bot_message(
                     id,
                     ix,
                     message,
                     members.iter().find(|b| &b.id == bot),
                     is_group && !follows,
+                    local_workspace.as_deref(),
                     cx,
                 ),
             };
+            let Some(element) = element else { continue };
             messages = messages.child(div().when(ix > 0, |this| this.mt(gap)).child(element));
             previous = Some(message);
         }
         for bot in busy.iter().filter_map(|b| members.iter().find(|m| &m.id == b)) {
-            messages = messages.child(self.render_bot_working(id, bot, is_group, cx));
+            messages = messages.child(self.render_bot_working(id, bot, is_group, local_workspace.as_deref(), cx));
         }
 
         let scroll_to_bottom = (!self.group_follow).then(|| {
@@ -778,7 +785,6 @@ impl AgentPanel {
             .flex()
             .flex_col()
             .bg(theme.background)
-            .children(group_header)
             .child(
                 div()
                     .relative()
@@ -828,7 +834,7 @@ impl AgentPanel {
             .flex_col()
             .items_center()
             .gap(layout::SPACE_2)
-            .child(stacked_avatars(members, px(48.), cx))
+            .child(stacked_avatars(members.iter(), px(48.), cx))
             .child(div().mt(layout::SPACE_2).text_size(rems(1.5)).font_weight(FontWeight::MEDIUM).child(display_title(title)))
             .when(!description.trim().is_empty(), |this| {
                 this.child(div().max_w(px(480.)).text_size(TEXT).text_center().child(description.trim().to_string()))
@@ -863,14 +869,13 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    /// Live in-progress state for a bot: streams any emitted assistant content
-    /// immediately as bubbles, and keeps `[avatar] + shimmer step` directly
-    /// beneath the latest bubble until the turn completes.
+    /// Stream the reply as bubbles and show the current step below them.
     fn render_bot_working(
         &self,
         chat_id: u64,
         bot: &Bot,
         is_group: bool,
+        local_workspace: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -881,20 +886,46 @@ impl AgentPanel {
 
         let mut step_label = t("Working…").to_string();
         let mut live_bubbles: Vec<String> = Vec::new();
+        let mut linked_images = Vec::new();
         let mut approvals: Vec<AnyElement> = Vec::new();
+        let mut live_exchanges: Vec<bots::PeerExchange> = Vec::new();
 
-        if let Some((member, range)) = active
-            && let Some(slice) = member.items.get(range.clone())
-        {
-            for (offset, item) in slice.iter().enumerate() {
-                if matches!(item, ChatItem::Approval { decision: None, .. }) {
-                    approvals.push(self.render_item(member.id, range.start + offset, item, false, cx));
-                }
+        if let Some((member, range)) = active {
+            if let Some(list) = state.active_peer_exchanges.get(&member.id) {
+                live_exchanges = list.clone();
             }
-            live_bubbles = turn_bubbles(slice);
-            step_label = live_bot_step_label(slice);
+            if let Some(slice) = member.items.get(range.clone()) {
+                for (offset, item) in slice.iter().enumerate() {
+                    if matches!(item, ChatItem::Approval { decision: None, .. }) {
+                        approvals.push(self.render_item(member.id, range.start + offset, item, false, cx));
+                    }
+                }
+                live_bubbles = turn_bubbles(slice);
+                prepare_reply_bubbles(&mut live_bubbles, local_workspace, &mut linked_images);
+                step_label = live_bot_step_label(slice);
+            }
         }
         drop(state);
+
+        let avatar = bots::working_avatar(
+            &bot.avatar,
+            &bot.id,
+            if is_group { px(20.) } else { px(24.) },
+            SharedString::from(format!("working-avatar-{}", bot.id)),
+            cx,
+        );
+        let step = div()
+            .min_w_0()
+            .truncate()
+            .text_size(TEXT)
+            .text_color(theme.muted_foreground)
+            .child(ShimmerText::new(step_label).id(SharedString::from(format!("typing-{}", bot.id))));
+        let status = div().max_w(relative(0.84)).py(px(2.));
+        let (sender, status) = if is_group {
+            (Some(bot_sender_identity(avatar, bot.name.clone(), cx)), status.child(step))
+        } else {
+            (None, status.flex().items_center().gap(px(8.)).child(avatar).child(step))
+        };
 
         div()
             .id(SharedString::from(format!("group-active-{}", bot.id)))
@@ -905,8 +936,23 @@ impl AgentPanel {
             .flex_col()
             .items_start()
             .gap(px(8.))
-            .when(is_group && !live_bubbles.is_empty(), |this| {
-                this.child(bot_sender_header(Some(bot), cx))
+            .children(sender)
+            .when(!live_exchanges.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .children(
+                            live_exchanges
+                                .iter()
+                                .enumerate()
+                                .map(|(ex_ix, ex)| self.render_peer_exchange_card(ex, &format!("live-{}", bot.id), ex_ix, cx)),
+                        ),
+                )
             })
             .when(!live_bubbles.is_empty(), |this| {
                 this.child(
@@ -922,37 +968,23 @@ impl AgentPanel {
                                 SharedString::from(format!("bot-live-{}-{seg_ix}", bot.id)),
                                 &segment,
                                 false,
+                                local_workspace,
                                 cx,
                             )
                         })),
                 )
             })
-            .child(
-                div()
-                    .max_w(relative(0.84))
-                    .py(px(2.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(bots::working_avatar(
-                        &bot.avatar,
-                        &bot.id,
-                        px(24.),
-                        SharedString::from(format!("working-avatar-{}", bot.id)),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                ShimmerText::new(step_label)
-                                    .id(SharedString::from(format!("typing-{}", bot.id))),
-                            ),
-                    ),
-            )
+            .when(!linked_images.is_empty(), |this| {
+                this.child(super::render_message_attachments(
+                    "bot-live-linked-image",
+                    0,
+                    &linked_images,
+                    false,
+                    (360., 260.),
+                    &theme,
+                ))
+            })
+            .child(status)
             .when(!approvals.is_empty(), |this| {
                 this.child(
                     div()
@@ -963,6 +995,165 @@ impl AgentPanel {
                         .flex_col()
                         .gap(px(6.))
                         .children(approvals),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Collapsible DouChat-style card for an *incoming* private message received
+    /// in a bot's 1-on-1 chat, symmetrically mirroring [`Self::render_peer_exchange_card`].
+    #[allow(clippy::too_many_arguments)]
+    fn render_incoming_peer_card(
+        &self,
+        chat_id: u64,
+        ix: usize,
+        peer: &bots::PeerSender,
+        incoming: &GroupMessage,
+        reply: Option<&GroupMessage>,
+        responder_name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let card_key = format!("incoming-{chat_id}-{ix}");
+        let collapsed = self.collapsed_peer_cards.contains(&card_key);
+        let toggle_key = card_key.clone();
+        let from_avatar = peer.avatar.as_deref().unwrap_or("🤖");
+        let from_seed = peer.bot_id.as_deref().unwrap_or(peer.name.as_str());
+        let sender_chat_id = peer.bot_id.as_deref().and_then(|bid| {
+            self.s()
+                .store
+                .threads
+                .iter()
+                .find(|t| t.is_bot_chat() && t.bot.as_deref() == Some(bid))
+                .map(|t| t.id)
+        });
+
+        div()
+            .id(SharedString::from(format!("peer-in-card-{chat_id}-{ix}")))
+            .w_full()
+            .max_w(relative(0.84))
+            .min_w_0()
+            .p(px(10.))
+            .rounded(px(14.))
+            .bg(theme.secondary.opacity(0.55))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("peer-in-toggle-{chat_id}-{ix}")))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child(Icon::new(IconName::Lock).size(px(12.)))
+                    .child(tf("Private message from {name}", &[("name", peer.name.clone())]))
+                    .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(12.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_peer_cards.remove(&toggle_key) {
+                            this.collapsed_peer_cards.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(!collapsed, |this| {
+                let from_row = div()
+                    .id(SharedString::from(format!("peer-in-jump-{chat_id}-{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(sender_chat_id.is_some(), |el| {
+                        el.cursor_pointer().hover(|h| h.text_color(theme.foreground))
+                    })
+                    .child(t("From"))
+                    .child(bots::avatar(from_avatar, from_seed, px(18.), cx))
+                    .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(peer.name.clone()))
+                    .when_some(sender_chat_id, |el, cid| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_thread(cid, window, cx);
+                        }))
+                    });
+
+                let reply_block = match reply {
+                    Some(rep) if rep.error => div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(theme.danger.opacity(0.08))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(tf("↳ {name} failed: {error}", &[("name", responder_name.to_string()), ("error", rep.text.clone())])),
+                    Some(rep) => {
+                        let clean = bots::strip_bubble_tags(&super::without_control_lines_for_bubbles(&rep.text));
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .bg(theme.secondary.opacity(0.45))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(tf("↳ {name} replied", &[("name", responder_name.to_string())])),
+                            )
+                            .child(
+                                div()
+                                    .text_size(TEXT)
+                                    .line_height(relative(1.5))
+                                    .text_color(theme.foreground)
+                                    .child(gpui_kit::base::SelectableText::new(
+                                        SharedString::from(format!("peer-in-reply-{chat_id}-{ix}")),
+                                        clean,
+                                    )),
+                            )
+                    }
+                    None => div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(theme.secondary.opacity(0.35))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(tf("↳ Waiting for {name}…", &[("name", responder_name.to_string())])),
+                };
+
+                this.child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border.opacity(0.7))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(from_row)
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .line_height(relative(1.5))
+                                .text_color(theme.foreground)
+                                .child(gpui_kit::base::SelectableText::new(
+                                    SharedString::from(format!("peer-in-query-{chat_id}-{ix}")),
+                                    incoming.text.clone(),
+                                )),
+                        )
+                        .child(reply_block),
                 )
             })
             .into_any_element()
@@ -981,11 +1172,12 @@ impl AgentPanel {
         let copy_key = (chat_id, ix);
         let copied = self.copied == Some(copy_key);
         let text = message.text.clone();
+        let has_text = !text.trim().is_empty();
         let images = message.images.clone();
         let task = message.task.clone();
         let row_group = SharedString::from(format!("bot-user-row-{ix}"));
 
-        let hover_actions = (!text.is_empty() || !images.is_empty()).then(|| {
+        let hover_actions = (has_text || !images.is_empty()).then(|| {
             let resend_text = text.clone();
             let resend_images = images.clone();
             div()
@@ -995,7 +1187,7 @@ impl AgentPanel {
                 .gap(px(2.))
                 .invisible()
                 .group_hover(row_group.clone(), |this| this.visible())
-                .when(!text.is_empty(), |this| {
+                .when(has_text, |this| {
                     let copy_text = text.clone();
                     this.child(
                         Button::new(("copy-bot-user-message", ix))
@@ -1068,7 +1260,7 @@ impl AgentPanel {
                     &theme,
                 ))
             })
-            .when(!text.is_empty(), |this| {
+            .when(has_text, |this| {
                 this.child(
                     div()
                         .w_full()
@@ -1101,8 +1293,9 @@ impl AgentPanel {
         message: &GroupMessage,
         bot: Option<&Bot>,
         show_sender: bool,
+        local_workspace: Option<&Path>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let panel = cx.entity().downgrade();
         let state = self.s();
@@ -1111,7 +1304,7 @@ impl AgentPanel {
         let source = state.bot_reply_turn(chat_id, message).and_then(|(id, range)| {
             state.thread(id).map(|member| (member, range))
         });
-        let (tool_images, duration_ms) = source
+        let (mut images, duration_ms) = source
             .as_ref()
             .and_then(|(member, range)| member.items.get(range.clone()))
             .map(|slice| {
@@ -1133,9 +1326,14 @@ impl AgentPanel {
                 (imgs, ms)
             })
             .unwrap_or_default();
+        for image in &message.images {
+            if !images.contains(image) {
+                images.push(image.clone());
+            }
+        }
 
         let is_error = message.error || crate::threads::provider_error(&message.text).is_some();
-        let (bubbles, full_copy_text) = if is_error {
+        let (mut bubbles, full_copy_text) = if is_error {
             let err = if message.error {
                 super::display_error(&message.text)
             } else {
@@ -1163,10 +1361,12 @@ impl AgentPanel {
                 }
             }
         };
+        if !is_error {
+            prepare_reply_bubbles(&mut bubbles, local_workspace, &mut images);
+        }
         let has_text = !bubbles.is_empty();
-        // Only fall back to the full work fold when a private turn produced
-        // neither reply text nor tool images, so tool-only turns never vanish.
-        let fallback_work = (!has_text && tool_images.is_empty())
+        // Keep the work fold for turns that produced only tool activity.
+        let fallback_work = (!has_text && images.is_empty())
             .then(|| {
                 source.as_ref().and_then(|(member, range)| {
                     self.render_member_work(member, range.clone(), false, cx)
@@ -1174,6 +1374,9 @@ impl AgentPanel {
             })
             .flatten();
         drop(state);
+        if !has_text && images.is_empty() && fallback_work.is_none() && message.direct_messages.is_empty() {
+            return None;
+        }
 
         let total_bubbles = bubbles.len();
         let timestamp_label = clock_time(message.at);
@@ -1182,11 +1385,11 @@ impl AgentPanel {
             _ => timestamp_label,
         };
 
-        let image_strip = (!tool_images.is_empty()).then(|| {
+        let image_strip = (!images.is_empty()).then(|| {
             super::render_message_attachments(
                 "bot-tool-image",
                 ix,
-                &tool_images,
+                &images,
                 false,
                 (360., 260.),
                 &theme,
@@ -1255,7 +1458,7 @@ impl AgentPanel {
                             })
                             .into_any_element()
                     } else {
-                        render_markdown_bubble(("bot-bubble", ix * 64 + seg_ix), &segment, true, cx)
+                        render_markdown_bubble(("bot-bubble", ix * 64 + seg_ix), &segment, true, local_workspace, cx)
                             .into_any_element()
                     };
 
@@ -1332,7 +1535,24 @@ impl AgentPanel {
                 }))
         });
 
-        div()
+        let peer_cards = (!message.direct_messages.is_empty()).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.))
+                .children(
+                    message
+                        .direct_messages
+                        .iter()
+                        .enumerate()
+                        .map(|(ex_ix, ex)| self.render_peer_exchange_card(ex, &format!("msg-{ix}"), ex_ix, cx)),
+                )
+        });
+
+        let row = div()
             .id(("group-message", ix))
             .w_full()
             .min_w_0()
@@ -1341,88 +1561,304 @@ impl AgentPanel {
             .items_start()
             .gap(px(6.))
             .when(show_sender, |this| this.child(bot_sender_header(bot, cx)))
-            .children(image_strip)
+            .children(peer_cards)
             .when_some(fallback_work, |this, work| {
                 this.child(div().w_full().max_w(relative(0.80)).min_w_0().child(work))
             })
             .children(bubble_stack)
+            .children(image_strip);
+        Some(row.into_any_element())
+    }
+
+    /// Collapsible DouChat-style card showing a private peer message sent during
+    /// a bot's turn (both the outgoing request and the peer's reply).
+    fn render_peer_exchange_card(
+        &self,
+        exchange: &bots::PeerExchange,
+        key_prefix: &str,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let collapsed = self.collapsed_peer_cards.contains(&exchange.id);
+        let toggle_id = exchange.id.clone();
+        let target_chat_id = exchange.target_chat_id;
+        let to_avatar = exchange.to_avatar.as_deref().unwrap_or("🤖");
+        let to_seed = exchange.to_bot_id.as_deref().unwrap_or(exchange.to_name.as_str());
+        let card_id = SharedString::from(format!("peer-card-{key_prefix}-{idx}-{}", exchange.id));
+
+        div()
+            .id(card_id)
+            .w_full()
+            .max_w(relative(0.84))
+            .min_w_0()
+            .p(px(10.))
+            .rounded(px(14.))
+            .bg(theme.secondary.opacity(0.55))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("peer-toggle-{key_prefix}-{idx}-{}", exchange.id)))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .hover(|this| this.text_color(theme.foreground))
+                    .child(Icon::new(IconName::Lock).size(px(12.)))
+                    .child(tf("Sent private message to {name}", &[("name", exchange.to_name.clone())]))
+                    .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(12.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_peer_cards.remove(&toggle_id) {
+                            this.collapsed_peer_cards.insert(toggle_id.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(!collapsed, |this| {
+                let to_row = div()
+                    .id(SharedString::from(format!("peer-jump-{key_prefix}-{idx}-{}", exchange.id)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(target_chat_id.is_some(), |el| {
+                        el.cursor_pointer().hover(|h| h.text_color(theme.foreground))
+                    })
+                    .child(t("To"))
+                    .child(bots::avatar(to_avatar, to_seed, px(18.), cx))
+                    .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(exchange.to_name.clone()))
+                    .when_some(target_chat_id, |el, cid| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_thread(cid, window, cx);
+                        }))
+                    });
+
+                let reply_block = match (&exchange.reply, &exchange.error) {
+                    (Some(reply), None) => div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(theme.secondary.opacity(0.45))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tf("↳ {name} replied", &[("name", exchange.to_name.clone())])),
+                        )
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .line_height(relative(1.5))
+                                .text_color(theme.foreground)
+                                .child(gpui_kit::base::SelectableText::new(
+                                    SharedString::from(format!("peer-reply-{key_prefix}-{idx}-{}", exchange.id)),
+                                    reply.clone(),
+                                )),
+                        ),
+                    (_, Some(err)) => div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(theme.danger.opacity(0.08))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(tf("↳ {name} failed: {error}", &[("name", exchange.to_name.clone()), ("error", err.clone())])),
+                    (None, None) => div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(theme.secondary.opacity(0.35))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(tf("↳ Waiting for {name}…", &[("name", exchange.to_name.clone())])),
+                };
+
+                this.child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border.opacity(0.7))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(to_row)
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .line_height(relative(1.5))
+                                .text_color(theme.foreground)
+                                .child(gpui_kit::base::SelectableText::new(
+                                    SharedString::from(format!("peer-query-{key_prefix}-{idx}-{}", exchange.id)),
+                                    exchange.query.clone(),
+                                )),
+                        )
+                        .child(reply_block),
+                )
+            })
             .into_any_element()
     }
 
-    /// Above a group chat's composer: the bots to mention, those matching
-    /// the `@` being typed first.
-    pub(crate) fn render_mention_bar(&self, thread: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let group = thread.group.as_ref().filter(|_| thread.is_group_chat())?;
+    /// Show matching mention targets above the composer without moving the chat.
+    pub(crate) fn with_mention_menu(
+        &self,
+        thread: Option<&Thread>,
+        composer: AnyElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group = thread.filter(|t| t.is_group_chat()).and_then(|t| t.group.as_ref());
+        let (Some(group), Some(selected)) = (group, self.mention_selection) else { return composer };
+        let input = self.composer.read(cx);
+        if !self.composer_focus_handle(cx).is_focused(window)
+            || input.selected_range() != (input.cursor()..input.cursor())
+        {
+            return composer;
+        }
+        let text = input.value();
+        let Some((_, query)) = mention_query(&text, input.cursor()) else { return composer };
+        let query = query.to_lowercase();
         let theme = cx.theme().clone();
-        let text = self.composer.read(cx).value().to_string();
-        let query = mention_query(&text);
         let s = self.s();
-        let mut members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
-        drop(s);
-        if let Some(query) = &query {
-            let query = query.to_lowercase();
-            members.retain(|b| b.name.to_lowercase().starts_with(&query) || b.name.to_lowercase().contains(&query));
+        let everyone = t("Everyone");
+        let mut options = Vec::new();
+        if everyone.to_lowercase().contains(&query) || "all".starts_with(&query) || "everyone".starts_with(&query) {
+            options.push((
+                everyone,
+                "all",
+                div()
+                    .size(px(20.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .child(Icon::new(IconName::AtSign).size(px(13.)).text_color(theme.muted_foreground)),
+            ));
         }
-        if members.is_empty() {
-            return None;
+        for bot in group.bots.iter().filter_map(|id| s.store.bot(id)) {
+            if bot.name.to_lowercase().contains(&query) {
+                options.push((bot.name.as_str(), bot.name.as_str(), bots::avatar(&bot.avatar, &bot.id, px(20.), cx)));
+            }
         }
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(layout::SPACE_1)
-                .child(Icon::new(IconName::AtSign).size(ICON).text_color(theme.muted_foreground))
-                .children(members.into_iter().map(|bot| {
-                    let name = bot.name.clone();
-                    div()
-                        .id(SharedString::from(format!("mention-{}", bot.id)))
-                        .h(px(26.))
-                        .pl(px(3.))
-                        .pr(layout::SPACE_2)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if query.is_some() { theme.primary.opacity(0.5) } else { theme.border })
-                        .text_size(TEXT)
-                        .cursor_pointer()
-                        .hover(|this| this.bg(theme.list_hover))
-                        .child(bots::avatar(&bot.avatar, &bot.id, px(20.), cx))
-                        .child(bot.name.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| this.insert_mention(&name, window, cx)))
-                })
-                .collect::<Vec<_>>())
-                .into_any_element(),
-        )
+        if options.is_empty() {
+            return composer;
+        }
+        let last = options.len() - 1;
+        let selected = selected.min(last);
+        let target = options[selected].1.to_string();
+        let menu = div()
+            .absolute()
+            .left(px(44.))
+            .bottom(relative(1.))
+            .mb(layout::SPACE_1)
+            .w(px(260.))
+            .max_w(relative(0.8))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded(layout::RADIUS)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .occlude()
+            .children(options.into_iter().enumerate().map(|(index, (label, handle, avatar))| {
+                let label = label.to_string();
+                let handle = handle.to_string();
+                Button::new(("mention-target", index))
+                    .ghost()
+                    .tab_stop(false)
+                    .w_full()
+                    .h(px(32.))
+                    .px_2()
+                    .when(index == selected, |button| button.bg(theme.list_active))
+                    .accessibility_label(label.clone())
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_2)
+                            .child(avatar)
+                            .child(div().min_w_0().truncate().text_size(TEXT).child(label)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.insert_mention(&handle, window, cx)))
+            }));
+
+        div()
+            .relative()
+            .w_full()
+            .child(composer)
+            .child(deferred(menu))
+            .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                cx.stop_propagation();
+                this.mention_selection = Some(selected.saturating_sub(1));
+                cx.notify();
+            }))
+            .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                cx.stop_propagation();
+                this.mention_selection = Some((selected + 1).min(last));
+                cx.notify();
+            }))
+            .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+                cx.stop_propagation();
+                this.mention_selection = None;
+                cx.notify();
+            }))
+            .capture_action(cx.listener(move |this, enter: &Enter, window, cx| {
+                if !enter.secondary && !enter.shift {
+                    cx.stop_propagation();
+                    this.insert_mention(&target, window, cx);
+                }
+            }))
+            .into_any_element()
     }
 
     fn insert_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).value().to_string();
-        let base = match mention_query(&text) {
-            Some(query) => text[..text.len() - query.len() - 1].to_string(),
-            None if text.is_empty() || text.ends_with(char::is_whitespace) => text,
-            None => format!("{text} "),
-        };
-        let value = format!("{base}@{name} ");
+        let input = self.composer.read(cx);
+        let text = input.value();
+        let Some((mut range, _)) = mention_query(&text, input.cursor()) else { return };
+        if text[range.end..].starts_with(' ') {
+            range.end += 1;
+        }
+        self.mention_selection = None;
         self.composer.update(cx, |composer, cx| {
-            composer.set_value(value, window, cx);
-            composer.focus(window, cx);
+            composer.set_selected_range(range, cx);
+            composer.replace(format!("@{name} "), window, cx);
         });
         cx.notify();
     }
 }
 
-/// The name being typed after an `@` at the end of `text`, if one is.
-fn mention_query(text: &str) -> Option<String> {
-    let at = text.rfind('@')?;
-    let before = text[..at].chars().last();
-    if before.is_some_and(|c| !c.is_whitespace()) {
+/// The mention being typed before the caret, with its range in UTF-8 bytes.
+fn mention_query(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
+    let prefix = text.get(..cursor)?;
+    let (at, marker) = prefix.char_indices().rev().find(|&(_, c)| matches!(c, '@' | '＠'))?;
+    // Match the router's boundary and keep email addresses out of the menu.
+    if prefix[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
         return None;
     }
-    let query = &text[at + 1..];
-    (!query.contains(char::is_whitespace) && query.chars().count() <= 24).then(|| query.to_string())
+    let query = &prefix[at + marker.len_utf8()..];
+    (!query.contains(char::is_whitespace)).then_some((at..cursor, query))
 }
 
 /// User bubble background + foreground colors, matching the active bot's theme
@@ -1444,21 +1880,24 @@ fn user_bubble_palette(bot: Option<&Bot>, dark: bool) -> (Hsla, Hsla) {
 
 /// Compact sender identity shown above a bot's bubbles in a group chat.
 fn bot_sender_header(bot: Option<&Bot>, cx: &App) -> Div {
-    let theme = cx.theme();
     let (avatar, id, name) = bot.map_or(("❔", "removed", t("Removed bot")), |b| {
         (b.avatar.as_str(), b.id.as_str(), b.name.as_str())
     });
+    bot_sender_identity(bots::avatar(avatar, id, px(20.), cx), name.to_owned(), cx)
+}
+
+fn bot_sender_identity(avatar: impl IntoElement, name: String, cx: &App) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(bots::avatar(avatar, id, px(20.), cx))
+        .child(avatar)
         .child(
             div()
                 .text_size(rems(0.88))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .child(name.to_owned()),
+                .text_color(cx.theme().muted_foreground)
+                .child(name),
         )
 }
 
@@ -1679,6 +2118,85 @@ fn turn_bubbles(items: &[ChatItem]) -> Vec<String> {
     bubbles
 }
 
+fn prepare_reply_bubbles(bubbles: &mut Vec<String>, workspace: Option<&Path>, images: &mut Vec<PathBuf>) {
+    use markdown::{ParseOptions, mdast::Node, to_mdast};
+
+    fn add_preview(url: &str, workspace: Option<&Path>, images: &mut Vec<PathBuf>) -> bool {
+        let Some(path) = workspace
+            .and_then(|workspace| crate::style::local_path(url, Some(workspace)))
+            .filter(|path| super::is_image_path(path) && path.is_file() && super::cached_image_dimensions(path).is_some())
+        else {
+            return false;
+        };
+        if !images.contains(&path) {
+            let duplicate = path.canonicalize().ok().is_some_and(|canonical| {
+                images.iter().any(|image| image.canonicalize().is_ok_and(|image| image == canonical))
+            });
+            if !duplicate {
+                images.push(path);
+            }
+        }
+        true
+    }
+
+    fn inspect(
+        node: &Node,
+        workspace: Option<&Path>,
+        images: &mut Vec<PathBuf>,
+        edits: &mut Vec<(Range<usize>, String)>,
+    ) -> bool {
+        match node {
+            Node::Image(image) => {
+                let previewed = add_preview(&image.url, workspace, images);
+                let local = image.url.starts_with("file://")
+                    || Path::new(&image.url).is_absolute()
+                    || url::Url::parse(&image.url).is_err();
+                if (previewed || local) && let Some(position) = &image.position {
+                    // Show local images below the reply and keep readable alt text if the file is unavailable.
+                    let replacement = if previewed { "" } else { image.alt.trim() };
+                    edits.push((position.start.offset..position.end.offset, replacement.to_string()));
+                    return !replacement.is_empty();
+                }
+                true
+            }
+            Node::Text(text) => !text.value.trim().is_empty(),
+            Node::Html(html) if html.value.trim().strip_prefix("<!--")
+                .and_then(|comment| comment.split_once("-->"))
+                .is_some_and(|(_, rest)| rest.trim().is_empty()) => false,
+            Node::Break(_) | Node::Definition(_) | Node::FootnoteDefinition(_) => false,
+            node => {
+                if let Node::Link(link) = node {
+                    add_preview(&link.url, workspace, images);
+                }
+                let Some(children) = node.children() else { return true };
+                let mut visible = false;
+                for child in children {
+                    visible |= inspect(child, workspace, images, edits);
+                }
+                visible
+            }
+        }
+    }
+
+    bubbles.retain_mut(|bubble| {
+        if bubble.trim().is_empty() || bots::is_pass(bubble) {
+            return false;
+        }
+        if !bubble.contains(['[', '<', '>', '&']) {
+            return true;
+        }
+        let Ok(root) = to_mdast(bubble, &ParseOptions::gfm()) else { return true };
+        let mut edits = Vec::new();
+        if !inspect(&root, workspace, images, &mut edits) {
+            return false;
+        }
+        for (range, replacement) in edits.into_iter().rev() {
+            bubble.replace_range(range, &replacement);
+        }
+        !bubble.trim().is_empty()
+    });
+}
+
 /// Tables and fenced code blocks rely on the parent bubble's width rather than
 /// expanding a shrink-wrapped flex item; give those bubbles full max width so
 /// table columns never collapse into a narrow strip.
@@ -1714,12 +2232,16 @@ fn render_markdown_bubble(
     id: impl Into<ElementId>,
     segment: &str,
     in_row: bool,
+    local_workspace: Option<&Path>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
     let wide = needs_wide_bubble(segment);
-    let md = crate::style::markdown(id, super::normalize_message_bold(segment).into_owned(), cx)
+    let mut md = crate::style::markdown(id, super::normalize_message_bold(segment).into_owned(), cx)
         .selectable(true);
+    if let Some(workspace) = local_workspace.map(Path::to_path_buf) {
+        md = md.on_link_click(move |url, _, _, cx| crate::style::open_link_from(url, Some(&workspace), cx));
+    }
     div()
         .map(|this| {
             if wide {
@@ -1963,9 +2485,9 @@ fn last_chat_preview(chat: &bots::Chat, members: &[Bot], is_group: bool) -> Opti
 }
 
 /// A group's face: its first bots' faces, overlapping.
-fn stacked_avatars(members: &[Bot], size: Pixels, cx: &App) -> AnyElement {
+fn stacked_avatars<'a>(members: impl Iterator<Item = &'a Bot>, size: Pixels, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let shown: Vec<&Bot> = members.iter().take(3).collect();
+    let shown: Vec<&Bot> = members.take(3).collect();
     if shown.is_empty() {
         return bots::avatar("👥", "group", size, cx).into_any_element();
     }
@@ -2021,17 +2543,52 @@ fn group_menu(panel: WeakEntity<AgentPanel>, id: u64) -> impl Fn(PopupMenu, &mut
 
 #[cfg(test)]
 mod tests {
-    use super::{last_chat_preview, live_bot_step_label, markdown_preview_text, mention_query, needs_wide_bubble, turn_bubbles};
+    use super::{last_chat_preview, live_bot_step_label, markdown_preview_text, mention_query, needs_wide_bubble, prepare_reply_bubbles, turn_bubbles};
     use crate::bots::{self, GroupMessage};
     use crate::threads::{ChatItem, ToolStatus};
 
     #[test]
     fn the_mention_being_typed_is_found() {
-        assert_eq!(mention_query("hi @Co").as_deref(), Some("Co"));
-        assert_eq!(mention_query("@").as_deref(), Some(""));
-        assert_eq!(mention_query("mail a@b"), None);
-        assert_eq!(mention_query("@Code done"), None);
-        assert_eq!(mention_query("nothing"), None);
+        let at_end = |text: &str| mention_query(text, text.len()).map(|(range, query)| (range, query.to_string()));
+        assert_eq!(at_end("hi @Co"), Some((3..6, "Co".into())));
+        assert_eq!(at_end("@"), Some((0..1, String::new())));
+        assert_eq!(at_end("mail a@b"), None);
+        assert_eq!(at_end("@Code done"), None);
+        assert_eq!(at_end("nothing"), None);
+
+        let prefix = "你好，＠阿";
+        let draft = format!("{prefix} 明天见");
+        assert_eq!(mention_query(&draft, prefix.len()), Some(("你好，".len()..prefix.len(), "阿")));
+        assert_eq!(mention_query(&draft, 1), None);
+    }
+
+    #[test]
+    fn bot_replies_preview_local_images_once_without_an_empty_bubble() {
+        let workspace = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&workspace).unwrap();
+        let path = workspace.join("cute kitten.png");
+        image::RgbImage::new(4, 3).save(&path).unwrap();
+        let file_url = url::Url::from_file_path(&path).unwrap();
+        let mut bubbles = vec![
+            "   ".into(),
+            "<!-- hidden -->".into(),
+            "Here it is.".into(),
+            "![Kitten](cute%20kitten.png)".into(),
+            format!("Saved as [cute kitten.png]({file_url})."),
+            "![Missing preview](missing.png)".into(),
+            "![](missing.png)".into(),
+            "`![code](cute%20kitten.png)`".into(),
+        ];
+        let mut images = Vec::new();
+        prepare_reply_bubbles(&mut bubbles, Some(&workspace), &mut images);
+        std::fs::remove_dir_all(&workspace).unwrap();
+        assert_eq!(images, [path]);
+        assert_eq!(bubbles, [
+            "Here it is.".to_string(),
+            format!("Saved as [cute kitten.png]({file_url})."),
+            "Missing preview".into(),
+            "`![code](cute%20kitten.png)`".into(),
+        ]);
     }
 
     #[test]

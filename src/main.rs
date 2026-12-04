@@ -48,6 +48,7 @@ mod ssh;
 mod panel_views;
 mod paths;
 mod peer;
+mod peer_cli;
 #[cfg(feature = "app")]
 mod project_avatar;
 mod project_logo;
@@ -262,6 +263,10 @@ fn main() {
     // `codeany tasks …`: scheduled tasks here or on another device.
     if args.first().is_some_and(|a| task_cli::is_command(a)) {
         std::process::exit(task_cli::run(&args));
+    }
+    // `codeany peers | ask …`: bot-to-bot / agent-to-agent private messaging.
+    if args.first().is_some_and(|a| peer_cli::is_command(a)) {
+        std::process::exit(peer_cli::run(&args));
     }
     // `codeany mcp`: those commands as tools, for another agent.
     if args.first().map(String::as_str) == Some("mcp") {

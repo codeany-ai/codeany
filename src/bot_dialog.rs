@@ -2,14 +2,12 @@
 
 use crate::style::AppButtonStyle as _;
 
-use std::path::PathBuf;
-
 use agl::protocol::AgentInfo;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState},
     popover::Popover,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -442,6 +440,7 @@ impl BotDialog {
                 name,
                 avatar: self.encoded_avatar(),
                 description: self.description.clone(),
+                instructions: None,
                 agent: (!self.agent.is_empty()).then(|| self.agent.clone()),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
@@ -452,16 +451,13 @@ impl BotDialog {
 }
 
 /// A labelled row of a dialog.
-fn field(label: &'static str, hint: Option<&'static str>, content: impl IntoElement, cx: &App) -> Div {
+fn field(label: &'static str, content: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(layout::SPACE_1)
         .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(t(label)))
         .child(content)
-        .when_some(hint, |this, hint| {
-            this.child(div().text_size(TEXT).text_color(cx.theme().muted_foreground).child(t(hint)))
-        })
 }
 
 impl Render for BotDialog {
@@ -579,7 +575,7 @@ impl Render for BotDialog {
             )
             .child(shape_grid)
             .child(color_grid)
-            .child(div().mt(px(18.)).child(field("Agent and model", None, self.render_model_picker(cx), cx)))
+            .child(div().mt(px(18.)).child(field("Agent and model", self.render_model_picker(cx))))
             .child(
                 div()
                     .mt(px(20.))
@@ -621,13 +617,11 @@ pub struct GroupDialog {
     group: bots::Group,
     editing: bool,
     title: Entity<InputState>,
-    description: Entity<InputState>,
-    rules: Entity<TextareaState>,
     /// Every bot to pick from.
     bots: Vec<Bot>,
     picked: Vec<String>,
-    /// The folder its bots share; `None`: the group chat's own.
-    folder: Option<PathBuf>,
+    /// Designated lead/coordinator bot id (AGC handles per-turn routing automatically).
+    lead_bot: Option<String>,
     _subscription: Subscription,
 }
 
@@ -643,25 +637,14 @@ impl GroupDialog {
             input.set_value(group.name.clone(), window, cx);
             input
         });
-        let description = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder(t("What it is for, in one line"));
-            input.set_value(group.description.clone(), window, cx);
-            input
-        });
-        let rules = cx.new(|cx| {
-            let mut input = TextareaState::new(window, cx)
-                .auto_grow(3, 10)
-                .placeholder(t("How its bots work together: who leads, who does what, how they answer…"));
-            input.set_value(group.rules.clone(), window, cx);
-            input
-        });
-        let (picked, folder) = (group.bots.clone(), group.folder.clone());
+        let picked = group.bots.clone();
+        let lead_bot = group.lead_bot.clone().or_else(|| picked.first().cloned());
         let _subscription = cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.submit(cx);
             }
         });
-        Self { group, editing, title: input, description, rules, bots, picked, folder, _subscription }
+        Self { group, editing, title: input, bots, picked, lead_bot, _subscription }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -689,20 +672,37 @@ impl GroupDialog {
         };
         let mut group = self.group.clone();
         group.name = title;
-        group.description = self.description.read(cx).value().trim().to_string();
-        group.rules = self.rules.read(cx).value().trim().to_string();
         group.bots = self.picked.clone();
-        group.folder = self.folder.clone();
+        group.routing_mode = bots::RoutingMode::Auto;
+        group.dispatch_order = bots::DispatchOrder::Auto;
+        group.lead_bot = self
+            .lead_bot
+            .clone()
+            .filter(|id| self.picked.contains(id))
+            .or_else(|| self.picked.first().cloned());
         cx.emit(GroupDialogEvent::Save(group));
     }
 
     fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(ix) = self.picked.iter().position(|p| p == id) {
             self.picked.remove(ix);
+            if self.lead_bot.as_deref() == Some(id) {
+                self.lead_bot = self.picked.first().cloned();
+            }
         } else if self.picked.len() < GROUP_MAX {
             self.picked.push(id.to_string());
+            if self.lead_bot.is_none() {
+                self.lead_bot = Some(id.to_string());
+            }
         }
         cx.notify();
+    }
+
+    fn set_lead(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.picked.iter().any(|p| p == id) {
+            self.lead_bot = Some(id.to_string());
+            cx.notify();
+        }
     }
 }
 
@@ -720,7 +720,11 @@ impl Render for GroupDialog {
             .gap(px(2.))
             .children(self.bots.iter().map(|bot| {
                 let picked = self.picked.contains(&bot.id);
+                let is_lead = picked
+                    && self.lead_bot.as_deref().or(self.picked.first().map(String::as_str)) == Some(bot.id.as_str());
+                let show_lead_btn = picked;
                 let id = bot.id.clone();
+                let lead_id = bot.id.clone();
                 div()
                     .id(SharedString::from(format!("group-bot-{}", bot.id)))
                     .h(px(44.))
@@ -753,6 +757,27 @@ impl Render for GroupDialog {
                                 )
                             }),
                     )
+                    .when(show_lead_btn, |this| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("group-lead-{}", bot.id)))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .border_1()
+                                .border_color(if is_lead { theme.primary } else { theme.border })
+                                .when(is_lead, |el| el.bg(theme.primary).text_color(theme.primary_foreground))
+                                .when(!is_lead, |el| el.text_color(theme.muted_foreground))
+                                .cursor_pointer()
+                                .child(if is_lead { t("Lead") } else { t("Set lead") })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_lead(&lead_id, cx);
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .size(px(18.))
@@ -774,34 +799,7 @@ impl Render for GroupDialog {
             .flex()
             .flex_col()
             .gap(layout::SPACE_3)
-            .child(field("Group name", None, Input::new(&self.title).text_size(TEXT), cx))
-            .child(field("Description", None, Input::new(&self.description).text_size(TEXT), cx))
-            .child(field(
-                "Rules",
-                Some("Told to each of its bots at the start of its sessions in the group."),
-                div()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.input)
-                    .child(Textarea::new(&self.rules).text_size(TEXT).appearance(false).bordered(false)),
-                cx,
-            ))
-            .child(field(
-                "Shared folder",
-                Some("Every bot in the group works here, so each can use what the others made."),
-                folder_row(
-                    "group-folder",
-                    &self.folder,
-                    t("The group chat's own folder"),
-                    cx.listener(|_, _, window, cx| choose_folder(window, cx, |this: &mut Self, path| this.folder = path)),
-                    cx.listener(|this, _, _, cx| {
-                        this.folder = None;
-                        cx.notify();
-                    }),
-                    cx,
-                ),
-                cx,
-            ))
+            .child(field("Group name", Input::new(&self.title).text_size(TEXT)))
             .child(
                 div()
                     .flex()
@@ -864,83 +862,4 @@ impl Render for GroupDialog {
                     ),
             )
     }
-}
-
-/// Ask for a folder, and hand it to `set` on the dialog.
-fn choose_folder<T: 'static>(window: &mut Window, cx: &mut Context<T>, set: fn(&mut T, Option<PathBuf>)) {
-    let paths = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(t("Choose").into()),
-    });
-    cx.spawn_in(window, async move |this, cx| {
-        let Ok(Ok(Some(paths))) = paths.await else { return };
-        let Some(path) = paths.into_iter().next() else { return };
-        this.update(cx, |this, cx| {
-            set(this, Some(path));
-            cx.notify();
-        })
-        .ok();
-    })
-    .detach();
-}
-
-/// A folder picked (or the default named), with buttons to pick another
-/// and to go back to the default.
-fn folder_row(
-    id: &'static str,
-    folder: &Option<PathBuf>,
-    default: &'static str,
-    choose: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme().clone();
-    div()
-        .flex()
-        .items_center()
-        .gap(layout::SPACE_2)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(layout::CONTROL)
-                .px(layout::SPACE_2)
-                .flex()
-                .items_center()
-                .gap(layout::SPACE_2)
-                .rounded(layout::RADIUS)
-                .border_1()
-                .border_color(theme.input)
-                .text_size(TEXT)
-                .child(Icon::new(IconName::Folder).size(ICON).flex_none().text_color(theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .map(|this| match folder {
-                            Some(folder) => this.child(folder.display().to_string()),
-                            None => this.text_color(theme.muted_foreground).child(default),
-                        }),
-                )
-                .when(folder.is_some(), |this| {
-                    this.child(
-                        Button::new(SharedString::from(format!("{id}-clear")))
-                            .ghost()
-                            .xsmall()
-                            .app_icon(IconName::X)
-                            .on_click(clear),
-                    )
-                }),
-        )
-        .child(
-            Button::new(SharedString::from(format!("{id}-choose")))
-                .outline()
-                .app_label(t("Choose…"))
-                .on_click(choose),
-        )
 }
