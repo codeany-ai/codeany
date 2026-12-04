@@ -734,8 +734,19 @@ impl AsyncWrite for Pipe {
     }
 }
 
-async fn tunnel(server: &Server, endpoints: &Endpoints, core: bool) -> Result<remote::Ws> {
-    let (endpoint, path) = if core { (&endpoints.core, "sync") } else { (&endpoints.agent, "ws") };
+#[derive(Clone, Copy)]
+enum TunnelTarget {
+    Agent,
+    Core,
+    Browser,
+}
+
+async fn tunnel(server: &Server, endpoints: &Endpoints, target: TunnelTarget) -> Result<remote::Ws> {
+    let (endpoint, path) = match target {
+        TunnelTarget::Agent => (&endpoints.agent, "ws"),
+        TunnelTarget::Core => (&endpoints.core, "sync"),
+        TunnelTarget::Browser => (&endpoints.core, "browser"),
+    };
     let mut url = url::Url::parse(&format!("ws://127.0.0.1:{}/{path}", endpoint.port))?;
     url.query_pairs_mut().append_pair("token", &endpoint.token);
     let mut tries = 0;
@@ -792,21 +803,30 @@ fn removed() -> anyhow::Error {
     anyhow!(t("this server was removed from Settings → Devices"))
 }
 
-/// Forward to one of the two services embedded in the remote CodeAny
+/// Forward to one of the services embedded in the remote CodeAny
 /// process. Concurrent first connections share the installation and startup.
 pub async fn connect(machine: &str, core: bool) -> Result<remote::Ws> {
+    connect_target(machine, if core { TunnelTarget::Core } else { TunnelTarget::Agent }).await
+}
+
+/// Forward to the remote server's headless Chromium browser stream over SSH.
+pub async fn connect_browser(machine: &str) -> Result<remote::Ws> {
+    connect_target(machine, TunnelTarget::Browser).await
+}
+
+async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::Ws> {
     let server = server_of(machine).ok_or_else(removed)?;
     let lock = SETTING_UP.lock().unwrap().entry(server.id.clone()).or_default().clone();
     let _guard = lock.lock().await;
     let cached = ENDPOINTS.lock().unwrap().get(&server.id).cloned();
     if let Some(known) = cached {
-        if let Ok(ws) = tunnel(&server, &known, core).await {
+        if let Ok(ws) = tunnel(&server, &known, target).await {
             return Ok(ws);
         }
         ENDPOINTS.lock().unwrap().remove(&server.id);
     }
     let endpoints = setup(&server).await?;
-    let ws = tunnel(&server, &endpoints, core).await?;
+    let ws = tunnel(&server, &endpoints, target).await?;
     if server_of(machine).is_none_or(|now| !now.same_connection(&server)) {
         bail!("the SSH server changed during connection");
     }

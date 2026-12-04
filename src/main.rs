@@ -16,6 +16,7 @@ mod bot_avatars;
 mod bots;
 #[cfg(feature = "app")]
 mod bot_dialog;
+mod browser_host;
 mod chat_tabs;
 mod db;
 mod device_cli;

@@ -206,7 +206,7 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
 }
 
-fn language_for(path: &Path) -> &'static str {
+pub(crate) fn language_for(path: &Path) -> &'static str {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -232,7 +232,7 @@ fn language_for(path: &Path) -> &'static str {
         "c" | "h" => "c",
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
         "css" | "scss" => "css",
-        "html" | "htm" => "html",
+        "html" | "htm" | "svg" | "xml" => "html",
         "java" => "java",
         "diff" | "patch" => "diff",
         _ => "text",
@@ -347,7 +347,12 @@ impl Workspace {
                 },
             ),
             cx.subscribe_in(&surfaces, window, |this, _, event: &SurfaceHostEvent, window, cx| match event {
-                SurfaceHostEvent::OpenFile { machine, path } => this.show_file(machine.clone(), path.clone(), window, cx),
+                SurfaceHostEvent::OpenFile { machine, path } => {
+                    this.preview_or_open_file(machine.clone(), path.clone(), window, cx);
+                }
+                SurfaceHostEvent::OpenInEditor { machine, path } => {
+                    this.show_file(machine.clone(), path.clone(), window, cx);
+                }
                 SurfaceHostEvent::ToggleSidebar => this.toggle_sidebar(&ToggleSidebar, window, cx),
                 SurfaceHostEvent::Navigate(forward) => {
                     let forward = *forward;
@@ -1112,17 +1117,31 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            AgentPanelEvent::OpenFile(path) => {
+            AgentPanelEvent::OpenFile { machine, path } => {
                 // A file the conversation names is on the device it runs on.
-                let (machine, root) = match self.remote.clone() {
+                let (default_machine, root) = match self.remote.clone() {
                     Some((machine, dir)) => (Some(machine), dir),
                     None => (None, self.shown_dir()),
                 };
+                let machine = machine.clone().or(default_machine);
                 let path = match (&root, path.is_relative()) {
                     (Some(root), true) => root.join(path),
                     _ => path.clone(),
                 };
-                self.show_file(machine, path, window, cx);
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                self.preview_or_open_file(machine, path, window, cx);
+            }
+            AgentPanelEvent::OpenUrl { machine, url } => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                let default_machine = self.remote.as_ref().map(|(m, _)| m.clone());
+                let machine = machine.clone().or(default_machine);
+                self.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.open_url_on(machine, url.clone(), window, cx);
+                });
             }
             AgentPanelEvent::SwitchProject(project) => {
                 if *project != self.root {
@@ -1190,6 +1209,19 @@ impl Workspace {
                 self.file_tree.update(cx, |tree, cx| tree.refresh(cx));
                 self.surfaces.update(cx, |surfaces, cx| surfaces.refresh(window, cx));
             }
+        }
+    }
+
+    /// Preview a file in the side panel when in Agent mode, or open it in an
+    /// editor tab when in an Editor window.
+    fn preview_or_open_file(&mut self, machine: Option<String>, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Agent => {
+                self.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.preview_file(machine, path, window, cx);
+                });
+            }
+            Mode::Editor => self.open_file(machine, path, window, cx),
         }
     }
 

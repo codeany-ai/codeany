@@ -513,6 +513,139 @@ pub(crate) fn open_link_from(url: &str, workspace: Option<&std::path::Path>, cx:
     }
 }
 
+/// A file link extracted from Markdown or clicked by the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedFileLink {
+    pub path: std::path::PathBuf,
+    /// True when the link carried a line or fragment anchor (`:12`, `:12:5`, `#L12`),
+    /// which usually indicates an inline code citation rather than a deliverable file.
+    pub has_line_anchor: bool,
+}
+
+/// Strip trailing `:line`, `:line:col`, or `#...` anchors from a path string.
+fn strip_position_anchor(raw: &str) -> (&str, bool) {
+    let mut trimmed = raw;
+    let mut anchored = false;
+    if let Some((head, tail)) = trimmed.split_once('#')
+        && !head.is_empty()
+        && !tail.is_empty()
+    {
+        trimmed = head;
+        anchored = true;
+    }
+    for _ in 0..2 {
+        match trimmed.rsplit_once(':') {
+            Some((head, tail)) if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => {
+                trimmed = head;
+                anchored = true;
+            }
+            _ => break,
+        }
+    }
+    (trimmed, anchored)
+}
+
+/// Resolve a Markdown link URL to a previewable file path (local or on a remote device).
+///
+/// For local workspaces (`remote == false`), the target must exist on disk as a regular file.
+/// For remote workspaces (`remote == true`), existence cannot be probed synchronously, so we
+/// accept `file://` URLs, absolute paths, or workspace-relative paths that look like files.
+pub(crate) fn resolve_file_link(
+    url: &str,
+    workspace: Option<&std::path::Path>,
+    remote: bool,
+) -> Option<ResolvedFileLink> {
+    use std::path::PathBuf;
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    let (mut path, mut has_line_anchor) = if trimmed.starts_with("file://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        let anchored = parsed.fragment().is_some();
+        let file_path = parsed.to_file_path().ok()?;
+        (file_path, anchored)
+    } else {
+        // Reject explicit non-file URL schemes (https://, mailto:, tel:, etc.),
+        // without mistaking `Cargo.toml:12:5` for a URI scheme.
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.contains("://")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("tel:")
+            || lower.starts_with("data:")
+            || lower.starts_with("javascript:")
+            || lower.starts_with("about:")
+        {
+            return None;
+        }
+        let decoded = percent_decode(trimmed);
+        let (clean, anchored) = strip_position_anchor(&decoded);
+        let path = if !remote {
+            match clean.strip_prefix("~/") {
+                Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+                None => PathBuf::from(clean),
+            }
+        } else {
+            PathBuf::from(clean)
+        };
+        (path, anchored)
+    };
+
+    if !path.is_absolute() {
+        path = workspace?.join(path);
+    }
+
+    if !remote {
+        if path.is_file() {
+            return Some(ResolvedFileLink { path, has_line_anchor });
+        }
+        // Retry after stripping `:line` / `#L...` on `file://` paths if the literal name didn't exist.
+        let text = path.to_string_lossy();
+        let (clean, anchored) = strip_position_anchor(&text);
+        if anchored {
+            has_line_anchor = true;
+            let stripped = PathBuf::from(clean);
+            if stripped.is_file() {
+                return Some(ResolvedFileLink {
+                    path: stripped,
+                    has_line_anchor,
+                });
+            }
+        }
+        return None;
+    }
+
+    // Remote file: require it to look like a file (extension or well-known extensionless file).
+    let text = path.to_string_lossy();
+    let (clean, anchored) = strip_position_anchor(&text);
+    if anchored {
+        has_line_anchor = true;
+        path = PathBuf::from(clean);
+    }
+    if looks_like_file_path(&path) {
+        Some(ResolvedFileLink { path, has_line_anchor })
+    } else {
+        None
+    }
+}
+
+fn looks_like_file_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name.ends_with('/') {
+        return false;
+    }
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| !e.is_empty() && e.len() <= 12) {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "makefile" | "dockerfile" | "readme" | "license" | "changelog" | "justfile" | "procfile"
+    )
+}
+
 /// The existing local file or folder a link points to, if it is one.
 pub(crate) fn local_path(url: &str, workspace: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -535,15 +668,9 @@ pub(crate) fn local_path(url: &str, workspace: Option<&std::path::Path>) -> Opti
     if path.exists() {
         return Some(path);
     }
-    // `file.rs:12` or `file.rs:12:5`: the file, without the position.
+    // `file.rs:12`, `file.rs:12:5`, or `file.rs#L12`: the file, without the position.
     let text = path.to_string_lossy();
-    let mut trimmed = text.as_ref();
-    for _ in 0..2 {
-        match trimmed.rsplit_once(':') {
-            Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => trimmed = head,
-            _ => break,
-        }
-    }
+    let (trimmed, _) = strip_position_anchor(&text);
     let path = PathBuf::from(trimmed);
     path.exists().then_some(path)
 }
@@ -569,11 +696,12 @@ fn percent_decode(text: &str) -> String {
 
 #[cfg(test)]
 mod link_tests {
-    use super::{local_path, percent_decode};
+    use super::{local_path, percent_decode, resolve_file_link};
+    use std::path::Path;
 
     #[test]
     fn finds_local_files_behind_links() {
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let cargo = manifest.join("Cargo.toml");
         let cargo_url = url::Url::from_file_path(&cargo).unwrap();
         assert_eq!(local_path(cargo.to_str().unwrap(), None).unwrap(), cargo);
@@ -584,6 +712,40 @@ mod link_tests {
         assert!(local_path("/no/such/file.png", None).is_none());
         assert!(local_path("relative/file.md", None).is_none());
         assert_eq!(percent_decode("%E7%8C%AB.png"), "猫.png");
+    }
+
+    #[test]
+    fn resolves_local_and_remote_file_links_with_anchors() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cargo = manifest.join("Cargo.toml");
+
+        let plain = resolve_file_link("Cargo.toml", Some(manifest), false).unwrap();
+        assert_eq!(plain.path, cargo);
+        assert!(!plain.has_line_anchor);
+
+        let line = resolve_file_link("Cargo.toml:12:5", Some(manifest), false).unwrap();
+        assert_eq!(line.path, cargo);
+        assert!(line.has_line_anchor);
+
+        let hash = resolve_file_link("Cargo.toml#L10-L20", Some(manifest), false).unwrap();
+        assert_eq!(hash.path, cargo);
+        assert!(hash.has_line_anchor);
+
+        // Directories are not file cards.
+        assert!(resolve_file_link("src", Some(manifest), false).is_none());
+
+        // Remote paths do not check local disk.
+        let remote = resolve_file_link(
+            "docs/outline.md",
+            Some(Path::new("/Users/remote/project")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(remote.path, Path::new("/Users/remote/project/docs/outline.md"));
+        assert!(!remote.has_line_anchor);
+
+        assert!(resolve_file_link("https://example.com/a.md", Some(manifest), true).is_none());
+        assert!(resolve_file_link("#section", Some(manifest), true).is_none());
     }
 }
 

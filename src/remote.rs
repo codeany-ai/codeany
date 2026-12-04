@@ -589,6 +589,7 @@ async fn services() -> Result<Vec<ExposedService>> {
             out.push(ExposedService::ws(SERVICE, &endpoint.url())?);
             out.push(ExposedService::ws(crate::sync::SERVICE, &crate::sync::server_url().await?)?);
             out.push(ExposedService::ws(crate::pty_host::SERVICE, &crate::pty_host::server_url().await?)?);
+            out.push(ExposedService::ws(crate::browser_host::SERVICE, &crate::browser_host::server_url().await?)?);
         }
     }
     Ok(out)
@@ -993,6 +994,7 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
         return match service {
             SERVICE => crate::ssh::connect(device, false).await,
             crate::sync::SERVICE => crate::ssh::connect(device, true).await,
+            crate::browser_host::SERVICE => crate::ssh::connect_browser(device).await,
             _ => anyhow::bail!(t("not available on a server reached over SSH")),
         };
     }

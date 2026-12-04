@@ -14,9 +14,11 @@ mod browser;
 mod device;
 mod diff;
 mod files;
+pub(crate) mod preview;
 mod pull_request;
 mod terminal;
 
+pub(crate) use preview::PreviewSurface;
 pub(crate) use terminal::{TerminalSurface, command_title};
 
 use std::{path::PathBuf, rc::Rc};
@@ -47,8 +49,10 @@ pub struct SurfaceContext {
 
 /// Things a surface asks the host to do.
 pub enum Request {
-    /// Open a file in the editor.
+    /// Open a file (preview in Agent mode, or edit in Editor mode).
     OpenFile(PathBuf),
+    /// Open a file directly in the CodeAny Editor window.
+    OpenInEditor { machine: Option<String>, path: PathBuf },
     /// Open a URL in the browser surface.
     OpenUrl(String),
 }
@@ -90,6 +94,11 @@ pub trait Extension {
         false
     }
 
+    /// Whether the extension appears in the surface launcher and "+" menu.
+    fn listed(&self) -> bool {
+        true
+    }
+
     fn build(&self, ctx: &SurfaceContext, host: Host, window: &mut Window, cx: &mut App) -> Box<dyn Surface>;
 }
 
@@ -112,6 +121,11 @@ pub trait SurfaceView: Render {
     fn run_command(&mut self, _command: &str, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         false
     }
+
+    /// Whether this surface is previewing `(machine, path)`.
+    fn matches_file(&self, _machine: &Option<String>, _path: &std::path::Path) -> bool {
+        false
+    }
 }
 
 /// An open surface, type-erased for the host.
@@ -122,6 +136,7 @@ pub trait Surface {
     fn refresh(&self, window: &mut Window, cx: &mut App);
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut App);
     fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool;
+    fn matches_file(&self, machine: &Option<String>, path: &std::path::Path, cx: &App) -> bool;
 }
 
 impl<V: SurfaceView> Surface for Entity<V> {
@@ -148,6 +163,10 @@ impl<V: SurfaceView> Surface for Entity<V> {
     fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool {
         self.update(cx, |view, cx| view.run_command(command, window, cx))
     }
+
+    fn matches_file(&self, machine: &Option<String>, path: &std::path::Path, cx: &App) -> bool {
+        self.read(cx).matches_file(machine, path)
+    }
 }
 
 /// The built-in extensions, in picker order.
@@ -156,6 +175,7 @@ pub fn builtin() -> Vec<Rc<dyn Extension>> {
         Rc::new(browser::Browser::default()),
         Rc::new(terminal::TerminalExt::default()),
         Rc::new(files::Files::default()),
+        Rc::new(preview::PreviewExt::default()),
         #[cfg(feature = "artifacts")]
         Rc::new(artifacts::Artifacts),
         Rc::new(diff::Diff::default()),

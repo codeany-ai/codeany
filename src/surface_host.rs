@@ -23,6 +23,8 @@ use crate::style::{
 pub enum SurfaceHostEvent {
     /// Open a file of `machine` (`None`: this one) in the editor.
     OpenFile { machine: Option<String>, path: PathBuf },
+    /// Explicitly open a file of `machine` in the CodeAny Editor window.
+    OpenInEditor { machine: Option<String>, path: PathBuf },
     /// Show or hide the workspace's sidebar (from the expanded panel).
     ToggleSidebar,
     /// Go to the previous (`false`) or next conversation.
@@ -101,7 +103,7 @@ impl SurfaceHost {
 
     fn extension_allowed(&self, id: &str) -> bool {
         if self.ctx.bot_chat {
-            return matches!(id, "terminal" | "files");
+            return matches!(id, "terminal" | "files" | "preview" | "browser");
         }
         true
     }
@@ -287,6 +289,65 @@ impl SurfaceHost {
         self.activate(self.open.len() - 1, window, cx);
     }
 
+    /// Open a file in a Preview tab in the side panel, reusing its existing tab
+    /// if the same `(machine, path)` is already open.
+    pub fn preview_file(
+        &mut self,
+        machine: Option<String>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.open.iter().position(|o| {
+            o.extension.manifest().id == "preview" && o.surface.matches_file(&machine, &path, cx)
+        }) {
+            self.visible = true;
+            self.activate(ix, window, cx);
+            self.open[ix].surface.refresh(window, cx);
+            return;
+        }
+        let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "preview").cloned() else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        let host = Host::new(move |request, window, cx| {
+            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+        });
+        let title: SharedString = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.display().to_string())
+            .into();
+        let surface: Box<dyn Surface> = Box::new(cx.new(|cx| {
+            surfaces::PreviewSurface::new(machine, path, host, window, cx)
+        }));
+        self.open.push(OpenSurface { extension, surface, title: Some(title) });
+        self.visible = true;
+        self.activate(self.open.len() - 1, window, cx);
+    }
+
+    /// Open `url` in the right-hand Browser surface for `machine` (`None` = local,
+    /// `Some(device)` = that remote device or VPS's Chromium browser).
+    pub fn open_url_on(
+        &mut self,
+        machine: Option<String>,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctx.machine != machine {
+            let mut next = self.ctx.clone();
+            next.machine = machine;
+            self.set_context(next, window, cx);
+        }
+        if self.open("browser", window, cx)
+            && let Some(ix) = self.index_of("browser")
+        {
+            self.open[ix].surface.open_url(&url, window, cx);
+        }
+    }
+
     /// For ⌘J and the like: show the surface, or hide the panel if it is
     /// already what the panel shows.
     pub fn toggle(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -365,6 +426,7 @@ impl SurfaceHost {
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         match request {
             Request::OpenFile(path) => cx.emit(SurfaceHostEvent::OpenFile { machine: self.ctx.machine.clone(), path }),
+            Request::OpenInEditor { machine, path } => cx.emit(SurfaceHostEvent::OpenInEditor { machine, path }),
             Request::OpenUrl(url) => {
                 if self.open("browser", window, cx) {
                     if let Some(ix) = self.index_of("browser") {
@@ -387,9 +449,12 @@ impl SurfaceHost {
                     let this = entity.read(cx);
                     let ssh = this.ctx.machine.as_deref().is_some_and(crate::ssh::is_ssh);
                     this.extensions.iter().fold(menu, |menu, extension| {
+                        if !extension.listed() {
+                            return menu;
+                        }
                         let manifest = extension.manifest();
                         let id = manifest.id;
-                        if !this.extension_allowed(id) || (ssh && id != "terminal") {
+                        if !this.extension_allowed(id) || (ssh && !matches!(id, "terminal" | "browser")) {
                             return menu;
                         }
                         if this.index_of(id).is_none() && extension.unavailable(&this.ctx).is_some() {
@@ -407,9 +472,9 @@ impl SurfaceHost {
             })
             .on_open_change(move |open, window, cx| {
                 let _ = host.update(cx, |this, cx| {
-                    // Native browser content otherwise covers the dropdown.
+                    // Native webview content otherwise covers the dropdown.
                     if let Some(tab) = this.active.and_then(|ix| this.open.get(ix))
-                        && tab.extension.manifest().id == "browser"
+                        && matches!(tab.extension.manifest().id, "browser" | "preview")
                     {
                         tab.surface.set_active(this.visible && !this.showing_launcher() && !*open, window, cx);
                     }
@@ -424,7 +489,9 @@ impl SurfaceHost {
             .extensions
             .iter()
             .filter(|extension| {
-                self.extension_allowed(extension.manifest().id) && extension.unavailable(&self.ctx).is_none()
+                extension.listed()
+                    && self.extension_allowed(extension.manifest().id)
+                    && extension.unavailable(&self.ctx).is_none()
             })
             .map(|extension| extension.manifest())
             .collect();

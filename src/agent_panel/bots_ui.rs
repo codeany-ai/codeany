@@ -675,7 +675,21 @@ impl AgentPanel {
         }
 
         let is_group = thread.is_group_chat();
-        let local_workspace = thread.machine.is_none().then(|| thread.chat_workspace()).flatten();
+        let chat_machine = thread.machine.clone();
+        let chat_workspace = if chat_machine.is_none() {
+            thread.chat_workspace()
+        } else {
+            thread
+                .group
+                .as_ref()
+                .and_then(|g| g.folder.clone())
+                .or_else(|| thread.project.clone())
+                .or_else(|| {
+                    let device = chat_machine.as_deref()?;
+                    let bot_id = thread.bot.as_deref()?;
+                    self.resolve_remote_bot_workspace(device, bot_id, cx)
+                })
+        };
         let private_bot = (!is_group).then(|| members.first()).flatten();
         let (user_bg, user_fg) = user_bubble_palette(private_bot, theme.is_dark());
 
@@ -742,7 +756,8 @@ impl AgentPanel {
                     message,
                     members.iter().find(|b| &b.id == bot),
                     is_group && !follows,
-                    local_workspace.as_deref(),
+                    chat_machine.as_deref(),
+                    chat_workspace.as_deref(),
                     cx,
                 ),
             };
@@ -751,7 +766,14 @@ impl AgentPanel {
             previous = Some(message);
         }
         for bot in busy.iter().filter_map(|b| members.iter().find(|m| &m.id == b)) {
-            messages = messages.child(self.render_bot_working(id, bot, is_group, local_workspace.as_deref(), cx));
+            messages = messages.child(self.render_bot_working(
+                id,
+                bot,
+                is_group,
+                chat_machine.as_deref(),
+                chat_workspace.as_deref(),
+                cx,
+            ));
         }
 
         let scroll_to_bottom = (!self.group_follow).then(|| {
@@ -877,10 +899,12 @@ impl AgentPanel {
         chat_id: u64,
         bot: &Bot,
         is_group: bool,
-        local_workspace: Option<&Path>,
+        machine: Option<&str>,
+        workspace: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let panel = cx.entity().downgrade();
         let state = self.s();
         let active = state
             .bot_active_turn(chat_id, &bot.id)
@@ -889,8 +913,11 @@ impl AgentPanel {
         let mut step_label = t("Working…").to_string();
         let mut live_bubbles: Vec<String> = Vec::new();
         let mut linked_images = Vec::new();
+        let mut remote_images: Vec<super::AttachmentItem> = Vec::new();
+        let mut file_cards = Vec::new();
         let mut approvals: Vec<AnyElement> = Vec::new();
         let mut live_exchanges: Vec<bots::PeerExchange> = Vec::new();
+        let remote = machine.is_some();
 
         if let Some((member, range)) = active {
             if let Some(list) = state.active_peer_exchanges.get(&member.id) {
@@ -901,13 +928,43 @@ impl AgentPanel {
                     if matches!(item, ChatItem::Approval { decision: None, .. }) {
                         approvals.push(self.render_item(member.id, range.start + offset, item, false, cx));
                     }
+                    for img in super::generated_tool_images(item) {
+                        super::push_unique_file(&mut linked_images, img, remote);
+                    }
+                    super::collect_written_file_from_item(item, workspace, remote, false, &mut file_cards);
                 }
+                let scope = super::TurnGenerationScope::from_slice(slice, None, None, true);
                 live_bubbles = turn_bubbles(slice);
-                prepare_reply_bubbles(&mut live_bubbles, local_workspace, &mut linked_images);
+                prepare_reply_bubbles(
+                    &mut live_bubbles,
+                    workspace,
+                    remote,
+                    scope,
+                    &mut linked_images,
+                    &mut file_cards,
+                );
+                if let Some(device) = machine {
+                    let refs: Vec<&str> = live_bubbles.iter().map(String::as_str).collect();
+                    self.collect_remote_generated_files(
+                        device,
+                        workspace,
+                        &refs,
+                        scope,
+                        &mut remote_images,
+                        &mut file_cards,
+                        cx,
+                    );
+                }
                 step_label = live_bot_step_label(slice);
             }
         }
         drop(state);
+        let mut live_image_items = self.resolve_attachment_items(&linked_images, machine, cx);
+        for item in remote_images {
+            if !live_image_items.iter().any(|existing| existing.target == item.target) {
+                live_image_items.push(item);
+            }
+        }
 
         let avatar = bots::working_avatar(
             &bot.avatar,
@@ -970,21 +1027,38 @@ impl AgentPanel {
                                 SharedString::from(format!("bot-live-{}-{seg_ix}", bot.id)),
                                 &segment,
                                 false,
-                                local_workspace,
+                                machine.map(str::to_string),
+                                workspace,
+                                panel.clone(),
                                 cx,
                             )
                         })),
                 )
             })
-            .when(!linked_images.is_empty(), |this| {
-                this.child(super::render_message_attachments(
+            .when(!live_image_items.is_empty(), |this| {
+                this.child(super::render_attachment_items(
                     "bot-live-linked-image",
                     0,
-                    &linked_images,
+                    &live_image_items,
                     false,
                     (360., 260.),
+                    machine.map(str::to_string),
+                    panel.clone(),
                     &theme,
                 ))
+            })
+            .when(!file_cards.is_empty(), |this| {
+                this.child(
+                    div().w_full().max_w(relative(0.84)).child(super::render_file_cards(
+                        "bot-live-file-card",
+                        0,
+                        &file_cards,
+                        machine.map(str::to_string),
+                        workspace,
+                        panel.clone(),
+                        &theme,
+                    )),
+                )
             })
             .child(status)
             .when(!approvals.is_empty(), |this| {
@@ -1253,12 +1327,16 @@ impl AgentPanel {
                 )
             })
             .when(!images.is_empty(), |this| {
-                this.child(super::render_message_attachments(
+                let (machine, _) = self.thread_location(chat_id);
+                let resolved = self.resolve_attachment_items(&images, machine.as_deref(), cx);
+                this.child(super::render_attachment_items(
                     "bot-user-image",
                     ix,
-                    &images,
+                    &resolved,
                     true,
                     (360., 260.),
+                    machine,
+                    cx.entity().downgrade(),
                     &theme,
                 ))
             })
@@ -1288,6 +1366,7 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_bot_message(
         &self,
         chat_id: u64,
@@ -1295,7 +1374,8 @@ impl AgentPanel {
         message: &GroupMessage,
         bot: Option<&Bot>,
         show_sender: bool,
-        local_workspace: Option<&Path>,
+        machine: Option<&str>,
+        workspace: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let theme = cx.theme().clone();
@@ -1303,29 +1383,31 @@ impl AgentPanel {
         let state = self.s();
         let is_group_chat = state.thread(chat_id).is_some_and(Thread::is_group_chat);
         let bot_id_for_err = bot.map(|b| b.id.clone());
+        let remote = machine.is_some();
         let source = state.bot_reply_turn(chat_id, message).and_then(|(id, range)| {
             state.thread(id).map(|member| (member, range))
         });
-        let (mut images, duration_ms) = source
+        let (mut images, mut file_cards, duration_ms, scope) = source
             .as_ref()
             .and_then(|(member, range)| member.items.get(range.clone()))
             .map(|slice| {
                 let mut imgs = Vec::new();
+                let mut files = Vec::new();
                 let mut ms = None;
                 for item in slice {
                     match item {
-                        ChatItem::Tool { title, images, .. } => {
-                            if title == "Generate image" {
-                                imgs.extend(super::generated_images(item));
-                            } else {
-                                imgs.extend(images.iter().cloned());
+                        ChatItem::Tool { .. } => {
+                            for img in super::generated_tool_images(item) {
+                                super::push_unique_file(&mut imgs, img, remote);
                             }
+                            super::collect_written_file_from_item(item, workspace, remote, false, &mut files);
                         }
                         ChatItem::TurnEnd { ms: turn_ms, .. } => ms = *turn_ms,
                         _ => {}
                     }
                 }
-                (imgs, ms)
+                let scope = super::TurnGenerationScope::from_slice(slice, Some(message.at), ms, false);
+                (imgs, files, ms, scope)
             })
             .unwrap_or_default();
         for image in &message.images {
@@ -1363,12 +1445,31 @@ impl AgentPanel {
                 }
             }
         };
+        let mut remote_images: Vec<super::AttachmentItem> = Vec::new();
         if !is_error {
-            prepare_reply_bubbles(&mut bubbles, local_workspace, &mut images);
+            prepare_reply_bubbles(&mut bubbles, workspace, remote, scope, &mut images, &mut file_cards);
+            if let Some(device) = machine {
+                let refs: Vec<&str> = bubbles.iter().map(String::as_str).collect();
+                self.collect_remote_generated_files(
+                    device,
+                    workspace,
+                    &refs,
+                    scope,
+                    &mut remote_images,
+                    &mut file_cards,
+                    cx,
+                );
+            }
+        }
+        let mut image_items = self.resolve_attachment_items(&images, machine, cx);
+        for item in remote_images {
+            if !image_items.iter().any(|existing| existing.target == item.target) {
+                image_items.push(item);
+            }
         }
         let has_text = !bubbles.is_empty();
         // Keep the work fold for turns that produced only tool activity.
-        let fallback_work = (!has_text && images.is_empty())
+        let fallback_work = (!has_text && image_items.is_empty() && file_cards.is_empty())
             .then(|| {
                 source.as_ref().and_then(|(member, range)| {
                     self.render_member_work(member, range.clone(), false, cx)
@@ -1376,7 +1477,12 @@ impl AgentPanel {
             })
             .flatten();
         drop(state);
-        if !has_text && images.is_empty() && fallback_work.is_none() && message.direct_messages.is_empty() {
+        if !has_text
+            && image_items.is_empty()
+            && file_cards.is_empty()
+            && fallback_work.is_none()
+            && message.direct_messages.is_empty()
+        {
             return None;
         }
 
@@ -1387,15 +1493,28 @@ impl AgentPanel {
             _ => timestamp_label,
         };
 
-        let image_strip = (!images.is_empty()).then(|| {
-            super::render_message_attachments(
+        let image_strip = (!image_items.is_empty()).then(|| {
+            super::render_attachment_items(
                 "bot-tool-image",
                 ix,
-                &images,
+                &image_items,
                 false,
                 (360., 260.),
+                machine.map(str::to_string),
+                panel.clone(),
                 &theme,
             )
+        });
+        let file_card_strip = (!file_cards.is_empty()).then(|| {
+            div().w_full().max_w(relative(0.84)).child(super::render_file_cards(
+                "bot-file-card",
+                ix,
+                &file_cards,
+                machine.map(str::to_string),
+                workspace,
+                panel.clone(),
+                &theme,
+            ))
         });
 
         let bubble_stack = has_text.then(|| {
@@ -1460,8 +1579,16 @@ impl AgentPanel {
                             })
                             .into_any_element()
                     } else {
-                        render_markdown_bubble(("bot-bubble", ix * 64 + seg_ix), &segment, true, local_workspace, cx)
-                            .into_any_element()
+                        render_markdown_bubble(
+                            ("bot-bubble", ix * 64 + seg_ix),
+                            &segment,
+                            true,
+                            machine.map(str::to_string),
+                            workspace,
+                            panel.clone(),
+                            cx,
+                        )
+                        .into_any_element()
                     };
 
                     div()
@@ -1568,7 +1695,8 @@ impl AgentPanel {
                 this.child(div().w_full().max_w(relative(0.80)).min_w_0().child(work))
             })
             .children(bubble_stack)
-            .children(image_strip);
+            .children(image_strip)
+            .children(file_card_strip);
         Some(row.into_any_element())
     }
 
@@ -2120,44 +2248,102 @@ fn turn_bubbles(items: &[ChatItem]) -> Vec<String> {
     bubbles
 }
 
-fn prepare_reply_bubbles(bubbles: &mut Vec<String>, workspace: Option<&Path>, images: &mut Vec<PathBuf>) {
+fn prepare_reply_bubbles(
+    bubbles: &mut Vec<String>,
+    workspace: Option<&Path>,
+    remote: bool,
+    scope: super::TurnGenerationScope,
+    images: &mut Vec<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) {
     use markdown::{ParseOptions, mdast::Node, to_mdast};
 
-    fn add_preview(url: &str, workspace: Option<&Path>, images: &mut Vec<PathBuf>) -> bool {
+    fn add_image_preview(
+        url: &str,
+        workspace: Option<&Path>,
+        remote: bool,
+        scope: super::TurnGenerationScope,
+        images: &mut Vec<PathBuf>,
+    ) -> bool {
+        if remote {
+            return false;
+        }
         let Some(path) = workspace
             .and_then(|workspace| crate::style::local_path(url, Some(workspace)))
             .filter(|path| super::is_image_path(path) && path.is_file() && super::cached_image_dimensions(path).is_some())
         else {
             return false;
         };
-        if !images.contains(&path) {
-            let duplicate = path.canonicalize().ok().is_some_and(|canonical| {
-                images.iter().any(|image| image.canonicalize().is_ok_and(|image| image == canonical))
-            });
-            if !duplicate {
-                images.push(path);
-            }
+        if super::contains_file_path(images, &path, false) {
+            return true;
         }
+        if !scope.produced_local_file(&path) {
+            return false;
+        }
+        images.push(path);
         true
+    }
+
+    fn add_file_card(
+        url: &str,
+        workspace: Option<&Path>,
+        remote: bool,
+        scope: super::TurnGenerationScope,
+        files: &mut Vec<PathBuf>,
+    ) {
+        if remote {
+            return;
+        }
+        if let Some(resolved) = crate::style::resolve_file_link(url, workspace, false)
+            && !resolved.has_line_anchor
+            && !super::is_image_path(&resolved.path)
+            && scope.produced_local_file(&resolved.path)
+        {
+            super::push_unique_file(files, resolved.path, false);
+        }
     }
 
     fn inspect(
         node: &Node,
         workspace: Option<&Path>,
+        remote: bool,
+        scope: super::TurnGenerationScope,
         images: &mut Vec<PathBuf>,
+        files: &mut Vec<PathBuf>,
         edits: &mut Vec<(Range<usize>, String)>,
     ) -> bool {
         match node {
             Node::Image(image) => {
-                let previewed = add_preview(&image.url, workspace, images);
+                let previewed = add_image_preview(&image.url, workspace, remote, scope, images);
                 let local = image.url.starts_with("file://")
                     || Path::new(&image.url).is_absolute()
                     || url::Url::parse(&image.url).is_err();
                 if (previewed || local) && let Some(position) = &image.position {
-                    // Show local images below the reply and keep readable alt text if the file is unavailable.
-                    let replacement = if previewed { "" } else { image.alt.trim() };
-                    edits.push((position.start.offset..position.end.offset, replacement.to_string()));
-                    return !replacement.is_empty();
+                    // Show images generated by this turn below the reply; turn
+                    // existing workspace images into clickable links instead of
+                    // dumping them as thumbnails, and keep alt text if missing.
+                    let replacement = if previewed {
+                        String::new()
+                    } else if !remote
+                        && let Some(existing) = workspace
+                            .and_then(|w| crate::style::local_path(&image.url, Some(w)))
+                            .filter(|p| p.is_file())
+                    {
+                        let label = if !image.alt.trim().is_empty() {
+                            image.alt.trim().to_string()
+                        } else {
+                            existing
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| image.url.clone())
+                        };
+                        format!("[{label}]({})", image.url)
+                    } else {
+                        image.alt.trim().to_string()
+                    };
+                    let visible = !replacement.is_empty();
+                    edits.push((position.start.offset..position.end.offset, replacement));
+                    return visible;
                 }
                 true
             }
@@ -2168,12 +2354,14 @@ fn prepare_reply_bubbles(bubbles: &mut Vec<String>, workspace: Option<&Path>, im
             Node::Break(_) | Node::Definition(_) | Node::FootnoteDefinition(_) => false,
             node => {
                 if let Node::Link(link) = node {
-                    add_preview(&link.url, workspace, images);
+                    if !add_image_preview(&link.url, workspace, remote, scope, images) {
+                        add_file_card(&link.url, workspace, remote, scope, files);
+                    }
                 }
                 let Some(children) = node.children() else { return true };
                 let mut visible = false;
                 for child in children {
-                    visible |= inspect(child, workspace, images, edits);
+                    visible |= inspect(child, workspace, remote, scope, images, files, edits);
                 }
                 visible
             }
@@ -2189,7 +2377,7 @@ fn prepare_reply_bubbles(bubbles: &mut Vec<String>, workspace: Option<&Path>, im
         }
         let Ok(root) = to_mdast(bubble, &ParseOptions::gfm()) else { return true };
         let mut edits = Vec::new();
-        if !inspect(&root, workspace, images, &mut edits) {
+        if !inspect(&root, workspace, remote, scope, images, files, &mut edits) {
             return false;
         }
         for (range, replacement) in edits.into_iter().rev() {
@@ -2234,16 +2422,19 @@ fn render_markdown_bubble(
     id: impl Into<ElementId>,
     segment: &str,
     in_row: bool,
-    local_workspace: Option<&Path>,
+    machine: Option<String>,
+    workspace: Option<&Path>,
+    panel: WeakEntity<AgentPanel>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
     let wide = needs_wide_bubble(segment);
-    let mut md = crate::style::markdown(id, super::normalize_message_bold(segment).into_owned(), cx)
-        .selectable(true);
-    if let Some(workspace) = local_workspace.map(Path::to_path_buf) {
-        md = md.on_link_click(move |url, _, _, cx| crate::style::open_link_from(url, Some(&workspace), cx));
-    }
+    let md = super::bind_markdown_links(
+        crate::style::markdown(id, super::normalize_message_bold(segment).into_owned(), cx).selectable(true),
+        panel,
+        machine,
+        workspace.map(Path::to_path_buf),
+    );
     div()
         .map(|this| {
             if wide {
@@ -2570,26 +2761,67 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let path = workspace.join("cute kitten.png");
         image::RgbImage::new(4, 3).save(&path).unwrap();
+        let doc = workspace.join("outline.md");
+        std::fs::write(&doc, "# Outline\n").unwrap();
+        let doc_url = url::Url::from_file_path(&doc).unwrap();
         let file_url = url::Url::from_file_path(&path).unwrap();
         let mut bubbles = vec![
             "   ".into(),
             "<!-- hidden -->".into(),
             "Here it is.".into(),
             "![Kitten](cute%20kitten.png)".into(),
-            format!("Saved as [cute kitten.png]({file_url})."),
+            format!("Saved as [cute kitten.png]({file_url}) and [outline.md]({doc_url})."),
+            format!("Line ref [outline.md:1]({doc_url}#L1)."),
             "![Missing preview](missing.png)".into(),
             "![](missing.png)".into(),
             "`![code](cute%20kitten.png)`".into(),
         ];
         let mut images = Vec::new();
-        prepare_reply_bubbles(&mut bubbles, Some(&workspace), &mut images);
-        std::fs::remove_dir_all(&workspace).unwrap();
-        assert_eq!(images, [path]);
+        let mut files = Vec::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let generated_scope = super::super::TurnGenerationScope {
+            has_mutating_tool: true,
+            window: Some((now.saturating_sub(10), now + 10)),
+        };
+        prepare_reply_bubbles(&mut bubbles, Some(&workspace), false, generated_scope, &mut images, &mut files);
+        assert_eq!(images, [path.clone()]);
+        assert_eq!(files, [doc.clone()]);
         assert_eq!(bubbles, [
             "Here it is.".to_string(),
-            format!("Saved as [cute kitten.png]({file_url})."),
+            format!("Saved as [cute kitten.png]({file_url}) and [outline.md]({doc_url})."),
+            format!("Line ref [outline.md:1]({doc_url}#L1)."),
             "Missing preview".into(),
             "`![code](cute%20kitten.png)`".into(),
+        ]);
+
+        // Read-only turn (or files outside this turn's window) must NOT turn
+        // existing workspace images or files into cards/thumbnails.
+        let mut readonly_bubbles = vec![
+            format!("[outline.md]({doc_url}) explains the project."),
+            format!("Also see [cute kitten.png]({file_url})."),
+            "![Kitten](cute%20kitten.png)".into(),
+        ];
+        let mut readonly_images = Vec::new();
+        let mut readonly_files = Vec::new();
+        let readonly_scope = super::super::TurnGenerationScope::default();
+        prepare_reply_bubbles(
+            &mut readonly_bubbles,
+            Some(&workspace),
+            false,
+            readonly_scope,
+            &mut readonly_images,
+            &mut readonly_files,
+        );
+        std::fs::remove_dir_all(&workspace).unwrap();
+        assert!(readonly_images.is_empty());
+        assert!(readonly_files.is_empty());
+        assert_eq!(readonly_bubbles, [
+            format!("[outline.md]({doc_url}) explains the project."),
+            format!("Also see [cute kitten.png]({file_url})."),
+            "[Kitten](cute%20kitten.png)".to_string(),
         ]);
     }
 

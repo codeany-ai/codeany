@@ -404,10 +404,15 @@ pub async fn server_url() -> Result<String> {
             };
             let token = token.clone();
             tokio::spawn(async move {
-                let check = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                             resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                let is_browser = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let is_browser_flag = is_browser.clone();
+                let check = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                  resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
                     let ok = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == format!("token={token}")));
                     if ok {
+                        if req.uri().path() == "/browser" {
+                            is_browser_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         Ok(resp)
                     } else {
                         let mut refused = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(None);
@@ -416,7 +421,11 @@ pub async fn server_url() -> Result<String> {
                     }
                 };
                 if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
-                    serve(ws).await;
+                    if is_browser.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::browser_host::serve(ws).await;
+                    } else {
+                        serve(ws).await;
+                    }
                 }
             });
         }

@@ -1186,6 +1186,7 @@ async fn local_service_url(service: &str) -> Result<String> {
         crate::remote::SERVICE => Ok(local_endpoint().await?.url()),
         crate::sync::SERVICE => crate::sync::server_url().await,
         crate::pty_host::SERVICE => crate::pty_host::server_url().await,
+        crate::browser_host::SERVICE => crate::browser_host::server_url().await,
         _ => bail!("unknown CodeAny service"),
     }
 }
@@ -1196,7 +1197,16 @@ async fn local_service_url(service: &str) -> Result<String> {
 pub async fn desktop_request(method: &str, params: Value) -> Result<Value> {
     anyhow::ensure!(method == "backend.open", "unknown desktop backend request");
     let service = params["service"].as_str().context("a service is required")?;
-    anyhow::ensure!(matches!(service, crate::remote::SERVICE | crate::sync::SERVICE | crate::pty_host::SERVICE), "unknown CodeAny service");
+    anyhow::ensure!(
+        matches!(
+            service,
+            crate::remote::SERVICE
+                | crate::sync::SERVICE
+                | crate::pty_host::SERVICE
+                | crate::browser_host::SERVICE
+        ),
+        "unknown CodeAny service"
+    );
     let Some(machine) = params["machine"].as_str() else {
         return Ok(json!(local_service_url(service).await?));
     };

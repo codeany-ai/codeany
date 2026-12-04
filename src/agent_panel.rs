@@ -192,7 +192,8 @@ pub(crate) enum BotModelState {
 }
 
 pub enum AgentPanelEvent {
-    OpenFile(PathBuf),
+    OpenFile { machine: Option<String>, path: PathBuf },
+    OpenUrl { machine: Option<String>, url: String },
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
     TurnFinished,
@@ -214,6 +215,12 @@ pub enum AgentPanelEvent {
     OpenOverviewModelPicker,
     #[cfg(feature = "artifacts")]
     OpenArtifacts,
+}
+
+#[derive(Clone, Debug)]
+enum RemoteLookup<T> {
+    Pending,
+    Ready(T),
 }
 
 pub struct AgentPanel {
@@ -329,6 +336,15 @@ pub struct AgentPanel {
     group_shown: Option<(u64, usize, usize)>,
     group_follow: bool,
     collapsed_peer_cards: HashSet<String>,
+    /// Cached default workspace directory for `(machine, bot_id)` on remote devices.
+    remote_bot_workspaces: RefCell<HashMap<(String, String), RemoteLookup<Option<PathBuf>>>>,
+    /// Cached remote file modification times (Unix seconds) for `(machine, path)`.
+    remote_file_mtimes: RefCell<HashMap<(String, PathBuf), RemoteLookup<Option<u64>>>>,
+    /// Cached local preview paths for remote generated images `(machine, remote_path)`.
+    remote_image_previews: RefCell<HashMap<(String, PathBuf), RemoteLookup<Option<PathBuf>>>>,
+    /// Bumped whenever an async remote workspace or mtime lookup completes so
+    /// virtualized remote chat rows re-measure.
+    remote_probe_rev: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -545,6 +561,10 @@ impl AgentPanel {
             group_shown: None,
             group_follow: true,
             collapsed_peer_cards: HashSet::new(),
+            remote_bot_workspaces: RefCell::new(HashMap::new()),
+            remote_file_mtimes: RefCell::new(HashMap::new()),
+            remote_image_previews: RefCell::new(HashMap::new()),
+            remote_probe_rev: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -1669,7 +1689,13 @@ impl AgentPanel {
     /// What changed in the shared state, for this window.
     fn on_hub_event(&mut self, _: &Entity<Hub>, event: &HubEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            HubEvent::TurnFinished => cx.emit(AgentPanelEvent::TurnFinished),
+            HubEvent::TurnFinished => {
+                // Re-probe remote file mtimes and inline image previews on the
+                // next render so newly generated/overwritten remote files update.
+                self.remote_file_mtimes.borrow_mut().clear();
+                self.remote_image_previews.borrow_mut().clear();
+                cx.emit(AgentPanelEvent::TurnFinished);
+            }
             HubEvent::ThreadChanged(id) => {
                 if self.active == Some(*id) {
                     self.follow_to_bottom();
@@ -2163,7 +2189,7 @@ impl AgentPanel {
             previous_step = Some(step);
             let element = match block {
                 Block::Single(ix) => self.render_item(thread_id, ix, &items[ix], live_tail_ix == Some(ix), cx),
-                Block::Gallery(ixs) => self.render_gallery(items, &ixs, cx),
+                Block::Gallery(ixs) => self.render_gallery(thread_id, items, &ixs, cx),
                 Block::Group(ixs) => {
                     let key = (thread_id, ixs[0]);
                     let has_running = ixs.iter().any(|&ix| {
@@ -2183,9 +2209,11 @@ impl AgentPanel {
 
     /// Images generated in a row: one heading, the pictures side by side,
     /// wrapping when the panel is narrow. A click opens one full size.
-    fn render_gallery(&self, items: &[ChatItem], ixs: &[usize], cx: &mut Context<Self>) -> AnyElement {
+    fn render_gallery(&self, thread_id: u64, items: &[ChatItem], ixs: &[usize], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        let (machine, _) = self.thread_location(thread_id);
         let images: Vec<PathBuf> = ixs.iter().flat_map(|&ix| generated_images(&items[ix])).collect();
+        let resolved = self.resolve_attachment_items(&images, machine.as_deref(), cx);
         let label = match images.len() {
             1 => t("Generated image").to_string(),
             n => tf("Generated {n} images", &[("n", n.to_string())]),
@@ -2206,12 +2234,14 @@ impl AgentPanel {
                     .child(Icon::new(IconName::Image).size(ICON))
                     .child(label),
             )
-            .child(render_message_attachments(
+            .child(render_attachment_items(
                 "gallery-image",
                 ixs[0],
-                &images,
+                &resolved,
                 false,
                 (380., 300.),
+                machine,
+                cx.entity().downgrade(),
                 &theme,
             ))
             .into_any_element()
@@ -4028,7 +4058,8 @@ impl AgentPanel {
             .map(|(n, turn)| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 let live = n == last && running && turn.end.is_none();
-                (n, turn.user, live, turn.end, turn.ms).hash(&mut h);
+                let probe_rev = if thread.machine.is_some() { self.remote_probe_rev } else { 0 };
+                (n, turn.user, live, turn.end, turn.ms, probe_rev).hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
                     (ix, std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
@@ -4179,7 +4210,374 @@ impl AgentPanel {
             }
             row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, false, cx));
         }
+        // Show file cards and image previews ONLY for files/images actually
+        // generated or written during this turn — never for existing workspace
+        // files merely read or referenced in the reply.
+        let (machine, workspace) = self.thread_location(thread.id);
+        let remote = machine.is_some();
+        let end_at = turn.end.and_then(|ix| match thread.items.get(ix) {
+            Some(ChatItem::TurnEnd { at, .. }) => *at,
+            _ => None,
+        });
+        let scope = TurnGenerationScope::from_turn(&thread.items, &turn.work, end_at, turn.ms, live);
+        let mut deliverables = Vec::new();
+        let mut gallery_images = Vec::new();
+        for &ix in &turn.work {
+            if let Some(item) = thread.items.get(ix) {
+                collect_written_file_from_item(item, workspace.as_deref(), remote, true, &mut deliverables);
+                gallery_images.extend(generated_images(item));
+            }
+        }
+        let mut script_images: Vec<AttachmentItem> = Vec::new();
+        if scope.has_mutating_tool {
+            if !remote {
+                let mut local_imgs = Vec::new();
+                for &ix in &turn.visible {
+                    if let Some(ChatItem::Assistant(text)) = thread.items.get(ix) {
+                        let text = without_control_lines(text);
+                        extract_generated_links(
+                            &text,
+                            workspace.as_deref(),
+                            scope,
+                            &mut local_imgs,
+                            &mut deliverables,
+                        );
+                    }
+                }
+                local_imgs.retain(|p| !contains_file_path(&gallery_images, p, false));
+                script_images.extend(local_imgs.into_iter().map(AttachmentItem::same));
+            } else if let Some(ref device) = machine {
+                let visible_texts: Vec<String> = turn
+                    .visible
+                    .iter()
+                    .filter_map(|&ix| match thread.items.get(ix) {
+                        Some(ChatItem::Assistant(text)) => Some(without_control_lines(text).into_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                let refs: Vec<&str> = visible_texts.iter().map(String::as_str).collect();
+                self.collect_remote_generated_files(
+                    device,
+                    workspace.as_deref(),
+                    &refs,
+                    scope,
+                    &mut script_images,
+                    &mut deliverables,
+                    cx,
+                );
+                script_images.retain(|item| !contains_file_path(&gallery_images, &item.target, true));
+            }
+        }
+        let card_key = turn.visible.last().copied().or_else(|| turn.work.last().copied()).unwrap_or(0);
+        if !script_images.is_empty() {
+            row = row.child(
+                div().mt(layout::SPACE_3).child(render_attachment_items(
+                    "turn-generated-image",
+                    card_key,
+                    &script_images,
+                    false,
+                    (360., 260.),
+                    machine.clone(),
+                    cx.entity().downgrade(),
+                    &theme,
+                )),
+            );
+        }
+        if !deliverables.is_empty() {
+            row = row.child(
+                div().mt(layout::SPACE_3).child(render_file_cards(
+                    "turn-file-card",
+                    card_key,
+                    &deliverables,
+                    machine,
+                    workspace.as_deref(),
+                    cx.entity().downgrade(),
+                    &theme,
+                )),
+            );
+        }
         row
+    }
+
+    fn cached_remote_bot_workspace(&self, machine: &str, bot: &str) -> Option<PathBuf> {
+        match self
+            .remote_bot_workspaces
+            .borrow()
+            .get(&(machine.to_string(), bot.to_string()))
+        {
+            Some(RemoteLookup::Ready(dir)) => dir.clone(),
+            _ => None,
+        }
+    }
+
+    /// Return the cached default workspace for a remote bot, kicking off an
+    /// async lookup via `agl_bridge` on first access.
+    pub(super) fn resolve_remote_bot_workspace(
+        &self,
+        machine: &str,
+        bot: &str,
+        cx: &Context<Self>,
+    ) -> Option<PathBuf> {
+        let key = (machine.to_string(), bot.to_string());
+        if let Some(entry) = self.remote_bot_workspaces.borrow().get(&key) {
+            return match entry {
+                RemoteLookup::Ready(dir) => dir.clone(),
+                RemoteLookup::Pending => None,
+            };
+        }
+        self.remote_bot_workspaces
+            .borrow_mut()
+            .insert(key.clone(), RemoteLookup::Pending);
+        let machine_owned = machine.to_string();
+        let bot_owned = bot.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = agl_bridge::backend(Some(&machine_owned))
+                .bot_workspace(&bot_owned)
+                .await
+                .ok();
+            this.update(cx, |this, cx| {
+                this.remote_bot_workspaces
+                    .borrow_mut()
+                    .insert(key, RemoteLookup::Ready(result));
+                this.remote_probe_rev = this.remote_probe_rev.wrapping_add(1);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        None
+    }
+
+    /// Resolve message attachment paths for rendering: local paths (including
+    /// pending uploads before sending) render directly; remote image paths that
+    /// only exist on `machine` are fetched into the local preview cache so
+    /// thumbnails display cleanly while clicks still target the remote file.
+    pub(super) fn resolve_attachment_items(
+        &self,
+        paths: &[PathBuf],
+        machine: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Vec<AttachmentItem> {
+        let mut items = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(device) = machine
+                && is_image_path(path)
+                && !path.is_file()
+            {
+                if let Some(cached) = self.resolve_remote_image_preview(device, path, cx) {
+                    items.push(AttachmentItem {
+                        display: cached,
+                        target: path.clone(),
+                    });
+                } else {
+                    items.push(AttachmentItem {
+                        display: PathBuf::new(),
+                        target: path.clone(),
+                    });
+                }
+            } else {
+                items.push(AttachmentItem::same(path.clone()));
+            }
+        }
+        items
+    }
+
+    /// Resolve a remote image path into a locally cached temp file so chat
+    /// bubbles can render remote generated images (such as QR codes) inline.
+    pub(super) fn resolve_remote_image_preview(
+        &self,
+        machine: &str,
+        remote_path: &std::path::Path,
+        cx: &Context<Self>,
+    ) -> Option<PathBuf> {
+        let key = (machine.to_string(), remote_path.to_path_buf());
+        if let Some(entry) = self.remote_image_previews.borrow().get(&key) {
+            return match entry {
+                RemoteLookup::Ready(local) => local.clone(),
+                RemoteLookup::Pending => None,
+            };
+        }
+        self.remote_image_previews
+            .borrow_mut()
+            .insert(key.clone(), RemoteLookup::Pending);
+        let machine_owned = machine.to_string();
+        let path_owned = remote_path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let cached = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::surfaces::preview::fetch_remote_image_to_cache(&machine_owned, &path_owned)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.remote_image_previews
+                    .borrow_mut()
+                    .insert(key, RemoteLookup::Ready(cached));
+                this.remote_probe_rev = this.remote_probe_rev.wrapping_add(1);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        None
+    }
+
+    /// Check linked files in a remote mutating turn against cached remote
+    /// mtimes, spawning one batched background `stat` probe for uncached paths.
+    /// Remote generated images are fetched to local cache for inline display;
+    /// non-image files (and images still downloading) appear as file cards.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_remote_generated_files(
+        &self,
+        machine: &str,
+        workspace: Option<&std::path::Path>,
+        texts: &[&str],
+        scope: TurnGenerationScope,
+        images_out: &mut Vec<AttachmentItem>,
+        files_out: &mut Vec<PathBuf>,
+        cx: &Context<Self>,
+    ) {
+        if !scope.has_mutating_tool || scope.window.is_none() {
+            return;
+        }
+        let mut candidates = Vec::new();
+        for text in texts {
+            extract_remote_link_candidates(text, workspace, &mut candidates);
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut to_probe = Vec::new();
+        let mut confirmed_images = Vec::new();
+        {
+            let mut cache = self.remote_file_mtimes.borrow_mut();
+            for path in candidates {
+                if contains_file_path(files_out, &path, true)
+                    || images_out.iter().any(|item| item.target == path)
+                {
+                    continue;
+                }
+                let key = (machine.to_string(), path.clone());
+                match cache.get(&key) {
+                    Some(RemoteLookup::Ready(Some(mtime))) => {
+                        if scope.matches_mtime(*mtime) {
+                            if is_image_path(&path) {
+                                confirmed_images.push(path);
+                            } else {
+                                push_unique_file(files_out, path, true);
+                            }
+                        }
+                    }
+                    Some(RemoteLookup::Ready(None)) | Some(RemoteLookup::Pending) => {}
+                    None => {
+                        cache.insert(key, RemoteLookup::Pending);
+                        to_probe.push(path);
+                    }
+                }
+            }
+        }
+        for remote_img in confirmed_images {
+            if let Some(local_cached) = self.resolve_remote_image_preview(machine, &remote_img, cx) {
+                if !images_out.iter().any(|item| item.target == remote_img) {
+                    images_out.push(AttachmentItem {
+                        display: local_cached,
+                        target: remote_img,
+                    });
+                }
+            } else {
+                // Keep a clickable card while the remote image downloads (or if too large).
+                push_unique_file(files_out, remote_img, true);
+            }
+        }
+        if to_probe.is_empty() {
+            return;
+        }
+        let machine_owned = machine.to_string();
+        cx.spawn(async move |this, cx| {
+            let probed = cx
+                .background_executor()
+                .spawn({
+                    let machine = machine_owned.clone();
+                    let paths = to_probe.clone();
+                    async move { probe_remote_mtimes(&machine, &paths) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                {
+                    let mut cache = this.remote_file_mtimes.borrow_mut();
+                    for (path, mtime) in to_probe.into_iter().zip(probed) {
+                        cache.insert((machine_owned.clone(), path), RemoteLookup::Ready(mtime));
+                    }
+                }
+                this.remote_probe_rev = this.remote_probe_rev.wrapping_add(1);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The device and working folder for `thread_id`, handling project
+    /// worktrees, remote threads, bot chats, and member threads.
+    pub(super) fn thread_location(&self, thread_id: u64) -> (Option<String>, Option<PathBuf>) {
+        let shared = self.s();
+        let Some(thread) = shared.thread(thread_id) else {
+            return (self.machine.clone(), self.project.clone());
+        };
+        let machine = thread.machine.clone();
+        let dir = if let Some(chat_id) = thread.member_of {
+            let chat = shared.thread(chat_id);
+            match &thread.project {
+                Some(project) => Some(
+                    thread
+                        .worktree
+                        .as_ref()
+                        .map_or_else(|| project.clone(), |w| w.dir_for(project)),
+                ),
+                None => chat.and_then(|c| {
+                    if machine.is_none() {
+                        c.chat_workspace()
+                    } else {
+                        c.group
+                            .as_ref()
+                            .and_then(|g| g.folder.clone())
+                            .or_else(|| c.project.clone())
+                            .or_else(|| {
+                                let m = machine.as_deref()?;
+                                let bot = c.bot.as_deref()?;
+                                self.cached_remote_bot_workspace(m, bot)
+                            })
+                    }
+                }),
+            }
+        } else if thread.group.is_some() {
+            if machine.is_none() {
+                thread.chat_workspace()
+            } else {
+                thread
+                    .group
+                    .as_ref()
+                    .and_then(|g| g.folder.clone())
+                    .or_else(|| thread.project.clone())
+                    .or_else(|| {
+                        let m = machine.as_deref()?;
+                        let bot = thread.bot.as_deref()?;
+                        self.cached_remote_bot_workspace(m, bot)
+                    })
+            }
+        } else {
+            thread
+                .project
+                .as_ref()
+                .map(|project| {
+                    thread
+                        .worktree
+                        .as_ref()
+                        .map_or_else(|| project.clone(), |w| w.dir_for(project))
+                })
+                .or_else(|| (machine.is_none()).then(|| self.project.clone()).flatten())
+        };
+        (machine, dir)
     }
 
     fn request_remote_thread(&self, id: u64, force_touch: bool) {
@@ -4440,12 +4838,16 @@ impl AgentPanel {
                     )
                 })
                 .when(!message.images.is_empty(), |this| {
-                    this.child(render_message_attachments(
+                    let (machine, _) = self.thread_location(thread_id);
+                    let resolved = self.resolve_attachment_items(&message.images, machine.as_deref(), cx);
+                    this.child(render_attachment_items(
                         "user-image",
                         ix,
-                        &message.images,
+                        &resolved,
                         true,
                         (360., 260.),
+                        machine,
+                        cx.entity().downgrade(),
                         &theme,
                     ))
                 })
@@ -4520,19 +4922,25 @@ impl AgentPanel {
                 if text.trim().is_empty() {
                     return div().into_any_element();
                 }
+                let (machine, workspace) = self.thread_location(thread_id);
+                let panel = cx.entity().downgrade();
+                let md = bind_markdown_links(
+                    crate::style::markdown(
+                        ("msg", ix),
+                        normalize_message_bold(&text).into_owned(),
+                        cx,
+                    )
+                    .selectable(true),
+                    panel,
+                    machine,
+                    workspace,
+                );
                 div()
                     .w_full()
                     .min_w_0()
                     .text_size(TEXT)
                     .line_height(relative(1.6))
-                    .child(
-                        crate::style::markdown(
-                            ("msg", ix),
-                            normalize_message_bold(&text).into_owned(),
-                            cx,
-                        )
-                        .selectable(true),
-                    )
+                    .child(md)
                     .into_any_element()
             }
             ChatItem::Thinking(text) => {
@@ -4601,8 +5009,8 @@ impl AgentPanel {
                 let running = *status == ToolStatus::Running;
                 let shared = self.s();
                 let on = shared.thread(thread_id);
-                // Files on another machine are not ones to open here.
-                let remote = on.is_some_and(|t| t.machine.is_some());
+                let machine = on.and_then(|t| t.machine.clone());
+                let remote = machine.is_some();
                 let member_root = on.and_then(|member| {
                     let chat = shared.thread(member.member_of?)?;
                     match &member.project {
@@ -4626,12 +5034,19 @@ impl AgentPanel {
                         .flatten()
                         .map(PathBuf::from)
                 });
-                let path = inferred_path.as_ref().filter(|_| !remote).map(|p| {
-                    member_root.as_ref().map_or_else(|| p.clone(), |root| root.join(p))
+                let path = inferred_path.as_ref().map(|p| {
+                    if p.is_absolute() {
+                        p.clone()
+                    } else if let Some(root) = base {
+                        root.join(p)
+                    } else {
+                        p.clone()
+                    }
                 });
                 let generated = canonical_title == "Generate image";
                 let images = if generated { generated_images(item) } else { images.clone() };
                 let shots = images.len();
+                let tool_machine = machine.clone();
                 div()
                     .min_w_0()
                     .flex()
@@ -4654,8 +5069,12 @@ impl AgentPanel {
                             })
                             .when(!has_output && path.is_some(), |this| {
                                 let path = path.clone().unwrap();
+                                let machine = tool_machine.clone();
                                 this.on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(AgentPanelEvent::OpenFile(path.clone()))
+                                    cx.emit(AgentPanelEvent::OpenFile {
+                                        machine: machine.clone(),
+                                        path: path.clone(),
+                                    })
                                 }))
                             })
                             .child(Icon::new(icon).size(ICON).flex_none())
@@ -4720,14 +5139,20 @@ impl AgentPanel {
                         )
                     })
                     .when((expanded || generated) && !images.is_empty(), |this| {
+                        let img_panel = cx.entity().downgrade();
+                        let img_machine = machine.clone();
+                        let resolved_images = self.resolve_attachment_items(&images, machine.as_deref(), cx);
                         this.child(
                             div()
                                 .my_1()
                                 .flex()
                                 .flex_wrap()
                                 .gap(layout::SPACE_2)
-                                .children(images.into_iter().enumerate().map(|(n, path)| {
-                                    let open_path = path.clone();
+                                .children(resolved_images.into_iter().enumerate().map(|(n, item)| {
+                                    let open_path = item.target.clone();
+                                    let panel = img_panel.clone();
+                                    let machine = img_machine.clone();
+                                    let has_pixels = is_image_path(&item.display);
                                     div()
                                         .id(("tool-image", ix * 64 + n))
                                         .max_w(px(360.))
@@ -4736,12 +5161,29 @@ impl AgentPanel {
                                         .border_1()
                                         .border_color(theme.border)
                                         .cursor_pointer()
-                                        .child(
-                                            img(path)
-                                                .max_w(px(360.))
-                                                .max_h(px(if generated { 360. } else { 220. })),
-                                        )
-                                        .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                                        .when(has_pixels, |el| {
+                                            el.child(
+                                                img(item.display.clone())
+                                                    .max_w(px(360.))
+                                                    .max_h(px(if generated { 360. } else { 220. })),
+                                            )
+                                        })
+                                        .when(!has_pixels, |el| {
+                                            el.h(px(32.))
+                                                .px(px(10.))
+                                                .bg(theme.secondary)
+                                                .flex()
+                                                .items_center()
+                                                .child(file_label(&item.target, &theme))
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = panel.update(cx, |_, cx| {
+                                                cx.emit(AgentPanelEvent::OpenFile {
+                                                    machine: machine.clone(),
+                                                    path: open_path.clone(),
+                                                });
+                                            });
+                                        })
                                 })),
                         )
                     })
@@ -6612,28 +7054,681 @@ fn fit_image_dimensions(dims: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) 
     ((w * scale).round().max(24.), (h * scale).round().max(24.))
 }
 
+/// Wire Markdown links so:
+/// - local or remote file links open in the right-hand Preview surface;
+/// - local directories reveal in Finder / File Explorer;
+/// - web links from a remote device (or localhost) open in the right-hand
+///   Browser surface backed by that device;
+/// - other local web URLs open in the system browser.
+pub(super) fn bind_markdown_links(
+    md: gpui_kit::component::text::TextView,
+    panel: WeakEntity<AgentPanel>,
+    machine: Option<String>,
+    workspace: Option<PathBuf>,
+) -> gpui_kit::component::text::TextView {
+    let remote = machine.is_some();
+    md.on_link_click(move |url, _, _, cx| {
+        if let Some(resolved) = crate::style::resolve_file_link(url, workspace.as_deref(), remote) {
+            let _ = panel.update(cx, |_, cx| {
+                cx.emit(AgentPanelEvent::OpenFile {
+                    machine: machine.clone(),
+                    path: resolved.path.clone(),
+                });
+            });
+        } else if !remote && let Some(path) = crate::style::local_path(url, workspace.as_deref()) {
+            cx.reveal_path(&path);
+        } else if is_web_url(url) && (remote || is_loopback_url(url)) {
+            let _ = panel.update(cx, |_, cx| {
+                cx.emit(AgentPanelEvent::OpenUrl {
+                    machine: machine.clone(),
+                    url: url.to_string(),
+                });
+            });
+        } else {
+            cx.open_url(url);
+        }
+    })
+}
+
+fn is_web_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+}
+
+pub(super) fn contains_file_path(list: &[PathBuf], candidate: &std::path::Path, remote: bool) -> bool {
+    if list.iter().any(|existing| existing == candidate) {
+        return true;
+    }
+    if !remote
+        && let Ok(canon) = candidate.canonicalize()
+    {
+        return list.iter().any(|existing| existing.canonicalize().is_ok_and(|c| c == canon));
+    }
+    false
+}
+
+pub(super) fn push_unique_file(list: &mut Vec<PathBuf>, candidate: PathBuf, remote: bool) {
+    if !contains_file_path(list, &candidate, remote) {
+        list.push(candidate);
+    }
+}
+
+/// Evidence for whether a local file or image linked in a reply was actually
+/// generated by the current turn (rather than an existing workspace file merely
+/// read or mentioned).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TurnGenerationScope {
+    /// Whether this turn executed a completed tool capable of creating or
+    /// writing files (e.g. a non-read-only shell `Run` or custom generator).
+    pub has_mutating_tool: bool,
+    /// Inclusive Unix-second timestamp window `[start, end]` for files written
+    /// during this turn.
+    pub window: Option<(u64, u64)>,
+}
+
+impl TurnGenerationScope {
+    pub(super) fn from_slice(
+        slice: &[ChatItem],
+        end_at: Option<u64>,
+        duration_ms: Option<u64>,
+        live: bool,
+    ) -> Self {
+        let has_mutating_tool = slice.iter().any(is_mutating_tool_item);
+        let window = turn_time_window(end_at, duration_ms, live);
+        Self {
+            has_mutating_tool,
+            window,
+        }
+    }
+
+    fn from_turn(
+        items: &[ChatItem],
+        work_ixs: &[usize],
+        end_at: Option<u64>,
+        duration_ms: Option<u64>,
+        live: bool,
+    ) -> Self {
+        let has_mutating_tool = work_ixs
+            .iter()
+            .filter_map(|&ix| items.get(ix))
+            .any(is_mutating_tool_item);
+        let window = turn_time_window(end_at, duration_ms, live);
+        Self {
+            has_mutating_tool,
+            window,
+        }
+    }
+
+    pub(super) fn matches_mtime(&self, secs: u64) -> bool {
+        let Some((start, end)) = self.window else {
+            return false;
+        };
+        self.has_mutating_tool && secs >= start && secs <= end
+    }
+
+    /// True only when this turn ran a mutating tool AND `path` is an existing
+    /// local file whose modification time falls inside this turn's time window.
+    pub(super) fn produced_local_file(&self, path: &std::path::Path) -> bool {
+        if !self.has_mutating_tool || self.window.is_none() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        let Ok(secs) = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+        else {
+            return false;
+        };
+        self.matches_mtime(secs)
+    }
+}
+
+fn turn_time_window(end_at: Option<u64>, duration_ms: Option<u64>, live: bool) -> Option<(u64, u64)> {
+    if let Some(end_secs) = end_at {
+        // Round duration up to whole seconds + 1s for filesystem timestamp granularity.
+        let dur_secs = duration_ms.map(|ms| ms.div_ceil(1000)).unwrap_or(60);
+        let start = end_secs.saturating_sub(dur_secs.saturating_add(1));
+        let end = end_secs.saturating_add(2);
+        return Some((start, end));
+    }
+    if live {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        return Some((now.saturating_sub(300), now.saturating_add(5)));
+    }
+    None
+}
+
+fn is_readonly_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Redirections, subshells writing files, or `tee` can create files.
+    if trimmed.contains('>') || trimmed.contains("| tee") || trimmed.contains("|tee") {
+        return false;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "ls" | "ll"
+            | "la"
+            | "dir"
+            | "cat"
+            | "type"
+            | "get-content"
+            | "get-childitem"
+            | "select-string"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "wc"
+            | "stat"
+            | "file"
+            | "pwd"
+            | "find"
+            | "fd"
+            | "rg"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "tree"
+            | "du"
+            | "df"
+            | "which"
+            | "where"
+            | "whoami"
+            | "open"
+            | "xdg-open"
+            | "explorer"
+            | "explorer.exe"
+            | "start"
+    )
+}
+
+fn is_mutating_tool_item(item: &ChatItem) -> bool {
+    let ChatItem::Tool {
+        title,
+        detail,
+        status,
+        ..
+    } = item
+    else {
+        return false;
+    };
+    if *status != ToolStatus::Done {
+        return false;
+    }
+    let (canonical_title, canonical_detail) = canonical_tool(title, detail.as_deref());
+    match canonical_title {
+        "Read" | "Search" | "View image" | "Web" | "Update todos" => false,
+        "Run" => !canonical_detail.is_some_and(is_readonly_shell_command),
+        _ => true,
+    }
+}
+
+/// Images explicitly produced by a completed tool (excluding read/view/observation tools).
+pub(super) fn generated_tool_images(item: &ChatItem) -> Vec<PathBuf> {
+    let ChatItem::Tool {
+        title,
+        detail,
+        images,
+        status,
+        ..
+    } = item
+    else {
+        return Vec::new();
+    };
+    if *status != ToolStatus::Done {
+        return Vec::new();
+    }
+    let (canonical_title, _) = canonical_tool(title, detail.as_deref());
+    if canonical_title == "Generate image" {
+        return generated_images(item);
+    }
+    if matches!(
+        canonical_title,
+        "Read" | "View image" | "Search" | "Web" | "Computer" | "Browser" | "Update todos"
+    ) {
+        return Vec::new();
+    }
+    images.clone()
+}
+
+/// Extract local images and files linked in Markdown ONLY when `scope` confirms
+/// they were created/modified during this turn.
+fn extract_generated_links(
+    text: &str,
+    workspace: Option<&std::path::Path>,
+    scope: TurnGenerationScope,
+    images_out: &mut Vec<PathBuf>,
+    files_out: &mut Vec<PathBuf>,
+) {
+    use markdown::{ParseOptions, mdast::Node, to_mdast};
+
+    fn walk(
+        node: &Node,
+        workspace: Option<&std::path::Path>,
+        scope: TurnGenerationScope,
+        images_out: &mut Vec<PathBuf>,
+        files_out: &mut Vec<PathBuf>,
+    ) {
+        match node {
+            Node::Image(image) => {
+                if let Some(resolved) = crate::style::resolve_file_link(&image.url, workspace, false)
+                    && is_image_path(&resolved.path)
+                    && scope.produced_local_file(&resolved.path)
+                    && cached_image_dimensions(&resolved.path).is_some()
+                {
+                    push_unique_file(images_out, resolved.path, false);
+                }
+            }
+            Node::Link(link) => {
+                if let Some(resolved) = crate::style::resolve_file_link(&link.url, workspace, false)
+                    && !resolved.has_line_anchor
+                    && scope.produced_local_file(&resolved.path)
+                {
+                    if is_image_path(&resolved.path) {
+                        if cached_image_dimensions(&resolved.path).is_some() {
+                            push_unique_file(images_out, resolved.path, false);
+                        }
+                    } else {
+                        push_unique_file(files_out, resolved.path, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                walk(child, workspace, scope, images_out, files_out);
+            }
+        }
+    }
+
+    if !text.contains('[') {
+        return;
+    }
+    let Ok(root) = to_mdast(text, &ParseOptions::gfm()) else {
+        return;
+    };
+    walk(&root, workspace, scope, images_out, files_out);
+}
+
+/// Extract non-line-anchored file link candidates from Markdown text on a
+/// remote device so they can be batch-probed for mtime against `TurnGenerationScope`.
+fn extract_remote_link_candidates(
+    text: &str,
+    workspace: Option<&std::path::Path>,
+    out: &mut Vec<PathBuf>,
+) {
+    use markdown::{ParseOptions, mdast::Node, to_mdast};
+
+    fn walk(node: &Node, workspace: Option<&std::path::Path>, out: &mut Vec<PathBuf>) {
+        match node {
+            Node::Image(image) => {
+                if let Some(resolved) = crate::style::resolve_file_link(&image.url, workspace, true) {
+                    push_unique_file(out, resolved.path, true);
+                }
+            }
+            Node::Link(link) => {
+                if let Some(resolved) = crate::style::resolve_file_link(&link.url, workspace, true)
+                    && !resolved.has_line_anchor
+                {
+                    push_unique_file(out, resolved.path, true);
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                walk(child, workspace, out);
+            }
+        }
+    }
+
+    if !text.contains('[') {
+        return;
+    }
+    let Ok(root) = to_mdast(text, &ParseOptions::gfm()) else {
+        return;
+    };
+    walk(&root, workspace, out);
+}
+
+/// Probe modification times (Unix seconds) for a batch of remote paths in one
+/// round-trip. Supports macOS, Linux, and Windows remote hosts.
+fn probe_remote_mtimes(machine: &str, paths: &[PathBuf]) -> Vec<Option<u64>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let cwd = paths[0].parent().unwrap_or(std::path::Path::new("/"));
+    let path_strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+
+    // POSIX (macOS + Linux): pass paths as positional args so spaces/quotes need no escaping.
+    let mut posix_argv: Vec<&str> = vec![
+        "sh",
+        "-c",
+        "for p in \"$@\"; do if [ -f \"$p\" ]; then stat -f %m -- \"$p\" 2>/dev/null || stat -c %Y -- \"$p\" 2>/dev/null || echo \"\"; else echo \"\"; fi; done",
+        "_",
+    ];
+    posix_argv.extend(path_strs.iter().map(String::as_str));
+    if let Ok(out) = crate::exec::run(Some(machine), cwd, &posix_argv, &[])
+        && out.ok()
+    {
+        return parse_mtime_lines(&out.stdout, paths.len());
+    }
+
+    // Windows remote host fallback via PowerShell.
+    let ps_script = "$args | ForEach-Object { if (Test-Path -LiteralPath $_ -PathType Leaf) { [DateTimeOffset]::new((Get-Item -LiteralPath $_).LastWriteTimeUtc).ToUnixTimeSeconds() } else { '' } }";
+    let mut win_argv: Vec<&str> = vec!["powershell", "-NoProfile", "-Command", ps_script];
+    win_argv.extend(path_strs.iter().map(String::as_str));
+    if let Ok(out) = crate::exec::run(Some(machine), cwd, &win_argv, &[])
+        && out.ok()
+    {
+        return parse_mtime_lines(&out.stdout, paths.len());
+    }
+
+    vec![None; paths.len()]
+}
+
+fn parse_mtime_lines(stdout: &str, expected: usize) -> Vec<Option<u64>> {
+    let mut results = Vec::with_capacity(expected);
+    for line in stdout.lines().take(expected) {
+        results.push(line.trim().parse::<u64>().ok());
+    }
+    results.resize(expected, None);
+    results
+}
+
+fn is_deliverable_extension(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "mdx"
+            | "html"
+            | "htm"
+            | "svg"
+            | "pdf"
+            | "csv"
+            | "tsv"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "txt"
+            | "rtf"
+    )
+}
+
+/// Extract a written/edited file path from a completed `ChatItem::Tool` item.
+pub(super) fn collect_written_file_from_item(
+    item: &ChatItem,
+    workspace: Option<&std::path::Path>,
+    remote: bool,
+    deliverables_only: bool,
+    out: &mut Vec<PathBuf>,
+) {
+    let ChatItem::Tool {
+        title,
+        detail,
+        path,
+        status,
+        ..
+    } = item
+    else {
+        return;
+    };
+    if *status != ToolStatus::Done {
+        return;
+    }
+    let (canonical_title, canonical_detail) = canonical_tool(title, detail.as_deref());
+    if !matches!(canonical_title, "Edit" | "Write") {
+        return;
+    }
+    let raw = path
+        .clone()
+        .or_else(|| canonical_detail.map(PathBuf::from));
+    let Some(mut resolved) = raw else {
+        return;
+    };
+    if !resolved.is_absolute() {
+        let Some(base) = workspace else {
+            return;
+        };
+        resolved = base.join(resolved);
+    }
+    if is_image_path(&resolved) {
+        return;
+    }
+    if deliverables_only && !is_deliverable_extension(&resolved) {
+        return;
+    }
+    if !remote && !resolved.is_file() {
+        return;
+    }
+    push_unique_file(out, resolved, remote);
+}
+
+/// Render clickable file cards under a message. Clicking a card opens the file
+/// in the right-hand Preview surface; local cards also offer a one-click Reveal
+/// in Finder button.
+pub(super) fn render_file_cards(
+    id_prefix: &'static str,
+    ix: usize,
+    paths: &[PathBuf],
+    machine: Option<String>,
+    workspace: Option<&std::path::Path>,
+    panel: WeakEntity<AgentPanel>,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    const MAX_CARDS: usize = 8;
+    let is_local = machine.is_none();
+    let reveal_tooltip = crate::surfaces::preview::reveal_label();
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .gap(layout::SPACE_2)
+        .children(paths.iter().take(MAX_CARDS).enumerate().map(|(n, path)| {
+            let open_path = path.clone();
+            let reveal_path = path.clone();
+            let card_machine = machine.clone();
+            let card_panel = panel.clone();
+            let kind = crate::surfaces::preview::FileKind::from_path(path);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.display().to_string());
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase());
+            let size = is_local
+                .then(|| std::fs::metadata(path).ok().map(|m| crate::surfaces::preview::format_bytes(m.len())))
+                .flatten();
+            let rel_dir = workspace
+                .and_then(|root| path.strip_prefix(root).ok())
+                .and_then(|rel| rel.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.display().to_string());
+            let mut meta_parts = Vec::new();
+            if let Some(ext) = ext {
+                meta_parts.push(ext);
+            }
+            if let Some(size) = size {
+                meta_parts.push(size);
+            } else if let Some(device) = machine.as_ref() {
+                meta_parts.push(device.clone());
+            } else if let Some(dir) = rel_dir {
+                meta_parts.push(dir);
+            }
+            let subtitle = meta_parts.join(" · ");
+            let card_group = SharedString::from(format!("{id_prefix}-g-{ix}-{n}"));
+
+            div()
+                .id((id_prefix, ix * 64 + n))
+                .group(card_group.clone())
+                .min_w(px(210.))
+                .max_w(px(320.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .cursor_pointer()
+                .hover(|this| this.bg(theme.list_hover).border_color(theme.foreground.opacity(0.2)))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .on_click(move |_, _, cx| {
+                    let _ = card_panel.update(cx, |_, cx| {
+                        cx.emit(AgentPanelEvent::OpenFile {
+                            machine: card_machine.clone(),
+                            path: open_path.clone(),
+                        });
+                    });
+                })
+                .child(
+                    div()
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .bg(theme.secondary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(kind.icon()).size(ICON).text_color(theme.foreground.opacity(0.8))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(TEXT)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(name),
+                        )
+                        .when(!subtitle.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle),
+                            )
+                        }),
+                )
+                .when(is_local, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .opacity(0.75)
+                            .group_hover(card_group, |el| el.opacity(1.0))
+                            .child(
+                                Button::new(("file-card-reveal", ix * 64 + n))
+                                    .ghost()
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground)
+                                    .app_icon(IconName::FolderOpen)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.reveal_path(&reveal_path);
+                                    })
+                                    .app_tooltip(reveal_tooltip),
+                            ),
+                    )
+                })
+        }))
+        .into_any_element()
+}
+
+/// One rendered attachment where the local pixel source (`display`, e.g. a
+/// cached copy of a remote image) may differ from the logical file `target`
+/// opened in the Preview surface when clicked.
+#[derive(Clone, Debug)]
+pub(super) struct AttachmentItem {
+    pub display: PathBuf,
+    pub target: PathBuf,
+}
+
+impl AttachmentItem {
+    pub(super) fn same(path: PathBuf) -> Self {
+        Self {
+            display: path.clone(),
+            target: path,
+        }
+    }
+}
+
 /// Render image and file attachments for a message:
 /// - Single image: natural aspect ratio fitted inside `max_single`, rounded,
 ///   no border and no inner padding.
 /// - Multiple images: uniform tiled grid (`ObjectFit::Cover`), rounded, no
 ///   border and no inner padding.
-/// - Non-image files: compact file pills.
-fn render_message_attachments(
+/// - Non-image files (and remote images still loading): compact file pills.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_attachment_items(
     id_prefix: &'static str,
     ix: usize,
-    paths: &[PathBuf],
+    items: &[AttachmentItem],
     align_end: bool,
     max_single: (f32, f32),
+    machine: Option<String>,
+    panel: WeakEntity<AgentPanel>,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
-    let images: Vec<(usize, &PathBuf)> = paths.iter().enumerate().filter(|(_, p)| is_image_path(p)).collect();
-    let files: Vec<(usize, &PathBuf)> = paths.iter().enumerate().filter(|(_, p)| !is_image_path(p)).collect();
+    let images: Vec<(usize, &AttachmentItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_image_path(&item.display))
+        .collect();
+    let files: Vec<(usize, &AttachmentItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !is_image_path(&item.display))
+        .collect();
 
     let image_block: Option<AnyElement> = match images.as_slice() {
         [] => None,
-        [(n, path)] => {
-            let open_path = (*path).clone();
-            let dims = cached_image_dimensions(path);
+        [(n, item)] => {
+            let open_path = item.target.clone();
+            let panel = panel.clone();
+            let machine = machine.clone();
+            let dims = cached_image_dimensions(&item.display);
             let (w, h, fit) = match dims {
                 Some(d) => {
                     let (rw, rh) = fit_image_dimensions(d, max_single.0, max_single.1);
@@ -6650,8 +7745,15 @@ fn render_message_attachments(
                     .rounded(px(12.))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .child(img((*path).clone()).size_full().object_fit(fit))
-                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                    .child(img(item.display.clone()).size_full().object_fit(fit))
+                    .on_click(move |_, _, cx| {
+                        let _ = panel.update(cx, |_, cx| {
+                            cx.emit(AgentPanelEvent::OpenFile {
+                                machine: machine.clone(),
+                                path: open_path.clone(),
+                            });
+                        });
+                    })
                     .into_any_element(),
             )
         }
@@ -6666,8 +7768,10 @@ fn render_message_attachments(
                     .flex_wrap()
                     .when(align_end, |this| this.justify_end())
                     .gap(px(GAP))
-                    .children(many.iter().map(|(n, path)| {
-                        let open_path = (*path).clone();
+                    .children(many.iter().map(|(n, item)| {
+                        let open_path = item.target.clone();
+                        let panel = panel.clone();
+                        let machine = machine.clone();
                         div()
                             .id((id_prefix, ix * 64 + *n))
                             .size(px(tile))
@@ -6675,8 +7779,15 @@ fn render_message_attachments(
                             .rounded(px(10.))
                             .overflow_hidden()
                             .cursor_pointer()
-                            .child(img((*path).clone()).size_full().object_fit(ObjectFit::Cover))
-                            .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                            .child(img(item.display.clone()).size_full().object_fit(ObjectFit::Cover))
+                            .on_click(move |_, _, cx| {
+                                let _ = panel.update(cx, |_, cx| {
+                                    cx.emit(AgentPanelEvent::OpenFile {
+                                        machine: machine.clone(),
+                                        path: open_path.clone(),
+                                    });
+                                });
+                            })
                     }))
                     .into_any_element(),
             )
@@ -6689,8 +7800,10 @@ fn render_message_attachments(
             .flex_wrap()
             .when(align_end, |this| this.justify_end())
             .gap(layout::SPACE_2)
-            .children(files.into_iter().map(|(n, path)| {
-                let open_path = path.clone();
+            .children(files.into_iter().map(|(n, item)| {
+                let open_path = item.target.clone();
+                let panel = panel.clone();
+                let machine = machine.clone();
                 div()
                     .id((id_prefix, ix * 64 + n))
                     .h(px(32.))
@@ -6704,8 +7817,15 @@ fn render_message_attachments(
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .cursor_pointer()
-                    .child(file_label(path, theme))
-                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                    .child(file_label(&item.target, theme))
+                    .on_click(move |_, _, cx| {
+                        let _ = panel.update(cx, |_, cx| {
+                            cx.emit(AgentPanelEvent::OpenFile {
+                                machine: machine.clone(),
+                                path: open_path.clone(),
+                            });
+                        });
+                    })
             }))
             .into_any_element()
     });
@@ -7552,6 +8672,127 @@ mod group_tests {
 
         let unrelated = "not a file";
         assert!(!can_drop_composer_attachment(&unrelated));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generation_scope_only_surfaces_files_and_images_created_in_this_turn() {
+        use super::{TurnGenerationScope, extract_generated_links, generated_tool_images};
+
+        let dir = std::env::temp_dir().join(format!("codeany-gen-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("说明.md");
+        std::fs::write(&doc, "# 说明\n").unwrap();
+        let img = dir.join("chart.png");
+        image::RgbImage::new(4, 3).save(&img).unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // 1. Read-only tools (Read, View image, ls, open -R) do NOT qualify as mutating.
+        let readonly_items = vec![
+            ChatItem::Tool {
+                id: "1".into(),
+                title: "Read".into(),
+                detail: Some("说明.md".into()),
+                path: Some(doc.clone()),
+                output: None,
+                status: ToolStatus::Done,
+                code: None,
+                images: Vec::new(),
+            },
+            ChatItem::Tool {
+                id: "2".into(),
+                title: "View image".into(),
+                detail: Some("chart.png".into()),
+                path: Some(img.clone()),
+                output: None,
+                status: ToolStatus::Done,
+                code: None,
+                images: vec![img.clone()],
+            },
+            ChatItem::Tool {
+                id: "3".into(),
+                title: "Run".into(),
+                detail: Some("open -R 说明.md".into()),
+                path: None,
+                output: None,
+                status: ToolStatus::Done,
+                code: None,
+                images: Vec::new(),
+            },
+        ];
+        assert!(generated_tool_images(&readonly_items[1]).is_empty());
+        let ro_scope = TurnGenerationScope::from_slice(&readonly_items, Some(now), Some(2000), false);
+        assert!(!ro_scope.has_mutating_tool);
+        let (mut imgs, mut files) = (Vec::new(), Vec::new());
+        extract_generated_links(
+            "[说明.md](说明.md) ![chart](chart.png)",
+            Some(&dir),
+            ro_scope,
+            &mut imgs,
+            &mut files,
+        );
+        assert!(imgs.is_empty());
+        assert!(files.is_empty());
+
+        // 2. A mutating Run tool inside the turn window surfaces freshly created files & images.
+        let mutating_items = vec![ChatItem::Tool {
+            id: "4".into(),
+            title: "Run".into(),
+            detail: Some("python make_report.py".into()),
+            path: None,
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        }];
+        let gen_scope = TurnGenerationScope::from_slice(&mutating_items, Some(now), Some(5000), false);
+        assert!(gen_scope.has_mutating_tool);
+        extract_generated_links(
+            "[说明.md](说明.md) ![chart](chart.png)",
+            Some(&dir),
+            gen_scope,
+            &mut imgs,
+            &mut files,
+        );
+        assert_eq!(imgs, vec![img]);
+        assert_eq!(files, vec![doc]);
+
+        // 3. Even with a mutating tool, files whose mtime is outside the turn window are ignored.
+        let old_scope = TurnGenerationScope::from_slice(&mutating_items, Some(now.saturating_sub(3600)), Some(5000), false);
+        let (mut old_imgs, mut old_files) = (Vec::new(), Vec::new());
+        extract_generated_links(
+            "[说明.md](说明.md) ![chart](chart.png)",
+            Some(&dir),
+            old_scope,
+            &mut old_imgs,
+            &mut old_files,
+        );
+        assert!(old_imgs.is_empty());
+        assert!(old_files.is_empty());
+
+        // 4. Remote candidate extraction & mtime line parsing.
+        let mut remote_candidates = Vec::new();
+        super::extract_remote_link_candidates(
+            "Generated [report.md](docs/report.md), [line](src/a.rs:10), and ![plot](plot.png)",
+            Some(std::path::Path::new("/remote/ws")),
+            &mut remote_candidates,
+        );
+        assert_eq!(
+            remote_candidates,
+            vec![
+                std::path::PathBuf::from("/remote/ws/docs/report.md"),
+                std::path::PathBuf::from("/remote/ws/plot.png"),
+            ]
+        );
+        assert_eq!(
+            super::parse_mtime_lines("1700000123\n\nnot-a-num\n", 4),
+            vec![Some(1700000123), None, None, None]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
