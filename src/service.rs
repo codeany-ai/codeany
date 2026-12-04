@@ -282,6 +282,36 @@ fn domain() -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn parse_launchctl_pid(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pid = ") {
+            if let Ok(pid) = rest.trim().parse::<u32>()
+                && pid > 1
+            {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn running_service_pid() -> Option<u32> {
+    let job = format!("{}/{}", domain(), label());
+    let output = crate::command("launchctl").args(["print", &job]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn running_service_pid() -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn install() -> Result<()> {
     std::fs::create_dir_all(crate::paths::home())?;
     let exe = executable()?;
@@ -371,15 +401,26 @@ fn install() -> Result<()> {
         .args(["bootout", &format!("{}/{label}", domain())])
         .output();
     std::fs::write(&path, plist)?;
-    let output = crate::command("launchctl")
-        .args(["bootstrap", &domain()])
-        .arg(&path)
-        .output()?;
-    if !output.status.success() {
-        bail!(
-            "launchctl bootstrap: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    // `launchctl bootout` can complete asynchronously while the previous job is
+    // tearing down; retry `bootstrap` briefly to avoid transient I/O errors.
+    let mut last_err = String::new();
+    let mut bootstrapped = false;
+    for attempt in 0..4 {
+        let output = crate::command("launchctl")
+            .args(["bootstrap", &domain()])
+            .arg(&path)
+            .output()?;
+        if output.status.success() {
+            bootstrapped = true;
+            break;
+        }
+        last_err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    if !bootstrapped {
+        bail!("launchctl bootstrap: {last_err}");
     }
     println!("CodeAny runs at login now (log: {})", log.display());
     Ok(())
@@ -544,4 +585,17 @@ fn install() -> Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn uninstall() -> Result<()> {
     bail!("not on this system yet")
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::parse_launchctl_pid;
+
+    #[test]
+    fn parses_launchctl_pid_line() {
+        let sample = "\tstate = running\n\tpid = 77062\n\tforks = 20485\n";
+        assert_eq!(parse_launchctl_pid(sample), Some(77062));
+        assert_eq!(parse_launchctl_pid("\tstate = not running\n"), None);
+        assert_eq!(parse_launchctl_pid("\tpid = 1\n"), None);
+    }
 }

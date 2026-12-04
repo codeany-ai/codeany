@@ -4,9 +4,69 @@
 //! tasks, and serves them to the user's other devices and to the command
 //! here (`codeany threads|run|…`).
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
+
+use serde_json::{Value, json};
 
 use crate::{agl_bridge, db, device_cli, hub, i18n, paths, remote, rt, server_updater};
+
+pub fn pid_file() -> PathBuf {
+    paths::home().join("engine.pid")
+}
+
+struct PidGuard {
+    pid: u32,
+}
+
+impl PidGuard {
+    fn create() -> Self {
+        let path = pid_file();
+        let pid = std::process::id();
+        let payload = json!({
+            "pid": pid,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let _ = agl::config::write_private(&path, &serde_json::to_vec(&payload).unwrap_or_default());
+        Self { pid }
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        remove_pid_file_if_pid(self.pid);
+    }
+}
+
+fn read_owner_file(path: &std::path::Path) -> Option<(u32, Option<String>)> {
+    let bytes = std::fs::read(path).ok()?;
+    let info: Value = serde_json::from_slice(&bytes).ok()?;
+    let pid = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok())?;
+    let version = info["version"].as_str().map(ToOwned::to_owned);
+    Some((pid, version))
+}
+
+pub fn remove_pid_file_if_pid(pid: u32) {
+    let path = pid_file();
+    if read_owner_file(&path).is_some_and(|(recorded, _)| recorded == pid) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Best-effort lookup of the currently alive background service owning this home.
+/// Checks `engine.pid` (written immediately on lock acquisition), then `core.json`
+/// (written by older releases 0.1.26–0.1.28), then the OS service manager.
+pub fn recorded_owner() -> Option<(u32, Option<String>)> {
+    for path in [pid_file(), crate::sync::core_file()] {
+        if let Some((pid, version)) = read_owner_file(&path)
+            && device_cli::pid_alive(pid)
+        {
+            return Some((pid, version));
+        }
+    }
+    crate::service::running_service_pid()
+        .filter(|&pid| device_cli::pid_alive(pid))
+        .map(|pid| (pid, None))
+}
 
 /// One engine per data folder: two would each take the threads for theirs.
 /// Held while the process runs; `Err` when another holds it.
@@ -65,16 +125,63 @@ pub fn raise_nofile_limit() {
 #[cfg(not(unix))]
 pub fn raise_nofile_limit() {}
 
+fn launched_by_service_manager() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("XPC_SERVICE_NAME")
+            .ok()
+            .is_some_and(|name| !name.is_empty() && name != "0")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("INVOCATION_ID").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Run until Ctrl-C; the exit code.
 pub fn run() -> i32 {
     raise_nofile_limit();
-    let _lock = match lock() {
-        Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("codeany: {err}");
-            return 1;
+    // Retry briefly on transient `WouldBlock` so a concurrent lock probe from
+    // the desktop or service installer never causes a freshly started service
+    // to exit spuriously.
+    let _lock = {
+        let mut acquired = None;
+        let mut last_err = String::new();
+        for attempt in 0..8 {
+            match lock() {
+                Ok(guard) => {
+                    acquired = Some(guard);
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                    if attempt < 7 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        match acquired {
+            Some(guard) => guard,
+            None => {
+                // If launchd/systemd spawned us while another healthy CodeAny
+                // service (e.g. direct-spawned fallback) already owns this home,
+                // exit cleanly so KeepAlive/Restart=on-failure does not spin.
+                if launched_by_service_manager()
+                    && device_cli::desktop_call("hello", Value::Null).is_ok()
+                {
+                    return 0;
+                }
+                eprintln!("codeany: {last_err}");
+                return 1;
+            }
         }
     };
+    let _pid_guard = PidGuard::create();
     i18n::apply(i18n::preference_from_setting(
         db::Db::open(&paths::database()).ok().and_then(|db| db.setting::<Option<String>>("language")).flatten(),
     ));
@@ -129,12 +236,16 @@ pub fn run() -> i32 {
             _ = server_updater::restart_requested() => 0,
         }
     }));
+    // Stop advertising local control and sync endpoints as soon as the event
+    // loop exits so a launching desktop does not attach to a shutting-down
+    // service while the SDK drains.
+    device_cli::stop_headless();
+    crate::sync::remove_core_file();
     hub::quitting();
     db::flush();
     remote::stop_hosting();
     agl_bridge::shutdown();
-    crate::sync::remove_core_file();
-    device_cli::stop_headless();
+    drop(_pid_guard);
     drop(_lock);
     if server_updater::is_restarting() {
         #[cfg(unix)]

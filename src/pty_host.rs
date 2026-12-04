@@ -136,54 +136,275 @@ mod shell {
 #[cfg(unix)]
 mod shell {
     use std::{
+        ffi::{CStr, CString},
         fs::File,
         io::{Read as _, Write as _},
-        os::fd::AsRawFd as _,
-        path::PathBuf,
-    };
-
-    use alacritty_terminal::{
-        event::{OnResize as _, WindowSize},
-        tty,
+        mem::MaybeUninit,
+        os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::Mutex,
     };
 
     use super::*;
 
-    fn window_size((cols, rows): (u16, u16)) -> WindowSize {
-        WindowSize { num_lines: rows, num_cols: cols, cell_width: 8, cell_height: 16 }
+    /// Serializes calls to `ptsname(3)`, which returns a static buffer on macOS.
+    static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+    fn winsize((cols, rows): (u16, u16)) -> libc::winsize {
+        libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: cols.saturating_mul(8),
+            ws_ypixel: rows.saturating_mul(16),
+        }
+    }
+
+    fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: plain fcntl calls on an owned descriptor.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Open a POSIX PTY controller/user pair directly without registering any
+    /// `signal-hook` `SIGCHLD` self-pipe (which deadlocks macOS after 8192
+    /// `SIGCHLD`s when the read end is not polled).
+    fn open_pty(size: (u16, u16)) -> Result<(OwnedFd, OwnedFd)> {
+        // SAFETY: POSIX PTY allocation sequence; every fd is wrapped in OwnedFd immediately.
+        let master = unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("posix_openpt");
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        set_cloexec(master.as_raw_fd()).context("set FD_CLOEXEC on PTY master")?;
+        // SAFETY: `master` is a valid open PTY controller fd.
+        unsafe {
+            if libc::grantpt(master.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error()).context("grantpt");
+            }
+            if libc::unlockpt(master.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error()).context("unlockpt");
+            }
+        }
+        let slave_path = {
+            let _guard = PTSNAME_LOCK.lock().unwrap();
+            // SAFETY: serialized by `PTSNAME_LOCK` and copied immediately into a CString.
+            unsafe {
+                let ptr = libc::ptsname(master.as_raw_fd());
+                if ptr.is_null() {
+                    return Err(std::io::Error::last_os_error()).context("ptsname");
+                }
+                CStr::from_ptr(ptr).to_owned()
+            }
+        };
+        // SAFETY: `slave_path` is a NUL-terminated path returned by `ptsname`.
+        let slave = unsafe {
+            let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("open PTY slave");
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        set_cloexec(slave.as_raw_fd()).context("set FD_CLOEXEC on PTY slave")?;
+
+        let ws = winsize(size);
+        // SAFETY: `master` is a valid PTY fd and `ws` is a valid `winsize`.
+        unsafe {
+            let _ = libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // SAFETY: `master` is a valid PTY fd; configure UTF-8 input mode.
+        unsafe {
+            let mut termios = MaybeUninit::<libc::termios>::uninit();
+            if libc::tcgetattr(master.as_raw_fd(), termios.as_mut_ptr()) == 0 {
+                let mut termios = termios.assume_init();
+                termios.c_iflag |= libc::IUTF8;
+                let _ = libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &termios);
+            }
+        }
+
+        Ok((master, slave))
+    }
+
+    struct ShellUser {
+        user: String,
+        home: String,
+        shell: String,
+    }
+
+    impl ShellUser {
+        fn from_env() -> Result<Self> {
+            let mut buf = [0u8; 4096];
+            let mut entry = MaybeUninit::<libc::passwd>::uninit();
+            let mut res: *mut libc::passwd = std::ptr::null_mut();
+            // SAFETY: `getpwuid_r` writes into our stack buffers and sets `res`.
+            let pw = unsafe {
+                let uid = libc::getuid();
+                let status = libc::getpwuid_r(
+                    uid,
+                    entry.as_mut_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut res,
+                );
+                if status == 0 && !res.is_null() {
+                    let entry = entry.assume_init();
+                    Some((
+                        CStr::from_ptr(entry.pw_name).to_string_lossy().into_owned(),
+                        CStr::from_ptr(entry.pw_dir).to_string_lossy().into_owned(),
+                        CStr::from_ptr(entry.pw_shell).to_string_lossy().into_owned(),
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            let user = std::env::var("USER")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| pw.as_ref().map(|(u, _, _)| u.clone()))
+                .context("determine user name for shell")?;
+            let home = std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| pw.as_ref().map(|(_, h, _)| h.clone()))
+                .context("determine home directory for shell")?;
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| pw.as_ref().map(|(_, _, s)| s.clone()))
+                .unwrap_or_else(|| "/bin/sh".to_string());
+
+            Ok(Self { user, home, shell })
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn default_shell_command(shell: &str, _user: &str, _home: &str) -> Command {
+        Command::new(shell)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
+        let shell_name = shell.rsplit('/').next().unwrap_or(shell);
+        let quoted_shell = shell.replace('\'', "'\\''");
+        let quoted_name = shell_name.replace('\'', "'\\''");
+        let exec = format!("exec -a '-{quoted_name}' '{quoted_shell}'");
+        let has_home_hushlogin = Path::new(home).join(".hushlogin").exists();
+        let flags = if has_home_hushlogin { "-qflp" } else { "-flp" };
+        let mut login = Command::new("/usr/bin/login");
+        login.args([flags, user, "/bin/zsh", "-fc", &exec]);
+        login
+    }
+
+    struct UnixPty {
+        child: Child,
+        file: Option<File>,
+    }
+
+    impl UnixPty {
+        fn resize(&self, size: (u16, u16)) {
+            if let Some(file) = self.file.as_ref() {
+                let ws = winsize(size);
+                // SAFETY: `file` is an open PTY master fd and `ws` is a valid `winsize`.
+                unsafe {
+                    let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+                }
+            }
+        }
+    }
+
+    impl Drop for UnixPty {
+        fn drop(&mut self) {
+            self.file.take();
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                // SAFETY: send SIGHUP to the shell session we spawned.
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGHUP);
+                    let _ = libc::kill(pid, libc::SIGHUP);
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) if std::time::Instant::now() >= deadline => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+            if pid > 0 {
+                // SAFETY: escalate to SIGKILL if the shell ignored SIGHUP.
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 
     /// The login shell on a new PTY, and the PTY's end to read and write.
-    fn spawn(cwd: Option<PathBuf>, size: (u16, u16)) -> Result<(tty::Pty, File)> {
-        let mut env = std::collections::HashMap::new();
-        env.insert("TERM".to_string(), "xterm-256color".to_string());
-        env.insert("COLORTERM".to_string(), "truecolor".to_string());
-        env.insert("TERM_PROGRAM".to_string(), "codeany".to_string());
-        let options = tty::Options {
-            shell: None,
-            working_directory: cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
-            drain_on_exit: false,
-            env,
-        };
-        let pty = tty::new(&options, window_size(size), 0)?;
-        let file = pty.file().try_clone()?;
-        // alacritty polls it; the threads below block on it instead. The
-        // flag belongs to the open file, so it holds for every clone.
-        // SAFETY: plain fcntl calls on a descriptor this function owns.
+    fn spawn(cwd: Option<PathBuf>, size: (u16, u16)) -> Result<(UnixPty, File)> {
+        let (master, slave) = open_pty(size)?;
+        let user = ShellUser::from_env()?;
+        let working_directory = cwd
+            .or_else(|| Some(PathBuf::from(&user.home)))
+            .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
+
+        let mut builder = default_shell_command(&user.shell, &user.user, &user.home);
+        builder.stdin(Stdio::from(slave.try_clone()?));
+        builder.stderr(Stdio::from(slave.try_clone()?));
+        builder.stdout(Stdio::from(slave));
+        builder.env("USER", &user.user);
+        builder.env("HOME", &user.home);
+        builder.env("TERM", "xterm-256color");
+        builder.env("COLORTERM", "truecolor");
+        builder.env("TERM_PROGRAM", "codeany");
+        builder.env_remove("XDG_ACTIVATION_TOKEN");
+        builder.env_remove("DESKTOP_STARTUP_ID");
+
+        // SAFETY: only async-signal-safe syscalls are invoked in `pre_exec`.
         unsafe {
-            let fd = file.as_raw_fd();
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            builder.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(dir) = working_directory.as_ref() {
+                    libc::chdir(dir.as_ptr());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                Ok(())
+            });
         }
-        Ok((pty, file))
+
+        let child = builder.spawn().context("spawn shell")?;
+        let master_file = File::from(master);
+        let file = master_file.try_clone()?;
+        Ok((UnixPty { child, file: Some(master_file) }, file))
     }
 
     pub async fn run(ws: WebSocketStream<TcpStream>, cwd: Option<PathBuf>, size: (u16, u16)) {
         let (mut sink, mut stream) = ws.split();
         let spawned = spawn(cwd, size).and_then(|(pty, file)| Ok((pty, file.try_clone()?, file)));
-        let (mut pty, mut reader, mut writer) = match spawned {
+        let (pty, mut reader, mut writer) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
                 let _ = sink.send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into())).await;
@@ -249,7 +470,7 @@ mod shell {
                         let request: Value = serde_json::from_str(&text).unwrap_or_default();
                         let resize = &request["resize"];
                         if resize.is_object() {
-                            pty.on_resize(window_size((cells(&resize["cols"], 80), cells(&resize["rows"], 24))));
+                            pty.resize((cells(&resize["cols"], 80), cells(&resize["rows"], 24)));
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -306,6 +527,31 @@ mod tests {
             read_until(&mut ws, r#""exit":true"#).await;
         };
         tokio::time::timeout(std::time::Duration::from_secs(30), all).await.expect("the shell answers in time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_shell_does_not_deadlock_on_sigchld_flood() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let open = json!({ "open": { "cwd": dir, "cols": 80, "rows": 24 } });
+        ws.send(Message::Text(open.to_string().into())).await.unwrap();
+        let all = async {
+            assert!(read_until(&mut ws, "ok").await.contains(r#""ok":true"#));
+            // Previously, alacritty_terminal registered a signal-hook SIGCHLD
+            // UnixStream pair whose 8192-byte buffer filled and deadlocked macOS.
+            for _ in 0..9000 {
+                // SAFETY: raising SIGCHLD in-process is harmless when ignored/non-blocking.
+                unsafe {
+                    libc::raise(libc::SIGCHLD);
+                }
+            }
+            ws.send(Message::Binary(b"echo still-alive\r".to_vec().into())).await.unwrap();
+            read_until(&mut ws, "still-alive").await;
+            ws.send(Message::Binary(b"exit\r".to_vec().into())).await.unwrap();
+            read_until(&mut ws, r#""exit":true"#).await;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), all).await.expect("shell survived SIGCHLD flood");
     }
 }
 

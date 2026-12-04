@@ -50,6 +50,17 @@ pub fn changed(signal: Signal<HubEvent>) {
     });
 }
 
+fn hello_payload() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL,
+        "build": BUILD_ID,
+        "pid": std::process::id(),
+        "instance": *INSTANCE,
+        "executable": std::env::current_exe().ok(),
+    })
+}
+
 pub fn start(engine: &rt::Model<Engine>) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value, Response)>();
     let _ = REQUESTS.set(tx);
@@ -57,6 +68,10 @@ pub fn start(engine: &rt::Model<Engine>) {
     tokio::task::spawn_local(async move {
         let mut history = DesktopHistory::default();
         while let Some((method, params, reply)) = rx.recv().await {
+            if method == "hello" {
+                let _ = reply.send(Ok(hello_payload()));
+                continue;
+            }
             if method == "act" {
                 match serde_json::from_value::<Action>(params) {
                     Ok(action) => {
@@ -88,10 +103,8 @@ pub fn start(engine: &rt::Model<Engine>) {
 
 pub async fn request(method: &str, params: Value) -> Result<Value> {
     let sender = REQUESTS.get().context("CodeAny is starting")?;
-    if method == "hello" {
-        return Ok(
-            json!({"version":env!("CARGO_PKG_VERSION"),"protocol":PROTOCOL,"build":BUILD_ID,"pid":std::process::id(),"instance":*INSTANCE,"executable":std::env::current_exe().ok()}),
-        );
+    if sender.is_closed() {
+        bail!("CodeAny is stopping");
     }
     if method == "snapshot" && params["wait"] == true && params["instance"] == **INSTANCE {
         let mut clock = CLOCK.subscribe();
@@ -966,6 +979,12 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
 const SERVICE_RETRY_DELAY: Duration = Duration::from_millis(1500);
 #[cfg(any(feature = "app", test))]
 const SERVICE_FALLBACK_DELAY: Duration = Duration::from_millis(2500);
+#[cfg(any(feature = "app", test))]
+const STALE_UPGRADE_GRACE: Duration = Duration::from_secs(4);
+#[cfg(any(feature = "app", test))]
+const HUNG_SERVICE_GRACE: Duration = Duration::from_secs(10);
+#[cfg(any(feature = "app", test))]
+const FRESH_START_GRACE: Duration = Duration::from_secs(15);
 
 #[cfg(any(feature = "app", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -977,7 +996,9 @@ enum ServiceStart {
         retried: bool,
     },
     /// Spawned directly by this desktop process.
-    Direct,
+    Direct {
+        started_at: std::time::Instant,
+    },
 }
 
 #[cfg(any(feature = "app", test))]
@@ -987,6 +1008,55 @@ enum StartAction {
     StartManaged,
     RetryManaged,
     FallbackDirect,
+}
+
+#[cfg(any(feature = "app", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HungAction {
+    Wait,
+    Recover(u32),
+    NewerVersion(String),
+}
+
+#[cfg(any(feature = "app", test))]
+fn hung_service_action(
+    state: ServiceStart,
+    held_for: Duration,
+    owner: Option<(u32, Option<&str>)>,
+    current_version: &str,
+    already_recovered: &HashSet<u32>,
+) -> HungAction {
+    let Some((pid, version)) = owner else {
+        return HungAction::Wait;
+    };
+    let version_order = version.and_then(|v| {
+        Some(
+            semver::Version::parse(v)
+                .ok()?
+                .cmp_precedence(&semver::Version::parse(current_version).ok()?),
+        )
+    });
+    if version_order.is_some_and(|ord| ord.is_gt()) {
+        if held_for >= HUNG_SERVICE_GRACE {
+            return HungAction::NewerVersion(version.unwrap_or_default().to_string());
+        }
+        return HungAction::Wait;
+    }
+    if already_recovered.contains(&pid) {
+        return HungAction::Wait;
+    }
+    let grace = if version_order.is_some_and(|ord| ord.is_lt()) {
+        STALE_UPGRADE_GRACE
+    } else if matches!(state, ServiceStart::Managed { .. } | ServiceStart::Direct { .. }) {
+        FRESH_START_GRACE
+    } else {
+        HUNG_SERVICE_GRACE
+    };
+    if held_for >= grace {
+        HungAction::Recover(pid)
+    } else {
+        HungAction::Wait
+    }
 }
 
 #[cfg(any(feature = "app", test))]
@@ -1013,7 +1083,7 @@ fn next_start_action(
                 StartAction::Wait
             }
         }
-        ServiceStart::Direct => StartAction::Wait,
+        ServiceStart::Direct { .. } => StartAction::Wait,
     }
 }
 
@@ -1040,6 +1110,8 @@ pub fn attach() -> Result<()> {
     let mut deadline = Instant::now() + ATTACH_TIMEOUT;
     let mut state = ServiceStart::Idle;
     let mut child: Option<std::process::Child> = None;
+    let mut lock_held_since: Option<Instant> = None;
+    let mut recovered_pids: HashSet<u32> = HashSet::new();
     loop {
         if let Some(process) = child.as_mut()
             && let Some(status) = process.try_wait()?
@@ -1064,6 +1136,7 @@ pub fn attach() -> Result<()> {
                 endpoint.stop_core_with_pid(pid)?;
                 // Give the replacement service its own full startup budget after
                 // waiting for the older service to drain and exit.
+                lock_held_since = None;
                 deadline = Instant::now() + ATTACH_TIMEOUT;
             }
         }
@@ -1081,65 +1154,127 @@ pub fn attach() -> Result<()> {
                 };
                 now.saturating_duration_since(started_at) >= threshold
             }
-            ServiceStart::Direct => false,
+            ServiceStart::Direct { started_at } => {
+                now.saturating_duration_since(started_at) >= FRESH_START_GRACE
+            }
         };
-        if should_probe_lock && let Ok(lock) = crate::serve::lock() {
-            drop(lock);
-            match next_start_action(state, true, now) {
-                StartAction::StartManaged => match crate::service::start_for_desktop() {
-                    Ok(true) => {
-                        state = ServiceStart::Managed {
-                            started_at: Instant::now(),
-                            retried: false,
-                        };
-                        continue;
-                    }
-                    Ok(false) => {
-                        child = Some(spawn_serve_directly()?);
-                        state = ServiceStart::Direct;
-                    }
-                    Err(err) => {
+        if should_probe_lock {
+            if let Ok(lock) = crate::serve::lock() {
+                drop(lock);
+                lock_held_since = None;
+                match next_start_action(state, true, now) {
+                    StartAction::StartManaged => match crate::service::start_for_desktop() {
+                        Ok(true) => {
+                            state = ServiceStart::Managed {
+                                started_at: Instant::now(),
+                                retried: false,
+                            };
+                            continue;
+                        }
+                        Ok(false) => {
+                            child = Some(spawn_serve_directly()?);
+                            state = ServiceStart::Direct {
+                                started_at: Instant::now(),
+                            };
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "codeany: could not start the login service: {err:#}; starting CodeAny directly"
+                            );
+                            child = Some(spawn_serve_directly()?);
+                            state = ServiceStart::Direct {
+                                started_at: Instant::now(),
+                            };
+                        }
+                    },
+                    StartAction::RetryManaged => match crate::service::start_for_desktop() {
+                        Ok(true) => {
+                            state = ServiceStart::Managed {
+                                started_at: Instant::now(),
+                                retried: true,
+                            };
+                            continue;
+                        }
+                        Ok(false) => {
+                            child = Some(spawn_serve_directly()?);
+                            state = ServiceStart::Direct {
+                                started_at: Instant::now(),
+                            };
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "codeany: could not restart the login service: {err:#}; starting CodeAny directly"
+                            );
+                            child = Some(spawn_serve_directly()?);
+                            state = ServiceStart::Direct {
+                                started_at: Instant::now(),
+                            };
+                        }
+                    },
+                    StartAction::FallbackDirect => {
                         eprintln!(
-                            "codeany: could not start the login service: {err:#}; starting CodeAny directly"
+                            "codeany: login service did not start; starting CodeAny directly"
                         );
                         child = Some(spawn_serve_directly()?);
-                        state = ServiceStart::Direct;
-                    }
-                },
-                StartAction::RetryManaged => match crate::service::start_for_desktop() {
-                    Ok(true) => {
-                        state = ServiceStart::Managed {
+                        state = ServiceStart::Direct {
                             started_at: Instant::now(),
-                            retried: true,
                         };
-                        continue;
                     }
-                    Ok(false) => {
-                        child = Some(spawn_serve_directly()?);
-                        state = ServiceStart::Direct;
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "codeany: could not restart the login service: {err:#}; starting CodeAny directly"
-                        );
-                        child = Some(spawn_serve_directly()?);
-                        state = ServiceStart::Direct;
-                    }
-                },
-                StartAction::FallbackDirect => {
-                    eprintln!(
-                        "codeany: login service did not start; starting CodeAny directly"
-                    );
-                    child = Some(spawn_serve_directly()?);
-                    state = ServiceStart::Direct;
+                    StartAction::Wait => {}
                 }
-                StartAction::Wait => {}
+            } else {
+                // `engine.lock` is held, yet `desktop_hello()` did not respond.
+                // Anchor the wait time to when we started a managed/direct service
+                // (or when we first saw an existing lock holder).
+                let anchor = match state {
+                    ServiceStart::Managed { started_at, .. }
+                    | ServiceStart::Direct { started_at } => started_at,
+                    ServiceStart::Idle => now,
+                };
+                let held_since = *lock_held_since.get_or_insert(anchor);
+                let held_for = now.saturating_duration_since(held_since);
+                let owner = crate::serve::recorded_owner();
+                let owner_ref = owner.as_ref().map(|(pid, v)| (*pid, v.as_deref()));
+                match hung_service_action(
+                    state,
+                    held_for,
+                    owner_ref,
+                    env!("CARGO_PKG_VERSION"),
+                    &recovered_pids,
+                ) {
+                    HungAction::Recover(pid) => {
+                        recovered_pids.insert(pid);
+                        eprintln!(
+                            "codeany: background service pid {pid} is unresponsive while holding engine.lock; recovering"
+                        );
+                        match crate::device_cli::terminate_service_pid(pid, None) {
+                            Ok(()) => {
+                                state = ServiceStart::Idle;
+                                lock_held_since = None;
+                                deadline = Instant::now() + ATTACH_TIMEOUT;
+                                continue;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "codeany: could not terminate unresponsive service pid {pid}: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                    HungAction::NewerVersion(version) => {
+                        bail!(
+                            "A newer CodeAny background service is running ({version}). Open its matching desktop or update this app."
+                        );
+                    }
+                    HungAction::Wait => {}
+                }
             }
         }
         if Instant::now() >= deadline {
             bail!(
-                "could not connect to the CodeAny background service in {}",
-                crate::paths::home().display()
+                "could not connect to the CodeAny background service in {} (see {})",
+                crate::paths::home().display(),
+                crate::paths::home().join("serve.log").display()
             );
         }
         std::thread::sleep(Duration::from_millis(75));
@@ -1200,8 +1335,103 @@ mod tests {
             StartAction::FallbackDirect
         );
         assert_eq!(
-            next_start_action(ServiceStart::Direct, true, t0 + Duration::from_secs(60)),
+            next_start_action(ServiceStart::Direct { started_at: t0 }, true, t0 + Duration::from_secs(60)),
             StartAction::Wait
+        );
+    }
+
+    #[test]
+    fn hung_service_recovery_handles_older_same_and_newer_versions() {
+        let t0 = std::time::Instant::now();
+        let mut recovered = HashSet::new();
+
+        // Older version holding the lock without answering hello recovers after STALE_UPGRADE_GRACE.
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Idle,
+                STALE_UPGRADE_GRACE - Duration::from_millis(100),
+                Some((77062, Some("0.1.26"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Wait
+        );
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Idle,
+                STALE_UPGRADE_GRACE,
+                Some((77062, Some("0.1.26"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Recover(77062)
+        );
+
+        // Once recovered, never attempt to kill the same PID twice.
+        recovered.insert(77062);
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Idle,
+                Duration::from_secs(60),
+                Some((77062, Some("0.1.26"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Wait
+        );
+
+        // Same version gets HUNG_SERVICE_GRACE when Idle, FRESH_START_GRACE when freshly started.
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Idle,
+                STALE_UPGRADE_GRACE,
+                Some((88001, Some("0.1.28"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Wait
+        );
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Idle,
+                HUNG_SERVICE_GRACE,
+                Some((88001, Some("0.1.28"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Recover(88001)
+        );
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Managed { started_at: t0, retried: false },
+                HUNG_SERVICE_GRACE,
+                Some((88002, Some("0.1.28"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Wait
+        );
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Managed { started_at: t0, retried: false },
+                FRESH_START_GRACE,
+                Some((88002, Some("0.1.28"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::Recover(88002)
+        );
+
+        // Newer version is NEVER killed.
+        assert_eq!(
+            hung_service_action(
+                ServiceStart::Idle,
+                HUNG_SERVICE_GRACE,
+                Some((99001, Some("0.2.0"))),
+                "0.1.28",
+                &recovered,
+            ),
+            HungAction::NewerVersion("0.2.0".into())
         );
     }
 

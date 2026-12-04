@@ -368,11 +368,15 @@ pub async fn write_core_file() -> Result<()> {
 
 /// The engine here stops: no one is to tunnel to it any more.
 pub fn remove_core_file() {
+    remove_core_file_if_pid(std::process::id());
+}
+
+pub fn remove_core_file_if_pid(pid: u32) {
     let path = core_file();
     let ours = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|info| info["pid"].as_u64() == Some(u64::from(std::process::id())));
+        .is_some_and(|info| info["pid"].as_u64() == Some(u64::from(pid)));
     if ours {
         let _ = std::fs::remove_file(path);
     }

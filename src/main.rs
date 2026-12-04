@@ -338,9 +338,15 @@ fn run_app() {
             return;
         }
     };
-    let initial = match desktop_core::attach().and_then(|()| {
+    let attach_and_snapshot = || -> anyhow::Result<desktop_core::Snapshot> {
+        desktop_core::attach()?;
         let value = device_cli::desktop_call("snapshot", serde_json::json!({"deltas":true}))?;
         Ok(serde_json::from_value::<desktop_core::Snapshot>(value)?)
+    };
+    let initial = match attach_and_snapshot().or_else(|first_err| {
+        eprintln!("codeany: initial snapshot failed ({first_err:#}); retrying attach");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        attach_and_snapshot()
     }) {
         Ok(snapshot) => snapshot,
         Err(err) => {

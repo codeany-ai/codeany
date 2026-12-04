@@ -231,42 +231,62 @@ impl Socket {
             .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
             .and_then(|info| info["pid"].as_u64())
             .and_then(|p| u32::try_from(p).ok())
-        });
-        self.request(None, Command::Shutdown)?;
-        // Acknowledging the request precedes draining the SDK, flushing the DB,
-        // and final process exit. Wait until the engine lock is released AND the
-        // old process exits so launchd/systemd do not treat a subsequent restart
-        // as a no-op while the previous process is still tearing down.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let mut unlocked_at: Option<std::time::Instant> = None;
-        loop {
-            // A replacement service has already started and published its own socket.
-            if Socket::read(&socket_file()).is_ok_and(|current| current != *self) {
-                return Ok(());
-            }
-            if crate::serve::lock().is_ok() {
-                if pid.is_none_or(|pid| !pid_alive(pid)) {
+        }).or_else(|| crate::serve::recorded_owner().map(|(p, _)| p));
+
+        let shutdown_sent = self.request(None, Command::Shutdown);
+        if shutdown_sent.is_ok() {
+            // Acknowledging the request precedes draining the SDK, flushing the DB,
+            // and final process exit. Wait until the old process exits or a
+            // replacement service takes over so launchd/systemd do not treat a
+            // subsequent restart as a no-op while the previous process tears down.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut unlocked_at: Option<std::time::Instant> = None;
+            loop {
+                // A replacement service has already started and published its own socket.
+                if Socket::read(&socket_file()).is_ok_and(|current| current != *self) {
                     return Ok(());
                 }
-                let since = *unlocked_at.get_or_insert_with(std::time::Instant::now);
-                // Guard against an unreaped zombie or PID reuse keeping kill(0) alive.
-                if since.elapsed() >= Duration::from_secs(3) {
+                // The old PID has exited (even if launchd already restarted a replacement
+                // that re-acquired engine.lock before publishing its new cli.json).
+                if pid.is_some_and(|p| !pid_alive(p)) {
                     return Ok(());
                 }
+                if crate::serve::lock().is_ok() {
+                    if pid.is_none_or(|pid| !pid_alive(pid)) {
+                        return Ok(());
+                    }
+                    let since = *unlocked_at.get_or_insert_with(std::time::Instant::now);
+                    // Guard against an unreaped zombie or PID reuse keeping kill(0) alive.
+                    if since.elapsed() >= Duration::from_secs(3) {
+                        return Ok(());
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            if std::time::Instant::now() >= deadline {
-                bail!("CodeAny has not finished shutting down");
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
+
+        if let Some(pid) = pid {
+            eprintln!(
+                "codeany: background service pid {pid} did not stop cleanly; terminating it"
+            );
+            terminate_service_pid(pid, Some(self))?;
+            return Ok(());
+        }
+        shutdown_sent?;
+        bail!("CodeAny has not finished shutting down")
     }
 
     fn request(&self, thread: Option<u64>, command: Command) -> Result<String> {
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).map_err(|_| not_running())?;
         let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
             else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act") { Duration::from_secs(2) }
             else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
             else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(3)))
+            .map_err(|_| not_running())?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let request = Request { token: self.token.clone(), thread, command };
@@ -281,7 +301,7 @@ impl Socket {
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -296,8 +316,107 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
+pub(crate) fn pid_alive(_pid: u32) -> bool {
     false
+}
+
+fn is_codeany_serve_cmdline(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    tokens.windows(2).any(|pair| {
+        let exe = pair[0].trim_matches(|c| c == '"' || c == '\'');
+        let is_codeany_bin = exe == "codeany"
+            || exe.ends_with("/codeany")
+            || exe.ends_with("\\codeany")
+            || exe == "codeany.exe"
+            || exe.ends_with("/codeany.exe")
+            || exe.ends_with("\\codeany.exe");
+        is_codeany_bin && pair[1] == "serve"
+    })
+}
+
+#[cfg(unix)]
+fn is_codeany_serve_process(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    let Ok(output) = crate::command("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    is_codeany_serve_cmdline(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(unix))]
+fn is_codeany_serve_process(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn wait_for_pid_exit(pid: u32, max_wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        if !pid_alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Terminate an unresponsive `codeany serve` process (`SIGTERM`, then `SIGKILL`
+/// if it is deadlocked inside a signal handler or teardown), after verifying
+/// that the PID genuinely belongs to `codeany serve`.
+pub(crate) fn terminate_service_pid(pid: u32, stale_socket: Option<&Socket>) -> Result<()> {
+    let cleanup = |stale: Option<&Socket>| {
+        crate::serve::remove_pid_file_if_pid(pid);
+        crate::sync::remove_core_file_if_pid(pid);
+        if let Some(expected) = stale {
+            remove_socket_if_matching(&socket_file(), expected);
+        } else if crate::serve::lock().is_ok() {
+            let _ = std::fs::remove_file(socket_file());
+        }
+    };
+
+    if !pid_alive(pid) {
+        cleanup(stale_socket);
+        return Ok(());
+    }
+    anyhow::ensure!(
+        is_codeany_serve_process(pid),
+        "refusing to terminate pid {pid}: process is not a CodeAny background service"
+    );
+
+    #[cfg(unix)]
+    {
+        let raw_pid = libc::pid_t::try_from(pid).context("invalid service pid")?;
+        // SAFETY: `pid` was verified to be an owned `codeany serve` process.
+        unsafe {
+            let _ = libc::kill(raw_pid, libc::SIGTERM);
+        }
+        if !wait_for_pid_exit(pid, Duration::from_secs(3)) {
+            eprintln!(
+                "codeany: background service pid {pid} did not exit after SIGTERM; sending SIGKILL"
+            );
+            // SAFETY: escalating to SIGKILL on the verified `codeany serve` process.
+            unsafe {
+                let _ = libc::kill(raw_pid, libc::SIGKILL);
+            }
+            if !wait_for_pid_exit(pid, Duration::from_secs(3)) {
+                bail!("background service pid {pid} did not exit after SIGKILL");
+            }
+        }
+    }
+
+    cleanup(stale_socket);
+    Ok(())
 }
 
 #[cfg(feature = "app")]
@@ -904,7 +1023,23 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Socket, pid_alive, remote_destination, remove_socket_if_matching};
+    use super::{
+        Socket, is_codeany_serve_cmdline, pid_alive, remote_destination, remove_socket_if_matching,
+    };
+
+    #[test]
+    fn serve_cmdline_verification_matches_only_codeany_serve() {
+        assert!(is_codeany_serve_cmdline("/Applications/CodeAny.app/Contents/MacOS/codeany serve"));
+        assert!(is_codeany_serve_cmdline(
+            "/Users/me/CodeAny Dev.app/Contents/MacOS/codeany serve"
+        ));
+        assert!(is_codeany_serve_cmdline("codeany serve"));
+        assert!(!is_codeany_serve_cmdline("/Applications/CodeAny.app/Contents/MacOS/codeany"));
+        assert!(!is_codeany_serve_cmdline(
+            "/Applications/CodeAny.app/Contents/MacOS/codeany __held /bin/sh"
+        ));
+        assert!(!is_codeany_serve_cmdline("zsh -c 'echo codeany && python3 serve'"));
+    }
 
     #[test]
     fn sent_files_land_in_folders() {

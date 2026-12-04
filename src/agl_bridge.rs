@@ -808,6 +808,74 @@ fn brand_saved_sessions(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn is_agl_daemon_cmdline(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    tokens.windows(2).any(|pair| {
+        let exe = pair[0].trim_matches(|c| c == '"' || c == '\'');
+        let is_agl_bin = exe == "agl"
+            || exe.ends_with("/agl")
+            || exe.ends_with("\\agl")
+            || exe == "agl.exe"
+            || exe.ends_with("/agl.exe")
+            || exe.ends_with("\\agl.exe");
+        is_agl_bin && pair[1] == "daemon"
+    })
+}
+
+#[cfg(unix)]
+fn reclaim_stray_agl_daemon() -> bool {
+    let file = agl::config::daemon_file();
+    let Ok(bytes) = std::fs::read(&file) else { return false };
+    let Ok(info) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    let Some(pid) = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else { return false };
+    if pid <= 1 || pid == std::process::id() || !crate::device_cli::pid_alive(pid) {
+        return false;
+    }
+    let Ok(output) = crate::command("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() || !is_agl_daemon_cmdline(&String::from_utf8_lossy(&output.stdout)) {
+        return false;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else { return false };
+    eprintln!(
+        "codeany: stopping standalone agl daemon pid {pid} holding {}",
+        agl::config::home().display()
+    );
+    // SAFETY: `pid` was verified to be a standalone `agl daemon` owning our agent directory.
+    unsafe {
+        let _ = libc::kill(raw_pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while crate::device_cli::pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if crate::device_cli::pid_alive(pid) {
+        // SAFETY: escalating to SIGKILL on the verified standalone `agl daemon`.
+        unsafe {
+            let _ = libc::kill(raw_pid, libc::SIGKILL);
+        }
+        let kill_deadline = Instant::now() + Duration::from_secs(3);
+        while crate::device_cli::pid_alive(pid) && Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !crate::device_cli::pid_alive(pid) {
+        let _ = std::fs::remove_file(&file);
+        return true;
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn reclaim_stray_agl_daemon() -> bool {
+    false
+}
+
 /// Only the process holding CodeAny's engine lock embeds the SDK. A
 /// desktop connects through its core, even if another agent daemon happens
 /// to be running under the same login.
@@ -821,8 +889,24 @@ pub async fn local_endpoint() -> Result<Endpoint> {
         stopped.shutdown().await;
     }
     {
-        let _sdk_lock = agl::daemon::HomeLock::acquire(&agl::config::home(), agl::daemon::HOME_LOCK_WAIT)
-            .await?.context("the CodeAny agent directory is busy")?;
+        let home = agl::config::home();
+        let sdk_lock = match agl::daemon::HomeLock::acquire(&home, agl::daemon::HOME_LOCK_WAIT).await? {
+            Some(lock) => Some(lock),
+            None => {
+                // `codeany serve` already owns `engine.lock`, so if `daemon.lock`
+                // is held it is usually a standalone `agl daemon` launched against
+                // `~/.codeany/agent` while CodeAny was down. Reclaim it and retry.
+                let reclaimed = tokio::task::spawn_blocking(reclaim_stray_agl_daemon)
+                    .await
+                    .unwrap_or(false);
+                if reclaimed {
+                    agl::daemon::HomeLock::acquire(&home, agl::daemon::HOME_LOCK_WAIT).await?
+                } else {
+                    None
+                }
+            }
+        };
+        let _sdk_lock = sdk_lock.context("the CodeAny agent directory is busy")?;
         // A crash can leave a daemon.json whose PID is eventually reused.
         // With the SDK lock available and its recorded port refusing TCP,
         // the process described there cannot still be serving this home.
@@ -830,8 +914,12 @@ pub async fn local_endpoint() -> Result<Endpoint> {
         if let Ok(bytes) = std::fs::read(&file)
             && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
             && let Some(port) = info["port"].as_u64().and_then(|p| u16::try_from(p).ok())
-            && tokio::net::TcpStream::connect(("127.0.0.1", port)).await
-                .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+            && tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .is_ok_and(|res| res.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused))
         {
             std::fs::remove_file(file)?;
         }
@@ -2208,5 +2296,13 @@ mod antigravity_compat_tests {
         let clean = sanitize_model_info(dirty).unwrap();
         assert_eq!(clean.id, "claude-opus-5");
         assert_eq!(clean.name, "Claude Opus 5");
+    }
+
+    #[test]
+    fn agl_daemon_cmdline_matches_only_standalone_agl_daemon() {
+        assert!(is_agl_daemon_cmdline("/Users/idoubi/.agl/bin/agl daemon"));
+        assert!(is_agl_daemon_cmdline("agl daemon --port 1234"));
+        assert!(!is_agl_daemon_cmdline("/Applications/CodeAny.app/Contents/MacOS/codeany serve"));
+        assert!(!is_agl_daemon_cmdline("/Users/idoubi/.agl/bin/agl run"));
     }
 }
