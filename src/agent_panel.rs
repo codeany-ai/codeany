@@ -5708,25 +5708,23 @@ impl AgentPanel {
             let expanded = self.update_bot_composer_expanded(&composer, cx);
             self.render_bot_composer_box(expanded, attachments_view, action, will_queue && can_send, &theme, cx)
         } else {
-            div()
-                .id("composer")
-                .w_full()
-                .min_w_0()
-                .rounded(layout::BUBBLE_RADIUS)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.popover)
-                .shadow_sm()
-                .p(layout::SPACE_3)
-                .flex()
-                .flex_col()
-                .gap(layout::SPACE_2)
-                .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
-                .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                    this.attach_files([file.path.clone()], cx);
-                    this.focus_composer(window, cx);
-                }))
-                .children(attachments_view)
+            self.with_composer_file_drop(
+                div()
+                    .id("composer")
+                    .w_full()
+                    .min_w_0()
+                    .rounded(layout::BUBBLE_RADIUS)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow_sm()
+                    .p(layout::SPACE_3)
+                    .flex()
+                    .flex_col()
+                    .gap(layout::SPACE_2),
+                cx,
+            )
+            .children(attachments_view)
                 .child(
                     div()
                         .text_size(TEXT)
@@ -5991,6 +5989,25 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// Accept dropped files — from the file tree or from the OS — into the composer.
+    fn with_composer_file_drop(&self, composer: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        composer
+            .can_drop(|drag, _, _| can_drop_composer_attachment(drag))
+            .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().primary))
+            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
+                this.attach_files([file.path.clone()], cx);
+                this.focus_composer(window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let files = droppable_attachment_paths(paths.paths());
+                if !files.is_empty() {
+                    this.attach_files(files, cx);
+                    this.focus_composer(window, cx);
+                }
+            }))
+    }
+
     /// Bot chat composer: starts as a single-line pill with concentric circular
     /// "+" and send buttons, and expands into a rounded multi-line card as text
     /// grows or files are attached.
@@ -6051,20 +6068,18 @@ impl AgentPanel {
                 panel.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
             });
 
-        let shell = div()
-            .id("composer")
-            .w_full()
-            .min_w_0()
-            .rounded(RADIUS)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .shadow_sm()
-            .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
-            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.attach_files([file.path.clone()], cx);
-                this.focus_composer(window, cx);
-            }));
+        let shell = self.with_composer_file_drop(
+            div()
+                .id("composer")
+                .w_full()
+                .min_w_0()
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_sm(),
+            cx,
+        );
 
         if !expanded {
             return shell
@@ -7508,6 +7523,51 @@ mod group_tests {
         // Clearing text always collapses back to the pill when no files remain.
         assert!(!next_bot_composer_expanded(true, "", false, 1, false));
     }
+
+    #[test]
+    fn external_drop_accepts_only_files() {
+        use super::{can_drop_composer_attachment, droppable_attachment_paths};
+        use gpui_kit::ExternalPaths;
+
+        let dir = std::env::temp_dir().join(format!("codeany-drop-test-{}", uuid::Uuid::new_v4()));
+        let nested = dir.join("folder");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file_a = dir.join("notes.txt");
+        let file_b = dir.join("shot.png");
+        let missing = dir.join("missing.txt");
+        std::fs::write(&file_a, b"hi").unwrap();
+        std::fs::write(&file_b, b"png").unwrap();
+
+        assert_eq!(
+            droppable_attachment_paths(&[nested.clone(), file_a.clone(), missing.clone(), file_b.clone()]),
+            vec![file_a.clone(), file_b.clone()],
+        );
+        assert!(droppable_attachment_paths(&[nested.clone(), missing.clone()]).is_empty());
+
+        let only_dir = ExternalPaths(smallvec::smallvec![nested.clone()]);
+        assert!(!can_drop_composer_attachment(&only_dir));
+
+        let mixed = ExternalPaths(smallvec::smallvec![nested, file_a]);
+        assert!(can_drop_composer_attachment(&mixed));
+
+        let unrelated = "not a file";
+        assert!(!can_drop_composer_attachment(&unrelated));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Keep only files from a list of dropped paths (directories are not attachable).
+fn droppable_attachment_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths.iter().filter(|path| path.is_file()).cloned().collect()
+}
+
+/// Whether a drop payload contains at least one attachable file.
+fn can_drop_composer_attachment(drag: &dyn std::any::Any) -> bool {
+    drag.is::<DraggedFile>()
+        || drag
+            .downcast_ref::<ExternalPaths>()
+            .is_some_and(|paths| paths.paths().iter().any(|path| path.is_file()))
 }
 
 /// Decide whether the bot composer stays in its single-line pill or expands
