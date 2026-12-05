@@ -108,6 +108,26 @@ pub fn connectors_text(has_mcp: bool) -> String {
     )
 }
 
+pub fn skills(has_mcp: bool) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| shell_quote(&p.to_string_lossy()))
+        .unwrap_or_else(|_| "codeany".to_string());
+    let skill_path = crate::paths::skills_dir().join("codeany").join("SKILL.md");
+    let mcp_note = if has_mcp {
+        " Built-in MCP tools are also attached for common actions."
+    } else {
+        ""
+    };
+    format!(
+        "<codeany-skills>\n\
+         CodeAny ships a built-in CLI & skill manual at `{}`.{mcp_note}\n\
+         For full CodeAny capabilities (devices/SSH, cross-device threads/projects, bots/groups, persistent terminals, remote `fs`, browser/computer automation, diagnostics), \
+         read the skill or run `{exe} skills show [devices-ssh|threads-projects|bots-groups|tasks-connectors|terminal-fs|browser-computer]`.\n\
+         </codeany-skills>\n\n",
+        skill_path.display(),
+    )
+}
+
 pub fn shell_quote(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) {
         s.to_string()
@@ -154,5 +174,9 @@ mod tests {
         assert!(cmcp.contains("call_connector_write_tool"));
         let ccli = connectors_text(false);
         assert!(ccli.contains("connectors list --json"));
+
+        let sk = skills(false);
+        assert!(sk.contains("SKILL.md"));
+        assert!(sk.contains("skills show"));
     }
 }

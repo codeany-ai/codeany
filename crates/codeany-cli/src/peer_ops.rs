@@ -199,8 +199,10 @@ pub fn ask_peer_tool(device: Option<&str>, args: &Value, opts: &PeerContext) -> 
         );
         let start = Start {
             project,
+            workspace: None,
             agent: agent_id,
             model,
+            effort: None,
             access: access.or_else(|| Some("edit".to_string())),
         };
         let (id, turn_id) = thread_cli::start_thread(device, &prompt, start)?;
@@ -587,3 +589,110 @@ pub fn update_group_tool(
     Ok(serde_json::to_string_pretty(&resp)?)
 }
 
+pub fn show_bot_tool(device: Option<&str>, bot_query: &str) -> Result<String> {
+    let (bots, _) = fetch_bots_and_groups(device)?;
+    let bot = find_bot_ref(&bots, bot_query)
+        .ok_or_else(|| anyhow!("bot `{bot_query}` not found"))?;
+    Ok(serde_json::to_string_pretty(bot)?)
+}
+
+pub fn say_bot_tool(device: Option<&str>, bot_query: &str, message: &str) -> Result<String> {
+    let (bots, _) = fetch_bots_and_groups(device)?;
+    let bot = find_bot_ref(&bots, bot_query)
+        .ok_or_else(|| anyhow!("bot `{bot_query}` not found"))?;
+    let chat = codeany_core::device_cli::call(device, "bots.chat", json!({ "bot": bot.id }))?;
+    let thread_id = chat["thread"]["id"]
+        .as_u64()
+        .or_else(|| chat["thread_id"].as_u64())
+        .or_else(|| chat["id"].as_u64())
+        .ok_or_else(|| anyhow!("failed to open chat for bot `{}`", bot.name))?;
+    let turn_id = crate::thread_cli::say(device, thread_id, message)?;
+    Ok(serde_json::to_string_pretty(&json!({
+        "sent": true,
+        "bot": bot.name,
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+    }))?)
+}
+
+pub fn bot_memory_get_tool(device: Option<&str>, bot_query: &str) -> Result<String> {
+    let (bots, _) = fetch_bots_and_groups(device)?;
+    let bot = find_bot_ref(&bots, bot_query)
+        .ok_or_else(|| anyhow!("bot `{bot_query}` not found"))?;
+    let resp = codeany_core::device_cli::call(device, "bots.memory_get", json!({ "id": bot.id }))?;
+    Ok(serde_json::to_string_pretty(&resp)?)
+}
+
+pub fn bot_memory_set_tool(device: Option<&str>, bot_query: &str, content: &str) -> Result<String> {
+    let (bots, _) = fetch_bots_and_groups(device)?;
+    let bot = find_bot_ref(&bots, bot_query)
+        .ok_or_else(|| anyhow!("bot `{bot_query}` not found"))?;
+    let resp = codeany_core::device_cli::call(
+        device,
+        "bots.memory_set",
+        json!({ "id": bot.id, "content": content }),
+    )?;
+    Ok(serde_json::to_string_pretty(&resp)?)
+}
+
+fn resolve_group_thread_id(device: Option<&str>, group_id: &str) -> Result<u64> {
+    let reply = codeany_core::device_cli::call(device, "threads.changes", json!({ "epoch": "", "cursor": 0 }))?;
+    for u in reply["updates"].as_array().into_iter().flatten() {
+        if u["meta"]["group"].as_str() == Some(group_id) {
+            if let Some(id) = u["meta"]["id"].as_u64() {
+                return Ok(id);
+            }
+        }
+    }
+    Err(anyhow!("no active chat thread found for group `{group_id}`"))
+}
+
+pub fn show_group_tool(device: Option<&str>, group_query: Option<&str>, thread_id: Option<u64>) -> Result<String> {
+    let (_, groups) = fetch_bots_and_groups(device)?;
+    let group = resolve_target_group(device, &groups, group_query, thread_id)?;
+    let chat_thread = resolve_group_thread_id(device, &group.id).ok();
+    let mut val = serde_json::to_value(&group)?;
+    if let Some(tid) = chat_thread {
+        val["thread_id"] = json!(tid);
+    }
+    Ok(serde_json::to_string_pretty(&val)?)
+}
+
+pub fn say_group_tool(
+    device: Option<&str>,
+    group_query: Option<&str>,
+    thread_id: Option<u64>,
+    message: &str,
+) -> Result<String> {
+    let (_, groups) = fetch_bots_and_groups(device)?;
+    let group = resolve_target_group(device, &groups, group_query, thread_id)?;
+    let group_thread = resolve_group_thread_id(device, &group.id)?;
+    let msg: codeany_core::threads::UserMessage = message.into();
+    let resp = codeany_core::device_cli::call(
+        device,
+        "bots.send",
+        json!({ "id": group_thread, "message": msg }),
+    )?;
+    Ok(serde_json::to_string_pretty(&json!({
+        "sent": true,
+        "group": group.name,
+        "thread_id": group_thread,
+        "turns": resp["turns"],
+    }))?)
+}
+
+pub fn stop_group_tool(
+    device: Option<&str>,
+    group_query: Option<&str>,
+    thread_id: Option<u64>,
+) -> Result<String> {
+    let (_, groups) = fetch_bots_and_groups(device)?;
+    let group = resolve_target_group(device, &groups, group_query, thread_id)?;
+    let group_thread = resolve_group_thread_id(device, &group.id)?;
+    codeany_core::device_cli::call(device, "bots.stop", json!({ "id": group_thread }))?;
+    Ok(serde_json::to_string_pretty(&json!({
+        "stopped": true,
+        "group": group.name,
+        "thread_id": group_thread,
+    }))?)
+}

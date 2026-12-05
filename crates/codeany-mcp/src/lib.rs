@@ -12,9 +12,9 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use codeany_cli::{
-    connector_cli,
+    agents_cli, connector_cli, fs_cli,
     peer_ops::{self, PeerContext},
-    task_cli,
+    ssh_cli, status_cli, task_cli, term_cli,
     thread_cli::{self, Start},
 };
 
@@ -27,10 +27,57 @@ struct Options {
     tasks_only: bool,
     with_peers: bool,
     with_connectors: bool,
+    domains: Option<Vec<String>>,
     thread: Option<u64>,
     from_agent: Option<String>,
     depth: u32,
     call_chain: Vec<String>,
+}
+
+impl Options {
+    fn includes_domain(&self, domain: &str) -> bool {
+        if let Some(list) = &self.domains {
+            return list.iter().any(|d| d == "all" || d == domain);
+        }
+        if self.tasks_only {
+            return match domain {
+                "tasks" => true,
+                "peers" => self.with_peers,
+                "connectors" => self.with_connectors,
+                _ => false,
+            };
+        }
+        true
+    }
+}
+
+struct ToolOutput {
+    text: String,
+    images: Vec<(String, String)>,
+}
+
+impl ToolOutput {
+    fn text(s: impl Into<String>) -> Self {
+        Self { text: s.into(), images: Vec::new() }
+    }
+
+    fn to_mcp_content(self) -> Vec<Value> {
+        let mut content = Vec::new();
+        if !self.text.is_empty() {
+            content.push(json!({ "type": "text", "text": self.text }));
+        }
+        for (mime, data) in self.images {
+            content.push(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            }));
+        }
+        if content.is_empty() {
+            content.push(json!({ "type": "text", "text": "ok" }));
+        }
+        content
+    }
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -38,6 +85,7 @@ fn parse_options(args: &[String]) -> Options {
         tasks_only: false,
         with_peers: false,
         with_connectors: false,
+        domains: None,
         thread: std::env::var("CODEANY_THREAD").ok().and_then(|v| v.parse().ok()),
         from_agent: std::env::var("AGC_FROM_AGENT").ok().filter(|v| !v.trim().is_empty()),
         depth: std::env::var("AGC_DELEGATION_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -54,6 +102,26 @@ fn parse_options(args: &[String]) -> Options {
             opts.with_peers = true;
         } else if arg == "--with-connectors" {
             opts.with_connectors = true;
+        } else if arg == "--domains" {
+            if let Some(v) = it.next() {
+                let parsed: Vec<String> = v
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !parsed.is_empty() {
+                    opts.domains = Some(parsed);
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--domains=") {
+            let parsed: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                opts.domains = Some(parsed);
+            }
         } else if arg == "--thread" {
             if let Some(v) = it.next().and_then(|v| v.parse().ok()) {
                 opts.thread = Some(v);
@@ -164,7 +232,7 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
             let args = &params["arguments"];
             // A tool that fails says so in its result, for the agent to read.
             Ok(match call_tool(name, args, opts) {
-                Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+                Ok(out) => json!({ "content": out.to_mcp_content() }),
                 Err(err) => json!({ "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true }),
             })
         }
@@ -225,7 +293,7 @@ fn task_tools(include_device: bool) -> Vec<Value> {
         delete_props["device"] = device;
     }
 
-    vec![
+    let out = vec![
         json!({
             "name": "list_scheduled_tasks",
             "description": "List CodeAny scheduled tasks (id, title, prompt, schedule, next run time, status).",
@@ -259,7 +327,23 @@ fn task_tools(include_device: bool) -> Vec<Value> {
                 "properties": delete_props,
             },
         }),
-    ]
+    ];
+    let mut out = out;
+    if include_device {
+        out.push(json!({
+            "name": "run_scheduled_task",
+            "description": "Trigger an existing CodeAny scheduled task immediately by id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "The scheduled task's id to run now." },
+                    "device": { "type": "string", "description": "The device to use, by name (see list_devices); leave out for this machine." },
+                },
+            },
+        }));
+    }
+    out
 }
 
 fn peer_tools() -> Vec<Value> {
@@ -508,11 +592,210 @@ fn connector_tools() -> Vec<Value> {
 }
 
 fn connectors_available(opts: &Options) -> bool {
+    if opts.domains.is_some() {
+        return opts.includes_domain("connectors");
+    }
     opts.with_connectors || (!opts.tasks_only && codeany_core::connany::is_enabled())
 }
 
+fn fs_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![json!({
+        "name": "codeany_fs",
+        "description": "Local or cross-device file operations on any connected CodeAny device (ls, stat, read, write, edit, search, mkdir, rm).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "path"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["ls", "stat", "read", "write", "edit", "search", "mkdir", "rm"],
+                    "description": "File operation to perform."
+                },
+                "path": { "type": "string", "description": "File or directory path (supports ~/...)." },
+                "device": device,
+                "offset": { "type": "integer", "description": "Start line (1-based) for read." },
+                "limit": { "type": "integer", "description": "Max lines for read, or max matches for search." },
+                "content": { "type": "string", "description": "File contents for write." },
+                "append": { "type": "boolean", "description": "Append instead of overwrite for write." },
+                "old": { "type": "string", "description": "Exact target text to replace for edit." },
+                "new": { "type": "string", "description": "Replacement text for edit." },
+                "all": { "type": "boolean", "description": "Replace all occurrences for edit." },
+                "pattern": { "type": "string", "description": "Substring or regex pattern for search." },
+                "regex": { "type": "boolean", "description": "Treat pattern as regex for search." },
+                "recursive": { "type": "boolean", "description": "Recursive deletion for rm." }
+            }
+        }
+    })]
+}
+
+fn term_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![json!({
+        "name": "codeany_term",
+        "description": "Manage persistent CodeAny PTY terminals on this machine or a remote device (list, new, send, read, close).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "new", "send", "read", "close"] },
+                "device": device,
+                "id": { "type": "string", "description": "Terminal id (for send, read, close)." },
+                "cwd": { "type": "string", "description": "Working directory for new terminal." },
+                "name": { "type": "string", "description": "Display name for new terminal." },
+                "text": { "type": "string", "description": "Input text to send (for send)." },
+                "newline": { "type": "boolean", "description": "Append newline when sending (default true)." },
+                "tail": { "type": "integer", "description": "Number of recent lines to read (default 120)." }
+            }
+        }
+    })]
+}
+
+fn device_admin_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "codeany_ssh",
+            "description": "Manage CodeAny SSH servers (list, add, test, remove, share).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "add", "test", "remove", "share"] },
+                    "id": { "type": "string", "description": "Server id (for remove, share, or editing)." },
+                    "name": { "type": "string", "description": "Display name for add." },
+                    "host": { "type": "string", "description": "SSH hostname or IP for add/test." },
+                    "user": { "type": "string", "description": "SSH username." },
+                    "port": { "type": "integer", "description": "SSH port (default 22)." },
+                    "identity_file": { "type": "string", "description": "Path to SSH private key." },
+                    "password": { "type": "string", "description": "SSH password (for password auth)." }
+                }
+            }
+        }),
+        json!({
+            "name": "codeany_device_admin",
+            "description": "Administer paired CodeAny devices (state, list, rename, revoke, unpair, measure, invite, accept, decline, update_remote).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["state", "list", "rename", "revoke", "unpair", "measure", "invite", "accept", "decline", "update_remote"]
+                    },
+                    "id": { "type": "string", "description": "Device id (for rename, revoke, update_remote)." },
+                    "name": { "type": "string", "description": "New device name (for rename)." },
+                    "public_key": { "type": "string", "description": "Peer public key (for unpair, accept, decline)." },
+                    "machine": { "type": "string", "description": "Target machine id (for update_remote)." }
+                }
+            }
+        }),
+    ]
+}
+
+fn workspace_thread_admin_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![
+        json!({
+            "name": "codeany_workspace",
+            "description": "Manage workspaces and project folders on a CodeAny device (list, create, rename, delete, add_project, remove_project, git_project).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "rename", "delete", "add_project", "remove_project", "git_project"]
+                    },
+                    "device": device,
+                    "id": { "type": "string", "description": "Workspace id or title (for rename, delete)." },
+                    "title": { "type": "string", "description": "Workspace title (for create, rename)." },
+                    "workspace": { "type": "string", "description": "Workspace id or title (for add_project, remove_project)." },
+                    "path": { "type": "string", "description": "Project directory path (for add_project, remove_project, git_project)." }
+                }
+            }
+        }),
+        json!({
+            "name": "codeany_thread_admin",
+            "description": "Approve pending tool requests, reconfigure a thread's model/effort/access/title, or delete a thread.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action", "thread_id"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["approve", "configure", "delete"] },
+                    "thread_id": { "type": "integer", "description": "Target thread id." },
+                    "device": device,
+                    "request_id": { "type": "string", "description": "Approval request_id (for approve)." },
+                    "decision": { "type": "string", "enum": ["allow", "allow_session", "deny"], "description": "Approval decision (for approve)." },
+                    "model": { "type": "string", "description": "Model id (for configure)." },
+                    "effort": { "type": "string", "description": "Reasoning effort level (for configure)." },
+                    "access": { "type": "string", "enum": ["full", "edit", "ask", "read_only"], "description": "Access level (for configure)." },
+                    "title": { "type": "string", "description": "New thread title (for configure)." }
+                }
+            }
+        }),
+    ]
+}
+
+fn bot_admin_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![json!({
+        "name": "codeany_bot_admin",
+        "description": "Inspect or message CodeAny bots and groups, read/update bot memory, or stop a group chat.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["show", "say", "memory_get", "memory_set", "group_show", "group_say", "group_stop"]
+                },
+                "device": device,
+                "bot": { "type": "string", "description": "Bot name or id (for show, say, memory_get, memory_set)." },
+                "group": { "type": "string", "description": "Group name or id (for group_show, group_say, group_stop)." },
+                "message": { "type": "string", "description": "Message to send (for say, group_say)." },
+                "content": { "type": "string", "description": "Memory markdown content (for memory_set)." }
+            }
+        }
+    })]
+}
+
+fn agent_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![json!({
+        "name": "codeany_agents",
+        "description": "Inspect installed coding agents, available models, test an agent backend, or fetch token usage.",
+        "annotations": { "readOnlyHint": true },
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "models", "test", "usage"] },
+                "device": device,
+                "agent": { "type": "string", "description": "Agent id (e.g. 'claude', 'codex', 'antigravity') for models/test." },
+                "force": { "type": "boolean", "description": "Force refresh usage snapshot." }
+            }
+        }
+    })]
+}
+
+fn skills_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "codeany_skills",
+        "description": "Inspect built-in CodeAny skills documentation, check daemon status, or run diagnostics.",
+        "annotations": { "readOnlyHint": true },
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "show", "status", "doctor"] },
+                "topic": { "type": "string", "description": "Skill reference topic for show (e.g. 'devices-ssh', 'threads-projects', 'bots-groups', 'tasks-connectors', 'terminal-fs', 'browser-computer'). Omit for SKILL.md." }
+            }
+        }
+    })]
+}
+
 fn tools(opts: &Options) -> Value {
-    if opts.tasks_only {
+    if opts.tasks_only && opts.domains.is_none() {
         let mut list = task_tools(false);
         if opts.with_peers {
             list.extend(peer_tools());
@@ -525,160 +808,225 @@ fn tools(opts: &Options) -> Value {
     let device = json!({ "type": "string", "description": "The device to use, by name (see list_devices); leave out for this machine." });
     let thread = json!({ "type": "integer", "description": "The thread's id (see list_threads)." });
     let wait = json!({ "type": "boolean", "description": "Wait for the agent's reply (up to 10 minutes) and return it. Default true." });
-    let mut all = vec![
-        json!({
+    let mut all = Vec::new();
+    if opts.includes_domain("devices") {
+        all.push(json!({
             "name": "list_devices",
             "description": "The user's devices CodeAny can run agents on, and whether each can be reached now.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": { "type": "object", "properties": {} },
-        }),
-        json!({
-            "name": "list_threads",
-            "description": "The threads on a device: id, title, project, agent, and state (running, queued, background, idle).",
-            "inputSchema": { "type": "object", "properties": {
-                "device": device,
-                "all": { "type": "boolean", "description": "Include archived threads." },
-            } },
-        }),
-        json!({
-            "name": "start_thread",
-            "description": "Start a thread: a coding agent on the device works on the prompt in the project folder.",
-            "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
-                "prompt": { "type": "string" },
-                "device": device,
-                "project": { "type": "string", "description": "The folder it works in, on that device. Default: a folder of its own." },
-                "agent": { "type": "string", "description": "claude, codex, … Default claude." },
-                "model": { "type": "string" },
-                "access": { "type": "string", "enum": ["full", "edit", "ask", "read_only"], "description": "What it may do without asking. Default full." },
-                "wait": wait,
-            } },
-        }),
-        json!({
-            "name": "send_message",
-            "description": "Send a message to a thread, queued behind its running turn if any.",
-            "inputSchema": { "type": "object", "required": ["thread_id", "message"], "properties": {
-                "thread_id": thread,
-                "message": { "type": "string" },
-                "device": device,
-                "wait": wait,
-            } },
-        }),
-        json!({
-            "name": "get_thread",
-            "description": "A thread's transcript and state.",
-            "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": thread, "device": device } },
-        }),
-        json!({
-            "name": "wait_for_turn",
-            "description": "Wait up to 10 minutes for a previously submitted turn, identified by the thread and turn IDs returned when wait was false.",
-            "inputSchema": { "type":"object", "required":["thread_id","turn_id"], "properties":{
-                "thread_id": thread,"turn_id":{"type":"string"},"device":device
-            } },
-        }),
-        json!({
-            "name": "stop_thread",
-            "description": "Stop a thread's running turn.",
-            "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": thread, "device": device } },
-        }),
-        json!({
-            "name": "list_workspaces",
-            "description": "A device's workspaces and their project folders.",
-            "inputSchema": { "type": "object", "properties": { "device": device } },
-        }),
-    ];
-    all.extend(task_tools(true));
-    all.extend(peer_tools());
+        }));
+        all.extend(device_admin_tools());
+    }
+    if opts.includes_domain("threads") {
+        all.extend(vec![
+            json!({
+                "name": "list_threads",
+                "description": "The threads on a device: id, title, project, agent, and state (running, queued, background, idle).",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "properties": {
+                    "device": device,
+                    "all": { "type": "boolean", "description": "Include archived threads." },
+                } },
+            }),
+            json!({
+                "name": "start_thread",
+                "description": "Start a thread: a coding agent on the device works on the prompt in the project folder.",
+                "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
+                    "prompt": { "type": "string" },
+                    "device": device,
+                    "project": { "type": "string", "description": "The folder it works in, on that device. Default: a folder of its own." },
+                    "workspace": { "type": "string", "description": "Optional workspace id or title." },
+                    "agent": { "type": "string", "description": "claude, codex, … Default claude." },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "access": { "type": "string", "enum": ["full", "edit", "ask", "read_only"], "description": "What it may do without asking. Default full." },
+                    "wait": wait,
+                } },
+            }),
+            json!({
+                "name": "send_message",
+                "description": "Send a message to a thread, queued behind its running turn if any.",
+                "inputSchema": { "type": "object", "required": ["thread_id", "message"], "properties": {
+                    "thread_id": thread,
+                    "message": { "type": "string" },
+                    "device": device,
+                    "wait": wait,
+                } },
+            }),
+            json!({
+                "name": "get_thread",
+                "description": "A thread's transcript and state.",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": thread, "device": device } },
+            }),
+            json!({
+                "name": "wait_for_turn",
+                "description": "Wait up to 10 minutes for a previously submitted turn, identified by the thread and turn IDs returned when wait was false.",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type":"object", "required":["thread_id","turn_id"], "properties":{
+                    "thread_id": thread,"turn_id":{"type":"string"},"device":device
+                } },
+            }),
+            json!({
+                "name": "stop_thread",
+                "description": "Stop a thread's running turn.",
+                "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": thread, "device": device } },
+            }),
+            json!({
+                "name": "list_workspaces",
+                "description": "A device's workspaces and their project folders.",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "properties": { "device": device } },
+            }),
+        ]);
+        all.extend(workspace_thread_admin_tools());
+    }
+    if opts.includes_domain("tasks") {
+        all.extend(task_tools(!opts.tasks_only));
+    }
+    if opts.includes_domain("peers") {
+        all.extend(peer_tools());
+        if !opts.tasks_only || opts.domains.is_some() {
+            all.extend(bot_admin_tools());
+        }
+    }
     if connectors_available(opts) {
         all.extend(connector_tools());
+    }
+    if opts.includes_domain("fs") {
+        all.extend(fs_tools());
+    }
+    if opts.includes_domain("term") {
+        all.extend(term_tools());
+    }
+    if opts.includes_domain("agents") {
+        all.extend(agent_tools());
+    }
+    if opts.includes_domain("skills") {
+        all.extend(skills_tools());
     }
     Value::Array(all)
 }
 
-fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<String> {
-    let device = if opts.tasks_only { None } else { args["device"].as_str().filter(|d| !d.is_empty()) };
+fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
+    let device = if opts.tasks_only && opts.domains.is_none() {
+        None
+    } else {
+        args["device"].as_str().filter(|d| !d.is_empty())
+    };
+    let req_str = |key: &str| -> Result<&str> {
+        args[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow!("{key} is required"))
+    };
     match name {
-        "list_scheduled_tasks" => {
+        "list_scheduled_tasks" if opts.includes_domain("tasks") => {
             let all = args["all"].as_bool().unwrap_or(false);
             let reply = task_cli::list(device, opts.thread, all)?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
-        "create_scheduled_task" => {
+        "create_scheduled_task" if opts.includes_domain("tasks") => {
             let mut params = args.as_object().cloned().unwrap_or_default();
             params.remove("device");
             if let Some(tid) = opts.thread {
                 params.entry("thread".to_string()).or_insert_with(|| json!(tid));
             }
             let reply = task_cli::create(device, Value::Object(params))?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
-        "update_scheduled_task" => {
+        "update_scheduled_task" if opts.includes_domain("tasks") => {
             let mut params = args.as_object().cloned().unwrap_or_default();
             params.remove("device");
             if let Some(tid) = opts.thread {
                 params.entry("thread".to_string()).or_insert_with(|| json!(tid));
             }
             let reply = task_cli::update(device, Value::Object(params))?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
-        "delete_scheduled_task" => {
-            let id = args["id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow!("id is required"))?;
+        "delete_scheduled_task" if opts.includes_domain("tasks") => {
+            let id = req_str("id")?;
             let reply = task_cli::delete(device, id, opts.thread)?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
-        "list_peers" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::list_peers_tool(device);
+        "run_scheduled_task" if opts.includes_domain("tasks") && !opts.tasks_only => {
+            let id = req_str("id")?;
+            let reply = task_cli::run_now(device, id, opts.thread)?;
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
-        "ask_peer" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::ask_peer_tool(device, args, &PeerContext { thread: opts.thread, from_agent: opts.from_agent.clone(), depth: opts.depth, call_chain: opts.call_chain.clone() });
+        "list_peers" if opts.includes_domain("peers") => {
+            return peer_ops::list_peers_tool(device).map(ToolOutput::text);
         }
-        "create_bot" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::create_bot_tool(device, args);
+        "ask_peer" if opts.includes_domain("peers") => {
+            return peer_ops::ask_peer_tool(
+                device,
+                args,
+                &PeerContext {
+                    thread: opts.thread,
+                    from_agent: opts.from_agent.clone(),
+                    depth: opts.depth,
+                    call_chain: opts.call_chain.clone(),
+                },
+            )
+            .map(ToolOutput::text);
         }
-        "update_bot" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::update_bot_tool(device, args);
+        "create_bot" if opts.includes_domain("peers") => {
+            return peer_ops::create_bot_tool(device, args).map(ToolOutput::text);
         }
-        "delete_bot" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::delete_bot_tool(device, args);
+        "update_bot" if opts.includes_domain("peers") => {
+            return peer_ops::update_bot_tool(device, args).map(ToolOutput::text);
         }
-        "list_groups" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::list_groups_tool(device);
+        "delete_bot" if opts.includes_domain("peers") => {
+            return peer_ops::delete_bot_tool(device, args).map(ToolOutput::text);
         }
-        "create_group" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::create_group_tool(device, args);
+        "list_groups" if opts.includes_domain("peers") => {
+            return peer_ops::list_groups_tool(device).map(ToolOutput::text);
         }
-        "add_bot_to_group" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::mutate_group_member_tool(device, args, opts.thread, true);
+        "create_group" if opts.includes_domain("peers") => {
+            return peer_ops::create_group_tool(device, args).map(ToolOutput::text);
         }
-        "remove_bot_from_group" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::mutate_group_member_tool(device, args, opts.thread, false);
+        "add_bot_to_group" if opts.includes_domain("peers") => {
+            return peer_ops::mutate_group_member_tool(device, args, opts.thread, true).map(ToolOutput::text);
         }
-        "update_group" if !opts.tasks_only || opts.with_peers => {
-            return peer_ops::update_group_tool(device, args, opts.thread);
+        "remove_bot_from_group" if opts.includes_domain("peers") => {
+            return peer_ops::mutate_group_member_tool(device, args, opts.thread, false).map(ToolOutput::text);
+        }
+        "update_group" if opts.includes_domain("peers") => {
+            return peer_ops::update_group_tool(device, args, opts.thread).map(ToolOutput::text);
+        }
+        "codeany_bot_admin" if opts.includes_domain("peers") => {
+            let action = req_str("action")?;
+            let out = match action {
+                "show" => peer_ops::show_bot_tool(device, req_str("bot")?)?,
+                "say" => peer_ops::say_bot_tool(device, req_str("bot")?, req_str("message")?)?,
+                "memory_get" => peer_ops::bot_memory_get_tool(device, req_str("bot")?)?,
+                "memory_set" => peer_ops::bot_memory_set_tool(
+                    device,
+                    req_str("bot")?,
+                    args["content"].as_str().ok_or_else(|| anyhow!("content is required"))?,
+                )?,
+                "group_show" => peer_ops::show_group_tool(device, args["group"].as_str(), opts.thread)?,
+                "group_say" => peer_ops::say_group_tool(device, args["group"].as_str(), opts.thread, req_str("message")?)?,
+                "group_stop" => peer_ops::stop_group_tool(device, args["group"].as_str(), opts.thread)?,
+                other => return Err(anyhow!("unknown bot admin action `{other}`")),
+            };
+            return Ok(ToolOutput::text(out));
         }
         "list_connectors" if connectors_available(opts) => {
             let reply = connector_cli::list(device)?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
         "connect_connector" if connectors_available(opts) => {
-            let connector = args["connector"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow!("connector is required"))?;
+            let connector = req_str("connector")?;
             let reply = connector_cli::connect(device, connector, args["connection_id"].as_str())?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
         "wait_for_connector" if connectors_available(opts) => {
-            let session_id = args["session_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow!("session_id is required"))?;
+            let session_id = req_str("session_id")?;
             let reply = connector_cli::wait(device, session_id, args["connector"].as_str(), None)?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
         "search_connector_tools" if connectors_available(opts) => {
             let reply = connector_cli::search_tools(
@@ -688,84 +1036,209 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<String> {
                 args["limit"].as_u64(),
                 args["offset"].as_u64(),
             )?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
         "describe_connector_tool" if connectors_available(opts) => {
-            let tool = args["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow!("name is required"))?;
+            let tool = req_str("name")?;
             let reply = connector_cli::describe_tool(device, tool, args["connection_id"].as_str())?;
-            return Ok(serde_json::to_string_pretty(&reply)?);
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
         "call_connector_read_tool" | "call_connector_write_tool" if connectors_available(opts) => {
-            let tool = args["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow!("name is required"))?;
+            let tool = req_str("name")?;
             let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let write = name == "call_connector_write_tool";
             let reply = connector_cli::call_tool(device, tool, arguments, args["connection_id"].as_str(), write)?;
-            return Ok(format_connector_call_output(&reply));
+            return Ok(ToolOutput::text(format_connector_call_output(&reply)));
         }
-        _ if opts.tasks_only => return Err(anyhow!("unknown tool {name}")),
+        "codeany_fs" if opts.includes_domain("fs") => {
+            let action = req_str("action")?;
+            let mut params = args.as_object().cloned().unwrap_or_default();
+            params.remove("action");
+            params.remove("device");
+            let reply = fs_cli::call_op(device, action, Value::Object(params))?;
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_term" if opts.includes_domain("term") => {
+            let action = req_str("action")?;
+            let reply = term_cli::mcp_op(device, action, args)?;
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_ssh" if opts.includes_domain("devices") => {
+            let action = req_str("action")?;
+            let reply = match action {
+                "list" => ssh_cli::ssh_list()?,
+                "add" | "test" => {
+                    let host = req_str("host")?.to_string();
+                    let name = args["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(&host).to_string();
+                    let password = args["password"].as_str().map(str::to_string);
+                    let identity_file = args["identity_file"].as_str().map(str::to_string);
+                    let auth = if identity_file.is_some() {
+                        codeany_core::ssh::Auth::Identity
+                    } else if password.is_some() {
+                        codeany_core::ssh::Auth::Password
+                    } else {
+                        codeany_core::ssh::Auth::Default
+                    };
+                    let server = codeany_core::ssh::Server {
+                        id: args["id"].as_str().unwrap_or("").to_string(),
+                        name,
+                        host,
+                        user: args["user"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+                        port: args["port"].as_u64().map(|p| p as u16),
+                        auth,
+                        identity_file,
+                        password,
+                        core: false,
+                    };
+                    if action == "add" { ssh_cli::ssh_save(server)? } else { ssh_cli::ssh_test(server)? }
+                }
+                "remove" => ssh_cli::ssh_remove(req_str("id")?)?,
+                "share" => ssh_cli::ssh_share(req_str("id")?)?,
+                other => return Err(anyhow!("unknown ssh action `{other}`")),
+            };
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_device_admin" if opts.includes_domain("devices") => {
+            let action = req_str("action")?;
+            let mut params = args.as_object().cloned().unwrap_or_default();
+            params.remove("action");
+            let reply = ssh_cli::device_admin(action, Value::Object(params))?;
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_workspace" if opts.includes_domain("threads") => {
+            let action = req_str("action")?;
+            let reply = match action {
+                "list" => codeany_core::device_cli::call(device, "workspaces.list", json!({}))?,
+                "create" => thread_cli::create_workspace(device, req_str("title")?)?,
+                "rename" => thread_cli::rename_workspace(device, req_str("id")?, req_str("title")?)?,
+                "delete" => thread_cli::delete_workspace(device, req_str("id")?)?,
+                "add_project" => {
+                    let path = req_str("path")?;
+                    let mut p = json!({ "path": path });
+                    if let Some(ws) = args["workspace"].as_str().filter(|s| !s.is_empty()) {
+                        p["workspace"] = json!(ws);
+                    }
+                    codeany_core::device_cli::call(device, "projects.add", p)?
+                }
+                "remove_project" => thread_cli::remove_project(
+                    device,
+                    std::path::Path::new(req_str("path")?),
+                    args["workspace"].as_str().filter(|s| !s.is_empty()),
+                )?,
+                "git_project" => codeany_core::device_cli::call(device, "projects.git", json!({ "path": req_str("path")? }))?,
+                other => return Err(anyhow!("unknown workspace action `{other}`")),
+            };
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_thread_admin" if opts.includes_domain("threads") => {
+            let action = req_str("action")?;
+            let tid = args["thread_id"].as_u64().ok_or_else(|| anyhow!("thread_id is required"))?;
+            let reply = match action {
+                "approve" => thread_cli::approve_thread(device, tid, req_str("request_id")?, req_str("decision")?)?,
+                "configure" => thread_cli::configure_thread(
+                    device,
+                    tid,
+                    args["model"].as_str().map(str::to_string),
+                    args["effort"].as_str().map(str::to_string),
+                    args["access"].as_str().map(str::to_string),
+                    args["title"].as_str().map(str::to_string),
+                )?,
+                "delete" => thread_cli::delete_thread(device, tid)?,
+                other => return Err(anyhow!("unknown thread admin action `{other}`")),
+            };
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_agents" if opts.includes_domain("agents") => {
+            let action = req_str("action")?;
+            let reply = match action {
+                "list" => agents_cli::list_agents(device)?,
+                "models" => agents_cli::list_models(device, req_str("agent")?)?,
+                "test" => agents_cli::test_agent(device, req_str("agent")?)?,
+                "usage" => agents_cli::usage_snapshot(device, args["force"].as_bool().unwrap_or(false))?,
+                other => return Err(anyhow!("unknown agents action `{other}`")),
+            };
+            return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
+        }
+        "codeany_skills" if opts.includes_domain("skills") => {
+            let action = req_str("action")?;
+            let text = match action {
+                "list" => serde_json::to_string_pretty(&json!({
+                    "skill": "codeany",
+                    "topics": codeany_skills::topics(),
+                    "files": codeany_skills::FILES.iter().map(|f| f.rel_path).collect::<Vec<_>>(),
+                    "dir": codeany_core::paths::skills_dir(),
+                }))?,
+                "show" => codeany_skills::show(args["topic"].as_str())
+                    .ok_or_else(|| anyhow!("unknown topic (available: {})", codeany_skills::topics().join(", ")))?
+                    .to_string(),
+                "status" => serde_json::to_string_pretty(&status_cli::collect(false)?)?,
+                "doctor" => serde_json::to_string_pretty(&status_cli::collect(true)?)?,
+                other => return Err(anyhow!("unknown skills action `{other}`")),
+            };
+            return Ok(ToolOutput::text(text));
+        }
+        _ if opts.tasks_only && opts.domains.is_none() => return Err(anyhow!("unknown tool {name}")),
         _ => {}
     }
 
     let id = || args["thread_id"].as_u64().ok_or_else(|| anyhow!("thread_id is required"));
     let wait = args["wait"].as_bool().unwrap_or(true);
-    let follow = |id: u64, turn_id: &str| -> Result<String> {
+    let follow = |id: u64, turn_id: &str| -> Result<ToolOutput> {
         if !wait {
-            return Ok(serde_json::to_string(&json!({"thread_id":id,"turn_id":turn_id}))?);
+            return Ok(ToolOutput::text(serde_json::to_string(&json!({"thread_id":id,"turn_id":turn_id}))?));
         }
-        Ok(match thread_cli::wait_for(device, id, turn_id, Some(WAIT))? {
+        Ok(ToolOutput::text(match thread_cli::wait_for(device, id, turn_id, Some(WAIT))? {
             Some(ended) => match ended.error {
                 None => format!("Thread {id} replied:\n\n{}", ended.reply),
                 Some(error) => format!("Thread {id} ended with an error: {error}\n\n{}", ended.reply),
             },
             None => format!("Thread {id} is still working; read it later with get_thread."),
-        })
+        }))
     };
     match name {
-        "list_devices" => codeany_core::device_cli::devices(),
-        "list_threads" => Ok(serde_json::to_string_pretty(&thread_cli::list(device, args["all"].as_bool().unwrap_or(false))?)?),
-        "list_workspaces" => Ok(serde_json::to_string_pretty(&codeany_core::device_cli::call(device, "workspaces.list", json!({}))?)?),
-        "start_thread" => {
+        "list_devices" if opts.includes_domain("devices") => codeany_core::device_cli::devices().map(ToolOutput::text),
+        "list_threads" if opts.includes_domain("threads") => {
+            Ok(ToolOutput::text(serde_json::to_string_pretty(&thread_cli::list(device, args["all"].as_bool().unwrap_or(false))?)?))
+        }
+        "list_workspaces" if opts.includes_domain("threads") => {
+            Ok(ToolOutput::text(serde_json::to_string_pretty(&codeany_core::device_cli::call(device, "workspaces.list", json!({}))?)?))
+        }
+        "start_thread" if opts.includes_domain("threads") => {
             let prompt = args["prompt"].as_str().filter(|p| !p.trim().is_empty()).ok_or_else(|| anyhow!("prompt is required"))?;
             let text = |key: &str| args[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
             let start = Start {
                 project: text("project").map(Into::into),
+                workspace: text("workspace"),
                 agent: text("agent"),
                 model: text("model"),
+                effort: text("effort"),
                 access: text("access"),
             };
             let (id, turn_id) = thread_cli::start_thread(device, prompt, start)?;
             follow(id, &turn_id)
         }
-        "send_message" => {
+        "send_message" if opts.includes_domain("threads") => {
             let id = id()?;
             let message = args["message"].as_str().filter(|m| !m.trim().is_empty()).ok_or_else(|| anyhow!("message is required"))?;
             let turn_id = thread_cli::say(device, id, message)?;
             follow(id, &turn_id)
         }
-        "get_thread" => {
+        "get_thread" if opts.includes_domain("threads") => {
             let update = thread_cli::fetch(device, id()?)?;
             let title = update.meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-            Ok(format!("# {title}\nstate: {}\n\n{}", thread_cli::state(&update.live), thread_cli::transcript(&update.items)))
+            Ok(ToolOutput::text(format!("# {title}\nstate: {}\n\n{}", thread_cli::state(&update.live), thread_cli::transcript(&update.items))))
         }
-        "wait_for_turn" => {
+        "wait_for_turn" if opts.includes_domain("threads") => {
             let id = id()?;
             let turn_id = args["turn_id"].as_str().ok_or_else(|| anyhow!("turn_id is required"))?;
-            Ok(match thread_cli::wait_for(device, id, turn_id, Some(WAIT))? {
+            Ok(ToolOutput::text(match thread_cli::wait_for(device, id, turn_id, Some(WAIT))? {
                 Some(ended) => serde_json::to_string(&json!({"thread_id":id,"turn_id":turn_id,"reply":ended.reply,"error":ended.error}))?,
                 None => format!("Thread {id} is still working."),
-            })
+            }))
         }
-        "stop_thread" => {
+        "stop_thread" if opts.includes_domain("threads") => {
             codeany_core::device_cli::call(device, "threads.stop", json!({ "id": id()? }))?;
-            Ok("Stopped.".into())
+            Ok(ToolOutput::text("Stopped."))
         }
         other => Err(anyhow!("unknown tool {other}")),
     }
@@ -937,5 +1410,72 @@ mod tests {
         assert!(names.contains(&"wait_for_connector"));
         assert!(names.contains(&"call_connector_read_tool"));
         assert!(names.contains(&"call_connector_write_tool"));
+    }
+
+    #[test]
+    fn domains_filter_and_skills_tool_work() {
+        let args: Vec<String> = ["--domains", "fs,skills"].into_iter().map(str::to_string).collect();
+        let opts = parse_options(&args);
+        assert_eq!(opts.domains.as_deref(), Some(&["fs".to_string(), "skills".to_string()][..]));
+        let list = answer("tools/list", &json!({}), &opts).unwrap();
+        let names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["codeany_fs", "codeany_skills"]);
+
+        // Calling a filtered-out tool fails cleanly.
+        let blocked = answer("tools/call", &json!({ "name": "list_devices", "arguments": {} }), &opts).unwrap();
+        assert_eq!(blocked["isError"], true);
+
+        // `codeany_skills` returns embedded skill docs without needing a daemon.
+        let listed = answer("tools/call", &json!({ "name": "codeany_skills", "arguments": { "action": "list" } }), &opts).unwrap();
+        assert!(listed.get("isError").is_none());
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("devices-ssh"));
+        assert!(text.contains("browser-computer"));
+
+        let shown = answer(
+            "tools/call",
+            &json!({ "name": "codeany_skills", "arguments": { "action": "show", "topic": "terminal-fs" } }),
+            &opts,
+        )
+        .unwrap();
+        assert!(shown["content"][0]["text"].as_str().unwrap().contains("codeany fs"));
+    }
+
+    #[test]
+    fn full_mcp_exposes_complete_platform_surface() {
+        let opts = Options::default();
+        let list = answer("tools/list", &json!({}), &opts).unwrap();
+        let names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "list_devices",
+            "codeany_ssh",
+            "codeany_device_admin",
+            "list_threads",
+            "start_thread",
+            "codeany_workspace",
+            "codeany_thread_admin",
+            "run_scheduled_task",
+            "codeany_bot_admin",
+            "codeany_fs",
+            "codeany_term",
+            "codeany_agents",
+            "codeany_skills",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn tool_output_renders_text_and_inline_images() {
+        let out = ToolOutput {
+            text: "Captured screenshot".into(),
+            images: vec![("image/png".into(), "iVBORw0KGgo=".into())],
+        };
+        let blocks = out.to_mcp_content();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
     }
 }

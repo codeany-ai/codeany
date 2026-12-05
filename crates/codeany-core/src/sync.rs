@@ -492,6 +492,28 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         crate::connany::serve_sync(&method, params).await
     } else if method.starts_with("fastclaw.") {
         crate::fastclaw::serve_sync(&method, params).await
+    } else if crate::fs_ops::handles(&method) {
+        tokio::task::spawn_blocking(move || crate::fs_ops::serve(&method, params))
+            .await
+            .unwrap_or_else(|err| Err(anyhow!("{err}")))
+    } else if method == "agents.list" {
+        let agents = crate::agl_bridge::backend(None).detect().await?;
+        Ok(serde_json::to_value(agents)?)
+    } else if method == "agents.models" {
+        let agent = params["agent"]
+            .as_str()
+            .ok_or_else(|| anyhow!("agent is required"))?;
+        let bin = params["bin"].as_str().map(str::to_string);
+        let models = crate::agl_bridge::backend(None).list_models(agent, bin).await?;
+        Ok(serde_json::to_value(models)?)
+    } else if method == "agents.test" {
+        let agent = params["agent"]
+            .as_str()
+            .ok_or_else(|| anyhow!("agent is required"))?
+            .to_string();
+        let extra_args: Vec<String> = serde_json::from_value(params["extra_args"].clone()).unwrap_or_default();
+        let elapsed = crate::agl_bridge::test_agent(agent, extra_args).await?;
+        Ok(json!({ "ok": true, "elapsed_ms": elapsed.as_millis() as u64 }))
     } else if method == "core.update" {
         Ok(serde_json::to_value(crate::server_updater::trigger_update().await?)?)
     } else if method == "usage.snapshot" {
@@ -620,6 +642,28 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "bots.list" => {
             let state = STATE.lock().unwrap();
             Ok(json!({ "bots": state.bots, "groups": state.groups }))
+        }
+        "bots.memory_get" => {
+            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+            crate::desktop_core::check_profile_id(id)?;
+            let path = crate::bots::memory_path(id);
+            let content = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            };
+            Ok(json!({ "id": id, "path": path, "content": content }))
+        }
+        "bots.memory_set" => {
+            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+            crate::desktop_core::check_profile_id(id)?;
+            let content = params["content"]
+                .as_str()
+                .ok_or_else(|| anyhow!("content is required"))?;
+            let path = crate::bots::memory_path(id);
+            std::fs::create_dir_all(crate::paths::bot_profile_dir(id))?;
+            agl::config::write_private(&path, content.as_bytes())?;
+            Ok(json!({ "id": id, "path": path, "bytes": content.len() }))
         }
         "workspaces.delete" => {
             let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;

@@ -1291,7 +1291,8 @@ impl Engine {
                 .unwrap_or_else(|| "agent".to_string());
             let peers = crate::briefing::peers(id, &from_name, has_mcp).unwrap_or_default();
             let connectors = crate::briefing::connectors(has_mcp).unwrap_or_default();
-            devices + &tasks + &peers + &connectors
+            let skills = crate::briefing::skills(has_mcp);
+            devices + &tasks + &peers + &connectors + &skills
         } else {
             String::new()
         };

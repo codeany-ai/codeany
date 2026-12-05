@@ -63,6 +63,51 @@ fn env_pane_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Unified MCP/CLI dispatcher for persistent terminal operations.
+pub fn mcp_op(device: Option<&str>, action: &str, args: &Value) -> Result<Value> {
+    match action {
+        "list" | "ls" => pty_request(device, json!({ "list": {} })),
+        "read" => {
+            let pane = args["pane"].as_str().ok_or_else(|| anyhow!("pane is required"))?;
+            let lines = args["lines"].as_u64().unwrap_or(100);
+            let raw = args["raw"].as_bool().unwrap_or(false);
+            pty_request(device, json!({ "read": { "id": pane, "lines": lines, "raw": raw } }))
+        }
+        "send" => {
+            let pane = args["pane"].as_str().ok_or_else(|| anyhow!("pane is required"))?;
+            let text = args["text"].as_str().ok_or_else(|| anyhow!("text is required"))?;
+            let enter = !args["no_enter"].as_bool().unwrap_or(false);
+            let mut data = text.to_string();
+            if enter {
+                data.push('\r');
+            }
+            pty_request(device, json!({ "send": { "id": pane, "data": data } }))
+        }
+        "close" | "kill" => {
+            let pane = args["pane"].as_str().ok_or_else(|| anyhow!("pane is required"))?;
+            pty_request(device, json!({ "kill": { "id": pane } }))
+        }
+        "new" => {
+            let cwd = args["cwd"].as_str().map(str::to_string);
+            let cmd = args["cmd"].as_str().map(str::to_string);
+            let cols = args["cols"].as_u64().unwrap_or(120) as u16;
+            let rows = args["rows"].as_u64().unwrap_or(32) as u16;
+            pty_request(
+                device,
+                json!({
+                    "create": {
+                        "cwd": cwd,
+                        "command": cmd,
+                        "cols": cols,
+                        "rows": rows,
+                    }
+                }),
+            )
+        }
+        other => bail!("unknown term action `{other}`"),
+    }
+}
+
 /// Send one JSON request to the persistent `codeany.pty` daemon (local or remote).
 fn pty_request(device: Option<&str>, payload: Value) -> Result<Value> {
     let params = json!({ "machine": device, "service": PTY_SERVICE });

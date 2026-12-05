@@ -13,6 +13,12 @@ use anyhow::{Context as _, Result};
 
 pub const SKILL_NAME: &str = "codeany";
 pub const SKILL_MD: &str = include_str!("../../../skills/codeany/SKILL.md");
+pub const REF_DEVICES_SSH: &str = include_str!("../../../skills/codeany/references/devices-ssh.md");
+pub const REF_THREADS_PROJECTS: &str = include_str!("../../../skills/codeany/references/threads-projects.md");
+pub const REF_BOTS_GROUPS: &str = include_str!("../../../skills/codeany/references/bots-groups.md");
+pub const REF_TASKS_CONNECTORS: &str = include_str!("../../../skills/codeany/references/tasks-connectors.md");
+pub const REF_TERMINAL_FS: &str = include_str!("../../../skills/codeany/references/terminal-fs.md");
+pub const REF_BROWSER_COMPUTER: &str = include_str!("../../../skills/codeany/references/browser-computer.md");
 
 pub struct SkillFile {
     pub rel_path: &'static str,
@@ -20,11 +26,15 @@ pub struct SkillFile {
     pub content: &'static str,
 }
 
-pub const FILES: &[SkillFile] = &[SkillFile {
-    rel_path: "SKILL.md",
-    topic: None,
-    content: SKILL_MD,
-}];
+pub const FILES: &[SkillFile] = &[
+    SkillFile { rel_path: "SKILL.md", topic: None, content: SKILL_MD },
+    SkillFile { rel_path: "references/devices-ssh.md", topic: Some("devices-ssh"), content: REF_DEVICES_SSH },
+    SkillFile { rel_path: "references/threads-projects.md", topic: Some("threads-projects"), content: REF_THREADS_PROJECTS },
+    SkillFile { rel_path: "references/bots-groups.md", topic: Some("bots-groups"), content: REF_BOTS_GROUPS },
+    SkillFile { rel_path: "references/tasks-connectors.md", topic: Some("tasks-connectors"), content: REF_TASKS_CONNECTORS },
+    SkillFile { rel_path: "references/terminal-fs.md", topic: Some("terminal-fs"), content: REF_TERMINAL_FS },
+    SkillFile { rel_path: "references/browser-computer.md", topic: Some("browser-computer"), content: REF_BROWSER_COMPUTER },
+];
 
 /// Return the main `SKILL.md` (when `topic` is `None`) or a specific reference
 /// document by topic slug (e.g. `devices-ssh`, `browser-computer`).
@@ -144,12 +154,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_and_show_work() {
+    fn sync_show_and_topics_work() {
         let dir = std::env::temp_dir().join(format!("codeany-skills-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         sync_to(&dir).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("SKILL.md")).unwrap(), SKILL_MD);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("references/browser-computer.md")).unwrap(),
+            REF_BROWSER_COMPUTER
+        );
         assert_eq!(show(None), Some(SKILL_MD));
+        assert_eq!(show(Some("devices-ssh")), Some(REF_DEVICES_SSH));
+        assert_eq!(show(Some("browser-computer.md")), Some(REF_BROWSER_COMPUTER));
+        assert_eq!(topics().len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

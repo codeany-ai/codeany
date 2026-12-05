@@ -15,6 +15,7 @@ pub mod desktop_devices;
 pub mod device_cli;
 pub mod exec;
 pub mod fastclaw;
+pub mod fs_ops;
 pub mod git;
 pub mod hub;
 pub mod i18n;

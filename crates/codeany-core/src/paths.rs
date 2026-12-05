@@ -86,6 +86,16 @@ pub fn agent_home() -> PathBuf {
     home().join("agent")
 }
 
+/// Built-in materialized skills directory (`~/.codeany/skills/`).
+pub fn skills_dir() -> PathBuf {
+    home().join("skills")
+}
+
+/// Temporary directory for CLI browser/computer screenshots (`~/.codeany/tmp/shots/`).
+pub fn shots_dir() -> PathBuf {
+    home().join("tmp").join("shots")
+}
+
 pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
 }

@@ -19,33 +19,57 @@ use codeany_core::{
 };
 
 pub fn is_command(arg: &str) -> bool {
-    matches!(arg, "threads" | "run" | "say" | "show" | "watch" | "stop" | "workspace" | "workspaces")
+    matches!(
+        arg,
+        "threads"
+            | "thread"
+            | "run"
+            | "say"
+            | "show"
+            | "watch"
+            | "stop"
+            | "approve"
+            | "workspace"
+            | "workspaces"
+            | "project"
+            | "projects"
+    )
 }
 
 pub const USAGE: &str = "usage:
+  codeany status | doctor [--json]                 service health, account, agents, permissions
   codeany threads [--all] [--json]                 list the threads
   codeany run [options] <prompt>                   start a thread
-      --project <dir>   where it works (default: this folder; on another
-                        device, its own folder for the thread)
-      --agent <name>    claude, codex, … (default claude)
-      --model <model>   --access full|edit|ask|read_only (default full)
-      --wait            wait for the reply and print it
+      --project <dir>     where it works (default: this folder)
+      --workspace <id>    target workspace id
+      --agent <name>      claude, codex, antigravity, pi, … (default claude)
+      --model <model>     --effort <level>  --access full|edit|ask|read_only (default full)
+      --wait              wait for the reply and print it
   codeany say <thread> [--wait] <message>          send a message to a thread
   codeany show <thread> [--json]                   print a thread
-  codeany watch <thread> [--json]                  follow updates until the current work finishes
+  codeany watch <thread> [--json]                  follow updates until current work finishes
   codeany stop <thread>                            stop its turn
-  codeany workspaces [--json]                      list the workspaces
-  codeany workspace add <path> [workspace-id]      add a project to a workspace on its owner
+  codeany approve <thread> <request_id> allow|allow_session|deny
+  codeany thread configure <thread> [--model ...] [--effort ...] [--access ...] [--title ...]
+  codeany thread delete <thread>
+  codeany workspaces [--json]                      list workspaces and projects
+  codeany workspace create|rename|delete|add ...   manage workspaces and projects
+  codeany project list|add|remove|git ...          manage projects and git status
+  codeany bots [list|show|create|update|delete|say|memory]
+  codeany groups [list|show|create|add|remove|update|say|stop]
+  codeany peers | ask <target> <message>           private agent/bot messaging
   codeany tasks [list|create|update|delete|run]    manage scheduled tasks
-every command takes --device <name>: run it on that device instead of this one
-  codeany serve                                    run CodeAny here without a window
-  codeany service install|uninstall|status|stop    manage the background service
-  codeany login [--force]                          sign in with your codeany.ai account
-  codeany update                                   update a standalone server install
-  codeany pair <authorization code>                connect this machine to a device
-  codeany link <relay url> <pairing code>          link this machine to your account
-  codeany devices | send | fetch                   the other devices, and files to and from them
-  codeany mcp                                      these commands as MCP tools, on stdio";
+  codeany connectors [list|connect|wait|access|search|describe|call]
+  codeany term [list|new|split|send|read|status|close]
+  codeany fs [ls|stat|read|write|edit|search|mkdir|rm]
+  codeany agents [list|models|test] | usage        inspect installed agents, models, and usage
+  codeany ssh [list|add|test|remove|share]         manage SSH servers
+  codeany device [state|list|rename|revoke|unpair|measure]
+  codeany devices | send | fetch | pair | invite | requests | accept
+  codeany skills [list|show|sync|link]             inspect or link built-in CodeAny skills
+  codeany mcp [--domains ...]                      export CodeAny capabilities as MCP tools
+  codeany serve | service | login | link | update  server lifecycle & account
+every command takes --device <name>: run it on that device instead of this one";
 
 /// Run one of the commands; the exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -63,9 +87,12 @@ struct Args {
     words: Vec<String>,
     device: Option<String>,
     project: Option<String>,
+    workspace: Option<String>,
     agent: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
     access: Option<String>,
+    title: Option<String>,
     wait: bool,
     json: bool,
     all: bool,
@@ -79,9 +106,12 @@ fn parse(args: &[String]) -> Result<Args> {
         words: Vec::new(),
         device: None,
         project: None,
+        workspace: None,
         agent: None,
         model: None,
+        effort: None,
         access: None,
+        title: None,
         wait: false,
         json: false,
         all: false,
@@ -91,9 +121,12 @@ fn parse(args: &[String]) -> Result<Args> {
         match arg.as_str() {
             "--device" | "-d" => out.device = Some(value("--device")?),
             "--project" | "-p" => out.project = Some(value("--project")?),
+            "--workspace" => out.workspace = Some(value("--workspace")?),
             "--agent" => out.agent = Some(value("--agent")?),
             "--model" | "-m" => out.model = Some(value("--model")?),
+            "--effort" => out.effort = Some(value("--effort")?),
             "--access" => out.access = Some(value("--access")?),
+            "--title" => out.title = Some(value("--title")?),
             "--wait" | "-w" => out.wait = true,
             "--json" => out.json = true,
             "--all" | "-a" => out.all = true,
@@ -114,18 +147,161 @@ fn cli(args: &[String]) -> Result<()> {
     let device = a.device.as_deref();
     match a.command.as_str() {
         "threads" => threads(&a, device),
+        "thread" => {
+            let Some((sub, rest)) = a.words.split_first() else {
+                return threads(&a, device);
+            };
+            match sub.as_str() {
+                "list" | "ls" => threads(&a, device),
+                "show" => {
+                    let id = thread_id(rest.first().ok_or_else(|| anyhow!("thread id is required"))?)?;
+                    let update = fetch(device, id)?;
+                    println!("{}", serde_json::to_string_pretty(&update)?);
+                    Ok(())
+                }
+                "stop" => {
+                    let id = thread_id(rest.first().ok_or_else(|| anyhow!("thread id is required"))?)?;
+                    call(device, "threads.stop", json!({ "id": id }))?;
+                    Ok(())
+                }
+                "delete" | "rm" => {
+                    let id = thread_id(rest.first().ok_or_else(|| anyhow!("thread id is required"))?)?;
+                    let reply = delete_thread(device, id)?;
+                    if a.json {
+                        println!("{}", serde_json::to_string_pretty(&reply)?);
+                    } else {
+                        println!("deleted thread {id}");
+                    }
+                    Ok(())
+                }
+                "approve" => {
+                    let [id, req_id, decision] = rest else {
+                        bail!("usage: codeany thread approve <thread> <request_id> allow|allow_session|deny");
+                    };
+                    let reply = approve_thread(device, thread_id(id)?, req_id, decision)?;
+                    if a.json {
+                        println!("{}", serde_json::to_string_pretty(&reply)?);
+                    } else {
+                        println!("approved {req_id} ({decision})");
+                    }
+                    Ok(())
+                }
+                "configure" | "config" => {
+                    let id = thread_id(rest.first().ok_or_else(|| anyhow!("thread id is required"))?)?;
+                    let reply = configure_thread(
+                        device,
+                        id,
+                        a.model.clone(),
+                        a.effort.clone(),
+                        a.access.clone(),
+                        a.title.clone(),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&reply)?);
+                    Ok(())
+                }
+                other => bail!("unknown thread subcommand `{other}`\n{USAGE}"),
+            }
+        }
+        "approve" => {
+            let [id, req_id, decision] = a.words.as_slice() else {
+                bail!("usage: codeany approve <thread> <request_id> allow|allow_session|deny");
+            };
+            let reply = approve_thread(device, thread_id(id)?, req_id, decision)?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+            } else {
+                println!("resolved {req_id}: {decision}");
+            }
+            Ok(())
+        }
         "watch" => {
             let [id] = a.words.as_slice() else { bail!("usage: codeany watch <thread> [--json]"); };
             watch(device, thread_id(id)?, a.json)
         }
         "workspace" => {
-            let [verb, path, rest @ ..] = a.words.as_slice() else { bail!("{USAGE}"); };
-            if verb != "add" || rest.len() > 1 { bail!("{USAGE}"); }
-            let path = if device.is_some() {PathBuf::from(path)} else {absolute(path)?};
-            let ws = call(device, "workspaces.add_project", json!({"path":path,"workspace":rest.first()}))?;
-            if a.json { println!("{}",serde_json::to_string(&ws)?); }
-            else { println!("{}",ws["id"].as_str().unwrap_or_default()); }
-            Ok(())
+            let Some((verb, rest)) = a.words.split_first() else { bail!("{USAGE}"); };
+            match verb.as_str() {
+                "list" | "ls" => {
+                    let list = call(device, "workspaces.list", json!({}))?;
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    Ok(())
+                }
+                "add" => {
+                    let [path, ws_rest @ ..] = rest else { bail!("{USAGE}"); };
+                    if ws_rest.len() > 1 { bail!("{USAGE}"); }
+                    let path = if device.is_some() { PathBuf::from(path) } else { absolute(path)? };
+                    let ws = call(device, "workspaces.add_project", json!({ "path": path, "workspace": ws_rest.first() }))?;
+                    if a.json { println!("{}", serde_json::to_string_pretty(&ws)?); }
+                    else { println!("{}", ws["id"].as_str().unwrap_or_default()); }
+                    Ok(())
+                }
+                "create" => {
+                    let title = text(rest, "a workspace name")?;
+                    let ws = create_workspace(device, &title)?;
+                    println!("{}", serde_json::to_string_pretty(&ws)?);
+                    Ok(())
+                }
+                "rename" => {
+                    let (id, name_words) = rest.split_first().ok_or_else(|| anyhow!("workspace id is required"))?;
+                    let title = text(name_words, "a new name")?;
+                    let ws = rename_workspace(device, id, &title)?;
+                    println!("{}", serde_json::to_string_pretty(&ws)?);
+                    Ok(())
+                }
+                "delete" | "rm" => {
+                    let id = rest.first().ok_or_else(|| anyhow!("workspace id is required"))?;
+                    let reply = delete_workspace(device, id)?;
+                    println!("{}", serde_json::to_string_pretty(&reply)?);
+                    Ok(())
+                }
+                other => bail!("unknown workspace subcommand `{other}`\n{USAGE}"),
+            }
+        }
+        "project" | "projects" => {
+            let verb = a.words.first().map(String::as_str).unwrap_or("list");
+            let rest = if a.words.len() > 1 { &a.words[1..] } else { &[] };
+            match verb {
+                "list" | "ls" => {
+                    let list = call(device, "workspaces.list", json!({}))?;
+                    if a.json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        for ws in list.as_array().into_iter().flatten() {
+                            let title = ws["title"].as_str().unwrap_or("");
+                            for project in ws["projects"].as_array().into_iter().flatten() {
+                                println!("{}  [{}]", project.as_str().unwrap_or(""), title);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                "add" => {
+                    let path = rest.first().ok_or_else(|| anyhow!("project path is required"))?;
+                    let path = if device.is_some() { PathBuf::from(path) } else { absolute(path)? };
+                    let ws = call(device, "workspaces.add_project", json!({ "path": path, "workspace": a.workspace.as_deref().or(rest.get(1).map(String::as_str)) }))?;
+                    println!("{}", serde_json::to_string_pretty(&ws)?);
+                    Ok(())
+                }
+                "remove" | "rm" => {
+                    let path = rest.first().ok_or_else(|| anyhow!("project path is required"))?;
+                    let path = if device.is_some() { PathBuf::from(path) } else { absolute(path)? };
+                    let reply = remove_project(device, &path, a.workspace.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&reply)?);
+                    Ok(())
+                }
+                "git" => {
+                    let path = match rest.first() {
+                        Some(p) if device.is_some() => PathBuf::from(p),
+                        Some(p) => absolute(p)?,
+                        None if device.is_none() => std::env::current_dir()?,
+                        None => bail!("project path is required when --device is set"),
+                    };
+                    let reply = call(device, "git.project", json!({ "path": path }))?;
+                    println!("{}", serde_json::to_string_pretty(&reply)?);
+                    Ok(())
+                }
+                other => bail!("unknown project subcommand `{other}`\n{USAGE}"),
+            }
         }
         "workspaces" => {
             let list = call(device, "workspaces.list", json!({}))?;
@@ -150,7 +326,14 @@ fn cli(args: &[String]) -> Result<()> {
                 (None, None) => Some(std::env::current_dir()?),
                 (None, Some(_)) => None,
             };
-            let start = Start { project, agent: a.agent.clone(), model: a.model.clone(), access: a.access.clone() };
+            let start = Start {
+                project,
+                workspace: a.workspace.clone(),
+                agent: a.agent.clone(),
+                model: a.model.clone(),
+                effort: a.effort.clone(),
+                access: a.access.clone(),
+            };
             let (id, turn_id) = start_thread(device, &prompt, start)?;
             if a.wait {
                 eprintln!("thread {id}");
@@ -194,10 +377,13 @@ fn cli(args: &[String]) -> Result<()> {
 }
 
 /// How to start a thread; `None`s are the defaults.
+#[derive(Default)]
 pub struct Start {
     pub project: Option<PathBuf>,
+    pub workspace: Option<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub access: Option<String>,
 }
 
@@ -207,12 +393,105 @@ pub fn start_thread(device: Option<&str>, prompt: &str, start: Start) -> Result<
     let access = start.access.unwrap_or_else(|| "full".into());
     anyhow::ensure!(matches!(access.as_str(),"full"|"edit"|"ask"|"read_only"), "unknown access level {access}");
     let mut thread = Thread::new(start.project, agent, access);
+    thread.workspace = start.workspace;
     thread.model = start.model;
+    thread.effort = start.effort;
     thread.title = prompt.lines().next().unwrap_or("").chars().take(60).collect();
     let turn_id = uuid::Uuid::new_v4().to_string();
     let message: UserMessage = prompt.into();
     call(device, "threads.prompt", json!({ "thread": thread, "turn_id": turn_id, "message": message }))?;
     Ok((thread.id, turn_id))
+}
+
+pub fn approve_thread(device: Option<&str>, id: u64, request_id: &str, decision: &str) -> Result<Value> {
+    anyhow::ensure!(
+        matches!(decision, "allow" | "allow_session" | "deny"),
+        "decision must be allow, allow_session, or deny"
+    );
+    call(
+        device,
+        "threads.answer",
+        json!({ "id": id, "request_id": request_id, "decision": decision }),
+    )
+}
+
+pub fn configure_thread(
+    device: Option<&str>,
+    id: u64,
+    model: Option<String>,
+    effort: Option<String>,
+    access: Option<String>,
+    title: Option<String>,
+) -> Result<Value> {
+    if let Some(ref a) = access {
+        anyhow::ensure!(matches!(a.as_str(), "full" | "edit" | "ask" | "read_only"), "unknown access level {a}");
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert("id".into(), json!(id));
+    if let Some(m) = model {
+        patch.insert("model".into(), json!(if m.is_empty() { Value::Null } else { Value::String(m) }));
+    }
+    if let Some(e) = effort {
+        patch.insert("effort".into(), json!(if e.is_empty() { Value::Null } else { Value::String(e) }));
+    }
+    if let Some(a) = access {
+        patch.insert("access".into(), json!(a));
+    }
+    if let Some(t) = title {
+        patch.insert("title".into(), json!(t));
+    }
+    call(device, "threads.patch", Value::Object(patch))
+}
+
+pub fn delete_thread(device: Option<&str>, id: u64) -> Result<Value> {
+    call(device, "threads.delete", json!({ "id": id }))
+}
+
+pub fn create_workspace(device: Option<&str>, title: &str) -> Result<Value> {
+    let ws = codeany_core::threads::Workspace::new(title.to_string(), None, None, None);
+    let val = serde_json::to_value(&ws)?;
+    call(device, "workspaces.put", json!({ "workspace": val }))?;
+    Ok(val)
+}
+
+pub fn rename_workspace(device: Option<&str>, id: &str, title: &str) -> Result<Value> {
+    let list: Vec<codeany_core::threads::Workspace> =
+        serde_json::from_value(call(device, "workspaces.list", json!({}))?)?;
+    let mut ws = list
+        .into_iter()
+        .find(|w| w.id == id || w.title.eq_ignore_ascii_case(id))
+        .ok_or_else(|| anyhow!("workspace `{id}` not found"))?;
+    ws.title = title.to_string();
+    let val = serde_json::to_value(&ws)?;
+    call(device, "workspaces.put", json!({ "workspace": val }))?;
+    Ok(val)
+}
+
+pub fn delete_workspace(device: Option<&str>, id: &str) -> Result<Value> {
+    call(device, "workspaces.delete", json!({ "id": id }))
+}
+
+pub fn remove_project(device: Option<&str>, path: &std::path::Path, workspace: Option<&str>) -> Result<Value> {
+    let list: Vec<codeany_core::threads::Workspace> =
+        serde_json::from_value(call(device, "workspaces.list", json!({}))?)?;
+    let mut matched = None;
+    for mut ws in list {
+        if let Some(target_ws) = workspace
+            && ws.id != target_ws
+            && !ws.title.eq_ignore_ascii_case(target_ws)
+        {
+            continue;
+        }
+        let before = ws.projects.len();
+        ws.projects.retain(|p| p != path);
+        if ws.projects.len() != before {
+            let val = serde_json::to_value(&ws)?;
+            call(device, "workspaces.put", json!({ "workspace": val }))?;
+            matched = Some(val);
+            break;
+        }
+    }
+    matched.ok_or_else(|| anyhow!("project {} not found in any workspace", path.display()))
 }
 
 /// Send `text` to thread `id` on `device`; the turn's id.

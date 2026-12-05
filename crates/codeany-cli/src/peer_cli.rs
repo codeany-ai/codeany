@@ -119,7 +119,7 @@ fn cli_bots(rest: &[String]) -> Result<String> {
     let mut it = rest.iter().peekable();
     let sub = match it.peek().map(|s| s.as_str()) {
         Some("-h" | "--help") => return Ok(USAGE.to_string()),
-        Some(verb @ ("list" | "create" | "update" | "delete")) => {
+        Some(verb @ ("list" | "show" | "create" | "update" | "delete" | "say" | "memory")) => {
             it.next();
             verb
         }
@@ -156,6 +156,26 @@ fn cli_bots(rest: &[String]) -> Result<String> {
 
     match sub {
         "list" => crate::peer_ops::list_peers_tool(device.as_deref()),
+        "show" => {
+            let bot = words.first().cloned().ok_or_else(|| anyhow!("bot name or id is required"))?;
+            crate::peer_ops::show_bot_tool(device.as_deref(), &bot)
+        }
+        "say" => {
+            let (bot, msg_words) = words.split_first().ok_or_else(|| anyhow!("usage: codeany bots say <bot> <message>"))?;
+            if msg_words.is_empty() {
+                bail!("message is required");
+            }
+            crate::peer_ops::say_bot_tool(device.as_deref(), bot, &msg_words.join(" "))
+        }
+        "memory" => {
+            let (bot, rest_words) = words.split_first().ok_or_else(|| anyhow!("usage: codeany bots memory <bot> [set <content>]"))?;
+            if rest_words.first().map(String::as_str) == Some("set") {
+                let content = rest_words[1..].join(" ");
+                crate::peer_ops::bot_memory_set_tool(device.as_deref(), bot, &content)
+            } else {
+                crate::peer_ops::bot_memory_get_tool(device.as_deref(), bot)
+            }
+        }
         "create" => {
             let final_name = name.or_else(|| words.first().cloned());
             let mut params = json!({});
@@ -192,7 +212,7 @@ fn cli_groups(rest: &[String]) -> Result<String> {
     let mut it = rest.iter().peekable();
     let sub = match it.peek().map(|s| s.as_str()) {
         Some("-h" | "--help") => return Ok(USAGE.to_string()),
-        Some(verb @ ("list" | "create" | "add" | "remove" | "update")) => {
+        Some(verb @ ("list" | "show" | "create" | "add" | "remove" | "update" | "say" | "stop")) => {
             it.next();
             verb
         }
@@ -244,6 +264,28 @@ fn cli_groups(rest: &[String]) -> Result<String> {
 
     match sub {
         "list" => crate::peer_ops::list_groups_tool(device.as_deref()),
+        "show" => crate::peer_ops::show_group_tool(
+            device.as_deref(),
+            group.as_deref().or(words.first().map(String::as_str)),
+            thread,
+        ),
+        "say" => {
+            let (target_group, message) = if let Some(ref g) = group {
+                (Some(g.as_str()), words.join(" "))
+            } else {
+                let (g, msg) = words.split_first().ok_or_else(|| anyhow!("usage: codeany groups say <group> <message>"))?;
+                (Some(g.as_str()), msg.join(" "))
+            };
+            if message.trim().is_empty() {
+                bail!("message is required");
+            }
+            crate::peer_ops::say_group_tool(device.as_deref(), target_group, thread, &message)
+        }
+        "stop" => crate::peer_ops::stop_group_tool(
+            device.as_deref(),
+            group.as_deref().or(words.first().map(String::as_str)),
+            thread,
+        ),
         "create" => {
             let final_name = name.or_else(|| words.first().cloned());
             let mut params = json!({ "bots": Value::Array(bots_list.into_iter().map(Value::String).collect()) });

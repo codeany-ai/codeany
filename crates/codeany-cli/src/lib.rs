@@ -1,9 +1,13 @@
 //! CodeAny CLI subcommands: works identically on headless servers and desktop builds.
 
+pub mod agents_cli;
 pub mod connector_cli;
+pub mod fs_cli;
 pub mod peer_cli;
 pub mod peer_ops;
 pub mod skills_cmd;
+pub mod ssh_cli;
+pub mod status_cli;
 pub mod task_cli;
 pub mod term_cli;
 pub mod thread_cli;
@@ -25,6 +29,18 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     }
     if codeany_core::device_cli::is_command(first) {
         return Some(codeany_core::device_cli::run_cli(args));
+    }
+    if status_cli::is_command(first) {
+        return Some(status_cli::run(args));
+    }
+    if ssh_cli::is_command(first) {
+        return Some(ssh_cli::run(args));
+    }
+    if agents_cli::is_command(first) {
+        return Some(agents_cli::run(args));
+    }
+    if fs_cli::is_command(first) {
+        return Some(fs_cli::run(args));
     }
     if thread_cli::is_command(first) {
         return Some(thread_cli::run(args));
