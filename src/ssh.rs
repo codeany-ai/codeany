@@ -261,6 +261,7 @@ pub fn save(mut server: Server) -> Result<Server> {
     // came back had given up on it.
     if reconnect {
         ENDPOINTS.lock().unwrap().remove(&server.id);
+        PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
         CORE_TRIED.lock().unwrap().remove(&server.id);
         crate::agl_bridge::forget(&server.machine());
     }
@@ -283,6 +284,7 @@ pub fn remove(id: &str) -> Result<()> {
     *saved = next;
     drop(saved);
     ENDPOINTS.lock().unwrap().remove(id);
+    PTY_UNSUPPORTED.lock().unwrap().remove(id);
     CORE_TRIED.lock().unwrap().remove(id);
     crate::agl_bridge::forget(&format!("{PREFIX}{id}"));
     Ok(())
@@ -633,7 +635,38 @@ struct Endpoints {
 }
 
 static ENDPOINTS: LazyLock<Mutex<HashMap<String, Endpoints>>> = LazyLock::new(Default::default);
+/// Servers whose currently running `codeany serve` did not confirm `/pty`
+/// support in its WebSocket handshake, keyed by server id -> endpoint snapshot.
+static PTY_UNSUPPORTED: LazyLock<Mutex<HashMap<String, Endpoints>>> = LazyLock::new(Default::default);
 static SETTING_UP: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Stable marker for an SSH server whose `codeany serve` is older than `/pty`
+/// support, preserved even across local desktop IPC error serialization.
+const PTY_UNSUPPORTED_ERR: &str = "remote SSH server does not support persistent PTY yet";
+
+#[derive(Debug)]
+struct PtyUnsupported;
+
+impl std::fmt::Display for PtyUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PTY_UNSUPPORTED_ERR)
+    }
+}
+
+impl std::error::Error for PtyUnsupported {}
+
+/// Whether `err` means the remote SSH server (or an un-restarted local engine)
+/// cannot tunnel `codeany.pty` over SSH yet, so the terminal view should fall
+/// back to a direct `ssh -t` shell.
+pub fn is_pty_unsupported(err: &anyhow::Error) -> bool {
+    if err.chain().any(|cause| cause.is::<PtyUnsupported>()) {
+        return true;
+    }
+    let msg = format!("{err:#}");
+    msg.contains(PTY_UNSUPPORTED_ERR)
+        || msg.contains("not available on a server reached over SSH")
+        || msg.contains(t("not available on a server reached over SSH"))
+}
 
 enum Setup {
     Ready(Endpoints),
@@ -734,11 +767,12 @@ impl AsyncWrite for Pipe {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TunnelTarget {
     Agent,
     Core,
     Browser,
+    Pty,
 }
 
 async fn tunnel(server: &Server, endpoints: &Endpoints, target: TunnelTarget) -> Result<remote::Ws> {
@@ -746,12 +780,13 @@ async fn tunnel(server: &Server, endpoints: &Endpoints, target: TunnelTarget) ->
         TunnelTarget::Agent => (&endpoints.agent, "ws"),
         TunnelTarget::Core => (&endpoints.core, "sync"),
         TunnelTarget::Browser => (&endpoints.core, "browser"),
+        TunnelTarget::Pty => (&endpoints.core, "pty"),
     };
     let mut url = url::Url::parse(&format!("ws://127.0.0.1:{}/{path}", endpoint.port))?;
     url.query_pairs_mut().append_pair("token", &endpoint.token);
     let mut tries = 0;
     loop {
-        match tunnel_once(server, endpoint, url.as_str()).await {
+        match tunnel_once(server, endpoint, url.as_str(), target).await {
             Err(err) => match retry_after(&err, &mut tries) {
                 Some(wait) => tokio::time::sleep(wait).await,
                 None => return Err(err),
@@ -761,7 +796,7 @@ async fn tunnel(server: &Server, endpoints: &Endpoints, target: TunnelTarget) ->
     }
 }
 
-async fn tunnel_once(server: &Server, endpoint: &Endpoint, url: &str) -> Result<remote::Ws> {
+async fn tunnel_once(server: &Server, endpoint: &Endpoint, url: &str, target: TunnelTarget) -> Result<remote::Ws> {
     let mut child = ssh(server)
         .arg("-W")
         .arg(format!("127.0.0.1:{}", endpoint.port))
@@ -774,7 +809,18 @@ async fn tunnel_once(server: &Server, endpoint: &Endpoint, url: &str) -> Result<
     let mut stderr = child.stderr.take().expect("piped");
     let pipe = Pipe { stdin: child.stdin.take().expect("piped"), stdout: child.stdout.take().expect("piped"), _child: child };
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::client_async(url, pipe)).await {
-        Ok(Ok((ws, _))) => {
+        Ok(Ok((ws, resp))) => {
+            if target == TunnelTarget::Pty {
+                let confirmed = resp
+                    .headers()
+                    .get("x-codeany-service")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("pty");
+                if !confirmed {
+                    drop(ws);
+                    return Err(PtyUnsupported.into());
+                }
+            }
             // Nothing reads what ssh says from here on; it must not fill up.
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -814,24 +860,62 @@ pub async fn connect_browser(machine: &str) -> Result<remote::Ws> {
     connect_target(machine, TunnelTarget::Browser).await
 }
 
+/// Forward to the remote server's persistent terminal multiplexer over SSH.
+pub async fn connect_pty(machine: &str) -> Result<remote::Ws> {
+    connect_target(machine, TunnelTarget::Pty).await
+}
+
 async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::Ws> {
     let server = server_of(machine).ok_or_else(removed)?;
     let lock = SETTING_UP.lock().unwrap().entry(server.id.clone()).or_default().clone();
     let _guard = lock.lock().await;
     let cached = ENDPOINTS.lock().unwrap().get(&server.id).cloned();
+    let mut had_pty_unsupported = false;
     if let Some(known) = cached {
-        if let Ok(ws) = tunnel(&server, &known, target).await {
-            return Ok(ws);
+        match tunnel(&server, &known, target).await {
+            Ok(ws) => return Ok(ws),
+            Err(err) if err.is::<PtyUnsupported>() => {
+                if PTY_UNSUPPORTED.lock().unwrap().get(&server.id) == Some(&known) {
+                    return Err(err);
+                }
+                had_pty_unsupported = true;
+            }
+            Err(_) => {
+                ENDPOINTS.lock().unwrap().remove(&server.id);
+                PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
+            }
         }
-        ENDPOINTS.lock().unwrap().remove(&server.id);
     }
-    let endpoints = setup(&server).await?;
-    let ws = tunnel(&server, &endpoints, target).await?;
+    let endpoints = match setup(&server).await {
+        Ok(endpoints) => endpoints,
+        Err(err) => {
+            if had_pty_unsupported {
+                if let Some(known) = ENDPOINTS.lock().unwrap().get(&server.id).cloned() {
+                    PTY_UNSUPPORTED.lock().unwrap().insert(server.id.clone(), known);
+                }
+                return Err(PtyUnsupported.into());
+            }
+            return Err(err);
+        }
+    };
     if server_of(machine).is_none_or(|now| !now.same_connection(&server)) {
         bail!("the SSH server changed during connection");
     }
-    ENDPOINTS.lock().unwrap().insert(server.id.clone(), endpoints);
-    Ok(ws)
+    ENDPOINTS.lock().unwrap().insert(server.id.clone(), endpoints.clone());
+    match tunnel(&server, &endpoints, target).await {
+        Ok(ws) => {
+            if target == TunnelTarget::Pty {
+                PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
+            }
+            Ok(ws)
+        }
+        Err(err) => {
+            if err.is::<PtyUnsupported>() {
+                PTY_UNSUPPORTED.lock().unwrap().insert(server.id.clone(), endpoints);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Enroll this particular SSH server when its owner explicitly selects
@@ -1056,6 +1140,20 @@ mod tests {
         assert!(parse_setup("CODEANY_NEED_UPLOAD ../package").is_err());
         assert!(parse_setup(&format!("CODEANY_CORE {}", info.replace("sync", ""))).is_err());
         assert!(parse_setup("nothing\n").is_err());
+    }
+
+    #[test]
+    fn detects_pty_unsupported_across_ipc_errors() {
+        let direct: anyhow::Error = PtyUnsupported.into();
+        assert!(is_pty_unsupported(&direct));
+        let wrapped = direct.context("while opening terminal");
+        assert!(is_pty_unsupported(&wrapped));
+        let ipc_string = anyhow!("backend.open failed: {PTY_UNSUPPORTED_ERR}");
+        assert!(is_pty_unsupported(&ipc_string));
+        let old_daemon = anyhow!("not available on a server reached over SSH");
+        assert!(is_pty_unsupported(&old_daemon));
+        let unrelated = anyhow!("Permission denied");
+        assert!(!is_pty_unsupported(&unrelated));
     }
 
     /// `CODEANY_SSH_TEST_HOST=<host> cargo test live_server -- --ignored --nocapture`

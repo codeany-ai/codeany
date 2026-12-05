@@ -1017,6 +1017,7 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
         return match service {
             SERVICE => crate::ssh::connect(device, false).await,
             crate::sync::SERVICE => crate::ssh::connect(device, true).await,
+            crate::pty_host::SERVICE => crate::ssh::connect_pty(device).await,
             crate::browser_host::SERVICE => crate::ssh::connect_browser(device).await,
             _ => anyhow::bail!(t("not available on a server reached over SSH")),
         };

@@ -99,12 +99,10 @@ impl TerminalSurface {
                     .map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))]))
             }
             // The workspace is on another device: attach to a persistent headless
-            // mux session there when no SSH-only shell or plain-chat dir lookup is needed.
+            // mux session there when no bot/thread dir lookup is needed (SSH servers
+            // tunnel `/pty` through `codeany serve` and fall back to `ssh -t` if older).
             Some(machine) => {
-                if crate::ssh::shell(&machine, cwd.as_deref(), bot.as_deref(), thread).is_none()
-                    && bot.is_none()
-                    && thread.is_none()
-                {
+                if bot.is_none() && thread.is_none() {
                     let sid = Self::session_id(Some(&machine), cwd.as_ref(), None);
                     if let Ok(view) = TerminalView::mux(Some(machine.clone()), sid, cwd.clone(), false, cx) {
                         return Ok(view);

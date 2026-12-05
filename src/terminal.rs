@@ -119,11 +119,16 @@ enum Link {
 pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
     link: Link,
+    machine: Option<String>,
     size: TermSize,
     bounds: Bounds<Pixels>,
     title: SharedString,
     exited: bool,
     selecting: bool,
+    /// Active IME composition text (preedit), rendered inline at the cursor.
+    marked_text: String,
+    /// Selected sub-range within `marked_text` in UTF-16 code units.
+    marked_selected_range: Option<std::ops::Range<usize>>,
     focus_handle: FocusHandle,
     _events_task: Task<()>,
 }
@@ -193,6 +198,16 @@ impl TerminalView {
     }
 
     fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, extra_env: Vec<(String, String)>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+        Self::local_with_machine(None, cwd, shell, extra_env, cx)
+    }
+
+    fn local_with_machine(
+        machine: Option<String>,
+        cwd: Option<PathBuf>,
+        shell: Option<tty::Shell>,
+        extra_env: Vec<(String, String)>,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -231,7 +246,7 @@ impl TerminalView {
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
-        Ok(Self::build(term, Link::Local(notifier), size, rx, cx))
+        Ok(Self::build(term, Link::Local(notifier), machine, size, rx, cx))
     }
 
     /// A shell in `cwd` (or `bot`'s workspace / plain chat `thread`'s folder
@@ -246,7 +261,7 @@ impl TerminalView {
     ) -> Entity<Self> {
         // A server reached over SSH: its shell is `ssh` itself, run here.
         if let Some((program, args, env)) = crate::ssh::shell(&machine, cwd.as_deref(), bot.as_deref(), thread) {
-            if let Ok(view) = Self::local(None, Some(tty::Shell::new(program, args)), env, cx) {
+            if let Ok(view) = Self::local_with_machine(Some(machine.clone()), None, Some(tty::Shell::new(program, args)), env, cx) {
                 return view;
             }
         }
@@ -265,6 +280,7 @@ impl TerminalView {
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
         let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let device = crate::remote::name_of(&machine);
+        let view_machine = Some(machine.clone());
         let chat = thread.filter(|_| cwd.is_none() && bot.is_none()).map(|id| (machine.clone(), id));
         let resolve_cwd = async move {
             let Some((machine, id)) = chat else { return Ok(cwd) };
@@ -286,7 +302,7 @@ impl TerminalView {
             listener,
             from_view,
         ));
-        Self::build(term, Link::Remote(to_remote), size, rx, cx)
+        Self::build(term, Link::Remote(to_remote), view_machine, size, rx, cx)
     }
 
     /// Attach to (or create) a persistent multiplexer session on this device
@@ -324,6 +340,7 @@ impl TerminalView {
             .as_deref()
             .map(crate::remote::name_of)
             .unwrap_or_else(crate::remote::this_name);
+        let view_machine = machine.clone();
         crate::agl_bridge::runtime().spawn(run_mux(
             machine,
             device,
@@ -336,22 +353,24 @@ impl TerminalView {
             meta_tx,
             from_view,
         ));
-        Ok(Self::build_with_meta(term, Link::Remote(to_remote), size, rx, Some(meta_rx), cx))
+        Ok(Self::build_with_meta(term, Link::Remote(to_remote), view_machine, size, rx, Some(meta_rx), cx))
     }
 
     fn build(
         term: Arc<FairMutex<Term<Listener>>>,
         link: Link,
+        machine: Option<String>,
         size: TermSize,
         rx: mpsc::UnboundedReceiver<TermEvent>,
         cx: &mut App,
     ) -> Entity<Self> {
-        Self::build_with_meta(term, link, size, rx, None, cx)
+        Self::build_with_meta(term, link, machine, size, rx, None, cx)
     }
 
     fn build_with_meta(
         term: Arc<FairMutex<Term<Listener>>>,
         link: Link,
+        machine: Option<String>,
         size: TermSize,
         mut rx: mpsc::UnboundedReceiver<TermEvent>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
@@ -407,11 +426,14 @@ impl TerminalView {
             Self {
                 term,
                 link,
+                machine,
                 size,
                 bounds: Bounds::default(),
                 title: shell_name().into(),
                 exited: false,
                 selecting: false,
+                marked_text: String::new(),
+                marked_selected_range: None,
                 focus_handle: cx.focus_handle(),
                 _events_task: events_task,
             }
@@ -578,6 +600,9 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.marked_text.is_empty() && !event.keystroke.modifiers.platform {
+            return;
+        }
         let mode = *self.term.lock().mode();
         if let Some(bytes) = keystroke_to_bytes(&event.keystroke, mode) {
             self.input(bytes);
@@ -593,16 +618,108 @@ impl TerminalView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        self.paste_clipboard_item(&item, cx);
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        let text = if bracketed {
+        let payload = if bracketed {
             format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
-        self.input(text.into_bytes());
+        self.input(payload.into_bytes());
+    }
+
+    fn paste_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) {
+        // Check for pasted images first (ignore any accompanying text flavor so
+        // copying an image from Preview/WeChat/browsers does not paste a duplicate name).
+        let images: Vec<Image> = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::Image(img) => Some(img.clone()),
+                _ => None,
+            })
+            .collect();
+        if !images.is_empty() {
+            let machine = self.machine.clone();
+            cx.spawn(async move |this, cx| {
+                let saved: Vec<PathBuf> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        images
+                            .iter()
+                            .filter_map(crate::threads::save_pasted_image)
+                            .collect()
+                    })
+                    .await;
+                if saved.is_empty() {
+                    return;
+                }
+                deliver_pasted_paths(this, machine, saved, cx).await;
+            })
+            .detach();
+            return;
+        }
+
+        // Next, files/images copied in Finder: deliver their full paths (uploading
+        // them first if this terminal is on a remote device or SSH server).
+        let external_paths: Vec<PathBuf> = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !external_paths.is_empty() {
+            self.paste_paths(external_paths, cx);
+            return;
+        }
+
+        if let Some(text) = item.text() {
+            self.paste_text(&text);
+            cx.notify();
+        }
+    }
+
+    fn paste_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(machine) = self.machine.clone() else {
+            let formatted = format_pasted_paths(&paths);
+            self.paste_text(&formatted);
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            deliver_pasted_paths(this, Some(machine), paths, cx).await;
+        })
+        .detach();
+    }
+
+    fn on_drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.paste_paths(paths.paths().to_vec(), cx);
+    }
+
+    fn cursor_grid_position(&self) -> (usize, usize) {
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let offset = content.display_offset as i32;
+        let row = (content.cursor.point.line.0 + offset)
+            .clamp(0, self.size.lines.saturating_sub(1) as i32) as usize;
+        let col = content.cursor.point.column.0.min(self.size.columns.saturating_sub(1));
+        (row, col)
     }
 
     fn clear(&mut self, _: &Clear, _: &mut Window, _: &mut Context<Self>) {
@@ -721,6 +838,224 @@ impl TerminalView {
 
         (cells, cursor)
     }
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let start = utf16_to_utf8_offset(&self.marked_text, range_utf16.start);
+        let end = utf16_to_utf8_offset(&self.marked_text, range_utf16.end).max(start);
+        adjusted_range.replace(
+            utf8_to_utf16_offset(&self.marked_text, start)
+                ..utf8_to_utf16_offset(&self.marked_text, end),
+        );
+        Some(self.marked_text[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let range = if self.marked_text.is_empty() {
+            0..0
+        } else {
+            let len = self.marked_text.encode_utf16().count();
+            self.marked_selected_range
+                .clone()
+                .map(|r| r.start.min(len)..r.end.min(len))
+                .unwrap_or(len..len)
+        };
+        Some(UTF16Selection { range, reversed: false })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        (!self.marked_text.is_empty()).then(|| 0..self.marked_text.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.marked_text.is_empty() || self.marked_selected_range.is_some() {
+            self.marked_text.clear();
+            self.marked_selected_range = None;
+            cx.notify();
+        }
+    }
+
+    fn paste(&mut self, item: ClipboardItem, _window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clipboard_item(&item, cx);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text.clear();
+        self.marked_selected_range = None;
+        if !text.is_empty() {
+            self.input(text.as_bytes().to_vec());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = new_text.to_string();
+        self.marked_selected_range = new_selected_range;
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (row, col) = self.cursor_grid_position();
+        Some(Bounds::new(
+            element_bounds.origin
+                + point(
+                    self.size.cell_width * col as f32,
+                    self.size.cell_height * row as f32,
+                ),
+            size(self.size.cell_width, self.size.cell_height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+fn utf16_to_utf8_offset(text: &str, offset_utf16: usize) -> usize {
+    let mut utf16 = 0;
+    for (idx, ch) in text.char_indices() {
+        if utf16 >= offset_utf16 {
+            return idx;
+        }
+        utf16 += ch.len_utf16();
+    }
+    text.len()
+}
+
+fn utf8_to_utf16_offset(text: &str, offset_utf8: usize) -> usize {
+    text[..offset_utf8.min(text.len())].encode_utf16().count()
+}
+
+fn format_pasted_paths(paths: &[PathBuf]) -> String {
+    let formatted: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            let raw = path.to_string_lossy();
+            #[cfg(windows)]
+            {
+                if raw.contains(char::is_whitespace) {
+                    format!("\"{raw}\"")
+                } else {
+                    raw.into_owned()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let mut out = String::with_capacity(raw.len());
+                for ch in raw.chars() {
+                    if matches!(
+                        ch,
+                        ' ' | '\t' | '\\' | '\'' | '"' | '(' | ')' | '[' | ']' | '&' | ';' | '$' | '`' | '|' | '<' | '>' | '*' | '?' | '!' | '#' | '~'
+                    ) {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out
+            }
+        })
+        .collect();
+    format!("{} ", formatted.join(" "))
+}
+
+async fn upload_pasted_file(machine: &str, path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    use base64::Engine as _;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "paste.png".to_string());
+    let read_path = path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&read_path))
+        .await
+        .context("upload reader task panicked")?
+        .with_context(|| path.display().to_string())?;
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let via_sync = crate::agl_bridge::backend_for(Some(machine), crate::sync::SERVICE)
+        .call("files.put", serde_json::json!({ "name": name, "data": data }))
+        .await;
+    if let Ok(reply) = via_sync {
+        if let Some(remote) = reply["path"].as_str().filter(|p| !p.is_empty()) {
+            return Ok(PathBuf::from(remote));
+        }
+    }
+    if crate::ssh::is_ssh(machine) {
+        return crate::ssh::upload(machine, path).await;
+    }
+    anyhow::bail!("failed to upload pasted file to {machine}")
+}
+
+async fn deliver_pasted_paths(
+    this: WeakEntity<TerminalView>,
+    machine: Option<String>,
+    local_paths: Vec<PathBuf>,
+    cx: &mut AsyncApp,
+) {
+    let final_paths = match machine {
+        None => local_paths,
+        Some(machine) => {
+            let uploaded: Vec<PathBuf> = crate::agl_bridge::spawn(async move {
+                let mut out = Vec::with_capacity(local_paths.len());
+                for path in &local_paths {
+                    if let Ok(remote) = upload_pasted_file(&machine, path).await {
+                        out.push(remote);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
+            if uploaded.is_empty() {
+                return;
+            }
+            uploaded
+        }
+    };
+    let formatted = format_pasted_paths(&final_paths);
+    let _ = this.update(cx, |this, cx| {
+        this.paste_text(&formatted);
+        cx.notify();
+    });
 }
 
 impl Drop for TerminalView {
@@ -929,6 +1264,24 @@ async fn run_mux(
             }
             other => {
                 if !attached_once {
+                    if let (Some(ssh_machine), Ok(Err(err))) = (machine.as_deref(), &other) {
+                        if crate::ssh::is_ssh(ssh_machine)
+                            && crate::ssh::is_pty_unsupported(err)
+                            && run_ssh_fallback(
+                                ssh_machine,
+                                cwd.as_deref(),
+                                size,
+                                cols,
+                                rows,
+                                term.clone(),
+                                listener.clone(),
+                                &mut from_view,
+                            )
+                            .await
+                        {
+                            return;
+                        }
+                    }
                     let err = match other {
                         Ok(Err(err)) => format!("{err:#}"),
                         Err(_) => t("that device did not answer").to_string(),
@@ -1000,6 +1353,87 @@ async fn run_mux(
     }
 }
 
+/// Fall back to a direct `ssh -t` shell inside a local PTY when an SSH server
+/// is still running an older `codeany serve` that does not yet expose `/pty`.
+#[allow(clippy::too_many_arguments)]
+async fn run_ssh_fallback(
+    machine: &str,
+    cwd: Option<&std::path::Path>,
+    size: TermSize,
+    mut cols: u16,
+    mut rows: u16,
+    term: Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
+) -> bool {
+    let Some((program, args, extra_env)) = crate::ssh::shell(machine, cwd, None, None) else {
+        return false;
+    };
+    let mut pending_input = Vec::new();
+    loop {
+        match from_view.try_recv() {
+            Ok(RemoteMsg::Resize { cols: c, rows: r }) => {
+                cols = c;
+                rows = r;
+            }
+            Ok(RemoteMsg::Input(bytes)) => pending_input.push(bytes),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return true,
+        }
+    }
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("TERM".to_string(), "xterm-256color".to_string());
+    env.insert("COLORTERM".to_string(), "truecolor".to_string());
+    env.insert("TERM_PROGRAM".to_string(), "codeany".to_string());
+    env.insert("PATH".to_string(), crate::surfaces::shell_path().to_string_lossy().into_owned());
+    env.extend(extra_env);
+
+    let options = tty::Options {
+        shell: Some(tty::Shell::new(program, args)),
+        working_directory: None,
+        drain_on_exit: true,
+        env,
+        #[cfg(windows)]
+        escape_args: true,
+    };
+    let window_size = WindowSize {
+        num_lines: rows,
+        num_cols: cols,
+        cell_width: f32::from(size.cell_width) as u16,
+        cell_height: f32::from(size.cell_height) as u16,
+    };
+    let Ok(pty) = tty::new(&options, window_size, 0) else {
+        return false;
+    };
+    let Ok(event_loop) = EventLoop::new(term, listener, pty, true, false) else {
+        return false;
+    };
+    let mut notifier = Notifier(event_loop.channel());
+    event_loop.spawn();
+
+    for bytes in pending_input {
+        notifier.notify(bytes);
+    }
+    while let Some(msg) = from_view.recv().await {
+        match msg {
+            RemoteMsg::Input(bytes) => notifier.notify(bytes),
+            RemoteMsg::Resize { cols: c, rows: r } => {
+                cols = c;
+                rows = r;
+                notifier.on_resize(WindowSize {
+                    num_lines: rows,
+                    num_cols: cols,
+                    cell_width: f32::from(size.cell_width) as u16,
+                    cell_height: f32::from(size.cell_height) as u16,
+                });
+            }
+        }
+    }
+    let _ = notifier.0.send(Msg::Shutdown);
+    true
+}
+
 /// Sleep `delay_ms` before re-attaching while still tracking resize events and
 /// exiting immediately if the view is closed.
 async fn wait_for_reconnect(
@@ -1040,6 +1474,11 @@ impl Render for TerminalView {
         let (cells, cursor) = self.visible_cells(&font, cx);
         let focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
+        let view_for_input = view.clone();
+        let focus_handle_for_input = self.focus_handle.clone();
+        let marked_text = self.marked_text.clone();
+        let fallback_cursor = (focused && !marked_text.is_empty())
+            .then(|| cursor.map(|(r, c, _)| (r, c)).unwrap_or_else(|| self.cursor_grid_position()));
 
         div()
             .id("terminal")
@@ -1054,6 +1493,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_tab))
             .on_action(cx.listener(Self::send_shift_tab))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_drop(cx.listener(Self::on_drop_paths))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1074,6 +1514,11 @@ impl Render for TerminalView {
                                 view.update(cx, |this, cx| this.set_bounds(bounds, cell_width, cell_height, cx))
                             },
                             move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &focus_handle_for_input,
+                                    ElementInputHandler::new(bounds, view_for_input.clone()),
+                                    cx,
+                                );
                                 for cell in cells {
                                     let origin = bounds.origin + point(
                                         cell_width * cell.column as f32,
@@ -1118,6 +1563,23 @@ impl Render for TerminalView {
                                 .bg(theme.caret.opacity(0.6)),
                         };
                         this.child(cursor)
+                    })
+                    .when_some(fallback_cursor, |this, (row, col)| {
+                        let left = cell_width * col as f32;
+                        let top = cell_height * row as f32;
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(left)
+                                .top(top)
+                                .h(cell_height)
+                                .bg(theme.background)
+                                .text_color(theme.foreground)
+                                .border_b_1()
+                                .border_color(theme.caret)
+                                .whitespace_nowrap()
+                                .child(marked_text),
+                        )
                     })
                     .when(self.exited, |this| {
                         this.child(
@@ -1229,11 +1691,6 @@ fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
             }
         }
         key => {
-            let text = keystroke
-                .key_char
-                .clone()
-                .or_else(|| (key == "space").then(|| " ".to_string()))
-                .or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
             if mods.alt {
                 // Treat option as meta, like most terminals configured for shells.
                 let base = if key == "space" { " " } else { key };
@@ -1241,7 +1698,9 @@ fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
                 bytes.extend_from_slice(base.as_bytes());
                 bytes
             } else {
-                text.into_bytes()
+                // Plain printable keys go through GPUI's EntityInputHandler so
+                // CJK IME composition, full-width punctuation, and dead keys work.
+                return None;
             }
         }
     };
@@ -1409,7 +1868,15 @@ mod remote_tests {
 
 #[cfg(test)]
 mod shell_command_tests {
-    use super::shell_command;
+    use std::path::PathBuf;
+
+    use alacritty_terminal::term::TermMode;
+    use gpui_kit::{Keystroke, Modifiers};
+
+    use super::{
+        format_pasted_paths, keystroke_to_bytes, shell_command, utf16_to_utf8_offset,
+        utf8_to_utf16_offset,
+    };
 
     #[cfg(not(windows))]
     #[test]
@@ -1417,5 +1884,63 @@ mod shell_command_tests {
         let env = vec![("API_KEY".to_string(), "it's".to_string())];
         assert_eq!(shell_command("/opt/my agent/codex", &["login"], &env), r"API_KEY='it'\''s' '/opt/my agent/codex' login");
         assert_eq!(shell_command("/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
+    }
+
+    #[test]
+    fn printable_keys_defer_to_ime_while_control_and_special_keys_emit_bytes() {
+        let mode = TermMode::empty();
+        // Plain printable characters defer to EntityInputHandler (IME).
+        assert_eq!(
+            keystroke_to_bytes(&Keystroke { key: "a".into(), key_char: Some("a".into()), modifiers: Modifiers::default() }, mode),
+            None
+        );
+        assert_eq!(
+            keystroke_to_bytes(&Keystroke { key: "space".into(), key_char: Some(" ".into()), modifiers: Modifiers::default() }, mode),
+            None
+        );
+        // Control / Alt / special keys emit terminal escape sequences directly.
+        assert_eq!(
+            keystroke_to_bytes(&Keystroke { key: "c".into(), key_char: None, modifiers: Modifiers::control() }, mode),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            keystroke_to_bytes(&Keystroke { key: "v".into(), key_char: None, modifiers: Modifiers::control() }, mode),
+            Some(vec![0x16])
+        );
+        assert_eq!(
+            keystroke_to_bytes(&Keystroke { key: "b".into(), key_char: Some("∫".into()), modifiers: Modifiers::alt() }, mode),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            keystroke_to_bytes(&Keystroke { key: "enter".into(), key_char: None, modifiers: Modifiers::default() }, mode),
+            Some(b"\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn utf16_offset_conversion_handles_cjk_and_emoji() {
+        let text = "你好😀世界";
+        // '你'(1) '好'(1) '😀'(2) '世'(1) '界'(1) => total 6 UTF-16 code units
+        assert_eq!(utf16_to_utf8_offset(text, 0), 0);
+        assert_eq!(utf16_to_utf8_offset(text, 2), "你好".len());
+        assert_eq!(utf16_to_utf8_offset(text, 4), "你好😀".len());
+        assert_eq!(utf16_to_utf8_offset(text, 99), text.len());
+        assert_eq!(utf8_to_utf16_offset(text, "你好😀".len()), 4);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn pasted_paths_preserve_clean_paths_and_escape_spaces() {
+        let clean = vec![PathBuf::from("/Users/idoubi/.codeany/images/paste-123.png")];
+        assert_eq!(format_pasted_paths(&clean), "/Users/idoubi/.codeany/images/paste-123.png ");
+
+        let spaced = vec![
+            PathBuf::from("/Users/idoubi/Desktop/My Screen (1).png"),
+            PathBuf::from("/tmp/a.jpg"),
+        ];
+        assert_eq!(
+            format_pasted_paths(&spaced),
+            r"/Users/idoubi/Desktop/My\ Screen\ \(1\).png /tmp/a.jpg "
+        );
     }
 }

@@ -395,7 +395,7 @@ pub async fn server_url() -> Result<String> {
     Ok(url)
 }
 
-async fn serve(mut ws: WebSocketStream<TcpStream>) {
+pub(crate) async fn serve(mut ws: WebSocketStream<TcpStream>) {
     // The first message selects either an ephemeral shell (`open`) or a
     // persistent multiplexer command (`attach`, `list`, `send`, `read`, `kill`, `set_status`).
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next()).await;

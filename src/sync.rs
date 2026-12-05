@@ -404,14 +404,25 @@ pub async fn server_url() -> Result<String> {
             };
             let token = token.clone();
             tokio::spawn(async move {
-                let is_browser = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let is_browser_flag = is_browser.clone();
+                const ROUTE_SYNC: u8 = 0;
+                const ROUTE_BROWSER: u8 = 1;
+                const ROUTE_PTY: u8 = 2;
+                let route = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(ROUTE_SYNC));
+                let route_flag = route.clone();
                 let check = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                                  resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                  mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
                     let ok = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == format!("token={token}")));
                     if ok {
-                        if req.uri().path() == "/browser" {
-                            is_browser_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        match req.uri().path() {
+                            "/browser" => route_flag.store(ROUTE_BROWSER, std::sync::atomic::Ordering::Relaxed),
+                            "/pty" => {
+                                route_flag.store(ROUTE_PTY, std::sync::atomic::Ordering::Relaxed);
+                                resp.headers_mut().insert(
+                                    "x-codeany-service",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("pty"),
+                                );
+                            }
+                            _ => {}
                         }
                         Ok(resp)
                     } else {
@@ -421,10 +432,10 @@ pub async fn server_url() -> Result<String> {
                     }
                 };
                 if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
-                    if is_browser.load(std::sync::atomic::Ordering::Relaxed) {
-                        crate::browser_host::serve(ws).await;
-                    } else {
-                        serve(ws).await;
+                    match route.load(std::sync::atomic::Ordering::Relaxed) {
+                        ROUTE_BROWSER => crate::browser_host::serve(ws).await,
+                        ROUTE_PTY => crate::pty_host::serve(ws).await,
+                        _ => serve(ws).await,
                     }
                 }
             });
@@ -928,5 +939,26 @@ mod tests {
         assert_eq!(list.bots, vec![local_bot]);
         assert_eq!(list.groups, vec![local_group]);
         saved_bots(&[], &[]);
+    }
+
+    #[test]
+    fn core_listener_routes_pty_with_service_header() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sync_url = server_url().await.unwrap();
+            let pty_url = sync_url.replace("/sync?", "/pty?");
+            let (mut ws, resp) = tokio_tungstenite::connect_async(&pty_url).await.unwrap();
+            assert_eq!(
+                resp.headers().get("x-codeany-service").and_then(|v| v.to_str().ok()),
+                Some("pty")
+            );
+            ws.send(Message::Text(json!({ "list": true }).to_string().into())).await.unwrap();
+            let Some(Ok(Message::Text(reply))) = ws.next().await else {
+                panic!("expected pty_host list reply");
+            };
+            let v: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["ok"], json!(true));
+            assert!(v["sessions"].is_array());
+        });
     }
 }
