@@ -21,11 +21,21 @@
 //!     - `{"event":"navigated","url":"...","title":"...","can_back":bool,"can_forward":bool}`
 //!     - `{"event":"ports","ports":[...]}`
 //!     - `{"event":"error","message":"..."}`
+//!
+//! Loopback TCP port-forwarding tunnel (reuses the same authenticated service):
+//! - Client → Host (first message): `{"op":"tunnel","port":3000}`
+//! - Host → Client: `{"event":"tunnel_ready","port":3000}`
+//! - Subsequent binary frames multiplex TCP streams to the host's loopback port:
+//!   `[stream_id: u32 BE][kind: u8][payload...]` (`1=OPEN, 2=DATA, 3=EOF, 4=CLOSE`).
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -34,12 +44,13 @@ use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, mpsc, watch},
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use url::{Host, Url};
 
 /// The service another device asks for over peer/relay/SSH.
 pub const SERVICE: &str = "codeany.browser";
@@ -47,8 +58,16 @@ pub const SERVICE: &str = "codeany.browser";
 /// Dev-server ports surfaced on the remote Browser start page.
 const DEV_PORTS: &[u16] = &[3000, 3001, 4000, 4200, 4321, 5000, 5173, 5174, 8000, 8080, 8787, 8888];
 
+const TUNNEL_FRAME_OPEN: u8 = 1;
+const TUNNEL_FRAME_DATA: u8 = 2;
+const TUNNEL_FRAME_EOF: u8 = 3;
+const TUNNEL_FRAME_CLOSE: u8 = 4;
+const TUNNEL_CHUNK_SIZE: usize = 32 * 1024;
+const TUNNEL_PING_INTERVAL: Duration = Duration::from_secs(30);
+
 static URL: Mutex<Option<String>> = Mutex::const_new(None);
 static CHROMIUM: Mutex<Option<ChromiumDaemon>> = Mutex::const_new(None);
+static PORT_FORWARDS: Mutex<Option<HashMap<(String, u16), ActiveForward>>> = Mutex::const_new(None);
 
 struct ChromiumDaemon {
     port: u16,
@@ -110,9 +129,20 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
         return;
     };
     let req: Value = serde_json::from_str(&text).unwrap_or_default();
-    if req["op"].as_str() != Some("open") {
-        let _ = send_json(&mut ws, json!({ "event": "error", "message": "expected open request" })).await;
-        return;
+    match req["op"].as_str() {
+        Some("open") => {}
+        Some("tunnel") => {
+            let port = req["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(0);
+            serve_tcp_tunnel(ws, port).await;
+            return;
+        }
+        _ => {
+            let _ = send_json(&mut ws, json!({ "event": "error", "message": "expected open request" })).await;
+            return;
+        }
     }
 
     let width = req["width"].as_u64().unwrap_or(960).clamp(240, 2560) as u32;
@@ -754,9 +784,539 @@ fn parse_ss_ports(stdout: &str) -> Vec<u16> {
         .collect()
 }
 
+// ---- Multiplexed loopback TCP port forwarding -------------------------------
+
+type TunnelStreams = Arc<std::sync::Mutex<HashMap<u32, mpsc::Sender<TunnelMsg>>>>;
+
+enum TunnelMsg {
+    Data(Vec<u8>),
+    Eof,
+    Close,
+}
+
+fn encode_tunnel_frame(stream_id: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(5 + payload.len());
+    buf.extend_from_slice(&stream_id.to_be_bytes());
+    buf.push(kind);
+    buf.extend_from_slice(payload);
+    buf
+}
+
+fn decode_tunnel_frame(bytes: &[u8]) -> Option<(u32, u8, &[u8])> {
+    if bytes.len() < 5 {
+        return None;
+    }
+    let stream_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let kind = bytes[4];
+    Some((stream_id, kind, &bytes[5..]))
+}
+
+async fn connect_loopback(port: u16) -> Result<TcpStream> {
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(stream) => Ok(stream),
+        Err(v4_err) => TcpStream::connect(("::1", port))
+            .await
+            .with_context(|| format!("connect loopback port {port} (v4: {v4_err})")),
+    }
+}
+
+async fn pump_tcp_stream(
+    stream_id: u32,
+    tcp: TcpStream,
+    mut rx: mpsc::Receiver<TunnelMsg>,
+    out_tx: mpsc::Sender<Message>,
+    streams: TunnelStreams,
+) {
+    let _ = tcp.set_nodelay(true);
+    let (mut rd, mut wr) = tcp.into_split();
+    let (abort_tx, mut abort_rd) = watch::channel(false);
+    let mut abort_wr = abort_rd.clone();
+
+    let out_for_rd = out_tx.clone();
+    let abort_for_rd = &abort_tx;
+    let reader = async move {
+        let mut buf = vec![0u8; TUNNEL_CHUNK_SIZE];
+        loop {
+            let read_res = tokio::select! {
+                biased;
+                _ = abort_rd.wait_for(|&v| v) => break,
+                res = rd.read(&mut buf) => res,
+            };
+            match read_res {
+                Ok(0) => {
+                    let _ = out_for_rd
+                        .send(Message::Binary(encode_tunnel_frame(stream_id, TUNNEL_FRAME_EOF, &[]).into()))
+                        .await;
+                    break;
+                }
+                Ok(n) => {
+                    if out_for_rd
+                        .send(Message::Binary(encode_tunnel_frame(stream_id, TUNNEL_FRAME_DATA, &buf[..n]).into()))
+                        .await
+                        .is_err()
+                    {
+                        let _ = abort_for_rd.send(true);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = out_for_rd
+                        .try_send(Message::Binary(encode_tunnel_frame(stream_id, TUNNEL_FRAME_CLOSE, &[]).into()));
+                    let _ = abort_for_rd.send(true);
+                    break;
+                }
+            }
+        }
+    };
+
+    let abort_for_wr = &abort_tx;
+    let writer = async move {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = abort_wr.wait_for(|&v| v) => break,
+                msg = rx.recv() => msg,
+            };
+            match msg {
+                Some(TunnelMsg::Data(data)) => {
+                    if wr.write_all(&data).await.is_err() {
+                        let _ = out_tx
+                            .try_send(Message::Binary(encode_tunnel_frame(stream_id, TUNNEL_FRAME_CLOSE, &[]).into()));
+                        let _ = abort_for_wr.send(true);
+                        break;
+                    }
+                }
+                Some(TunnelMsg::Eof) => {
+                    let _ = wr.shutdown().await;
+                    break;
+                }
+                Some(TunnelMsg::Close) | None => {
+                    let _ = abort_for_wr.send(true);
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::join!(reader, writer);
+    streams.lock().unwrap().remove(&stream_id);
+}
+
+async fn serve_tcp_tunnel(mut ws: WebSocketStream<TcpStream>, port: u16) {
+    if port == 0 {
+        let _ = send_json(&mut ws, json!({ "event": "error", "message": "invalid tunnel port" })).await;
+        return;
+    }
+    if send_json(&mut ws, json!({ "event": "tunnel_ready", "port": port })).await.is_err() {
+        return;
+    }
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+    let streams: TunnelStreams = Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+    let writer_task = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(TUNNEL_PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                msg = out_rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(msg) = ws_rx.next().await {
+        match msg {
+            Ok(Message::Binary(bytes)) => {
+                let Some((stream_id, kind, payload)) = decode_tunnel_frame(&bytes) else {
+                    continue;
+                };
+                match kind {
+                    TUNNEL_FRAME_OPEN => {
+                        let (tx, rx) = mpsc::channel::<TunnelMsg>(256);
+                        streams.lock().unwrap().insert(stream_id, tx);
+                        let out_tx = out_tx.clone();
+                        let streams_for_task = streams.clone();
+                        tokio::spawn(async move {
+                            match connect_loopback(port).await {
+                                Ok(tcp) => {
+                                    pump_tcp_stream(stream_id, tcp, rx, out_tx, streams_for_task).await;
+                                }
+                                Err(_) => {
+                                    streams_for_task.lock().unwrap().remove(&stream_id);
+                                    let _ = out_tx.try_send(Message::Binary(
+                                        encode_tunnel_frame(stream_id, TUNNEL_FRAME_CLOSE, &[]).into(),
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                    TUNNEL_FRAME_DATA => {
+                        let tx = streams.lock().unwrap().get(&stream_id).cloned();
+                        if let Some(tx) = tx
+                            && tokio::time::timeout(
+                                Duration::from_secs(15),
+                                tx.send(TunnelMsg::Data(payload.to_vec())),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            streams.lock().unwrap().remove(&stream_id);
+                            let _ = out_tx.try_send(Message::Binary(
+                                encode_tunnel_frame(stream_id, TUNNEL_FRAME_CLOSE, &[]).into(),
+                            ));
+                        }
+                    }
+                    TUNNEL_FRAME_EOF => {
+                        let tx = streams.lock().unwrap().get(&stream_id).cloned();
+                        if let Some(tx) = tx {
+                            let _ = tokio::time::timeout(Duration::from_secs(15), tx.send(TunnelMsg::Eof)).await;
+                        }
+                    }
+                    TUNNEL_FRAME_CLOSE => {
+                        if let Some(tx) = streams.lock().unwrap().remove(&stream_id) {
+                            let _ = tx.try_send(TunnelMsg::Close);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    streams.lock().unwrap().clear();
+    writer_task.abort();
+}
+
+struct TunnelLink {
+    out_tx: mpsc::Sender<Message>,
+    streams: TunnelStreams,
+    next_id: AtomicU32,
+}
+
+struct TunnelClient {
+    machine: String,
+    remote_port: u16,
+    link: Mutex<Option<Arc<TunnelLink>>>,
+}
+
+#[derive(Clone)]
+struct ActiveForward {
+    local_port: u16,
+    has_ipv6: bool,
+    client: Arc<TunnelClient>,
+}
+
+impl TunnelClient {
+    fn new(machine: String, remote_port: u16) -> Self {
+        Self {
+            machine,
+            remote_port,
+            link: Mutex::new(None),
+        }
+    }
+
+    async fn ensure_link(&self) -> Result<Arc<TunnelLink>> {
+        let mut guard = self.link.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && !existing.out_tx.is_closed()
+        {
+            return Ok(existing.clone());
+        }
+        let ws = crate::agl_bridge::open(Some(&self.machine), SERVICE).await?;
+        let link = start_tunnel_link(ws, self.remote_port).await?;
+        *guard = Some(link.clone());
+        Ok(link)
+    }
+
+    async fn handle_local_connection(self: Arc<Self>, tcp: TcpStream) {
+        let Ok(link) = self.ensure_link().await else {
+            return;
+        };
+        let mut stream_id = link.next_id.fetch_add(1, Ordering::Relaxed);
+        if stream_id == 0 {
+            stream_id = link.next_id.fetch_add(1, Ordering::Relaxed);
+        }
+        let (tx, rx) = mpsc::channel::<TunnelMsg>(256);
+        link.streams.lock().unwrap().insert(stream_id, tx);
+        if link
+            .out_tx
+            .send(Message::Binary(encode_tunnel_frame(stream_id, TUNNEL_FRAME_OPEN, &[]).into()))
+            .await
+            .is_err()
+        {
+            link.streams.lock().unwrap().remove(&stream_id);
+            return;
+        }
+        pump_tcp_stream(stream_id, tcp, rx, link.out_tx.clone(), link.streams.clone()).await;
+    }
+}
+
+async fn start_tunnel_link(mut ws: crate::remote::Ws, remote_port: u16) -> Result<Arc<TunnelLink>> {
+    let open_msg = json!({ "op": "tunnel", "port": remote_port }).to_string();
+    ws.send(Message::Text(open_msg.into()))
+        .await
+        .context("send tunnel open request")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .map_err(|_| anyhow!("remote port forward timed out"))?;
+    match reply {
+        Some(Ok(Message::Text(text))) => {
+            let val: Value = serde_json::from_str(&text).unwrap_or_default();
+            match val["event"].as_str() {
+                Some("tunnel_ready") => {}
+                Some("error") => {
+                    let msg = val["message"].as_str().unwrap_or("tunnel failed");
+                    if msg.contains("expected open request") {
+                        bail!(crate::i18n::t(
+                            "The remote device needs to be updated to open localhost pages in your local browser."
+                        ));
+                    }
+                    bail!("{msg}");
+                }
+                _ => bail!("unexpected tunnel handshake response"),
+            }
+        }
+        Some(Err(err)) => return Err(err.into()),
+        _ => bail!("remote tunnel closed during handshake"),
+    }
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+    let streams: TunnelStreams = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let link = Arc::new(TunnelLink {
+        out_tx: out_tx.clone(),
+        streams: streams.clone(),
+        next_id: AtomicU32::new(1),
+    });
+
+    tokio::spawn(async move {
+        let mut ping = tokio::time::interval(TUNNEL_PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+
+        let writer = async move {
+            loop {
+                tokio::select! {
+                    msg = out_rx.recv() => {
+                        let Some(msg) = msg else { break };
+                        if ws_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ping.tick() => {
+                        if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+
+        let streams_for_rd = streams.clone();
+        let reader = async move {
+            while let Some(msg) = ws_rx.next().await {
+                match msg {
+                    Ok(Message::Binary(bytes)) => {
+                        let Some((stream_id, kind, payload)) = decode_tunnel_frame(&bytes) else {
+                            continue;
+                        };
+                        match kind {
+                            TUNNEL_FRAME_DATA => {
+                                let tx = streams_for_rd.lock().unwrap().get(&stream_id).cloned();
+                                if let Some(tx) = tx
+                                    && tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        tx.send(TunnelMsg::Data(payload.to_vec())),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    streams_for_rd.lock().unwrap().remove(&stream_id);
+                                    let _ = out_tx.try_send(Message::Binary(
+                                        encode_tunnel_frame(stream_id, TUNNEL_FRAME_CLOSE, &[]).into(),
+                                    ));
+                                }
+                            }
+                            TUNNEL_FRAME_EOF => {
+                                let tx = streams_for_rd.lock().unwrap().get(&stream_id).cloned();
+                                if let Some(tx) = tx {
+                                    let _ =
+                                        tokio::time::timeout(Duration::from_secs(15), tx.send(TunnelMsg::Eof)).await;
+                                }
+                            }
+                            TUNNEL_FRAME_CLOSE => {
+                                if let Some(tx) = streams_for_rd.lock().unwrap().remove(&stream_id) {
+                                    let _ = tx.try_send(TunnelMsg::Close);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = writer => {}
+            _ = reader => {}
+        }
+        streams.lock().unwrap().clear();
+    });
+
+    Ok(link)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackHostKind {
+    Localhost,
+    SubLocalhost,
+    Ipv4Loopback,
+    UnspecifiedOrV6,
+}
+
+struct LoopbackTarget {
+    parsed: Url,
+    remote_port: u16,
+    host_kind: LoopbackHostKind,
+}
+
+fn parse_loopback_target(raw: &str) -> Option<LoopbackTarget> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host_kind = match parsed.host()? {
+        Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower == "localhost" {
+                LoopbackHostKind::Localhost
+            } else if lower.ends_with(".localhost") {
+                LoopbackHostKind::SubLocalhost
+            } else {
+                return None;
+            }
+        }
+        Host::Ipv4(ip) if ip.is_loopback() => LoopbackHostKind::Ipv4Loopback,
+        Host::Ipv4(ip) if ip.is_unspecified() => LoopbackHostKind::UnspecifiedOrV6,
+        Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => LoopbackHostKind::UnspecifiedOrV6,
+        _ => return None,
+    };
+    let remote_port = parsed.port_or_known_default()?;
+    Some(LoopbackTarget {
+        parsed,
+        remote_port,
+        host_kind,
+    })
+}
+
+fn rewrite_loopback_url(target: &LoopbackTarget, local_port: u16, has_ipv6: bool) -> String {
+    let mut url = target.parsed.clone();
+    match target.host_kind {
+        LoopbackHostKind::Localhost | LoopbackHostKind::UnspecifiedOrV6 => {
+            let host = if has_ipv6 { "localhost" } else { "127.0.0.1" };
+            let _ = url.set_host(Some(host));
+        }
+        LoopbackHostKind::SubLocalhost | LoopbackHostKind::Ipv4Loopback => {}
+    }
+    let _ = url.set_port(Some(local_port));
+    url.into()
+}
+
+/// Whether `raw` points to a loopback address (e.g. `http://localhost:3000`)
+/// that requires port forwarding to open from another machine's local browser.
+pub fn is_loopback_url(raw: &str) -> bool {
+    parse_loopback_target(raw).is_some()
+}
+
+fn spawn_forward_accept_loop(listener: TcpListener, client: Arc<TunnelClient>) {
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let client = client.clone();
+            tokio::spawn(async move {
+                client.handle_local_connection(tcp).await;
+            });
+        }
+    });
+}
+
+/// Return a URL openable in the local system browser for `raw` on `machine`.
+/// Public URLs are returned unchanged; loopback URLs (`localhost`, `127.0.0.1`,
+/// `[::1]`, `0.0.0.0`) are forwarded through a multiplexed local TCP tunnel.
+pub async fn resolve_local_browser_url(machine: &str, raw: &str) -> Result<String> {
+    let Some(target) = parse_loopback_target(raw) else {
+        return Ok(raw.to_string());
+    };
+    let key = (machine.to_string(), target.remote_port);
+    let existing = {
+        let guard = PORT_FORWARDS.lock().await;
+        guard.as_ref().and_then(|map| map.get(&key).cloned())
+    };
+    if let Some(forward) = existing {
+        forward.client.ensure_link().await?;
+        return Ok(rewrite_loopback_url(&target, forward.local_port, forward.has_ipv6));
+    }
+
+    let client = Arc::new(TunnelClient::new(machine.to_string(), target.remote_port));
+    client.ensure_link().await?;
+
+    let v4 = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context("bind local port-forward listener")?;
+    let local_port = v4.local_addr()?.port();
+    let v6 = TcpListener::bind(("::1", local_port)).await.ok();
+    let has_ipv6 = v6.is_some();
+
+    spawn_forward_accept_loop(v4, client.clone());
+    if let Some(v6_listener) = v6 {
+        spawn_forward_accept_loop(v6_listener, client.clone());
+    }
+
+    let forward = ActiveForward {
+        local_port,
+        has_ipv6,
+        client,
+    };
+    let mut guard = PORT_FORWARDS.lock().await;
+    guard.get_or_insert_with(HashMap::new).insert(key, forward);
+
+    Ok(rewrite_loopback_url(&target, local_port, has_ipv6))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_devtools_port, parse_ss_ports};
+    use super::{
+        TUNNEL_FRAME_DATA, TUNNEL_FRAME_OPEN, decode_tunnel_frame, encode_tunnel_frame, is_loopback_url,
+        parse_devtools_port, parse_loopback_target, parse_ss_ports, pump_tcp_stream, rewrite_loopback_url, serve,
+        start_tunnel_link,
+    };
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+    };
+    use tokio_tungstenite::tungstenite::Message;
 
     #[test]
     fn extracts_devtools_port_from_chromium_stderr() {
@@ -769,5 +1329,112 @@ mod tests {
     fn parses_linux_ss_listening_ports() {
         let sample = "LISTEN 0 511 127.0.0.1:3000 0.0.0.0:*\nLISTEN 0 128 [::]:5173 [::]:*\n";
         assert_eq!(parse_ss_ports(sample), vec![3000, 5173]);
+    }
+
+    #[test]
+    fn tunnel_frame_roundtrips() {
+        let bytes = encode_tunnel_frame(42, TUNNEL_FRAME_DATA, b"hello");
+        assert_eq!(decode_tunnel_frame(&bytes), Some((42, TUNNEL_FRAME_DATA, b"hello".as_slice())));
+        assert_eq!(decode_tunnel_frame(&[1, 2, 3, 4]), None);
+    }
+
+    #[test]
+    fn rewrites_loopback_urls_and_ignores_public_urls() {
+        assert!(!is_loopback_url("https://example.com/use-cases"));
+        assert!(!is_loopback_url("about:blank"));
+
+        let t1 = parse_loopback_target("http://localhost:3000/use-cases?a=1#top").unwrap();
+        assert_eq!(t1.remote_port, 3000);
+        assert_eq!(rewrite_loopback_url(&t1, 54321, true), "http://localhost:54321/use-cases?a=1#top");
+        assert_eq!(rewrite_loopback_url(&t1, 54321, false), "http://127.0.0.1:54321/use-cases?a=1#top");
+
+        let t2 = parse_loopback_target("http://127.0.0.1:5173/").unwrap();
+        assert_eq!(t2.remote_port, 5173);
+        assert_eq!(rewrite_loopback_url(&t2, 54321, true), "http://127.0.0.1:54321/");
+
+        let t3 = parse_loopback_target("https://localhost:8443/app").unwrap();
+        assert_eq!(t3.remote_port, 8443);
+        assert_eq!(rewrite_loopback_url(&t3, 54321, true), "https://localhost:54321/app");
+
+        let t4 = parse_loopback_target("http://0.0.0.0:8000/api").unwrap();
+        assert_eq!(rewrite_loopback_url(&t4, 54321, false), "http://127.0.0.1:54321/api");
+
+        let t5 = parse_loopback_target("http://[::1]:3000/test").unwrap();
+        assert_eq!(rewrite_loopback_url(&t5, 54321, true), "http://localhost:54321/test");
+
+        let t6 = parse_loopback_target("http://app.localhost:3000/").unwrap();
+        assert_eq!(rewrite_loopback_url(&t6, 54321, true), "http://app.localhost:54321/");
+    }
+
+    #[tokio::test]
+    async fn tcp_tunnel_forwards_concurrent_streams_end_to_end() {
+        // Simulated remote dev server echoing "ECHO:" + request bytes until EOF.
+        let target_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let _ = sock.read_to_end(&mut req).await;
+                    let mut resp = b"ECHO:".to_vec();
+                    resp.extend_from_slice(&req);
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        // Simulated remote browser_host WebSocket endpoint.
+        let ws_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = ws_listener.accept().await
+                && let Ok(ws) = tokio_tungstenite::accept_async(sock).await
+            {
+                serve(ws).await;
+            }
+        });
+
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{ws_port}"))
+            .await
+            .unwrap();
+        let link = start_tunnel_link(Box::new(ws), target_port).await.unwrap();
+
+        // Local forwarded listener feeding into `link`.
+        let local_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local_port = local_listener.local_addr().unwrap().port();
+        let link_for_accept = link.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = local_listener.accept().await {
+                let link = link_for_accept.clone();
+                tokio::spawn(async move {
+                    let stream_id = link.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (tx, rx) = mpsc::channel(64);
+                    link.streams.lock().unwrap().insert(stream_id, tx);
+                    let _ = link
+                        .out_tx
+                        .send(Message::Binary(encode_tunnel_frame(stream_id, TUNNEL_FRAME_OPEN, &[]).into()))
+                        .await;
+                    pump_tcp_stream(stream_id, tcp, rx, link.out_tx.clone(), link.streams.clone()).await;
+                });
+            }
+        });
+
+        // Run 4 concurrent streams through the single multiplexed tunnel.
+        let mut handles = Vec::new();
+        for i in 0..4u32 {
+            handles.push(tokio::spawn(async move {
+                let mut client = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
+                let payload = format!("hello-stream-{i}");
+                client.write_all(payload.as_bytes()).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await.unwrap();
+                assert_eq!(reply, format!("ECHO:{payload}"));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
     }
 }

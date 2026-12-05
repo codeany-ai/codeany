@@ -94,6 +94,9 @@ mod updater;
 #[cfg(all(test, feature = "app", target_os = "macos"))]
 #[allow(dead_code)]
 mod online_updater;
+mod usage;
+#[cfg(feature = "app")]
+mod usage_panel;
 #[cfg(feature = "app")]
 mod workspace;
 #[cfg(feature = "app")]
@@ -152,6 +155,7 @@ actions!(
         SelectTab8,
         SelectLastTab,
         OpenSettings,
+        OpenUsage,
         CheckForUpdates,
         OpenSurface,
         Search,
@@ -168,7 +172,10 @@ impl Global for UpdaterRunning {}
 #[cfg(feature = "app")]
 pub fn set_app_menus(cx: &mut App) {
     use i18n::t;
-    let mut app_menu = vec![MenuItem::action(t("Settings…"), OpenSettings)];
+    let mut app_menu = vec![
+        MenuItem::action(t("Settings…"), OpenSettings),
+        MenuItem::action(t("Usage…"), OpenUsage),
+    ];
     #[cfg(target_os = "macos")]
     if cx.has_global::<UpdaterRunning>() {
         app_menu.push(MenuItem::action(t("Check for Updates…"), CheckForUpdates));

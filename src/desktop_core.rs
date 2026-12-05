@@ -358,9 +358,14 @@ async fn act_remote_bot(engine: rt::Model<Engine>, machine: String, action: Acti
             // Ensure any just-picked model/agent/access patch lands on the owner before dispatching.
             crate::live::flush_patches(&machine).await;
             if !message.images.is_empty() {
-                message.images = crate::hub::upload_attachments(&machine, &message.images)
-                    .await
-                    .map_err(|err| anyhow!(err))?;
+                message.images = crate::hub::resolve_attachments_for_target(
+                    Some(&machine),
+                    &message.images,
+                    &message.attachment_machines,
+                )
+                .await
+                .map_err(|err| anyhow!(err))?;
+                message.attachment_machines.clear();
             }
             let reply = crate::live::ask(
                 machine.clone(),

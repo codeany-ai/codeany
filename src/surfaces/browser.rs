@@ -136,6 +136,9 @@ pub struct BrowserSurface {
     // Shared state
     current_url: String,
     error: Option<String>,
+    opening_local: bool,
+    open_local_error: Option<SharedString>,
+    _open_local_error_task: Option<Task<()>>,
     active: bool,
     dev_ports: Vec<u16>,
     _subscriptions: Vec<Subscription>,
@@ -171,6 +174,9 @@ impl BrowserSurface {
             last_mouse_move: Instant::now() - MOUSE_MOVE_THROTTLE,
             current_url: String::new(),
             error: None,
+            opening_local: false,
+            open_local_error: None,
+            _open_local_error_task: None,
             active: true,
             dev_ports: Vec::new(),
             _subscriptions: subscriptions,
@@ -498,6 +504,66 @@ impl BrowserSurface {
         }
     }
 
+    fn set_open_local_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.open_local_error = Some(message.into());
+        self._open_local_error_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.open_local_error = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_in_local_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.current_url.trim().to_string();
+        if url.is_empty() || self.opening_local {
+            return;
+        }
+        let Some(machine) = self.machine.clone() else {
+            cx.open_url(&url);
+            return;
+        };
+        if !crate::browser_host::is_loopback_url(&url) {
+            cx.open_url(&url);
+            return;
+        }
+        self.opening_local = true;
+        self.open_local_error = None;
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let expected_machine = machine.clone();
+        crate::agl_bridge::runtime().spawn(async move {
+            let res = crate::browser_host::resolve_local_browser_url(&machine, &url).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.machine.as_deref() != Some(expected_machine.as_str()) {
+                    this.opening_local = false;
+                    return;
+                }
+                this.opening_local = false;
+                match res {
+                    Ok(Ok(local_url)) => {
+                        cx.open_url(&local_url);
+                    }
+                    Ok(Err(err)) => {
+                        this.set_open_local_error(format!("{err:#}"), cx);
+                    }
+                    Err(_) => {
+                        this.set_open_local_error(t("Could not forward remote port").to_string(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn viewport_point(&self, pos: Point<Pixels>) -> (f64, f64) {
         let x = f32::from(pos.x - self.viewport_bounds.origin.x).max(0.0);
         let y = f32::from(pos.y - self.viewport_bounds.origin.y).max(0.0);
@@ -592,7 +658,7 @@ impl BrowserSurface {
             return empty_state(t("Enter a URL above, e.g. localhost:3000"), cx).into_any_element();
         }
         let heading = match &self.machine {
-            Some(device) => tf("Running on {name}", &[("name", device.clone())]),
+            Some(device) => tf("Running on {name}", &[("name", super::preview::device_display_name(device))]),
             None => t("Running on this Mac").to_string(),
         };
         div()
@@ -807,6 +873,9 @@ impl SurfaceView for BrowserSurface {
         }
         self.machine = ctx.machine.clone();
         self.error = None;
+        self.opening_local = false;
+        self.open_local_error = None;
+        self._open_local_error_task = None;
         self.dev_ports.clear();
         self.current_url.clear();
         self.address
@@ -863,7 +932,6 @@ impl Render for BrowserSurface {
         };
         let can_back = if is_remote { self.remote_can_back } else { has_page };
         let can_forward = if is_remote { self.remote_can_forward } else { has_page };
-        let remote_badge = self.machine.clone();
         let open_local_url = (!self.current_url.is_empty()).then(|| self.current_url.clone());
 
         div()
@@ -904,19 +972,6 @@ impl Render for BrowserSurface {
                             .disabled(!has_page && !is_remote)
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     )
-                    .when_some(remote_badge, |this, device| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .bg(theme.secondary)
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .child(device),
-                        )
-                    })
                     .child(
                         div()
                             .flex_1()
@@ -927,18 +982,33 @@ impl Render for BrowserSurface {
                             .text_size(TEXT)
                             .child(Input::new(&self.address).text_size(TEXT).appearance(false).small()),
                     )
-                    .when_some(open_local_url.filter(|_| is_remote), |this, url| {
+                    .when_some(open_local_url.filter(|_| is_remote), |this, _| {
                         this.child(
                             Button::new("browser-open-local")
                                 .ghost()
                                 .xsmall()
+                                .disabled(self.opening_local)
                                 .text_color(theme.muted_foreground)
                                 .app_icon(IconName::ExternalLink)
-                                .on_click(move |_, _, cx| cx.open_url(&url))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_in_local_browser(window, cx)))
                                 .app_tooltip(t("Open in local browser")),
                         )
                     }),
             )
+            .when_some(self.open_local_error.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .bg(theme.danger.opacity(0.1))
+                        .border_b_1()
+                        .border_color(theme.danger.opacity(0.25))
+                        .text_size(px(12.))
+                        .text_color(theme.danger)
+                        .child(notice),
+                )
+            })
             .child(
                 div()
                     .flex_1()

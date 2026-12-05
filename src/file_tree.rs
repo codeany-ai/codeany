@@ -41,6 +41,7 @@ pub enum FileTreeEvent {
 
 #[derive(Clone)]
 pub(crate) struct DraggedFile {
+    pub machine: Option<String>,
     pub path: PathBuf,
     name: SharedString,
 }
@@ -492,9 +493,13 @@ impl FileTree {
                                 .child(status.letter()),
                         )
                     })
-                    .when(!entry.is_dir && self.machine.is_none(), |this| {
+                    .when(!entry.is_dir, |this| {
                         this.on_drag(
-                            DraggedFile { path: entry.path.clone(), name: entry.name.clone() },
+                            DraggedFile {
+                                machine: self.machine.clone(),
+                                path: entry.path.clone(),
+                                name: entry.name.clone(),
+                            },
                             |file, _, _, cx| cx.new(|_| file.clone()),
                         )
                     })

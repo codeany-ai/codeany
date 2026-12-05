@@ -84,6 +84,11 @@ pub struct UserMessage {
     /// what came before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
+    /// Source device ID for paths in `images` that originated on a remote
+    /// device (e.g. dragged from a remote file tree). Consumed when dispatching
+    /// so files already on the target device are passed straight through.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub attachment_machines: std::collections::HashMap<PathBuf, String>,
 }
 
 impl From<String> for UserMessage {

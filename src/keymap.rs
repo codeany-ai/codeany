@@ -87,6 +87,7 @@ pub static SHORTCUTS: &[Shortcut] = &[
     shortcut!("open-folder", "Open folder", General, WS, ["cmd-o"], crate::OpenFolder),
     shortcut!("save", "Save file", General, WS, ["cmd-s"], crate::Save),
     shortcut!("settings", "Settings", General, WS, ["cmd-,"], crate::OpenSettings),
+    shortcut!("usage", "Usage", General, WS, ["cmd-shift-u"], crate::OpenUsage),
     shortcut!("quit", "Quit CodeAny", General, None, ["cmd-q"], crate::Quit),
     shortcut!("terminal-copy", "Copy", Terminal, TERM, ["cmd-c"], crate::terminal::Copy),
     shortcut!("terminal-paste", "Paste", Terminal, TERM, ["cmd-v"], crate::terminal::Paste),

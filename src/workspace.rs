@@ -24,7 +24,7 @@ use gpui_kit::assets::IconName;
 
 use crate::{
     CloseTab, NewTab, NewThread, NextTab, OpenFolder, PrevTab, ReopenTab, SelectLastTab,
-    SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, OpenSettings, OpenSurface, RefreshProject, Save, Search,
+    SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, OpenSettings, OpenUsage, OpenSurface, RefreshProject, Save, Search,
     OpenEditor, ToggleGitPanel, ToggleSidebar, ToggleTerminal,
     agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon, GroupOverview, SidebarTab},
     search_palette::{self, SearchPalette, SearchPaletteEvent, Target},
@@ -184,6 +184,7 @@ pub struct Workspace {
     chat_view: Entity<crate::panel_views::ChatView>,
     sidebar_view: Entity<crate::panel_views::SidebarView>,
     settings: Entity<crate::settings::Settings>,
+    usage_panel: Entity<crate::usage_panel::UsagePanel>,
     file_tree: Entity<FileTree>,
     surfaces: Entity<SurfaceHost>,
     tabs: Vec<EditorTab>,
@@ -389,6 +390,7 @@ impl Workspace {
             editor_window: None,
             main_window,
             settings: cx.new(|cx| crate::settings::Settings::new(&agent_panel, cx)),
+            usage_panel: cx.new(|cx| crate::usage_panel::UsagePanel::new(&agent_panel, cx)),
             chat_view: cx.new(|cx| crate::panel_views::ChatView::new(agent_panel.clone(), cx)),
             sidebar_view: cx.new(|cx| crate::panel_views::SidebarView::new(agent_panel.clone(), cx)),
             agent_panel,
@@ -718,6 +720,12 @@ impl Workspace {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Agent {
+            self.surfaces.update(cx, |surfaces, cx| {
+                surfaces.save_active(window, cx);
+            });
+            return;
+        }
         let Some(tab) = self.active_tab.and_then(|ix| self.tabs.get_mut(ix)) else {
             return;
         };
@@ -1354,6 +1362,23 @@ impl Workspace {
         });
     }
 
+    fn open_usage(&mut self, _: &OpenUsage, window: &mut Window, cx: &mut Context<Self>) {
+        let usage = self.usage_panel.clone();
+        usage.update(cx, |panel, cx| panel.refresh(false, cx));
+        window.open_dialog(cx, move |dialog, window, _| {
+            let top = ((window.viewport_size().height - px(crate::usage_panel::HEIGHT)) / 2.).max(px(24.));
+            dialog
+                .w(px(crate::usage_panel::WIDTH))
+                .margin_top(top)
+                .p_0()
+                .bg(gpui_kit::transparent_black())
+                .border_0()
+                .on_ok(|_, _, _| false)
+                .close_button(false)
+                .child(usage.clone())
+        });
+    }
+
     /// Open the search palette, or close it when it is already open.
     fn search(&mut self, _: &Search, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
@@ -1389,6 +1414,7 @@ impl Workspace {
             quick_action(t("New thread in another project…").into(), IconName::SquarePen, Target::ChooseThreadProject),
             quick_action(t("New thread without a project").into(), IconName::MessageSquare, Target::NewThreadInProject(None)),
             quick_action(t("New project").into(), IconName::FolderPlus, Target::NewProject),
+            command("Usage…", IconName::ChartArea, Box::new(OpenUsage)),
             command("Settings…", IconName::Settings, Box::new(OpenSettings)),
         ]);
         let quick_count = commands.len();
@@ -1846,6 +1872,15 @@ impl Workspace {
             .child(
                 pill()
                     .flex_none()
+                    .child(
+                        chrome_button("open-usage")
+                            .rounded(layout::CONTROL)
+                            .text_color(theme.muted_foreground)
+                            .app_icon(IconName::ChartArea)
+                            .accessibility_label(t("Usage"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_usage(&OpenUsage, window, cx)))
+                            .app_tooltip(t("Usage (⇧⌘U)")),
+                    )
                     .child(
                         chrome_button("open-settings")
                             .rounded(layout::CONTROL)
@@ -3213,6 +3248,7 @@ impl Render for Workspace {
                 this.with_tabs(window, cx, |panel, window, cx| panel.select_last_tab(window, cx))
             }))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_usage))
             .on_action(cx.listener(Self::search))
             // Linux has no title bar of its own here: a press anywhere in
             // the header row drags the window once it has moved far enough.

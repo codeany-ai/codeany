@@ -721,34 +721,93 @@ pub use crate::hub_view::{Hub, hub};
 /// The biggest file sent along with a message to another device.
 const MAX_UPLOAD: u64 = 25 * 1024 * 1024;
 
-/// Copy attachments to `machine`; the paths of the copies there.
-pub(crate) async fn upload_attachments(machine: &str, paths: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, String> {
+/// Resolve attachments so every path in `paths` lives on `target_machine`
+/// (`None` = this machine). Files already on `target_machine` pass straight
+/// through; files from this machine or another remote device are copied over.
+pub(crate) async fn resolve_attachments_for_target(
+    target_machine: Option<&str>,
+    paths: &[std::path::PathBuf],
+    sources: &std::collections::HashMap<std::path::PathBuf, String>,
+) -> Result<Vec<std::path::PathBuf>, String> {
     use base64::Engine as _;
-    let mut uploaded = Vec::with_capacity(paths.len());
+    let mut resolved = Vec::with_capacity(paths.len());
     for path in paths {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let too_big = std::fs::metadata(path).map(|m| m.len() > MAX_UPLOAD).unwrap_or(false);
-        if too_big {
-            return Err(tf("{name} is too large to send to another device (25 MB at most)", &[("name", name)]));
-        }
-        // A server with no CodeAny to take the file: it goes over SSH.
-        if crate::ssh::is_ssh(machine) && !crate::ssh::keeps_own(machine) {
-            let remote = crate::ssh::upload(machine, path)
-                .await
-                .map_err(|err| format!("{}: {err:#}", t("Could not send the attachment to the other device")))?;
-            uploaded.push(remote);
+        let src = sources.get(path).map(String::as_str);
+        // Already on the target machine: keep its exact path without copying.
+        if src == target_machine {
+            resolved.push(path.clone());
             continue;
         }
-        let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+        // Read bytes from source (local disk or another remote device).
+        let (bytes, local_copy): (Vec<u8>, Option<std::path::PathBuf>) = match src {
+            None => {
+                let too_big = std::fs::metadata(path).map(|m| m.len() > MAX_UPLOAD).unwrap_or(false);
+                if too_big {
+                    return Err(tf("{name} is too large to send to another device (25 MB at most)", &[("name", name)]));
+                }
+                let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+                (bytes, Some(path.clone()))
+            }
+            Some(src_machine) => {
+                let file = agl_bridge::backend(Some(src_machine))
+                    .call("fs.read", serde_json::json!({ "path": path }))
+                    .await
+                    .map_err(|err| format!("{}: {err:#}", t("Could not read file")))?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(file["content_base64"].as_str().unwrap_or_default())
+                    .map_err(|err| err.to_string())?;
+                if bytes.len() as u64 > MAX_UPLOAD {
+                    return Err(tf("{name} is too large to send to another device (25 MB at most)", &[("name", name)]));
+                }
+                (bytes, None)
+            }
+        };
+
+        // Deliver bytes to target_machine (`None` = save locally in images dir).
+        let Some(machine) = target_machine else {
+            let dir = crate::paths::images();
+            let _ = std::fs::create_dir_all(&dir);
+            let safe_name = if name.is_empty() { "attachment".to_string() } else { name };
+            let dest = dir.join(format!("{}-{safe_name}", uuid::Uuid::new_v4().simple()));
+            std::fs::write(&dest, &bytes).map_err(|err| format!("{}: {err}", dest.display()))?;
+            resolved.push(dest);
+            continue;
+        };
+
+        // A server with no CodeAny to take the file: it goes over SSH.
+        if crate::ssh::is_ssh(machine) && !crate::ssh::keeps_own(machine) {
+            let (upload_path, cleanup) = match local_copy {
+                Some(p) => (p, None),
+                None => {
+                    let temp = std::env::temp_dir().join(format!(
+                        "codeany-xfer-{}-{}",
+                        uuid::Uuid::new_v4().simple(),
+                        if name.is_empty() { "file" } else { &name }
+                    ));
+                    std::fs::write(&temp, &bytes).map_err(|err| err.to_string())?;
+                    (temp.clone(), Some(temp))
+                }
+            };
+            let remote = crate::ssh::upload(machine, &upload_path)
+                .await
+                .map_err(|err| format!("{}: {err:#}", t("Could not send the attachment to the other device")));
+            if let Some(temp) = cleanup {
+                let _ = std::fs::remove_file(temp);
+            }
+            resolved.push(remote?);
+            continue;
+        }
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         let reply = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE)
             .call("files.put", serde_json::json!({ "name": name, "data": data }))
             .await
             .map_err(|err| format!("{}: {err:#}", t("Could not send the attachment to the other device")))?;
         let remote = reply["path"].as_str().ok_or_else(|| t("Could not send the attachment to the other device").to_string())?;
-        uploaded.push(std::path::PathBuf::from(remote));
+        resolved.push(std::path::PathBuf::from(remote));
     }
-    Ok(uploaded)
+    Ok(resolved)
 }
 
 /// Every machine agents can run on besides this one: the user's devices
@@ -1224,13 +1283,22 @@ impl Engine {
         let open = session.filter(|_| !changed_settings).map_or_else(|| self.open_session(id, fresh.then(|| turn_id.clone()), cx), |session| Task::ready(Ok(session)));
         let mode = if running { "steer" } else { "queue" };
         cx.spawn(async move |this, cx| {
-            // An agent on another device cannot open files from this one:
-            // copy them over first and point it at the copies.
-            let uploaded = match machine.as_deref() {
-                Some(machine) if !message.images.is_empty() => {
-                    upload_attachments(machine, &message.images).await.map(|paths| message.images = paths)
-                }
-                _ => Ok(()),
+            // Ensure every attachment lives on the device where the agent runs.
+            let uploaded = if !message.images.is_empty()
+                && (machine.is_some() || !message.attachment_machines.is_empty())
+            {
+                resolve_attachments_for_target(
+                    machine.as_deref(),
+                    &message.images,
+                    &message.attachment_machines,
+                )
+                .await
+                .map(|paths| {
+                    message.images = paths;
+                    message.attachment_machines.clear();
+                })
+            } else {
+                Ok(())
             };
             let result = match (uploaded, open.await) {
                 (Err(err), _) | (_, Err(err)) => Err(err),
@@ -1293,8 +1361,17 @@ impl Engine {
             let mut message = message;
             let mut result = Ok(serde_json::Value::Null);
             if !message.images.is_empty() {
-                match upload_attachments(&machine, &message.images).await {
-                    Ok(paths) => message.images = paths,
+                match resolve_attachments_for_target(
+                    Some(&machine),
+                    &message.images,
+                    &message.attachment_machines,
+                )
+                .await
+                {
+                    Ok(paths) => {
+                        message.images = paths;
+                        message.attachment_machines.clear();
+                    }
                     Err(err) => result = Err(err),
                 }
             }

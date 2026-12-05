@@ -18,7 +18,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    input::{Editor, EditorState},
+    input::{Editor, EditorState, InputEvent},
     menu::DropdownMenu as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -208,9 +208,11 @@ pub struct PreviewSurface {
     webview_error: Option<String>,
     active: bool,
     menu_open: bool,
+    dirty: bool,
     saving: bool,
     feedback: Option<ActionFeedback>,
     status_notice: Option<SharedString>,
+    _editor_sub: Option<Subscription>,
     _feedback_task: Option<Task<()>>,
 }
 
@@ -239,9 +241,11 @@ impl PreviewSurface {
             webview_error: None,
             active: true,
             menu_open: false,
+            dirty: false,
             saving: false,
             feedback: None,
             status_notice: None,
+            _editor_sub: None,
             _feedback_task: None,
         };
         this.load(false, window, cx);
@@ -283,13 +287,23 @@ impl PreviewSurface {
                         webview_file,
                     }) => {
                         this.modified_at = modified_at;
+                        this.dirty = false;
                         let language = crate::workspace::language_for(&this.path);
                         let editor = cx.new(|cx| {
                             EditorState::new(window, cx)
                                 .language(language)
                                 .line_number(true)
+                                .soft_wrap(false)
+                                .folding(false)
                         });
                         editor.update(cx, |editor, cx| editor.set_value(text.clone(), window, cx));
+                        this._editor_sub = Some(cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) && !this.dirty {
+                                this.dirty = true;
+                                this.status_notice = None;
+                                cx.notify();
+                            }
+                        }));
                         let csv_rows = (this.kind == FileKind::Csv).then(|| {
                             let sep = if this
                                 .path
@@ -402,9 +416,111 @@ impl PreviewSurface {
         if self.mode == mode {
             return;
         }
+        if mode == ViewMode::Preview {
+            self.sync_preview_from_editor(cx);
+        }
         self.mode = mode;
-        self.sync_webview(false, window, cx);
+        self.sync_webview(mode == ViewMode::Preview && self.dirty, window, cx);
         cx.notify();
+    }
+
+    fn sync_preview_from_editor(&mut self, cx: &App) {
+        let dark = cx.theme().is_dark();
+        let kind = self.kind;
+        let path = self.path.clone();
+        let machine = self.machine.clone();
+        let ContentState::Text {
+            text,
+            size,
+            editor,
+            webview_file,
+            csv_rows,
+        } = &mut self.content
+        else {
+            return;
+        };
+        let current = editor.read(cx).value().to_string();
+        if current == *text {
+            return;
+        }
+        *size = current.len() as u64;
+        *text = current;
+        self.render_generation += 1;
+        match kind {
+            FileKind::Csv => {
+                let sep = if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+                {
+                    b'\t'
+                } else {
+                    b','
+                };
+                *csv_rows = Some(parse_delimited(text, sep, MAX_CSV_PREVIEW_ROWS, MAX_CSV_PREVIEW_COLS));
+            }
+            FileKind::Html => {
+                let cached = cache_key(machine.as_deref(), &path, "live-preview.html");
+                if std::fs::write(&cached, text.as_bytes()).is_ok() {
+                    *webview_file = Some(cached);
+                }
+            }
+            FileKind::Svg => {
+                if let Ok(cached) = write_svg_preview_html(machine.as_deref(), &path, text, dark) {
+                    *webview_file = Some(cached);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn save_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ContentState::Text { editor, .. } = &self.content else {
+            return false;
+        };
+        if self.saving || !self.dirty {
+            return true;
+        }
+        let editor = editor.clone();
+        self.sync_preview_from_editor(cx);
+        let text = editor.read(cx).value().to_string();
+        let machine = self.machine.clone();
+        let path = self.path.clone();
+        self.saving = true;
+        self.status_notice = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(device) = machine {
+                        save_remote_text(&device, &path, &text)
+                    } else {
+                        std::fs::write(&path, text.as_bytes()).map_err(|e| e.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(()) => {
+                        this.dirty = false;
+                        if this.machine.is_none() {
+                            this.modified_at = std::fs::metadata(&this.path).and_then(|m| m.modified()).ok();
+                        }
+                        this.sync_webview(true, window, cx);
+                        this.flash_feedback(ActionFeedback::Saved, cx);
+                    }
+                    Err(err) => {
+                        this.status_notice = Some(tf("Could not save file: {err}", &[("err", err)]).into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     fn flash_feedback(&mut self, kind: ActionFeedback, cx: &mut Context<Self>) {
@@ -424,8 +540,9 @@ impl PreviewSurface {
     }
 
     fn copy_content(&mut self, cx: &mut Context<Self>) {
-        if let ContentState::Text { text, .. } = &self.content {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        if let ContentState::Text { editor, .. } = &self.content {
+            let text = editor.read(cx).value().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.flash_feedback(ActionFeedback::Copied, cx);
         }
     }
@@ -572,6 +689,12 @@ impl PreviewSurface {
         let saved = self.feedback == Some(ActionFeedback::Saved);
         let preview_entity = cx.entity().downgrade();
         let more_entity = preview_entity.clone();
+        let file_name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.path.display().to_string());
         let ext_badge = self
             .path
             .extension()
@@ -579,7 +702,6 @@ impl PreviewSurface {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase());
         let size_label = self.size_label();
-        let remote_label = self.machine.clone();
 
         div()
             .h(px(40.))
@@ -598,11 +720,78 @@ impl PreviewSurface {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .pl_1()
+                            .truncate()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(file_name),
+                    )
+                    .when_some(ext_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(theme.secondary)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(badge),
+                        )
+                    })
+                    .when_some(size_label, |this, label| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .when(copied || saved, |this| {
+                        this.child(
+                            div()
+                                .mr_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_size(px(12.))
+                                .text_color(theme.success)
+                                .child(Icon::new(IconName::Check).size(px(12.)))
+                                .child(if saved { t("Saved") } else { t("Copied") }),
+                        )
+                    })
+                    .when(self.dirty && is_text, |this| {
+                        this.child(
+                            Button::new("preview-save")
+                                .primary()
+                                .xsmall()
+                                .disabled(self.saving)
+                                .app_icon(IconName::Save)
+                                .app_label(t("Save"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_edits(window, cx);
+                                })),
+                        )
+                    })
                     .when(supports_toggle, |this| {
                         let preview_active = self.mode == ViewMode::Preview;
                         let source_active = self.mode == ViewMode::Source;
                         this.child(
                             div()
+                                .mr_1()
                                 .flex_none()
                                 .p(px(2.))
                                 .rounded_md()
@@ -613,13 +802,12 @@ impl PreviewSurface {
                                 .child(
                                     div()
                                         .id("preview-mode-preview")
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(5.))
+                                        .h(px(20.))
+                                        .w(px(24.))
+                                        .rounded(px(4.))
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.))
-                                        .text_size(TEXT)
+                                        .justify_center()
                                         .cursor_pointer()
                                         .when(preview_active, |el| {
                                             el.bg(theme.background)
@@ -631,7 +819,9 @@ impl PreviewSurface {
                                                 .hover(|h| h.text_color(theme.foreground))
                                         })
                                         .child(Icon::new(IconName::Eye).size(px(13.)))
-                                        .child(t("Preview"))
+                                        .tooltip(|window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(t("Preview")).build(window, cx)
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.set_mode(ViewMode::Preview, window, cx);
                                         })),
@@ -639,13 +829,12 @@ impl PreviewSurface {
                                 .child(
                                     div()
                                         .id("preview-mode-source")
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(5.))
+                                        .h(px(20.))
+                                        .w(px(24.))
+                                        .rounded(px(4.))
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.))
-                                        .text_size(TEXT)
+                                        .justify_center()
                                         .cursor_pointer()
                                         .when(source_active, |el| {
                                             el.bg(theme.background)
@@ -657,70 +846,13 @@ impl PreviewSurface {
                                                 .hover(|h| h.text_color(theme.foreground))
                                         })
                                         .child(Icon::new(IconName::Code).size(px(13.)))
-                                        .child(t("Source"))
+                                        .tooltip(|window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(t("Source")).build(window, cx)
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.set_mode(ViewMode::Source, window, cx);
                                         })),
                                 ),
-                        )
-                    })
-                    .when(!supports_toggle, |this| {
-                        this.when_some(ext_badge, |el, badge| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(theme.secondary)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child(badge),
-                            )
-                        })
-                    })
-                    .when_some(size_label, |this, label| {
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground)
-                                .child(label),
-                        )
-                    })
-                    .when_some(remote_label, |this, device| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(theme.secondary)
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .child(device),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .when(copied, |this| {
-                        this.child(
-                            div()
-                                .mr_1()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.))
-                                .text_size(px(12.))
-                                .text_color(theme.success)
-                                .child(Icon::new(IconName::Check).size(px(12.)))
-                                .child(t("Copied")),
                         )
                     })
                     .child(
@@ -1089,6 +1221,9 @@ impl SurfaceView for PreviewSurface {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            return;
+        }
         if self.machine.is_none() {
             let current = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
             if current.is_some() && current == self.modified_at {
@@ -1100,6 +1235,10 @@ impl SurfaceView for PreviewSurface {
 
     fn matches_file(&self, machine: &Option<String>, path: &std::path::Path) -> bool {
         self.matches(machine, path)
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_edits(window, cx)
     }
 }
 
@@ -1126,17 +1265,21 @@ impl Render for PreviewSurface {
                     (Some(webview), None) => webview.clone().into_any_element(),
                     (None, None) => empty_state(t("Loading…"), cx).into_any_element(),
                 },
-                _ => div()
-                    .size_full()
-                    .font_family(theme.mono_font_family.clone())
-                    .child(
-                        Editor::new(editor)
-                            .readonly(true)
-                            .appearance(false)
-                            .bordered(false)
-                            .size_full(),
-                    )
-                    .into_any_element(),
+                _ => {
+                    let code_size = (theme.mono_font_size * 0.86).max(px(11.5));
+                    div()
+                        .size_full()
+                        .child(
+                            Editor::new(editor)
+                                .small()
+                                .text_size(code_size)
+                                .line_height(relative(1.55))
+                                .appearance(false)
+                                .bordered(false)
+                                .size_full(),
+                        )
+                        .into_any_element()
+                }
             },
             ContentState::Image { display_path, .. } => self.render_image_preview(display_path, cx),
             ContentState::Pdf { .. } => match (&self.webview, &self.webview_error) {
@@ -1152,6 +1295,9 @@ impl Render for PreviewSurface {
             .flex()
             .flex_col()
             .bg(theme.background)
+            .on_action(cx.listener(|this, _: &crate::Save, window, cx| {
+                this.save_edits(window, cx);
+            }))
             .child(self.render_toolbar(cx))
             .when_some(self.status_notice.clone(), |this, notice| {
                 this.child(
@@ -1169,6 +1315,10 @@ impl Render for PreviewSurface {
             })
             .child(div().flex_1().min_h_0().child(body))
     }
+}
+
+pub(crate) fn device_display_name(device: &str) -> String {
+    crate::ssh::name_of(device).unwrap_or_else(|| crate::remote::name_of(device))
 }
 
 pub(crate) fn reveal_label() -> &'static str {
@@ -1408,6 +1558,17 @@ pub(crate) fn fetch_remote_image_to_cache(machine: &str, path: &Path) -> Option<
     std::fs::write(&cached, &bytes).ok()?;
     image::image_dimensions(&cached).ok().filter(|&(w, h)| w > 0 && h > 0)?;
     Some(cached)
+}
+
+fn save_remote_text(machine: &str, path: &Path, text: &str) -> Result<(), String> {
+    use base64::Engine as _;
+    let content = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    crate::exec::call(
+        machine,
+        "fs.write",
+        serde_json::json!({ "path": path, "content_base64": content }),
+    )
+    .map(|_| ())
 }
 
 fn read_remote_bytes(machine: &str, path: &Path, max_bytes: u64) -> Result<Vec<u8>, SharedString> {

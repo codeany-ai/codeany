@@ -126,6 +126,11 @@ pub trait SurfaceView: Render {
     fn matches_file(&self, _machine: &Option<String>, _path: &std::path::Path) -> bool {
         false
     }
+
+    /// Save pending edits in this surface (e.g. `⌘S` in Preview Source mode).
+    fn save(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        false
+    }
 }
 
 /// An open surface, type-erased for the host.
@@ -137,6 +142,7 @@ pub trait Surface {
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut App);
     fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool;
     fn matches_file(&self, machine: &Option<String>, path: &std::path::Path, cx: &App) -> bool;
+    fn save(&self, window: &mut Window, cx: &mut App) -> bool;
 }
 
 impl<V: SurfaceView> Surface for Entity<V> {
@@ -166,6 +172,10 @@ impl<V: SurfaceView> Surface for Entity<V> {
 
     fn matches_file(&self, machine: &Option<String>, path: &std::path::Path, cx: &App) -> bool {
         self.read(cx).matches_file(machine, path)
+    }
+
+    fn save(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |view, cx| view.save(window, cx))
     }
 }
 

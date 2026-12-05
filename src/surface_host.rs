@@ -6,7 +6,10 @@ use crate::style::AppButtonStyle as _;
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, menu::DropdownMenu as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon,
+    menu::{ContextMenuExt as _, DropdownMenu as _},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -41,17 +44,39 @@ pub struct Chrome {
     pub navigation: Option<(bool, bool)>,
 }
 
+#[derive(Clone)]
+enum ClosedSurface {
+    Extension(&'static str),
+    Preview { machine: Option<String>, path: PathBuf },
+}
+
+impl ClosedSurface {
+    fn from_open(open: &OpenSurface) -> Self {
+        if let Some((machine, path)) = &open.preview {
+            Self::Preview {
+                machine: machine.clone(),
+                path: path.clone(),
+            }
+        } else {
+            Self::Extension(open.extension.manifest().id)
+        }
+    }
+}
+
 struct OpenSurface {
     extension: Rc<dyn Extension>,
     surface: Box<dyn Surface>,
     /// The tab's name when not the extension's, e.g. the agent a terminal runs.
     title: Option<SharedString>,
+    /// File target when this tab is a Preview surface (for Reopen Closed Tab).
+    preview: Option<(Option<String>, PathBuf)>,
 }
 
 pub struct SurfaceHost {
     extensions: Vec<Rc<dyn Extension>>,
     open: Vec<OpenSurface>,
     active: Option<usize>,
+    closed: Vec<ClosedSurface>,
     visible: bool,
     /// Listing the surfaces to open instead of showing the active one.
     launcher: bool,
@@ -61,6 +86,9 @@ pub struct SurfaceHost {
     expanded: bool,
     /// The workspace's header controls, for the expanded panel.
     chrome: Chrome,
+    /// Active popup/context menu token used to temporarily hide native webviews.
+    menu_id: usize,
+    menu_open: bool,
 }
 
 impl EventEmitter<SurfaceHostEvent> for SurfaceHost {}
@@ -75,12 +103,15 @@ impl SurfaceHost {
             extensions,
             open: Vec::new(),
             active: None,
+            closed: Vec::new(),
             visible: false,
             launcher: false,
             launcher_focus: cx.focus_handle(),
             ctx: SurfaceContext::default(),
             expanded: false,
             chrome: Chrome::default(),
+            menu_id: 0,
+            menu_open: false,
         }
     }
 
@@ -194,6 +225,17 @@ impl SurfaceHost {
         }
     }
 
+    /// Save unsaved edits in the currently active surface, if it supports saving.
+    pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.visible || self.showing_launcher() {
+            return false;
+        }
+        let Some(open) = self.active.and_then(|ix| self.open.get(ix)) else {
+            return false;
+        };
+        open.surface.save(window, cx)
+    }
+
     fn index_of(&self, id: &str) -> Option<usize> {
         // Named terminal tabs are dedicated to commands or agent sessions.
         self.open.iter().position(|o| o.extension.manifest().id == id && o.title.is_none())
@@ -220,7 +262,7 @@ impl SurfaceHost {
             weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
         });
         let surface = extension.build(&self.ctx, host, window, cx);
-        self.open.push(OpenSurface { extension, surface, title: None });
+        self.open.push(OpenSurface { extension, surface, title: None, preview: None });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
         true
@@ -244,7 +286,7 @@ impl SurfaceHost {
             weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
         });
         let surface = extension.build(&self.ctx, host, window, cx);
-        self.open.push(OpenSurface { extension, surface, title });
+        self.open.push(OpenSurface { extension, surface, title, preview: None });
         self.visible = true;
         let ix = self.open.len() - 1;
         self.activate(ix, window, cx);
@@ -284,7 +326,7 @@ impl SurfaceHost {
         cx: &mut Context<Self>,
     ) {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "terminal").cloned() else { return };
-        self.open.push(OpenSurface { extension, surface: Box::new(terminal), title: Some(title) });
+        self.open.push(OpenSurface { extension, surface: Box::new(terminal), title: Some(title), preview: None });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
     }
@@ -313,16 +355,11 @@ impl SurfaceHost {
         let host = Host::new(move |request, window, cx| {
             weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
         });
-        let title: SharedString = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| path.display().to_string())
-            .into();
+        let preview = Some((machine.clone(), path.clone()));
         let surface: Box<dyn Surface> = Box::new(cx.new(|cx| {
             surfaces::PreviewSurface::new(machine, path, host, window, cx)
         }));
-        self.open.push(OpenSurface { extension, surface, title: Some(title) });
+        self.open.push(OpenSurface { extension, surface, title: None, preview });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
     }
@@ -398,11 +435,42 @@ impl SurfaceHost {
         cx.notify();
     }
 
+    fn record_closed(&mut self, entry: ClosedSurface) {
+        self.closed.push(entry);
+        if self.closed.len() > 20 {
+            self.closed.remove(0);
+        }
+    }
+
+    fn sync_active_webview(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active.and_then(|ix| self.open.get(ix))
+            && matches!(tab.extension.manifest().id, "browser" | "preview")
+        {
+            tab.surface
+                .set_active(self.visible && !self.showing_launcher() && !self.menu_open, window, cx);
+        }
+    }
+
+    fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.menu_id = self.menu_id.wrapping_add(1);
+        self.menu_open = true;
+        self.sync_active_webview(window, cx);
+        self.menu_id
+    }
+
+    fn close_menu(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_id == id {
+            self.menu_open = false;
+            self.sync_active_webview(window, cx);
+        }
+    }
+
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.open.len() {
             return;
         }
         let closed = self.open.remove(ix);
+        self.record_closed(ClosedSurface::from_open(&closed));
         closed.surface.set_active(false, window, cx);
         self.active = match self.active {
             _ if self.open.is_empty() => None,
@@ -421,6 +489,88 @@ impl SurfaceHost {
             self.launcher_focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, keep_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if keep_ix >= self.open.len() {
+            return;
+        }
+        let to_close: Vec<usize> = self
+            .open
+            .iter()
+            .enumerate()
+            .filter(|&(i, open)| i != keep_ix && self.extension_allowed(open.extension.manifest().id))
+            .map(|(i, _)| i)
+            .collect();
+        if to_close.is_empty() {
+            return;
+        }
+        for &i in &to_close {
+            let entry = ClosedSurface::from_open(&self.open[i]);
+            self.record_closed(entry);
+        }
+        let mut new_keep = keep_ix;
+        for &i in to_close.iter().rev() {
+            let closed = self.open.remove(i);
+            closed.surface.set_active(false, window, cx);
+            if i < new_keep {
+                new_keep -= 1;
+            }
+        }
+        self.activate(new_keep, window, cx);
+    }
+
+    fn close_tabs_to_right(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.open.len() {
+            return;
+        }
+        let to_close: Vec<usize> = self
+            .open
+            .iter()
+            .enumerate()
+            .filter(|&(i, open)| i > ix && self.extension_allowed(open.extension.manifest().id))
+            .map(|(i, _)| i)
+            .collect();
+        if to_close.is_empty() {
+            return;
+        }
+        for &i in &to_close {
+            let entry = ClosedSurface::from_open(&self.open[i]);
+            self.record_closed(entry);
+        }
+        let active_removed = self.active.is_some_and(|a| to_close.contains(&a));
+        let mut new_active = self.active;
+        for &i in to_close.iter().rev() {
+            let closed = self.open.remove(i);
+            closed.surface.set_active(false, window, cx);
+            if let Some(a) = new_active
+                && i < a
+            {
+                new_active = Some(a - 1);
+            }
+        }
+        if active_removed {
+            self.activate(ix, window, cx);
+        } else {
+            self.active = new_active;
+            cx.notify();
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(entry) = self.closed.pop() {
+            match entry {
+                ClosedSurface::Preview { machine, path } => {
+                    self.preview_file(machine, path, window, cx);
+                    return;
+                }
+                ClosedSurface::Extension(id) => {
+                    if self.open_another(id, None, window, cx).is_some() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
@@ -472,11 +622,11 @@ impl SurfaceHost {
             })
             .on_open_change(move |open, window, cx| {
                 let _ = host.update(cx, |this, cx| {
-                    // Native webview content otherwise covers the dropdown.
-                    if let Some(tab) = this.active.and_then(|ix| this.open.get(ix))
-                        && matches!(tab.extension.manifest().id, "browser" | "preview")
-                    {
-                        tab.surface.set_active(this.visible && !this.showing_launcher() && !*open, window, cx);
+                    if *open {
+                        this.open_menu(window, cx);
+                    } else {
+                        let id = this.menu_id;
+                        this.close_menu(id, window, cx);
                     }
                 });
             })
@@ -591,10 +741,14 @@ impl Render for SurfaceHost {
             .map(|(ix, _)| ix)
             .collect();
         let has_visible_tabs = !visible_tabs.is_empty();
-        let tabs = visible_tabs.into_iter().map(|ix| {
+        let visible_count = visible_tabs.len();
+        let tabs = visible_tabs.into_iter().enumerate().map(|(visible_pos, ix)| {
             let open = &self.open[ix];
             let m = open.extension.manifest();
             let active = !launcher && self.active == Some(ix);
+            let has_others = visible_count > 1;
+            let has_right = visible_pos + 1 < visible_count;
+            let host = cx.entity().downgrade();
             div()
                 .id(("surface-tab", ix))
                 .group("surface-tab")
@@ -634,7 +788,49 @@ impl Render for SurfaceHost {
                             this.close(ix, window, cx);
                         })),
                 )
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+                    this.close(ix, window, cx);
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                .context_menu(move |menu, window, cx| {
+                    let has_closed = host.upgrade().is_some_and(|e| !e.read(cx).closed.is_empty());
+                    let menu_id = host.update(cx, |this, cx| this.open_menu(window, cx)).ok();
+                    if let Some(menu_id) = menu_id {
+                        let menu_entity = cx.entity();
+                        let host_dismiss = host.clone();
+                        cx.subscribe_in(&menu_entity, window, move |_, _, _: &DismissEvent, window, cx| {
+                            let _ = host_dismiss.update(cx, |this, cx| this.close_menu(menu_id, window, cx));
+                        })
+                        .detach();
+                    }
+                    let (close, others, right, reopen) =
+                        (host.clone(), host.clone(), host.clone(), host.clone());
+                    menu.item(crate::style::menu_item(t("Close Tab")).on_click(move |_, window, cx| {
+                        close.update(cx, |this, cx| this.close(ix, window, cx)).ok();
+                    }))
+                    .item(
+                        crate::style::menu_item(t("Close Other Tabs"))
+                            .disabled(!has_others)
+                            .on_click(move |_, window, cx| {
+                                others.update(cx, |this, cx| this.close_other_tabs(ix, window, cx)).ok();
+                            }),
+                    )
+                    .item(
+                        crate::style::menu_item(t("Close Tabs to the Right"))
+                            .disabled(!has_right)
+                            .on_click(move |_, window, cx| {
+                                right.update(cx, |this, cx| this.close_tabs_to_right(ix, window, cx)).ok();
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        crate::style::menu_item(t("Reopen Closed Tab"))
+                            .disabled(!has_closed)
+                            .on_click(move |_, window, cx| {
+                                reopen.update(cx, |this, cx| this.reopen_closed_tab(window, cx)).ok();
+                            }),
+                    )
+                })
         });
         div()
             .size_full()

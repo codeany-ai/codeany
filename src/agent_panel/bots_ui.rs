@@ -1287,7 +1287,14 @@ impl AgentPanel {
                         .app_icon(IconName::RotateCcw)
                         .accessibility_label(t("Resend"))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            let (machine, _) = this.thread_location(chat_id);
                             this.attachments.clone_from(&resend_images);
+                            this.remote_attachments.clear();
+                            if let Some(device) = machine {
+                                for path in &this.attachments {
+                                    this.remote_attachments.insert(path.clone(), device.clone());
+                                }
+                            }
                             this.composer.update(cx, |composer, cx| {
                                 composer.set_value(resend_text.clone(), window, cx);
                                 composer.focus(window, cx);

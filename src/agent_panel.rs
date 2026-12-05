@@ -302,6 +302,8 @@ pub struct AgentPanel {
     bot_composer_expanded: bool,
     /// Files attached to the composer, sent with the next message.
     attachments: Vec<PathBuf>,
+    /// Source device ID for composer attachments dragged from a remote file tree.
+    remote_attachments: HashMap<PathBuf, String>,
     git_project: Option<(Option<String>, PathBuf)>,
     project_git: Option<ProjectGit>,
     ssh_branch: Option<String>,
@@ -542,6 +544,7 @@ impl AgentPanel {
             composer_single_line: false,
             bot_composer_expanded: false,
             attachments: Vec::new(),
+            remote_attachments: HashMap::new(),
             git_project: None,
             project_git: None,
             ssh_branch: None,
@@ -1149,6 +1152,7 @@ impl AgentPanel {
 
     fn attach_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
+            self.remote_attachments.remove(&path);
             if !self.attachments.contains(&path) {
                 self.attachments.push(path);
             }
@@ -1156,10 +1160,26 @@ impl AgentPanel {
         cx.notify();
     }
 
+    fn attach_dragged_file(&mut self, machine: Option<String>, path: PathBuf, cx: &mut Context<Self>) {
+        match machine {
+            Some(device) => {
+                self.remote_attachments.insert(path.clone(), device);
+                if !self.attachments.contains(&path) {
+                    self.attachments.push(path);
+                }
+                cx.notify();
+            }
+            None => self.attach_files([path], cx),
+        }
+    }
+
     fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.attachments.len() {
             let path = self.attachments.remove(ix);
-            crate::hub::delete_pasted_images(&[path]);
+            let was_remote = self.remote_attachments.remove(&path).is_some();
+            if !was_remote {
+                crate::hub::delete_pasted_images(&[path]);
+            }
             cx.notify();
         }
     }
@@ -1254,7 +1274,17 @@ impl AgentPanel {
             }
         };
 
-        let message = UserMessage { text, images: self.attachments.clone(), ..Default::default() };
+        let attachment_machines: HashMap<PathBuf, String> = self
+            .attachments
+            .iter()
+            .filter_map(|p| self.remote_attachments.get(p).map(|m| (p.clone(), m.clone())))
+            .collect();
+        let message = UserMessage {
+            text,
+            images: self.attachments.clone(),
+            attachment_machines,
+            ..Default::default()
+        };
         let group = self.s().thread(id).is_some_and(|t| t.group.is_some());
         let sent = if group {
             self.send_to_group(id, message, cx)
@@ -1263,6 +1293,7 @@ impl AgentPanel {
         };
         if !sent { return; }
         self.attachments.clear();
+        self.remote_attachments.clear();
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.follow = true;
@@ -1559,6 +1590,31 @@ impl AgentPanel {
     /// Whether an agent is offered for threads on `machine` (`None` is this device).
     pub fn agent_enabled_on(&self, machine: Option<&str>, agent: &str) -> bool {
         self.s().store.is_agent_enabled_for(machine, agent)
+    }
+
+    /// Enabled agent ids for `machine` (`None` is this device).
+    pub(crate) fn enabled_agents_for(&self, machine: Option<&str>) -> Vec<String> {
+        self.s().store.enabled_agents_for(machine).to_vec()
+    }
+
+    /// Display name for an agent id using detected agents if available, else
+    /// the built-in registry name or a capitalized id.
+    pub(crate) fn agent_display_name_on(&self, machine: Option<&str>, agent: &str) -> String {
+        let key = machine.map(ToOwned::to_owned);
+        if let Some(Ok(list)) = self.s().agents_cache.get(&key)
+            && let Some(info) = list.iter().find(|a| a.id == agent || crate::agl_bridge::agent_base(&a.id) == agent)
+        {
+            return info.name.clone();
+        }
+        let cfg = agl::config::Config::load().unwrap_or_default();
+        if let Some(def) = agl::agents::find_def(&cfg, agent) {
+            return def.name;
+        }
+        let mut chars = agent.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => agent.to_string(),
+        }
     }
 
     pub fn set_agent_enabled(&mut self, agent: &str, enabled: bool, cx: &mut Context<Self>) {
@@ -4900,7 +4956,14 @@ impl AgentPanel {
                                     .app_icon(IconName::RotateCcw)
                                     .accessibility_label(t("Resend"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        let (machine, _) = this.thread_location(thread_id);
                                         this.attachments.clone_from(&message.images);
+                                        this.remote_attachments.clear();
+                                        if let Some(device) = machine {
+                                            for path in &this.attachments {
+                                                this.remote_attachments.insert(path.clone(), device.clone());
+                                            }
+                                        }
                                         this.composer.update(cx, |composer, cx| {
                                             composer.set_value(message.text.clone(), window, cx);
                                             composer.focus(window, cx);
@@ -6347,19 +6410,30 @@ impl AgentPanel {
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let panel = cx.entity().downgrade();
         div()
             .flex()
             .flex_wrap()
             .gap(layout::SPACE_2)
             .children(self.attachments.iter().enumerate().map(|(ix, path)| {
                 let open_path = path.clone();
+                let source_machine = self.remote_attachments.get(path).cloned();
+                let click_machine = source_machine.clone();
+                let click_panel = panel.clone();
                 let remove = cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.remove_attachment(ix, cx)
                 });
-                // A file that is not an image: a compact chip,
-                // its name and an × always there.
-                if !is_image_path(path) {
+                let image_display = if is_image_path(path) {
+                    match &source_machine {
+                        Some(device) if !path.is_file() => self.resolve_remote_image_preview(device, path, cx),
+                        _ => Some(path.clone()),
+                    }
+                } else {
+                    None
+                };
+                // A non-image file (or remote image still loading): compact chip with ×.
+                let Some(display_path) = image_display else {
                     return div()
                         .id(("attachment", ix))
                         .h(px(32.))
@@ -6390,9 +6464,16 @@ impl AgentPanel {
                                 .child(Icon::new(IconName::X).size(px(12.)))
                                 .on_click(remove),
                         )
-                        .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                        .on_click(move |_, _, cx| {
+                            let _ = click_panel.update(cx, |_, cx| {
+                                cx.emit(AgentPanelEvent::OpenFile {
+                                    machine: click_machine.clone(),
+                                    path: open_path.clone(),
+                                });
+                            });
+                        })
                         .into_any_element();
-                }
+                };
                 div()
                     .id(("attachment", ix))
                     .group("attachment")
@@ -6403,8 +6484,15 @@ impl AgentPanel {
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
-                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
-                    .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                    .child(img(display_path).size_full().object_fit(ObjectFit::Cover))
+                    .on_click(move |_, _, cx| {
+                        let _ = click_panel.update(cx, |_, cx| {
+                            cx.emit(AgentPanelEvent::OpenFile {
+                                machine: click_machine.clone(),
+                                path: open_path.clone(),
+                            });
+                        });
+                    })
                     .child(
                         div()
                             .id(("remove-attachment", ix))
@@ -6431,14 +6519,14 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    /// Accept dropped files — from the file tree or from the OS — into the composer.
+    /// Accept dropped files — from the file tree (local or remote) or from the OS — into the composer.
     fn with_composer_file_drop(&self, composer: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         composer
             .can_drop(|drag, _, _| can_drop_composer_attachment(drag))
             .drag_over::<DraggedFile>(|style, _, _, cx| style.border_color(cx.theme().primary))
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().primary))
             .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.attach_files([file.path.clone()], cx);
+                this.attach_dragged_file(file.machine.clone(), file.path.clone(), cx);
                 this.focus_composer(window, cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
@@ -7582,8 +7670,6 @@ pub(super) fn render_file_cards(
             }
             if let Some(size) = size {
                 meta_parts.push(size);
-            } else if let Some(device) = machine.as_ref() {
-                meta_parts.push(device.clone());
             } else if let Some(dir) = rel_dir {
                 meta_parts.push(dir);
             }
