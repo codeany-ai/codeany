@@ -7,7 +7,7 @@
 
 use gpui_kit::*;
 
-use crate::agent_panel::AgentPanel;
+use crate::{agent_panel::AgentPanel, terminal_workspace::TerminalWorkspace};
 
 pub struct ChatView {
     panel: Entity<AgentPanel>,
@@ -28,15 +28,6 @@ impl ChatView {
     }
 }
 
-/// Redraw on the panel's changes, and on the theme's (colors, light and
-/// dark following the system, text sizes): those reach no entity.
-fn observe<V: 'static>(panel: &Entity<AgentPanel>, cx: &mut Context<V>) -> [Subscription; 2] {
-    [
-        cx.observe(panel, |_, _, cx| cx.notify()),
-        cx.observe_global::<crate::style::ThemeEpoch>(|_, cx| cx.notify()),
-    ]
-}
-
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.panel.update(cx, |panel, cx| panel.render_chat(window, cx))
@@ -45,19 +36,33 @@ impl Render for ChatView {
 
 pub struct SidebarView {
     panel: Entity<AgentPanel>,
-    _observe: [Subscription; 2],
+    terminal_workspace: Entity<TerminalWorkspace>,
+    _observe: [Subscription; 3],
 }
 
 impl SidebarView {
-    pub fn new(panel: Entity<AgentPanel>, cx: &mut Context<Self>) -> Self {
-        let _observe = observe(&panel, cx);
-        Self { panel, _observe }
+    pub fn new(
+        panel: Entity<AgentPanel>,
+        terminal_workspace: Entity<TerminalWorkspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _observe = [
+            cx.observe(&panel, |_, _, cx| cx.notify()),
+            cx.observe(&terminal_workspace, |_, _, cx| cx.notify()),
+            cx.observe_global::<crate::style::ThemeEpoch>(|_, cx| cx.notify()),
+        ];
+        Self {
+            panel,
+            terminal_workspace,
+            _observe,
+        }
     }
 }
 
 impl Render for SidebarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.panel.update(cx, |panel, cx| panel.render_sidebar(cx))
+        let tw = self.terminal_workspace.clone();
+        self.panel.update(cx, |panel, cx| panel.render_sidebar(Some(&tw), cx))
     }
 }
 

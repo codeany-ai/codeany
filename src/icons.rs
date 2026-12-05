@@ -22,3 +22,7 @@ pub fn chat() -> Icon {
 pub fn bot() -> Icon {
     Icon::default().data(include_bytes!("../assets/icons/bot.svg"))
 }
+
+pub fn terminal() -> Icon {
+    Icon::default().data(include_bytes!("../assets/icons/terminal.svg"))
+}

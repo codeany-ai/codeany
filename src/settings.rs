@@ -699,8 +699,223 @@ impl Settings {
                     menu
                 }
             });
+        let sidebar_layout = panel.read(cx).sidebar_layout();
         let sidebar_tabs = panel.read(cx).sidebar_tabs();
         let enabled_count = sidebar_tabs.enabled_count();
+        let theme = cx.theme().clone();
+        let layout_card = |id: &'static str,
+                           label: &'static str,
+                           hint: &'static str,
+                           choice: crate::threads::SidebarLayout,
+                           preview: AnyElement| {
+            let selected = sidebar_layout == choice;
+            let weak = panel.downgrade();
+            let card_radius = theme.radius_lg;
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .h(px(80.))
+                        .rounded(card_radius)
+                        .overflow_hidden()
+                        .border(CARD_BORDER)
+                        .border_color(if selected { theme.primary } else { theme.border })
+                        .child(preview),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(TEXT)
+                        .text_color(if selected { theme.foreground } else { theme.foreground.opacity(0.85) })
+                        .child(t(label))
+                        .when(selected, |this| {
+                            this.child(Icon::new(IconName::Check).size(ICON).text_color(theme.primary))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t(hint)),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    weak.update(cx, |panel, cx| panel.set_sidebar_layout(choice, cx)).ok();
+                    cx.notify();
+                }))
+        };
+        let line = |w: f32, opacity: f32| {
+            div()
+                .w(px(w))
+                .h(px(4.))
+                .rounded_full()
+                .bg(theme.foreground.opacity(opacity))
+        };
+        let content_pane = || {
+            div()
+                .flex_1()
+                .h_full()
+                .bg(theme.background)
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(line(42., 0.16))
+                .child(line(64., 0.08))
+                .child(line(52., 0.08))
+        };
+        let bottom_preview = div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .w(px(64.))
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.sidebar_border)
+                    .p_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(line(32., 0.22))
+                    .child(line(44., 0.12))
+                    .child(line(38., 0.12))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .h(px(12.))
+                            .w_full()
+                            .px_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background.opacity(0.8))
+                            .flex()
+                            .items_center()
+                            .justify_around()
+                            .child(div().size(px(5.)).rounded_full().bg(theme.primary))
+                            .child(div().size(px(4.)).rounded_full().bg(theme.muted_foreground.opacity(0.5)))
+                            .child(div().size(px(4.)).rounded_full().bg(theme.muted_foreground.opacity(0.5))),
+                    ),
+            )
+            .child(content_pane())
+            .into_any_element();
+        let left_preview = div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .w(px(18.))
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.sidebar_border)
+                    .py_1p5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(div().size(px(8.)).rounded(px(2.5)).bg(theme.primary))
+                    .child(div().size(px(7.)).rounded(px(2.)).bg(theme.muted_foreground.opacity(0.35)))
+                    .child(div().size(px(7.)).rounded(px(2.)).bg(theme.muted_foreground.opacity(0.35)))
+                    .child(div().flex_1())
+                    .child(div().size(px(6.)).rounded(px(2.)).bg(theme.muted_foreground.opacity(0.3))),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.sidebar_border)
+                    .p_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(line(24., 0.22))
+                    .child(line(32., 0.12))
+                    .child(line(28., 0.12))
+                    .child(line(30., 0.12)),
+            )
+            .child(content_pane())
+            .into_any_element();
+        let list_preview = div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .w(px(64.))
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.sidebar_border)
+                    .p_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().w(px(22.)).h(px(3.)).rounded_full().bg(theme.primary.opacity(0.75)))
+                    .child(line(42., 0.14))
+                    .child(line(34., 0.10))
+                    .child(div().mt(px(3.)).w(px(18.)).h(px(3.)).rounded_full().bg(theme.primary.opacity(0.75)))
+                    .child(line(38., 0.14))
+                    .child(div().mt(px(3.)).w(px(16.)).h(px(3.)).rounded_full().bg(theme.primary.opacity(0.75)))
+                    .child(line(32., 0.14)),
+            )
+            .child(content_pane())
+            .into_any_element();
+        let sidebar_layout_section = div()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(TEXT).child(t("Layout")))
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("Choose where the toolbar appears in the sidebar.")),
+                    ),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(3)
+                    .gap_3()
+                    .child(layout_card(
+                        "sidebar-layout-bottom",
+                        "Bottom",
+                        "Show the toolbar at the bottom",
+                        crate::threads::SidebarLayout::Bottom,
+                        bottom_preview,
+                    ))
+                    .child(layout_card(
+                        "sidebar-layout-left",
+                        "Left",
+                        "Show a vertical toolbar on the left",
+                        crate::threads::SidebarLayout::Left,
+                        left_preview,
+                    ))
+                    .child(layout_card(
+                        "sidebar-layout-list",
+                        "Hidden",
+                        "Hide the toolbar and show all sections in one list",
+                        crate::threads::SidebarLayout::List,
+                        list_preview,
+                    )),
+            );
         let sidebar_toggle = |id: &'static str,
                               label: &'static str,
                               hint: &'static str,
@@ -725,6 +940,8 @@ impl Settings {
         };
         let sidebar = Self::card(
             div()
+                .child(sidebar_layout_section)
+                .child(div().my_2().h(px(1.)).bg(theme.border))
                 .child(sidebar_toggle(
                     "sidebar-show-projects",
                     "Projects",
@@ -745,6 +962,13 @@ impl Settings {
                     "Show Bots in the sidebar and picker. Scheduled tasks keep running when turned off.",
                     crate::agent_panel::SidebarTab::Bots,
                     sidebar_tabs.bots,
+                ))
+                .child(sidebar_toggle(
+                    "sidebar-show-terminal",
+                    "Terminal",
+                    "Show the Terminal workspace with pages, tabs, and split panes in the sidebar.",
+                    crate::agent_panel::SidebarTab::Terminal,
+                    sidebar_tabs.terminal,
                 )),
             cx,
         );
@@ -758,7 +982,7 @@ impl Settings {
         div()
             .child(Self::heading("General", cx))
             .child(Self::card(language, cx))
-            .child(div().mt_6().child(Self::heading("Sidebar", cx)))
+            .child(div().mt_6().child(Self::heading("Toolbar", cx)))
             .child(sidebar)
             .child(startup)
             .into_any_element()

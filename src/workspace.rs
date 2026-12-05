@@ -31,6 +31,12 @@ use crate::{
     file_tree::{FileTree, FileTreeEvent},
     git::{self, RepoSnapshot},
     surface_host::{SurfaceHost, SurfaceHostEvent},
+    terminal_workspace::{
+        CloseTerminalTab, EqualizePanes, FocusDirection, FocusNextPane, FocusPaneDown,
+        FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPrevPane, NewTerminalPage, SplitAxis,
+        SplitPaneDown, SplitPaneRight, TerminalWorkspace, TerminalWorkspaceEvent, ToggleZoomPane,
+    },
+    threads::SidebarLayout,
 };
 use crate::style::chrome_button;
 use crate::style::layout;
@@ -42,6 +48,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const SIDEBAR_DEFAULT: Pixels = px(260.);
 const SIDEBAR_MIN: Pixels = px(220.);
 const SIDEBAR_MAX: Pixels = px(600.);
+const LEFT_RAIL_WIDTH: Pixels = px(48.);
 const CONVERSATION_MIN: Pixels = px(420.);
 const SURFACES_DEFAULT: Pixels = px(360.);
 const SURFACES_MIN: Pixels = px(300.);
@@ -187,6 +194,7 @@ pub struct Workspace {
     usage_panel: Entity<crate::usage_panel::UsagePanel>,
     file_tree: Entity<FileTree>,
     surfaces: Entity<SurfaceHost>,
+    terminal_workspace: Entity<TerminalWorkspace>,
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
     git: RepoSnapshot,
@@ -302,8 +310,12 @@ impl Workspace {
         // opens nothing.
         let root = root.or_else(|| agent_panel.read(cx).default_root());
         let this = Self::build(root, Mode::Agent, agent_panel, None, window, cx);
-        let handle = this.agent_panel.read(cx).composer_focus_handle(cx);
-        handle.focus(window, cx);
+        if this.is_terminal_mode(cx) {
+            this.terminal_workspace.update(cx, |tw, cx| tw.activate(window, cx));
+        } else {
+            let handle = this.agent_panel.read(cx).composer_focus_handle(cx);
+            handle.focus(window, cx);
+        }
         this
     }
 
@@ -335,6 +347,11 @@ impl Workspace {
     ) -> Self {
         let file_tree = cx.new(FileTree::new);
         let surfaces = cx.new(|cx| SurfaceHost::new(mode == Mode::Agent, cx));
+        let (ws_id, ws_machine) = {
+            let panel = agent_panel.read(cx);
+            (panel.active_workspace_id(), panel.workspace_machine())
+        };
+        let terminal_workspace = cx.new(|cx| TerminalWorkspace::new(ws_id, ws_machine, root.clone(), cx));
 
         let mut subscriptions = vec![
             cx.subscribe_in(
@@ -362,6 +379,19 @@ impl Workspace {
                 }
             }),
             cx.observe(&surfaces, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&terminal_workspace, window, |this, _, event: &TerminalWorkspaceEvent, window, cx| match event {
+                TerminalWorkspaceEvent::Activated => {
+                    if !this.is_terminal_mode(cx) {
+                        this.enter_terminal_mode(window, cx);
+                    }
+                }
+            }),
+            cx.observe_in(&terminal_workspace, window, |this, _, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.sync_surfaces(window, cx);
+                }
+                cx.notify();
+            }),
             // The system went light or dark: each window redraws in its theme.
             cx.observe_window_appearance(window, |_, _, cx| crate::style::changed(cx)),
         ];
@@ -372,6 +402,7 @@ impl Workspace {
             subscriptions.push(cx.subscribe_in(&agent_panel, window, Self::on_agent_event));
             subscriptions.push(cx.observe_in(&agent_panel, window, |this, _, window, cx| {
                 this.sync_agent_surface_location(window, cx);
+                this.sync_terminal_workspace_context(cx);
                 this.sync_chrome(cx);
                 cx.notify();
             }));
@@ -392,10 +423,11 @@ impl Workspace {
             settings: cx.new(|cx| crate::settings::Settings::new(&agent_panel, cx)),
             usage_panel: cx.new(|cx| crate::usage_panel::UsagePanel::new(&agent_panel, cx)),
             chat_view: cx.new(|cx| crate::panel_views::ChatView::new(agent_panel.clone(), cx)),
-            sidebar_view: cx.new(|cx| crate::panel_views::SidebarView::new(agent_panel.clone(), cx)),
+            sidebar_view: cx.new(|cx| crate::panel_views::SidebarView::new(agent_panel.clone(), terminal_workspace.clone(), cx)),
             agent_panel,
             file_tree,
             surfaces,
+            terminal_workspace,
             tabs: Vec::new(),
             active_tab: None,
             git: RepoSnapshot::default(),
@@ -421,9 +453,20 @@ impl Workspace {
         this
     }
 
-    /// Point the surfaces at what the window shows: the conversation's
-    /// folder on its device, or this one's project.
+    /// Point the surfaces at what the window shows: the active terminal page's
+    /// folder in Terminal mode, or the conversation's / project's folder.
     fn sync_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_terminal_mode(cx) {
+            let (machine, dir) = self.terminal_workspace.read(cx).active_location();
+            let location = crate::surfaces::SurfaceContext {
+                machine,
+                project: dir.clone(),
+                project_folder: dir,
+                ..Default::default()
+            };
+            self.surfaces.update(cx, |surfaces, cx| surfaces.set_location(location, window, cx));
+            return;
+        }
         let (machine, dir) = self.conversation_location();
         let (project, bot, thread, bot_chat) = match self.mode {
             Mode::Agent => (
@@ -779,7 +822,37 @@ impl Workspace {
         cx.notify();
     }
 
+    fn is_terminal_mode(&self, cx: &App) -> bool {
+        self.mode == Mode::Agent && self.agent_panel.read(cx).sidebar_tab() == SidebarTab::Terminal
+    }
+
+    fn sync_terminal_workspace_context(&self, cx: &mut Context<Self>) {
+        let (ws_id, machine) = {
+            let panel = self.agent_panel.read(cx);
+            (panel.active_workspace_id(), panel.workspace_machine())
+        };
+        let default_cwd = self.root.clone();
+        self.terminal_workspace.update(cx, |tw, cx| {
+            tw.sync_workspace_context(ws_id, machine, default_cwd, cx);
+        });
+    }
+
+    fn enter_terminal_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_terminal_workspace_context(cx);
+        self.agent_panel
+            .update(cx, |panel, cx| panel.set_sidebar_tab(SidebarTab::Terminal, cx));
+        self.terminal_workspace
+            .update(cx, |tw, cx| tw.activate(window, cx));
+        self.sync_surfaces(window, cx);
+        cx.notify();
+    }
+
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_terminal_mode(cx) {
+            self.terminal_workspace
+                .update(cx, |tw, cx| tw.close_focused_pane_or_tab(window, cx));
+            return;
+        }
         if self.mode == Mode::Agent {
             self.agent_panel.update(cx, |panel, cx| panel.close_tab(None, window, cx));
             return;
@@ -812,6 +885,10 @@ impl Workspace {
 
     fn sync_agent_surface_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != Mode::Agent {
+            return;
+        }
+        if self.is_terminal_mode(cx) {
+            self.sync_surfaces(window, cx);
             return;
         }
         let (work_dir, remote, active_bot, active_remote_chat_thread, bot_chat) = {
@@ -1418,6 +1495,31 @@ impl Workspace {
             command("Settings…", IconName::Settings, Box::new(OpenSettings)),
         ]);
         let quick_count = commands.len();
+        let in_terminal = self.is_terminal_mode(cx);
+        if in_terminal {
+            let term_cmd = |label: &'static str, icon: IconName, action: Box<dyn Action>| search_palette::Item {
+                icon,
+                label: t(label).into(),
+                agent: None,
+                detail: None,
+                shortcut: Kbd::binding_for_action(action.as_ref(), Some("TerminalWorkspace"), window),
+                target: Target::Action(action),
+                updated_at: 0,
+            };
+            commands.extend([
+                term_cmd("New Page", IconName::Plus, Box::new(NewTerminalPage)),
+                term_cmd("Split Right", IconName::Columns2, Box::new(SplitPaneRight)),
+                term_cmd("Split Down", IconName::Rows2, Box::new(SplitPaneDown)),
+                term_cmd("Toggle Zoom Pane", IconName::Maximize, Box::new(ToggleZoomPane)),
+                term_cmd("Equalize Panes", IconName::LayoutGrid, Box::new(EqualizePanes)),
+            ]);
+        } else {
+            commands.push(quick_action(
+                t("Switch to Terminal").into(),
+                IconName::SquareTerminal,
+                Target::OpenTerminalMode,
+            ));
+        }
         commands.extend([
             quick_action(t("Change theme").into(), IconName::Palette, Target::ChangeTheme),
             command("Open Folder…", IconName::FolderOpen, Box::new(OpenFolder)),
@@ -1451,6 +1553,13 @@ impl Workspace {
                 search_palette::thread_item(thread, context.join(" · "))
             })
             .chain(panel.recent_projects().iter().map(search_palette::project_item))
+            .chain(
+                self.terminal_workspace
+                    .read(cx)
+                    .all_pages()
+                    .into_iter()
+                    .map(|(id, name, cwd)| search_palette::terminal_page_item(id, name, cwd)),
+            )
             .collect();
         drop(threads);
 
@@ -1563,12 +1672,25 @@ impl Workspace {
                     self.set_root(Some(path), window, cx);
                 }
             }
+            Target::OpenTerminalMode => {
+                self.enter_terminal_mode(window, cx);
+            }
+            Target::TerminalPage(page_id) => {
+                self.enter_terminal_mode(window, cx);
+                self.terminal_workspace
+                    .update(cx, |tw, cx| tw.select_page(&page_id, window, cx));
+            }
         }
         cx.notify();
     }
 
-    /// ⌘T: a new chat tab; in an editor window, the surfaces as before.
+    /// ⌘T: a new tab (terminal tab in Terminal mode, chat tab in Agent mode,
+    /// surfaces launcher in an editor window).
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_terminal_mode(cx) {
+            self.terminal_workspace.update(cx, |tw, cx| tw.new_tab(window, cx));
+            return;
+        }
         match self.mode {
             Mode::Agent => self.agent_panel.update(cx, |panel, cx| panel.new_tab(window, cx)),
             Mode::Editor => self.open_surface(&OpenSurface, window, cx),
@@ -1588,6 +1710,12 @@ impl Workspace {
     }
 
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_terminal_mode(cx) {
+            self.terminal_workspace
+                .update(cx, |tw, cx| tw.create_page(None, None, window, cx));
+            cx.notify();
+            return;
+        }
         match self.mode {
             Mode::Agent => self
                 .agent_panel
@@ -1694,33 +1822,22 @@ impl Workspace {
             .app_tooltip(t("Open Editor Window (⌘E)"))
     }
 
-    fn render_new_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        div()
-            .id("nav-chat")
-            .h(layout::SIDEBAR_NAV_ROW)
-            .flex_none()
-            .px(layout::SIDEBAR_ROW_INSET)
-            .flex().items_center().gap(layout::SPACE_2)
-            .rounded(layout::RADIUS)
-            .cursor_pointer().text_size(TEXT)
-            .text_color(theme.foreground.opacity(0.85))
-            .hover(|this| this.bg(theme.list_hover).text_color(theme.foreground))
-            .child(
-                Icon::new(IconName::MessageCirclePlus)
-                    .size(ICON)
-                    .flex_none()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(t("New Chat"))
-            .on_click(cx.listener(|this, _, window, cx| this.new_thread(&NewThread, window, cx)))
-    }
-
     fn render_sidebar(&mut self, reserve_window_buttons: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let content = match self.mode {
-            Mode::Agent => crate::panel_views::cached(self.sidebar_view.clone()).into_any_element(),
-            Mode::Editor => self.file_tree.clone().into_any_element(),
+        let sidebar_layout = if self.mode == Mode::Agent {
+            self.agent_panel.read(cx).sidebar_layout()
+        } else {
+            SidebarLayout::Bottom
+        };
+        let terminal_mode = self.is_terminal_mode(cx);
+        let show_terminal_sidebar = terminal_mode && sidebar_layout != SidebarLayout::List;
+        let content = if show_terminal_sidebar {
+            self.terminal_workspace.update(cx, |tw, cx| tw.render_sidebar(cx))
+        } else {
+            match self.mode {
+                Mode::Agent => crate::panel_views::cached(self.sidebar_view.clone()).into_any_element(),
+                Mode::Editor => self.file_tree.clone().into_any_element(),
+            }
         };
         // Beside the window buttons: the workspace menu, as in Termany. The
         // sidebar, back and forward buttons sit at the left of the tab strip.
@@ -1738,38 +1855,276 @@ impl Workspace {
                 )
                 .into_any_element(),
         };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().min_w_0().child(content));
+
         let sidebar = div()
             .size_full().min_w_0().flex().flex_col().bg(theme.sidebar)
             .child(
                 div()
                     .h(layout::HEADER).flex_none().flex().items_center()
+                    .gap(layout::SPACE_1)
                     .pt(layout::HEADER_TOP_INSET)
                     .pl(if reserve_window_buttons { px(TRAFFIC_LIGHTS_WIDTH) } else { layout::SIDEBAR_INSET })
                     .pr(layout::SIDEBAR_INSET)
                     .child(div().flex_1().min_w_0().child(header))
-                    .when(self.mode == Mode::Editor, |this| this.child(Self::drag_region("sidebar-drag"))),
-            )
-            .when(self.mode == Mode::Agent, |this| this.child(
-                div()
-                    .flex_none()
-                    .px(layout::SIDEBAR_INSET)
-                    .pt(layout::SPACE_3)
-                    .flex()
-                    .items_center()
-                    .gap(layout::SPACE_1)
-                    .child(div().flex_1().min_w_0().child(self.render_new_chat_button(cx)))
-                    .child(
+                    .when(self.mode == Mode::Agent, |this| {
+                        this.child(
                             chrome_button("sidebar-search")
                                 .child(crate::icons::search().size(ICON))
                                 .text_color(theme.muted_foreground)
                                 .accessibility_label(t("Search"))
                                 .on_click(cx.listener(|this, _, window, cx| this.search(&Search, window, cx)))
                                 .app_tooltip(t("Search")),
-                    ),
-            ))
-            .child(div().flex_1().min_h_0().min_w_0().child(content));
+                        )
+                    })
+                    .when(self.mode == Mode::Editor, |this| this.child(Self::drag_region("sidebar-drag"))),
+            );
 
-        sidebar.when(self.mode == Mode::Agent, |this| this.child(self.render_sidebar_footer(cx)))
+        if self.mode != Mode::Agent {
+            return sidebar.child(body);
+        }
+
+        match sidebar_layout {
+            SidebarLayout::Bottom => sidebar.child(body).child(self.render_sidebar_footer(cx)),
+            SidebarLayout::Left => sidebar.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar_left_rail(cx))
+                    .child(body),
+            ),
+            SidebarLayout::List => sidebar.child(body).child(self.render_sidebar_list_footer(cx)),
+        }
+    }
+
+    fn render_update_button(&self, version: String, rounded: Pixels, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let size = crate::style::size::icon_pixels(cx);
+        let badge = size + px(5.);
+        let icon_size = size * 0.72;
+        let fg = theme.foreground;
+        let bg = theme.background;
+        chrome_button("install-update")
+            .rounded(rounded)
+            .accessibility_label(crate::i18n::tf("Update to v{version}", &[("version", version.clone())]))
+            .child(
+                div()
+                    .relative()
+                    .size(layout::CONTROL)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .rounded_full()
+                            .with_animation(
+                                "install-update-pulse",
+                                Animation::new(std::time::Duration::from_millis(2200)).repeat(),
+                                move |ring, delta| {
+                                    let t = (delta / 0.65).min(1.0);
+                                    let ease = 1.0 - (1.0 - t).powi(2);
+                                    let ring_size = badge + px(6. * ease);
+                                    ring.size(ring_size).bg(fg.opacity((1.0 - ease) * 0.30))
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .size(badge)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(fg)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::Download).size(icon_size).text_color(bg))
+                                    .with_animation(
+                                        "install-update-nudge",
+                                        Animation::new(std::time::Duration::from_millis(2200)).repeat(),
+                                        |el, delta| {
+                                            let nudge = if delta < 0.45 {
+                                                ((delta / 0.45) * std::f32::consts::PI).sin() * 1.4
+                                            } else {
+                                                0.0
+                                            };
+                                            el.mt(px(nudge))
+                                        },
+                                    ),
+                            ),
+                    ),
+            )
+            .on_click(|_, _, cx| crate::updater::check(cx))
+            .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)]))
+    }
+
+    fn select_sidebar_tab(&mut self, target: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        if target == SidebarTab::Terminal {
+            self.enter_terminal_mode(window, cx);
+        } else {
+            let was_terminal = self.is_terminal_mode(cx);
+            self.agent_panel.update(cx, |panel, cx| panel.set_sidebar_tab(target, cx));
+            if was_terminal {
+                self.sync_surfaces(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Vertical icon rail on the left edge of the sidebar (`SidebarLayout::Left`).
+    fn render_sidebar_left_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let panel = self.agent_panel.read(cx);
+        let current = panel.sidebar_tab();
+        let show_projects = panel.is_sidebar_tab_visible(SidebarTab::Projects);
+        let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
+        let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
+        let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
+        let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
+        let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
+        let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
+        let terminal_badge = (self.terminal_workspace.read(cx).has_running_terminals(), false);
+        let update = cx
+            .try_global::<crate::updater::AvailableUpdate>()
+            .and_then(|update| update.0.clone())
+            .filter(|_| self.mode == Mode::Agent);
+
+        let rail_tab = |id: &'static str, title: &'static str, icon: Icon, target: SidebarTab, (running, unread): (bool, bool)| {
+            let selected = current == target;
+            let icon_el = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon.size(ICON))
+                .when(!selected && (running || unread), |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(-3.))
+                            .right(px(-4.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if running { theme.success } else { theme.primary }),
+                    )
+                });
+            chrome_button(id)
+                .w(px(34.))
+                .h(px(34.))
+                .rounded(px(10.))
+                .child(icon_el)
+                .text_color(theme.muted_foreground)
+                .when(selected, |button| {
+                    button
+                        .custom(ButtonCustomVariant::new(cx).active(theme.list_active))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.foreground)
+                })
+                .selected(selected)
+                .toggled(selected)
+                .accessibility_label(t(title))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_sidebar_tab(target, window, cx);
+                }))
+                .app_tooltip(t(title))
+        };
+
+        div()
+            .w(LEFT_RAIL_WIDTH)
+            .flex_none()
+            .h_full()
+            .pt(layout::SPACE_3)
+            .pb(layout::SPACE_3)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(layout::SPACE_2)
+            .when(show_projects, |this| {
+                this.child(rail_tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
+            })
+            .when(show_chats, |this| {
+                this.child(rail_tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
+            })
+            .when(show_bots, |this| {
+                this.child(rail_tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
+            })
+            .when(show_terminal, |this| {
+                this.child(rail_tab("sidebar-terminal", "Terminal", crate::icons::terminal(), SidebarTab::Terminal, terminal_badge))
+            })
+            .child(div().flex_1())
+            .child(div().w(px(20.)).h(px(1.)).bg(theme.sidebar_border))
+            .when_some(update, |this, version| {
+                this.child(self.render_update_button(version, px(10.), cx))
+            })
+            .child(
+                chrome_button("open-settings")
+                    .w(px(34.))
+                    .h(px(34.))
+                    .rounded(px(10.))
+                    .text_color(theme.muted_foreground)
+                    .app_icon(IconName::Settings)
+                    .accessibility_label(t("Settings"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)))
+                    .app_tooltip(t("Settings (⌘,)")),
+            )
+    }
+
+    /// Minimal footer for the tabbar-free unified List layout: just Settings (and update badge).
+    fn render_sidebar_list_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let update = cx
+            .try_global::<crate::updater::AvailableUpdate>()
+            .and_then(|update| update.0.clone())
+            .filter(|_| self.mode == Mode::Agent);
+
+        div()
+            .flex_none()
+            .px(layout::SIDEBAR_INSET)
+            .py(layout::SPACE_2)
+            .border_t_1()
+            .border_color(theme.sidebar_border)
+            .flex()
+            .items_center()
+            .gap(layout::SPACE_1)
+            .child(
+                div()
+                    .id("open-settings")
+                    .flex_1()
+                    .min_w_0()
+                    .h(layout::SIDEBAR_NAV_ROW)
+                    .px(layout::SIDEBAR_ROW_INSET)
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_2)
+                    .rounded(layout::RADIUS)
+                    .cursor_pointer()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .hover(|this| this.bg(theme.list_hover).text_color(theme.foreground))
+                    .child(Icon::new(IconName::Settings).size(ICON).flex_none())
+                    .child(t("Settings"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
+            )
+            .when_some(update, |this, version| {
+                this.child(self.render_update_button(version, layout::RADIUS, cx))
+            })
     }
 
     /// Bottom pill navigation in the Agent sidebar: Projects / Chats / Bots
@@ -1781,10 +2136,15 @@ impl Workspace {
         let show_projects = panel.is_sidebar_tab_visible(SidebarTab::Projects);
         let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
         let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
-        let visible_tab_count = usize::from(show_projects) + usize::from(show_chats) + usize::from(show_bots);
+        let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
+        let visible_tab_count = usize::from(show_projects)
+            + usize::from(show_chats)
+            + usize::from(show_bots)
+            + usize::from(show_terminal);
         let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
         let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
         let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
+        let terminal_badge = (self.terminal_workspace.read(cx).has_running_terminals(), false);
         let update = cx
             .try_global::<crate::updater::AvailableUpdate>()
             .and_then(|update| update.0.clone())
@@ -1837,9 +2197,8 @@ impl Workspace {
                     .selected(selected)
                     .toggled(selected)
                     .accessibility_label(t(title))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.agent_panel.update(cx, |panel, cx| panel.set_sidebar_tab(target, cx));
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_sidebar_tab(target, window, cx);
                     }))
                     .app_tooltip(t(title)),
             )
@@ -1865,6 +2224,9 @@ impl Workspace {
                         })
                         .when(show_bots, |this| {
                             this.child(tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
+                        })
+                        .when(show_terminal, |this| {
+                            this.child(tab("sidebar-terminal", "Terminal", crate::icons::terminal(), SidebarTab::Terminal, terminal_badge))
                         }),
                 )
             })
@@ -1891,70 +2253,7 @@ impl Workspace {
                             .app_tooltip(t("Settings (⌘,)")),
                     )
                     .when_some(update, |this, version| {
-                        let size = crate::style::size::icon_pixels(cx);
-                        let badge = size + px(5.);
-                        let icon_size = size * 0.72;
-                        let fg = theme.foreground;
-                        let bg = theme.background;
-                        this.child(
-                            chrome_button("install-update")
-                                .rounded(layout::CONTROL)
-                                .accessibility_label(crate::i18n::tf("Update to v{version}", &[("version", version.clone())]))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .size(layout::CONTROL)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .rounded_full()
-                                                .with_animation(
-                                                    "install-update-pulse",
-                                                    Animation::new(std::time::Duration::from_millis(2200)).repeat(),
-                                                    move |ring, delta| {
-                                                        let t = (delta / 0.65).min(1.0);
-                                                        let ease = 1.0 - (1.0 - t).powi(2);
-                                                        let ring_size = badge + px(6. * ease);
-                                                        ring.size(ring_size).bg(fg.opacity((1.0 - ease) * 0.30))
-                                                    },
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .relative()
-                                                .size(badge)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .bg(fg)
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(Icon::new(IconName::Download).size(icon_size).text_color(bg))
-                                                        .with_animation(
-                                                            "install-update-nudge",
-                                                            Animation::new(std::time::Duration::from_millis(2200)).repeat(),
-                                                            |el, delta| {
-                                                                let nudge = if delta < 0.45 {
-                                                                    ((delta / 0.45) * std::f32::consts::PI).sin() * 1.4
-                                                                } else {
-                                                                    0.0
-                                                                };
-                                                                el.mt(px(nudge))
-                                                            },
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                                .on_click(|_, _, cx| crate::updater::check(cx))
-                                .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)])),
-                        )
+                        this.child(self.render_update_button(version, layout::CONTROL, cx))
                     }),
             )
     }
@@ -2952,6 +3251,7 @@ impl Workspace {
 
     fn render_header(&mut self, reserve_window_buttons: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let terminal_mode = self.is_terminal_mode(cx);
         let window_button_inset = if reserve_window_buttons { px(TRAFFIC_LIGHTS_WIDTH) } else { layout::SPACE_2 };
         let project: SharedString = self
             .root
@@ -2996,26 +3296,28 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)))
                                     .app_tooltip(if shown { t("Hide Sidebar (⌘B)") } else { t("Show Sidebar (⌘B)") }),
                             )
-                            .child(
-                                chrome_button("conversation-back")
-                                    .disabled(!can_back)
-                                    .child(Icon::new(IconName::ChevronLeft).size(ICON))
-                                    .text_color(theme.muted_foreground)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.agent_panel.update(cx, |panel, cx| panel.navigate(false, window, cx));
-                                    }))
-                                    .app_tooltip(t("Previous conversation")),
-                            )
-                            .child(
-                                chrome_button("conversation-forward")
-                                    .disabled(!can_forward)
-                                    .child(Icon::new(IconName::ChevronRight).size(ICON))
-                                    .text_color(theme.muted_foreground)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.agent_panel.update(cx, |panel, cx| panel.navigate(true, window, cx));
-                                    }))
-                                    .app_tooltip(t("Next conversation")),
-                            ),
+                            .when(!terminal_mode, |this| {
+                                this.child(
+                                    chrome_button("conversation-back")
+                                        .disabled(!can_back)
+                                        .child(Icon::new(IconName::ChevronLeft).size(ICON))
+                                        .text_color(theme.muted_foreground)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.agent_panel.update(cx, |panel, cx| panel.navigate(false, window, cx));
+                                        }))
+                                        .app_tooltip(t("Previous conversation")),
+                                )
+                                .child(
+                                    chrome_button("conversation-forward")
+                                        .disabled(!can_forward)
+                                        .child(Icon::new(IconName::ChevronRight).size(ICON))
+                                        .text_color(theme.muted_foreground)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.agent_panel.update(cx, |panel, cx| panel.navigate(true, window, cx));
+                                        }))
+                                        .app_tooltip(t("Next conversation")),
+                                )
+                            }),
                     )
             })
             .when(self.mode == Mode::Editor, |this| this.map(|this| {
@@ -3060,7 +3362,10 @@ impl Workspace {
                             .child(current),
                     )
             })
-            .when(self.mode == Mode::Agent, |this| this.child(self.render_chat_tabs(cx)))
+            .when(self.mode == Mode::Agent && terminal_mode, |this| {
+                this.child(self.terminal_workspace.update(cx, |tw, cx| tw.render_header_tabs(cx)))
+            })
+            .when(self.mode == Mode::Agent && !terminal_mode, |this| this.child(self.render_chat_tabs(cx)))
             .when(self.mode == Mode::Editor, |this| {
                 this.child(Self::drag_region("header-drag"))
                     .child(
@@ -3070,15 +3375,20 @@ impl Workspace {
                             .app_tooltip(t("Return to CodeAny")),
                     )
             })
-            .when(!self.show_sidebar && self.mode == Mode::Agent, |this| {
+            .when(!self.show_sidebar && self.mode == Mode::Agent && !terminal_mode, |this| {
                 this.child(self.render_editor_button("header-editor", cx))
             })
-            .when(self.mode == Mode::Agent, |this| this.child(self.render_project_overview(cx)))
+            .when(self.mode == Mode::Agent && !terminal_mode, |this| this.child(self.render_project_overview(cx)))
             .when(!self.surfaces.read(cx).is_visible(), |this| {
                 this.child(
                     chrome_button("toggle-surfaces")
                         .app_icon(IconName::PanelRight)
                         .on_click(cx.listener(|this, _, window, cx| {
+                            if this.is_terminal_mode(cx) {
+                                this.sync_surfaces(window, cx);
+                                this.surfaces.update(cx, |surfaces, cx| surfaces.set_visible(true, window, cx));
+                                return;
+                            }
                             this.sync_agent_surface_location(window, cx);
                             if this.active_bot_chat && !this.surfaces.read(cx).has_open_allowed() {
                                 this.surfaces.update(cx, |surfaces, cx| {
@@ -3095,12 +3405,22 @@ impl Workspace {
             })
     }
 
+    fn sidebar_min_width(&self, cx: &App) -> Pixels {
+        if self.mode == Mode::Agent && self.agent_panel.read(cx).sidebar_layout() == SidebarLayout::Left {
+            SIDEBAR_MIN + LEFT_RAIL_WIDTH
+        } else {
+            SIDEBAR_MIN
+        }
+    }
+
     /// Reserve the conversation's minimum width before applying the sidebar
     /// preferences. Temporarily narrower panels regain their width as room returns.
-    fn side_widths(&self, width: Pixels, surfaces_visible: bool) -> (Pixels, Pixels) {
+    fn side_widths(&self, width: Pixels, surfaces_visible: bool, sidebar_min: Pixels) -> (Pixels, Pixels) {
         let surfaces_min = if surfaces_visible { SURFACES_MIN } else { px(0.) };
         let sidebar = if self.show_sidebar {
-            self.sidebar_width.min((width - CONVERSATION_MIN - surfaces_min).max(px(0.)))
+            self.sidebar_width
+                .max(sidebar_min)
+                .min((width - CONVERSATION_MIN - surfaces_min).max(px(0.)))
         } else {
             px(0.)
         };
@@ -3119,11 +3439,12 @@ impl Workspace {
         pointer: Pixels,
         cx: &mut Context<Self>,
     ) {
-        let (sidebar, surfaces) = self.side_widths(width, self.surfaces.read(cx).is_visible());
+        let sidebar_min = self.sidebar_min_width(cx);
+        let (sidebar, surfaces) = self.side_widths(width, self.surfaces.read(cx).is_visible(), sidebar_min);
         let (preferred, next) = match divider {
             PanelDivider::Sidebar => {
-                let max = (width - surfaces - CONVERSATION_MIN).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
-                (&mut self.sidebar_width, pointer.clamp(SIDEBAR_MIN, max))
+                let max = (width - surfaces - CONVERSATION_MIN).clamp(sidebar_min, SIDEBAR_MAX);
+                (&mut self.sidebar_width, pointer.clamp(sidebar_min, max))
             }
             PanelDivider::Surfaces => {
                 let max = (width - sidebar - CONVERSATION_MIN).clamp(SURFACES_MIN, SURFACES_MAX);
@@ -3163,9 +3484,14 @@ impl Render for Workspace {
         let theme = cx.theme().clone();
 
         let reserve_window_buttons = !cfg!(target_os = "macos") || !window.is_fullscreen();
-        let content = match self.mode {
-            Mode::Agent => crate::panel_views::cached(self.chat_view.clone()).into_any_element(),
-            Mode::Editor => self.render_editor_area(cx),
+        let terminal_mode = self.is_terminal_mode(cx);
+        let content = if terminal_mode {
+            self.terminal_workspace.update(cx, |tw, cx| tw.render_canvas(window, cx))
+        } else {
+            match self.mode {
+                Mode::Agent => crate::panel_views::cached(self.chat_view.clone()).into_any_element(),
+                Mode::Editor => self.render_editor_area(cx),
+            }
         };
 
         let center = div()
@@ -3183,7 +3509,8 @@ impl Render for Workspace {
         let expanded = self.surfaces.read(cx).is_expanded();
         let inset = window_paddings(window);
         let width = window.viewport_size().width - inset.left - inset.right;
-        let (sidebar_width, surfaces_width) = self.side_widths(width, surfaces_visible);
+        let sidebar_min = self.sidebar_min_width(cx);
+        let (sidebar_width, surfaces_width) = self.side_widths(width, surfaces_visible, sidebar_min);
         let main = div()
             .id("workspace-panels")
             .size_full()
@@ -3213,9 +3540,62 @@ impl Render for Workspace {
             })
             .when(expanded, |main| main.child(div().flex_1().min_w_0().h_full().child(self.surfaces.clone())));
 
+        let inner = div()
+            .when(terminal_mode, |this| {
+                this.key_context("TerminalWorkspace")
+                    .on_action(cx.listener(|this, _: &SplitPaneRight, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.split_focused_pane(SplitAxis::Horizontal, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &SplitPaneDown, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.split_focused_pane(SplitAxis::Vertical, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &CloseTerminalTab, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.close_tab(None, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleZoomPane, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.toggle_zoom_pane(window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &EqualizePanes, _, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.equalize_panes(cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.cycle_pane(1, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPrevPane, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.cycle_pane(-1, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneLeft, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.focus_pane_in_direction(FocusDirection::Left, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneRight, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.focus_pane_in_direction(FocusDirection::Right, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneUp, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.focus_pane_in_direction(FocusDirection::Up, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusPaneDown, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.focus_pane_in_direction(FocusDirection::Down, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &NewTerminalPage, window, cx| {
+                        this.terminal_workspace.update(cx, |tw, cx| tw.create_page(None, None, window, cx));
+                    }))
+            })
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(div().flex_1().min_h_0().child(main))
+            .when(draws_window_buttons(window), |this| this.child(self.render_window_buttons(window, cx)))
+            .when(self.mode == Mode::Editor, |this| {
+                this.child(self.render_status_bar(cx))
+            });
+
         div()
             .key_context("Workspace")
-            .track_focus(&self.focus_handle)
+            .size_full()
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::close_tab))
@@ -3228,24 +3608,88 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(|this, _: &ReopenTab, window, cx| {
-                this.with_tabs(window, cx, |panel, window, cx| panel.reopen_tab(window, cx))
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.reopen_tab(window, cx));
+                } else {
+                    this.with_tabs(window, cx, |panel, window, cx| panel.reopen_tab(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
-                this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(1, window, cx))
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.cycle_tab(1, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(1, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
-                this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(-1, window, cx))
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.cycle_tab(-1, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(-1, window, cx));
+                }
             }))
-            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(0, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(1, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(2, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(3, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(4, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(5, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(6, w, cx))))
-            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| this.with_tabs(window, cx, |p, w, cx| p.select_tab(7, w, cx))))
+            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(0, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(0, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(1, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(1, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(2, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(2, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(3, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(3, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(4, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(4, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(5, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(5, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(6, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(6, w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(7, window, cx));
+                } else {
+                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(7, w, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectLastTab, window, cx| {
-                this.with_tabs(window, cx, |panel, window, cx| panel.select_last_tab(window, cx))
+                if this.is_terminal_mode(cx) {
+                    this.terminal_workspace.update(cx, |tw, cx| tw.select_last_tab(window, cx));
+                } else {
+                    this.with_tabs(window, cx, |panel, window, cx| panel.select_last_tab(window, cx));
+                }
             }))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_usage))
@@ -3271,16 +3715,6 @@ impl Render for Workspace {
                     }
                 }))
             })
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(div().flex_1().min_h_0().child(main))
-            .when(draws_window_buttons(window), |this| this.child(self.render_window_buttons(window, cx)))
-            .when(self.mode == Mode::Editor, |this| {
-                this.child(self.render_status_bar(cx))
-            })
+            .child(inner)
     }
 }

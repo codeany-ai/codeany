@@ -494,7 +494,7 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         tokio::task::spawn_blocking(move || put_file(params, method == "ssh.asset"))
             .await
             .unwrap_or_else(|err| Err(anyhow!("{err}")))
-    } else if method.starts_with("git.") || method == "threads.delete" {
+    } else if method.starts_with("git.") || method.starts_with("terminal.") || method == "threads.delete" {
         tokio::task::spawn_blocking(move || handle(&method, params))
             .await
             .unwrap_or_else(|err| Err(anyhow!("{err}")))
@@ -651,6 +651,51 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             let dir = crate::paths::thread_dir(id);
             std::fs::create_dir_all(&dir)?;
             Ok(json!({ "path": dir }))
+        }
+        // ---- Headless persistent terminal multiplexer & layout sync ---------
+        "terminal.sessions" => {
+            let sessions = crate::pty_host::list_mux_sessions();
+            Ok(json!({ "sessions": sessions }))
+        }
+        "terminal.layout.get" => {
+            let ws_id = params["workspace"].as_str();
+            let store = crate::terminal_workspace::model::TerminalWorkspaceStore::load();
+            let key = crate::terminal_workspace::model::TerminalWorkspaceStore::workspace_key(ws_id);
+            let layout = store.workspace(ws_id).cloned().unwrap_or_default();
+            Ok(json!({ "workspace": key, "layout": layout }))
+        }
+        "terminal.layout.put" => {
+            let ws_id = params["workspace"].as_str();
+            let mut layout: crate::terminal_workspace::model::WorkspaceTerminals =
+                serde_json::from_value(params["layout"].clone())?;
+            layout.ensure_valid();
+            let mut store = crate::terminal_workspace::model::TerminalWorkspaceStore::load();
+            *store.workspace_mut(ws_id) = layout;
+            store.save();
+            Ok(json!({ "ok": true }))
+        }
+        "terminal.send" => {
+            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+            let text = params["text"].as_str().unwrap_or("");
+            let enter = params["enter"].as_bool().unwrap_or(true);
+            crate::pty_host::send_mux_input(id, text, enter)?;
+            Ok(json!({ "ok": true }))
+        }
+        "terminal.read" => {
+            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+            let lines = params["lines"].as_u64().unwrap_or(80).clamp(1, 2000) as usize;
+            let raw = params["raw"].as_bool().unwrap_or(false);
+            let (text, meta) = crate::pty_host::read_mux_output(id, lines, raw)?;
+            Ok(json!({ "text": text, "meta": meta }))
+        }
+        "terminal.status" => {
+            let meta = crate::pty_host::set_mux_status(&params)?;
+            Ok(json!({ "ok": true, "meta": meta }))
+        }
+        "terminal.kill" => {
+            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+            let killed = crate::pty_host::kill_mux_session(id);
+            Ok(json!({ "ok": true, "killed": killed }))
         }
         other => Err(anyhow!("unknown method '{other}'")),
     }

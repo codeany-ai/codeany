@@ -14,11 +14,336 @@
 //!
 //! Closing the connection ends the shell.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock};
+
 use anyhow::{Context as _, Result};
 use futures::{SinkExt as _, StreamExt as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+
+/// Maximum raw PTY scrollback kept per persistent mux session for instant replay.
+const MUX_SCROLLBACK_BYTES: usize = 256 * 1024;
+
+/// Structured metadata for a persistent multiplexer pane session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxMeta {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// One of `"working"`, `"waiting"`, `"done"`, `"error"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_kind: Option<String>,
+    #[serde(default)]
+    pub exited: bool,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub last_output_at: u64,
+}
+
+/// Detect a known coding agent from a terminal title, command line, or banner text.
+pub fn detect_agent_from_text(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    let checks: &[(&str, &[&str])] = &[
+        ("claude", &["claude code", "claude-code", "claude"]),
+        ("codex", &["openai codex", "codex"]),
+        ("antigravity", &["antigravity", "agy"]),
+        ("gemini", &["gemini cli", "gemini"]),
+        ("cursor", &["cursor-agent", "cursor"]),
+        ("opencode", &["opencode"]),
+        ("hermes", &["hermes"]),
+        ("kimi", &["kimi"]),
+        ("grok", &["grok"]),
+        ("droid", &["droid"]),
+        ("kilocode", &["kilocode"]),
+        ("openclaw", &["openclaw"]),
+    ];
+    for (agent, needles) in checks {
+        for needle in *needles {
+            if contains_word(&lower, needle) {
+                return Some(*agent);
+            }
+        }
+    }
+    None
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Strip ANSI CSI/OSC escape sequences and carriage-return overwrites to yield
+/// clean readable text for `codeany term read`.
+pub fn strip_ansi(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: read until final byte 0x40..=0x7E
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\)
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                continue;
+            }
+            // Carriage return without newline overwrites the current line.
+            if let Some(nl) = out.rfind('\n') {
+                out.truncate(nl + 1);
+            } else {
+                out.clear();
+            }
+            continue;
+        }
+        if ch == '\x08' {
+            out.pop();
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || (!ch.is_control()) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extract the last OSC 0/2 window title from a raw PTY chunk, if any.
+fn extract_osc_title(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut last = None;
+    let mut rest = text;
+    while let Some(idx) = rest.find("\x1b]") {
+        rest = &rest[idx + 2..];
+        let after_code = rest
+            .strip_prefix("0;")
+            .or_else(|| rest.strip_prefix("2;"));
+        let Some(body) = after_code else {
+            continue;
+        };
+        let end = body
+            .find('\x07')
+            .into_iter()
+            .chain(body.find("\x1b\\"))
+            .min();
+        if let Some(end) = end {
+            let title = body[..end].trim();
+            if !title.is_empty() {
+                last = Some(title.to_string());
+            }
+            rest = &body[end..];
+        } else {
+            break;
+        }
+    }
+    last
+}
+
+/// Extract the last OSC 9 / OSC 777 / OSC 99 desktop notification body from a raw PTY chunk.
+fn extract_osc_notification(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut last = None;
+    let mut rest = text;
+    while let Some(idx) = rest.find("\x1b]") {
+        rest = &rest[idx + 2..];
+        let end = rest
+            .find('\x07')
+            .into_iter()
+            .chain(rest.find("\x1b\\"))
+            .min();
+        let Some(end) = end else { break };
+        let payload = &rest[..end];
+        rest = &rest[end..];
+
+        if let Some(body) = payload.strip_prefix("9;") {
+            // Skip ConEmu progress sequences `9;4;<state>;<pct>`.
+            if !body.starts_with("4;") {
+                let msg = body.trim();
+                if !msg.is_empty() {
+                    last = Some(msg.to_string());
+                }
+            }
+        } else if let Some(body) = payload.strip_prefix("777;notify;") {
+            let mut parts = body.splitn(2, ';');
+            let title = parts.next().unwrap_or("").trim();
+            let msg = parts.next().unwrap_or("").trim();
+            let chosen = if !msg.is_empty() { msg } else { title };
+            if !chosen.is_empty() {
+                last = Some(chosen.to_string());
+            }
+        } else if let Some(body) = payload.strip_prefix("99;") {
+            if let Some((_, msg)) = body.split_once(';') {
+                let msg = msg.trim();
+                if !msg.is_empty() {
+                    last = Some(msg.to_string());
+                }
+            }
+        }
+    }
+    last
+}
+
+fn classify_osc_notification(msg: &str) -> (&'static str, String) {
+    let lower = msg.to_lowercase();
+    let short: String = msg.chars().take(36).collect();
+    if [
+        "permission",
+        "approve",
+        "approval",
+        "confirm",
+        "allow",
+        "waiting",
+        "input",
+        "question",
+        "needs your",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        ("waiting", short)
+    } else {
+        ("done", short)
+    }
+}
+
+fn looks_like_working_chunk(clean: &str) -> bool {
+    const SPINNERS: &[char] = &[
+        '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '◐', '◓', '◑', '◒', '⣾', '⣽', '⣻',
+        '⢿', '⡿', '⣟', '⣯', '⣷',
+    ];
+    if clean.chars().any(|c| SPINNERS.contains(&c)) {
+        return true;
+    }
+    let lower = clean.to_lowercase();
+    [
+        "esc to interrupt",
+        "ctrl+c to interrupt",
+        "thinking…",
+        "thinking...",
+        "working…",
+        "working...",
+        "sautéing",
+        "searching…",
+        "running tool",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn looks_like_approval_prompt(recent_clean: &str) -> bool {
+    let tail: String = recent_clean
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    [
+        "do you want to proceed",
+        "do you want to allow",
+        "do you want to run",
+        "allow once",
+        "always allow",
+        "yes, allow",
+        "permission required",
+        "needs your approval",
+        "waiting for approval",
+        "waiting for confirmation",
+        "press enter to continue",
+        "[y/n]",
+        "[y/n]:",
+        "(y/n)",
+    ]
+    .iter()
+    .any(|kw| tail.contains(kw))
+}
+
+fn looks_like_done_cue(recent_clean: &str) -> bool {
+    let tail: String = recent_clean
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    [
+        "worked for ",
+        "sautéed for ",
+        "baked for ",
+        "cooked for ",
+        "brewed for ",
+        "task completed",
+    ]
+    .iter()
+    .any(|kw| tail.contains(kw))
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// The service another device asks for.
 pub const SERVICE: &str = "codeany.pty";
@@ -71,24 +396,115 @@ pub async fn server_url() -> Result<String> {
 }
 
 async fn serve(mut ws: WebSocketStream<TcpStream>) {
-    // The first message says where the shell opens and how big it is.
+    // The first message selects either an ephemeral shell (`open`) or a
+    // persistent multiplexer command (`attach`, `list`, `send`, `read`, `kill`, `set_status`).
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next()).await;
     let Ok(Some(Ok(Message::Text(text)))) = first else { return };
     let request: Value = serde_json::from_str(&text).unwrap_or_default();
-    let open = &request["open"];
-    if !open.is_object() {
-        let _ = ws.send(Message::Text(json!({ "error": "unknown request" }).to_string().into())).await;
+
+    if request["open"].is_object() {
+        let open = &request["open"];
+        let cwd = match resolve_cwd(open) {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                let _ = ws.send(Message::Text(json!({ "error": format!("{error:#}") }).to_string().into())).await;
+                return;
+            }
+        };
+        let size = (cells(&open["cols"], 80), cells(&open["rows"], 24));
+        shell::run(ws, cwd, size).await;
         return;
     }
-    let cwd = match resolve_cwd(open) {
-        Ok(cwd) => cwd,
-        Err(error) => {
-            let _ = ws.send(Message::Text(json!({ "error": format!("{error:#}") }).to_string().into())).await;
+
+    if request["attach"].is_object() {
+        shell::attach(ws, &request["attach"]).await;
+        return;
+    }
+
+    if request["list"].is_object() || request.get("list").is_some_and(Value::is_boolean) {
+        let sessions = shell::list_sessions();
+        let _ = ws.send(Message::Text(json!({ "ok": true, "sessions": sessions }).to_string().into())).await;
+        return;
+    }
+
+    if request["kill"].is_object() {
+        let id = request["kill"]["id"].as_str().unwrap_or("");
+        let killed = shell::kill_session(id);
+        let _ = ws.send(Message::Text(json!({ "ok": true, "killed": killed }).to_string().into())).await;
+        return;
+    }
+
+    if request["send"].is_object() {
+        let p = &request["send"];
+        let id = p["id"].as_str().unwrap_or("");
+        let text = p["text"].as_str().unwrap_or("");
+        let enter = p["enter"].as_bool().unwrap_or(true);
+        let resp = match shell::send_to_session(id, text, enter) {
+            Ok(()) => json!({ "ok": true }),
+            Err(err) => json!({ "error": format!("{err:#}") }),
+        };
+        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        return;
+    }
+
+    if request["read"].is_object() {
+        let p = &request["read"];
+        let id = p["id"].as_str().unwrap_or("");
+        let lines = p["lines"].as_u64().unwrap_or(80).clamp(1, 2000) as usize;
+        let raw = p["raw"].as_bool().unwrap_or(false);
+        let resp = match shell::read_session(id, lines, raw) {
+            Ok((text, meta)) => json!({ "ok": true, "text": text, "meta": meta }),
+            Err(err) => json!({ "error": format!("{err:#}") }),
+        };
+        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        return;
+    }
+
+    if request["set_status"].is_object() {
+        let p = &request["set_status"];
+        let resp = match shell::set_session_status(p) {
+            Ok(meta) => json!({ "ok": true, "meta": meta }),
+            Err(err) => json!({ "error": format!("{err:#}") }),
+        };
+        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        return;
+    }
+
+    let _ = ws.send(Message::Text(json!({ "error": "unknown request" }).to_string().into())).await;
+}
+
+/// Fire-and-forget kill of a persistent mux session (local or on `machine`).
+pub fn kill_mux_session_async(machine: Option<String>, session_id: String) {
+    crate::agl_bridge::runtime().spawn(async move {
+        let Ok(mut ws) = crate::agl_bridge::open(machine.as_deref(), SERVICE).await else {
             return;
-        }
-    };
-    let size = (cells(&open["cols"], 80), cells(&open["rows"], 24));
-    shell::run(ws, cwd, size).await;
+        };
+        let msg = json!({ "kill": { "id": session_id } }).to_string();
+        let _ = ws.send(Message::Text(msg.into())).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await;
+        let _ = ws.close().await;
+    });
+}
+
+/// Direct headless accessors used by `crate::sync` on the host machine (local daemon or VPS).
+pub fn list_mux_sessions() -> Vec<MuxMeta> {
+    shell::list_sessions()
+}
+
+pub fn kill_mux_session(id: &str) -> bool {
+    shell::kill_session(id)
+}
+
+pub fn send_mux_input(id: &str, text: &str, enter: bool) -> Result<()> {
+    shell::send_to_session(id, text, enter)
+}
+
+pub fn read_mux_output(id: &str, max_lines: usize, raw: bool) -> Result<(String, MuxMeta)> {
+    shell::read_session(id, max_lines, raw)
+}
+
+pub fn set_mux_status(params: &Value) -> Result<MuxMeta> {
+    shell::set_session_status(params)
 }
 
 /// Expand leading `~` or `~/` against this device's user home directory.
@@ -130,6 +546,31 @@ mod shell {
     pub async fn run(mut ws: WebSocketStream<TcpStream>, _cwd: Option<std::path::PathBuf>, _size: (u16, u16)) {
         let error = "that device cannot share its terminal yet (Windows)";
         let _ = ws.send(Message::Text(json!({ "error": error }).to_string().into())).await;
+    }
+
+    pub async fn attach(mut ws: WebSocketStream<TcpStream>, _req: &Value) {
+        let error = "persistent terminal multiplexer is not available on Windows yet";
+        let _ = ws.send(Message::Text(json!({ "error": error }).to_string().into())).await;
+    }
+
+    pub fn list_sessions() -> Vec<MuxMeta> {
+        Vec::new()
+    }
+
+    pub fn kill_session(_id: &str) -> bool {
+        false
+    }
+
+    pub fn send_to_session(_id: &str, _text: &str, _enter: bool) -> Result<()> {
+        anyhow::bail!("persistent terminal multiplexer is not available on Windows yet")
+    }
+
+    pub fn read_session(_id: &str, _lines: usize, _raw: bool) -> Result<(String, MuxMeta)> {
+        anyhow::bail!("persistent terminal multiplexer is not available on Windows yet")
+    }
+
+    pub fn set_session_status(_params: &Value) -> Result<MuxMeta> {
+        anyhow::bail!("persistent terminal multiplexer is not available on Windows yet")
     }
 }
 
@@ -354,7 +795,7 @@ mod shell {
     }
 
     /// The login shell on a new PTY, and the PTY's end to read and write.
-    fn spawn(cwd: Option<PathBuf>, size: (u16, u16)) -> Result<(UnixPty, File)> {
+    fn spawn(cwd: Option<PathBuf>, size: (u16, u16), extra_env: &[(&str, &str)]) -> Result<(UnixPty, File)> {
         let (master, slave) = open_pty(size)?;
         let user = ShellUser::from_env()?;
         let working_directory = cwd
@@ -370,6 +811,9 @@ mod shell {
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
         builder.env("TERM_PROGRAM", "codeany");
+        for (k, v) in extra_env {
+            builder.env(k, v);
+        }
         builder.env_remove("XDG_ACTIVATION_TOKEN");
         builder.env_remove("DESKTOP_STARTUP_ID");
         crate::agl_bridge::restore_agent_env(&mut builder);
@@ -404,7 +848,7 @@ mod shell {
 
     pub async fn run(ws: WebSocketStream<TcpStream>, cwd: Option<PathBuf>, size: (u16, u16)) {
         let (mut sink, mut stream) = ws.split();
-        let spawned = spawn(cwd, size).and_then(|(pty, file)| Ok((pty, file.try_clone()?, file)));
+        let spawned = spawn(cwd, size, &[]).and_then(|(pty, file)| Ok((pty, file.try_clone()?, file)));
         let (pty, mut reader, mut writer) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
@@ -481,6 +925,500 @@ mod shell {
         }
         // Hangs the shell up and waits for it: off the runtime's threads.
         tokio::task::spawn_blocking(move || drop(pty));
+    }
+
+    // ---- Persistent Multiplexer Sessions (Rex-style) ------------------------
+
+    #[derive(Clone)]
+    enum MuxEvent {
+        Output(Vec<u8>),
+        Meta(MuxMeta),
+        Exit,
+    }
+
+    struct MuxState {
+        scrollback: VecDeque<u8>,
+        meta: MuxMeta,
+        pinned_agent: bool,
+        pinned_status: bool,
+    }
+
+    struct MuxSession {
+        pty: Mutex<Option<UnixPty>>,
+        in_tx: std::sync::mpsc::Sender<Vec<u8>>,
+        state: Mutex<MuxState>,
+        events: tokio::sync::broadcast::Sender<MuxEvent>,
+    }
+
+    impl MuxSession {
+        fn spawn(
+            id: String,
+            cwd: Option<PathBuf>,
+            size: (u16, u16),
+            initial_command: Option<String>,
+        ) -> Result<Arc<Self>> {
+            let extra_env = [("CODEANY_PANE_ID", id.as_str()), ("CODEANY_TERM_MUX", "1")];
+            let (pty, file) = spawn(cwd.clone(), size, &extra_env)?;
+            let pid = pty.child.id();
+            let mut reader = file.try_clone()?;
+            let mut writer = file;
+
+            let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            if let Some(cmd) = initial_command.filter(|c| !c.trim().is_empty()) {
+                let _ = in_tx.send(format!("{cmd}\r").into_bytes());
+            }
+            std::thread::spawn(move || {
+                while let Ok(bytes) = in_rx.recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let now = now_epoch_secs();
+            let meta = MuxMeta {
+                id: id.clone(),
+                cwd: cwd.map(|p| p.display().to_string()),
+                title: None,
+                agent: None,
+                status: None,
+                status_kind: None,
+                exited: false,
+                pid,
+                created_at: now,
+                last_output_at: now,
+            };
+            let (events, _) = tokio::sync::broadcast::channel(256);
+            let session = Arc::new(Self {
+                pty: Mutex::new(Some(pty)),
+                in_tx,
+                state: Mutex::new(MuxState {
+                    scrollback: VecDeque::with_capacity(64 * 1024),
+                    meta,
+                    pinned_agent: false,
+                    pinned_status: false,
+                }),
+                events,
+            });
+
+            // Background idle-state watcher: runs inside headless `codeany serve`
+            // (including on VPS with zero clients attached) so `working` panes
+            // automatically transition to `waiting` (blocked) or `done` once output settles.
+            let weak_idle = Arc::downgrade(&session);
+            crate::agl_bridge::runtime().spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let Some(sess) = weak_idle.upgrade() else { break };
+                    let meta_changed = {
+                        let mut state = sess.state.lock().unwrap();
+                        if state.meta.exited {
+                            break;
+                        }
+                        let quiet_secs = now_epoch_secs().saturating_sub(state.meta.last_output_at);
+                        if !state.pinned_status
+                            && state.meta.status_kind.as_deref() == Some("working")
+                            && quiet_secs >= 3
+                        {
+                            let tail_len = state.scrollback.len().min(4096);
+                            let tail_bytes: Vec<u8> = state
+                                .scrollback
+                                .iter()
+                                .skip(state.scrollback.len() - tail_len)
+                                .copied()
+                                .collect();
+                            let tail = strip_ansi(&tail_bytes);
+                            if looks_like_approval_prompt(&tail) {
+                                state.meta.status_kind = Some("waiting".into());
+                                state.meta.status = Some("Needs approval".into());
+                                Some(state.meta.clone())
+                            } else if state.meta.agent.is_some() || looks_like_done_cue(&tail) {
+                                state.meta.status_kind = Some("done".into());
+                                state.meta.status = Some("Done".into());
+                                Some(state.meta.clone())
+                            } else {
+                                state.meta.status_kind = None;
+                                state.meta.status = None;
+                                Some(state.meta.clone())
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(meta) = meta_changed {
+                        let _ = sess.events.send(MuxEvent::Meta(meta));
+                    }
+                }
+            });
+
+            // Background reader stays alive for the lifetime of the shell,
+            // completely independent of attached UI clients.
+            let weak = Arc::downgrade(&session);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let Some(sess) = weak.upgrade() else { break };
+                            let chunk = buffer[..n].to_vec();
+                            let osc_title = extract_osc_title(&chunk);
+                            let osc_note = extract_osc_notification(&chunk);
+                            let clean_chunk = strip_ansi(&chunk);
+                            let detected_from_chunk = detect_agent_from_text(&clean_chunk);
+                            let working_cue = looks_like_working_chunk(&clean_chunk);
+                            let approval_cue = looks_like_approval_prompt(&clean_chunk);
+                            let done_cue = looks_like_done_cue(&clean_chunk);
+                            let mut meta_changed = None;
+                            {
+                                let mut state = sess.state.lock().unwrap();
+                                state.meta.last_output_at = now_epoch_secs();
+                                let overflow = state
+                                    .scrollback
+                                    .len()
+                                    .saturating_add(chunk.len())
+                                    .saturating_sub(MUX_SCROLLBACK_BYTES);
+                                if overflow > 0 {
+                                    let drain = overflow.min(state.scrollback.len());
+                                    state.scrollback.drain(..drain);
+                                }
+                                state.scrollback.extend(&chunk);
+
+                                let mut changed = false;
+                                if let Some(title) = osc_title {
+                                    if state.meta.title.as_deref() != Some(title.as_str()) {
+                                        state.meta.title = Some(title.clone());
+                                        changed = true;
+                                    }
+                                    if !state.pinned_agent {
+                                        let by_title = detect_agent_from_text(&title).map(str::to_string);
+                                        if by_title.is_some() && state.meta.agent != by_title {
+                                            state.meta.agent = by_title;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if !state.pinned_agent && state.meta.agent.is_none() {
+                                    if let Some(agent) = detected_from_chunk {
+                                        state.meta.agent = Some(agent.to_string());
+                                        changed = true;
+                                    }
+                                }
+                                // Zero-config automatic agent status engine (OSC notifications + output cues)
+                                if !state.pinned_status {
+                                    let next_status: Option<(&str, Option<String>)> = if let Some(note) = osc_note {
+                                        let (kind, label) = classify_osc_notification(&note);
+                                        Some((kind, Some(label)))
+                                    } else if approval_cue {
+                                        Some(("waiting", Some("Needs approval".into())))
+                                    } else if done_cue {
+                                        Some(("done", Some("Done".into())))
+                                    } else if working_cue
+                                        || (state.meta.agent.is_some() && clean_chunk.trim().len() >= 24)
+                                    {
+                                        Some(("working", None))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((kind, text)) = next_status {
+                                        if state.meta.status_kind.as_deref() != Some(kind)
+                                            || state.meta.status != text
+                                        {
+                                            state.meta.status_kind = Some(kind.to_string());
+                                            state.meta.status = text;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    meta_changed = Some(state.meta.clone());
+                                }
+                            }
+                            let _ = sess.events.send(MuxEvent::Output(chunk));
+                            if let Some(meta) = meta_changed {
+                                let _ = sess.events.send(MuxEvent::Meta(meta));
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                if let Some(sess) = weak.upgrade() {
+                    let meta = {
+                        let mut state = sess.state.lock().unwrap();
+                        state.meta.exited = true;
+                        if !state.pinned_status {
+                            state.meta.status_kind = None;
+                            state.meta.status = None;
+                        }
+                        state.meta.clone()
+                    };
+                    let _ = sess.events.send(MuxEvent::Meta(meta));
+                    let _ = sess.events.send(MuxEvent::Exit);
+                }
+            });
+
+            Ok(session)
+        }
+
+        /// User interacted with the terminal: clear auto-generated `waiting`/`done`
+        /// badges so they don't stay stale after the user responds.
+        fn on_user_input(&self) {
+            let meta_changed = {
+                let mut state = self.state.lock().unwrap();
+                if !state.pinned_status
+                    && matches!(state.meta.status_kind.as_deref(), Some("waiting" | "done"))
+                {
+                    state.meta.status_kind = None;
+                    state.meta.status = None;
+                    Some(state.meta.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(meta) = meta_changed {
+                let _ = self.events.send(MuxEvent::Meta(meta));
+            }
+        }
+
+        fn resize(&self, size: (u16, u16)) {
+            if let Some(pty) = self.pty.lock().unwrap().as_ref() {
+                pty.resize(size);
+            }
+        }
+
+        fn snapshot(&self) -> (Vec<u8>, MuxMeta) {
+            let state = self.state.lock().unwrap();
+            let buf: Vec<u8> = state.scrollback.iter().copied().collect();
+            (buf, state.meta.clone())
+        }
+
+        fn meta(&self) -> MuxMeta {
+            self.state.lock().unwrap().meta.clone()
+        }
+
+        fn terminate(&self) {
+            if let Some(pty) = self.pty.lock().unwrap().take() {
+                tokio::task::spawn_blocking(move || drop(pty));
+            }
+        }
+    }
+
+    static MUX_SESSIONS: LazyLock<Mutex<HashMap<String, Arc<MuxSession>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn get_or_create_session(
+        id: &str,
+        cwd: Option<PathBuf>,
+        size: (u16, u16),
+        restart: bool,
+        command: Option<String>,
+    ) -> Result<(Arc<MuxSession>, bool)> {
+        let existing = {
+            let mut map = MUX_SESSIONS.lock().unwrap();
+            if restart {
+                if let Some(old) = map.remove(id) {
+                    old.terminate();
+                }
+                None
+            } else {
+                map.get(id).cloned()
+            }
+        };
+        if let Some(session) = existing {
+            return Ok((session, true));
+        }
+        let session = MuxSession::spawn(id.to_string(), cwd, size, command)?;
+        MUX_SESSIONS
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), session.clone());
+        Ok((session, false))
+    }
+
+    pub async fn attach(ws: WebSocketStream<TcpStream>, req: &Value) {
+        let (mut sink, mut stream) = ws.split();
+        let id = req["id"].as_str().unwrap_or("").trim().to_string();
+        if id.is_empty() {
+            let _ = sink
+                .send(Message::Text(json!({ "error": "missing session id" }).to_string().into()))
+                .await;
+            return;
+        }
+        let cwd = match resolve_cwd(req) {
+            Ok(cwd) => cwd,
+            Err(err) => {
+                let _ = sink
+                    .send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into()))
+                    .await;
+                return;
+            }
+        };
+        let size = (cells(&req["cols"], 80), cells(&req["rows"], 24));
+        let restart = req["restart"].as_bool().unwrap_or(false);
+        let command = req["command"].as_str().map(ToOwned::to_owned);
+
+        let (session, reattached) = match get_or_create_session(&id, cwd, size, restart, command) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = sink
+                    .send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into()))
+                    .await;
+                return;
+            }
+        };
+
+        // Subscribe BEFORE taking scrollback snapshot so no live bytes are lost.
+        let mut rx = session.events.subscribe();
+        let (replay, meta) = session.snapshot();
+        let exited = meta.exited;
+        let ok = json!({
+            "ok": true,
+            "reattached": reattached,
+            "exited": exited,
+            "meta": meta,
+        });
+        if sink.send(Message::Text(ok.to_string().into())).await.is_err() {
+            return;
+        }
+        if !replay.is_empty() && sink.send(Message::Binary(replay.into())).await.is_err() {
+            return;
+        }
+        if exited {
+            let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
+            return;
+        }
+        if reattached {
+            session.resize(size);
+        }
+
+        loop {
+            tokio::select! {
+                event = rx.recv() => match event {
+                    Ok(MuxEvent::Output(bytes)) => {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(MuxEvent::Meta(meta)) => {
+                        let msg = json!({ "meta": meta }).to_string();
+                        if sink.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(MuxEvent::Exit) => {
+                        let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
+                        let _ = sink.close().await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                message = stream.next() => match message {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        session.on_user_input();
+                        if session.in_tx.send(bytes.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        let request: Value = serde_json::from_str(&text).unwrap_or_default();
+                        let resize = &request["resize"];
+                        if resize.is_object() {
+                            session.resize((cells(&resize["cols"], 80), cells(&resize["rows"], 24)));
+                        }
+                    }
+                    // Detach cleanly: the background MuxSession stays alive!
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    }
+
+    pub fn list_sessions() -> Vec<MuxMeta> {
+        let map = MUX_SESSIONS.lock().unwrap();
+        let mut out: Vec<MuxMeta> = map.values().map(|s| s.meta()).collect();
+        out.sort_by_key(|m| m.created_at);
+        out
+    }
+
+    pub fn kill_session(id: &str) -> bool {
+        let removed = MUX_SESSIONS.lock().unwrap().remove(id);
+        if let Some(session) = removed {
+            session.terminate();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_to_session(id: &str, text: &str, enter: bool) -> Result<()> {
+        let session = MUX_SESSIONS
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .with_context(|| format!("terminal session not found: {id}"))?;
+        let mut bytes = text.as_bytes().to_vec();
+        if enter {
+            bytes.push(b'\r');
+        }
+        session.on_user_input();
+        session
+            .in_tx
+            .send(bytes)
+            .map_err(|_| anyhow::anyhow!("terminal session has exited: {id}"))
+    }
+
+    pub fn read_session(id: &str, max_lines: usize, raw: bool) -> Result<(String, MuxMeta)> {
+        let session = MUX_SESSIONS
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .with_context(|| format!("terminal session not found: {id}"))?;
+        let (buf, meta) = session.snapshot();
+        let full = if raw {
+            String::from_utf8_lossy(&buf).into_owned()
+        } else {
+            strip_ansi(&buf)
+        };
+        let lines: Vec<&str> = full.lines().collect();
+        let start = lines.len().saturating_sub(max_lines);
+        Ok((lines[start..].join("\n"), meta))
+    }
+
+    pub fn set_session_status(params: &Value) -> Result<MuxMeta> {
+        let id = params["id"].as_str().unwrap_or("").trim();
+        anyhow::ensure!(!id.is_empty(), "missing session id");
+        let session = MUX_SESSIONS
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .with_context(|| format!("terminal session not found: {id}"))?;
+        let meta = {
+            let mut state = session.state.lock().unwrap();
+            if let Some(status) = params.get("status") {
+                state.meta.status = status.as_str().filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+                state.pinned_status = state.meta.status.is_some() || state.meta.status_kind.is_some();
+            }
+            if let Some(kind) = params.get("kind") {
+                state.meta.status_kind = kind.as_str().filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+                state.pinned_status = state.meta.status.is_some() || state.meta.status_kind.is_some();
+            }
+            if let Some(title) = params.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                state.meta.title = Some(title.to_string());
+            }
+            if let Some(agent) = params.get("agent") {
+                let next = agent.as_str().filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+                state.pinned_agent = next.is_some();
+                state.meta.agent = next;
+            }
+            state.meta.clone()
+        };
+        let _ = session.events.send(MuxEvent::Meta(meta.clone()));
+        Ok(meta)
     }
 }
 
@@ -572,5 +1510,43 @@ mod resolve_tests {
         let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         assert!(resolve_cwd(&json!({ "cwd": missing })).unwrap_err().to_string().contains(missing.to_str().unwrap()));
         assert!(resolve_cwd(&json!({ "bot": "../escape" })).is_err());
+    }
+
+    #[test]
+    fn detects_agents_and_strips_ansi() {
+        assert_eq!(detect_agent_from_text("Claude Code — Opus"), Some("claude"));
+        assert_eq!(detect_agent_from_text("OpenAI Codex (v0.174.0)"), Some("codex"));
+        assert_eq!(detect_agent_from_text("Antigravity ~"), Some("antigravity"));
+        assert_eq!(detect_agent_from_text("$ agy"), Some("antigravity"));
+        assert_eq!(detect_agent_from_text("zsh ~"), None);
+
+        let raw = b"\x1b]0;Claude Code\x07\x1b[32mhello\x1b[0m\r\nworld\rhi";
+        assert_eq!(extract_osc_title(raw).as_deref(), Some("Claude Code"));
+        assert_eq!(strip_ansi(raw), "hello\nhi");
+
+        // OSC 9 / 777 / 99 notification parsing & status classification
+        assert_eq!(
+            extract_osc_notification(b"\x1b]9;Claude needs permission to run bash\x07").as_deref(),
+            Some("Claude needs permission to run bash")
+        );
+        assert_eq!(
+            extract_osc_notification(b"\x1b]9;4;1;50\x07"),
+            None
+        );
+        assert_eq!(
+            extract_osc_notification(b"\x1b]777;notify;Codex;Task finished\x07").as_deref(),
+            Some("Task finished")
+        );
+        assert_eq!(
+            extract_osc_notification(b"\x1b]99;i=1:d=0;Waiting for input\x1b\\").as_deref(),
+            Some("Waiting for input")
+        );
+        assert_eq!(classify_osc_notification("Claude needs permission").0, "waiting");
+        assert_eq!(classify_osc_notification("Task finished").0, "done");
+
+        // Output heuristics
+        assert!(looks_like_working_chunk("⠋ Thinking..."));
+        assert!(looks_like_approval_prompt("Do you want to proceed?\n1. Yes, allow once"));
+        assert!(looks_like_done_cue("* Sautéed for 2s · done 12:22"));
     }
 }

@@ -23,6 +23,8 @@ pub enum Target {
     Action(Box<dyn Action>),
     Thread(u64),
     Project(PathBuf),
+    TerminalPage(String),
+    OpenTerminalMode,
     ChooseThreadProject,
     NewThreadInProject(Option<PathBuf>),
     NewProject,
@@ -35,6 +37,8 @@ impl Clone for Target {
             Target::Action(action) => Target::Action(action.boxed_clone()),
             Target::Thread(id) => Target::Thread(*id),
             Target::Project(path) => Target::Project(path.clone()),
+            Target::TerminalPage(id) => Target::TerminalPage(id.clone()),
+            Target::OpenTerminalMode => Target::OpenTerminalMode,
             Target::ChooseThreadProject => Target::ChooseThreadProject,
             Target::NewThreadInProject(path) => Target::NewThreadInProject(path.clone()),
             Target::NewProject => Target::NewProject,
@@ -450,6 +454,18 @@ pub fn thread_item(thread: &crate::threads::Thread, detail: String) -> Item {
         shortcut: None,
         target: Target::Thread(thread.id),
         updated_at: thread.updated_at,
+    }
+}
+
+pub fn terminal_page_item(id: String, name: String, cwd: Option<PathBuf>) -> Item {
+    Item {
+        icon: IconName::SquareTerminal,
+        agent: None,
+        label: name,
+        detail: cwd.map(|p| crate::threads::project_label(&p)),
+        shortcut: None,
+        target: Target::TerminalPage(id),
+        updated_at: 0,
     }
 }
 

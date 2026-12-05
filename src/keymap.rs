@@ -59,6 +59,7 @@ macro_rules! shortcut {
 
 const WS: Option<&str> = Some("Workspace");
 const TERM: Option<&str> = Some("Terminal");
+const TERM_WS: Option<&str> = Some("TerminalWorkspace");
 
 pub static SHORTCUTS: &[Shortcut] = &[
     shortcut!("new-tab", "New tab", Tabs, WS, ["cmd-t"], crate::NewTab),
@@ -92,6 +93,17 @@ pub static SHORTCUTS: &[Shortcut] = &[
     shortcut!("terminal-copy", "Copy", Terminal, TERM, ["cmd-c"], crate::terminal::Copy),
     shortcut!("terminal-paste", "Paste", Terminal, TERM, ["cmd-v"], crate::terminal::Paste),
     shortcut!("terminal-clear", "Clear", Terminal, TERM, ["cmd-shift-k"], crate::terminal::Clear),
+    shortcut!("pane-split-right", "Split pane right", Terminal, TERM_WS, ["cmd-d"], crate::terminal_workspace::SplitPaneRight),
+    shortcut!("pane-split-down", "Split pane down", Terminal, TERM_WS, ["cmd-shift-d"], crate::terminal_workspace::SplitPaneDown),
+    shortcut!("pane-close-tab", "Close terminal tab", Terminal, TERM_WS, ["cmd-shift-w"], crate::terminal_workspace::CloseTerminalTab),
+    shortcut!("pane-zoom", "Toggle zoom pane", Terminal, TERM_WS, ["cmd-shift-enter"], crate::terminal_workspace::ToggleZoomPane),
+    shortcut!("pane-equalize", "Equalize panes", Terminal, TERM_WS, ["cmd-shift-="], crate::terminal_workspace::EqualizePanes),
+    shortcut!("pane-focus-next", "Next pane", Terminal, TERM_WS, ["cmd-]"], crate::terminal_workspace::FocusNextPane),
+    shortcut!("pane-focus-prev", "Previous pane", Terminal, TERM_WS, ["cmd-["], crate::terminal_workspace::FocusPrevPane),
+    shortcut!("pane-focus-left", "Focus pane left", Terminal, TERM_WS, ["alt-shift-left"], crate::terminal_workspace::FocusPaneLeft),
+    shortcut!("pane-focus-right", "Focus pane right", Terminal, TERM_WS, ["alt-shift-right"], crate::terminal_workspace::FocusPaneRight),
+    shortcut!("pane-focus-up", "Focus pane up", Terminal, TERM_WS, ["alt-shift-up"], crate::terminal_workspace::FocusPaneUp),
+    shortcut!("pane-focus-down", "Focus pane down", Terminal, TERM_WS, ["alt-shift-down"], crate::terminal_workspace::FocusPaneDown),
 ];
 
 struct Keymap {
@@ -148,6 +160,9 @@ pub fn keys(id: &str, cx: &App) -> Vec<String> {
 fn for_platform(id: &str, keys: &str) -> String {
     if cfg!(target_os = "macos") {
         return keys.to_string();
+    }
+    if id == "pane-split-right" && keys == "cmd-d" {
+        return "ctrl-alt-d".to_string();
     }
     let keys = keys.replace("cmd-", "ctrl-");
     if id.starts_with("terminal-") {
@@ -325,6 +340,19 @@ mod tests {
     fn ids_are_unique() {
         for (i, a) in SHORTCUTS.iter().enumerate() {
             assert!(SHORTCUTS[i + 1..].iter().all(|b| b.id != a.id), "{}", a.id);
+        }
+    }
+
+    #[test]
+    fn defaults_parse_without_conflicts() {
+        let mut seen = std::collections::HashMap::new();
+        for s in SHORTCUTS {
+            for raw in s.defaults {
+                let bound = super::for_platform(s.id, raw);
+                assert!(parse(&bound).is_some(), "{} -> {}", s.id, bound);
+                let prev = seen.insert((s.context, bound.clone()), s.id);
+                assert!(prev.is_none(), "conflict on {:?} {}: {:?} vs {}", s.context, bound, prev, s.id);
+            }
         }
     }
 }

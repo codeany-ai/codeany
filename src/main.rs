@@ -80,8 +80,10 @@ mod sync;
 mod surfaces;
 mod tasks;
 mod task_cli;
+mod term_cli;
 #[cfg(feature = "app")]
 mod terminal;
+mod terminal_workspace;
 mod themes;
 mod thread_cli;
 mod threads;
@@ -273,6 +275,10 @@ fn main() {
     // `codeany tasks …`: scheduled tasks here or on another device.
     if args.first().is_some_and(|a| task_cli::is_command(a)) {
         std::process::exit(task_cli::run(&args));
+    }
+    // `codeany term …`: persistent terminal multiplexer control for agents and scripts.
+    if args.first().is_some_and(|a| term_cli::is_command(a)) {
+        std::process::exit(term_cli::run(&args));
     }
     // `codeany peers | ask …`: bot-to-bot / agent-to-agent private messaging.
     if args.first().is_some_and(|a| peer_cli::is_command(a)) {

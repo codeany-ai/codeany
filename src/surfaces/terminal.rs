@@ -70,6 +70,15 @@ impl TerminalSurface {
         Self { machine, cwd, bot, thread, terminal, pinned: false }
     }
 
+    fn session_id(machine: Option<&str>, cwd: Option<&PathBuf>, bot: Option<&str>) -> String {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        machine.hash(&mut h);
+        cwd.map(|p| p.to_string_lossy().into_owned()).hash(&mut h);
+        bot.hash(&mut h);
+        format!("surface-{:016x}", h.finish())
+    }
+
     fn shell(
         machine: Option<String>,
         cwd: Option<PathBuf>,
@@ -85,10 +94,24 @@ impl TerminalSurface {
                     let _ = std::fs::create_dir_all(&dir);
                     dir.exists().then_some(dir)
                 });
-                TerminalView::new(cwd, cx).map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))]))
+                let sid = Self::session_id(None, cwd.as_ref(), bot.as_deref());
+                TerminalView::mux(None, sid, cwd, false, cx)
+                    .map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))]))
             }
-            // The workspace is on another device: so is its shell.
-            Some(machine) => Ok(TerminalView::remote(machine, cwd, bot, thread, cx)),
+            // The workspace is on another device: attach to a persistent headless
+            // mux session there when no SSH-only shell or plain-chat dir lookup is needed.
+            Some(machine) => {
+                if crate::ssh::shell(&machine, cwd.as_deref(), bot.as_deref(), thread).is_none()
+                    && bot.is_none()
+                    && thread.is_none()
+                {
+                    let sid = Self::session_id(Some(&machine), cwd.as_ref(), None);
+                    if let Ok(view) = TerminalView::mux(Some(machine.clone()), sid, cwd.clone(), false, cx) {
+                        return Ok(view);
+                    }
+                }
+                Ok(TerminalView::remote(machine, cwd, bot, thread, cx))
+            }
         }
     }
 
@@ -148,7 +171,7 @@ impl SurfaceView for TerminalSurface {
         // would otherwise ask to trust the project's folder.
         let chats = crate::paths::home().join("threads");
         let cwd = std::fs::create_dir_all(&chats).ok().map(|_| chats);
-        let terminal = match Self::shell(None, cwd.clone(), None, None, cx) {
+        let terminal = match TerminalView::new(cwd.clone(), cx) {
             Ok(terminal) => terminal,
             Err(_) => return false,
         };

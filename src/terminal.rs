@@ -162,7 +162,16 @@ pub struct TerminalExited {
     pub success: Option<bool>,
 }
 
+/// The shell updated its terminal title (OSC 0/2).
+pub struct TerminalTitleChanged(pub SharedString);
+
+/// Structured metadata update from a persistent multiplexer session
+/// (detected agent, explicit status pill, title, activity).
+pub struct TerminalMetaChanged(pub crate::pty_host::MuxMeta);
+
 impl EventEmitter<TerminalExited> for TerminalView {}
+impl EventEmitter<TerminalTitleChanged> for TerminalView {}
+impl EventEmitter<TerminalMetaChanged> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -280,14 +289,102 @@ impl TerminalView {
         Self::build(term, Link::Remote(to_remote), size, rx, cx)
     }
 
+    /// Attach to (or create) a persistent multiplexer session on this device
+    /// (`machine == None`) or another device (`machine == Some(...)`). Closing
+    /// this view detaches cleanly while the shell and any coding agents keep
+    /// running in the background daemon.
+    pub fn mux(
+        machine: Option<String>,
+        session_id: String,
+        cwd: Option<PathBuf>,
+        restart: bool,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        #[cfg(not(unix))]
+        if machine.is_none() {
+            return Self::new(cwd, cx);
+        }
+
+        let size = TermSize {
+            columns: 80,
+            lines: 24,
+            cell_width: px(8.),
+            cell_height: line_height(cx.theme().font_size),
+        };
+        let (tx, rx) = mpsc::unbounded();
+        let (meta_tx, meta_rx) = mpsc::unbounded();
+        let listener = Listener(tx);
+        let config = term::Config {
+            scrolling_history: 10_000,
+            ..Default::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+        let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
+        let device = machine
+            .as_deref()
+            .map(crate::remote::name_of)
+            .unwrap_or_else(crate::remote::this_name);
+        crate::agl_bridge::runtime().spawn(run_mux(
+            machine,
+            device,
+            session_id,
+            cwd,
+            restart,
+            size,
+            term.clone(),
+            listener,
+            meta_tx,
+            from_view,
+        ));
+        Ok(Self::build_with_meta(term, Link::Remote(to_remote), size, rx, Some(meta_rx), cx))
+    }
+
     fn build(
         term: Arc<FairMutex<Term<Listener>>>,
         link: Link,
         size: TermSize,
+        rx: mpsc::UnboundedReceiver<TermEvent>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        Self::build_with_meta(term, link, size, rx, None, cx)
+    }
+
+    fn build_with_meta(
+        term: Arc<FairMutex<Term<Listener>>>,
+        link: Link,
+        size: TermSize,
         mut rx: mpsc::UnboundedReceiver<TermEvent>,
+        meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
+            if let Some(mut meta_rx) = meta_rx {
+                cx.spawn(async move |this, cx| {
+                    while let Some(mut meta) = meta_rx.next().await {
+                        while let Ok(newer) = meta_rx.try_recv() {
+                            meta = newer;
+                        }
+                        if this
+                            .update(cx, |this: &mut Self, cx| {
+                                if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
+                                    let next: SharedString = title.to_string().into();
+                                    if this.title != next {
+                                        this.title = next.clone();
+                                        cx.emit(TerminalTitleChanged(next));
+                                    }
+                                }
+                                cx.emit(TerminalMetaChanged(meta));
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+
             let events_task = cx.spawn(async move |this, cx| {
                 while let Some(event) = rx.next().await {
                     // Coalesce bursts of output into a single repaint.
@@ -321,10 +418,26 @@ impl TerminalView {
         })
     }
 
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
     fn handle_event(&mut self, event: TermEvent, cx: &mut Context<Self>) {
         match event {
-            TermEvent::Title(title) => self.title = title.into(),
-            TermEvent::ResetTitle => self.title = shell_name().into(),
+            TermEvent::Title(title) => {
+                let next: SharedString = title.into();
+                if self.title != next {
+                    self.title = next.clone();
+                    cx.emit(TerminalTitleChanged(next));
+                }
+            }
+            TermEvent::ResetTitle => {
+                let next: SharedString = shell_name().into();
+                if self.title != next {
+                    self.title = next.clone();
+                    cx.emit(TerminalTitleChanged(next));
+                }
+            }
             TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
             TermEvent::ClipboardStore(_, text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
@@ -711,6 +824,205 @@ async fn run_remote(
         }
     }
     listener.send_event(TermEvent::Exit);
+}
+
+/// Attach to a persistent multiplexer session on `codeany.pty`, replaying its
+/// buffered scrollback, streaming live output + structured metadata, and
+/// automatically reconnecting across network switches or sleep/wake cycles.
+#[allow(clippy::too_many_arguments)]
+async fn run_mux(
+    machine: Option<String>,
+    device: String,
+    session_id: String,
+    cwd: Option<PathBuf>,
+    mut restart: bool,
+    size: TermSize,
+    term: Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    meta_tx: mpsc::UnboundedSender<crate::pty_host::MuxMeta>,
+    mut from_view: tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
+) {
+    use crate::i18n::{t, tf};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    let mut parser: Processor = Processor::new();
+    let mut print = |term: &FairMutex<Term<Listener>>, bytes: &[u8]| {
+        if parser.sync_timeout().sync_timeout().is_some_and(|at| at <= std::time::Instant::now()) {
+            parser.stop_sync(&mut *term.lock());
+        }
+        parser.advance(&mut *term.lock(), bytes);
+        listener.send_event(TermEvent::Wakeup);
+    };
+    let refused = |err: String| {
+        let mut text = tf(
+            "Could not open a terminal on {device}: {err}",
+            &[("device", device.clone()), ("err", err.clone())],
+        );
+        if err.contains("unknown service") {
+            text.push_str("\r\n");
+            text.push_str(t("Update CodeAny on that device to use its terminal here."));
+        }
+        text.replace('\n', "\r\n").replace("\r\r\n", "\r\n")
+    };
+
+    let mut cols = size.columns as u16;
+    let mut rows = size.lines as u16;
+    let mut attached_once = false;
+    let mut legacy_open = false;
+    let mut backoff_ms: u64 = 400;
+
+    loop {
+        let opened = async {
+            let ws = crate::agl_bridge::open(machine.as_deref(), crate::pty_host::SERVICE).await?;
+            let (mut sink, mut stream) = ws.split();
+            let req = if legacy_open {
+                json!({ "open": { "cwd": cwd, "cols": cols, "rows": rows } })
+            } else {
+                json!({
+                    "attach": {
+                        "id": session_id,
+                        "cwd": cwd,
+                        "cols": cols,
+                        "rows": rows,
+                        "restart": restart,
+                    }
+                })
+            };
+            sink.send(Message::Text(req.to_string().into())).await?;
+            anyhow::Ok((sink, stream.next().await, stream))
+        };
+
+        let (mut sink, mut stream) = match tokio::time::timeout(Duration::from_secs(20), opened).await {
+            Ok(Ok((sink, Some(Ok(Message::Text(reply))), stream))) => {
+                let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
+                if let Some(err) = reply["error"].as_str() {
+                    // Older remote `codeany serve` only knows `open`, not `attach`:
+                    // fall back transparently once.
+                    if !legacy_open && err.contains("unknown request") {
+                        legacy_open = true;
+                        continue;
+                    }
+                    if !attached_once {
+                        print(&term, refused(err.to_string()).as_bytes());
+                        listener.send_event(TermEvent::Exit);
+                        return;
+                    }
+                    // Transient error during reconnect: retry with backoff.
+                    if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+                        return;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(5_000);
+                    continue;
+                }
+                if attached_once && !legacy_open {
+                    // Clear the screen cleanly before the daemon replays its scrollback.
+                    print(&term, b"\x1bc");
+                }
+                if let Ok(meta) = serde_json::from_value::<crate::pty_host::MuxMeta>(reply["meta"].clone()) {
+                    let _ = meta_tx.unbounded_send(meta);
+                }
+                attached_once = true;
+                restart = false;
+                backoff_ms = 400;
+                (sink, stream)
+            }
+            other => {
+                if !attached_once {
+                    let err = match other {
+                        Ok(Err(err)) => format!("{err:#}"),
+                        Err(_) => t("that device did not answer").to_string(),
+                        Ok(Ok(_)) => t("the connection closed").to_string(),
+                    };
+                    print(&term, refused(err).as_bytes());
+                    listener.send_event(TermEvent::Exit);
+                    return;
+                }
+                if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+                    return;
+                }
+                backoff_ms = (backoff_ms * 2).min(5_000);
+                continue;
+            }
+        };
+
+        let mut shell_exited = false;
+        loop {
+            tokio::select! {
+                message = stream.next() => match message {
+                    Some(Ok(Message::Binary(bytes))) => print(&term, &bytes),
+                    Some(Ok(Message::Text(text))) => {
+                        let msg: Value = serde_json::from_str(&text).unwrap_or_default();
+                        if msg["exit"].as_bool() == Some(true) {
+                            shell_exited = true;
+                            break;
+                        }
+                        if msg["meta"].is_object() {
+                            if let Ok(meta) = serde_json::from_value::<crate::pty_host::MuxMeta>(msg["meta"].clone()) {
+                                let _ = meta_tx.unbounded_send(meta);
+                            }
+                        }
+                    }
+                    // Transport drop: break inner loop to auto-reconnect!
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+                message = from_view.recv() => {
+                    let message = match message {
+                        Some(RemoteMsg::Input(bytes)) => Message::Binary(bytes.into()),
+                        Some(RemoteMsg::Resize { cols: c, rows: r }) => {
+                            cols = c;
+                            rows = r;
+                            Message::Text(json!({ "resize": { "cols": c, "rows": r } }).to_string().into())
+                        }
+                        // The view closed: detach cleanly while the daemon keeps the session alive.
+                        None => {
+                            let _ = sink.close().await;
+                            return;
+                        }
+                    };
+                    if sink.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if shell_exited || legacy_open {
+            listener.send_event(TermEvent::Exit);
+            return;
+        }
+        // Connection dropped while shell is still alive on daemon/VPS: auto-reconnect!
+        if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+            return;
+        }
+        backoff_ms = (backoff_ms * 2).min(5_000);
+    }
+}
+
+/// Sleep `delay_ms` before re-attaching while still tracking resize events and
+/// exiting immediately if the view is closed.
+async fn wait_for_reconnect(
+    from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
+    cols: &mut u16,
+    rows: &mut u16,
+    delay_ms: u64,
+) -> bool {
+    let sleep = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return true,
+            msg = from_view.recv() => match msg {
+                Some(RemoteMsg::Resize { cols: c, rows: r }) => {
+                    *cols = c;
+                    *rows = r;
+                }
+                Some(RemoteMsg::Input(_)) => {}
+                None => return false,
+            }
+        }
+    }
 }
 
 impl Render for TerminalView {

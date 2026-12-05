@@ -1,0 +1,895 @@
+//! Header multi-tab strip and card-based recursive split-pane terminal canvas.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon,
+    button::{Button, ButtonVariants as _},
+    input::Input,
+    menu::ContextMenuExt as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::{
+    i18n::t,
+    style::{
+        AppButtonStyle as _, chrome_button, layout,
+        size::{TAB_ACTION_ICON, TEXT},
+    },
+};
+
+use super::{
+    SplitDividerDrag, TerminalWorkspace,
+    model::{PaneNode, SplitAxis, TerminalPage, WorkspaceTerminals},
+};
+
+const SPLIT_GAP: Pixels = px(8.);
+const PANE_CARD_RADIUS: Pixels = px(10.);
+const PANE_HEADER_HEIGHT: Pixels = px(36.);
+
+impl TerminalWorkspace {
+    /// Browser-style multi-tab strip for the active terminal page: tab icons,
+    /// inline rename, context menu, and `+` new tab button.
+    pub fn render_header_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        const RADIUS: Pixels = px(8.);
+        const RULE_HEIGHT: Pixels = px(14.);
+        let theme = cx.theme().clone();
+
+        let Some(page) = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .cloned()
+        else {
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(Self::header_drag_region("terminal-empty-drag"))
+                .into_any_element();
+        };
+
+        let active = page.active_tab.min(page.tabs.len().saturating_sub(1));
+        let count = page.tabs.len();
+        let page_id = page.id.clone();
+
+        let tabs_strip = div()
+            .id("terminal-tabs")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(layout::SPACE_2)
+            .children(page.tabs.iter().enumerate().map(|(ix, tab)| {
+                let selected = ix == active;
+                let rule = ix + 1 < count && !selected && ix + 1 != active;
+                let tab_id = tab.id.clone();
+                let title = self.tab_display_title(tab);
+                let pane_ids = tab.root.leaf_ids();
+                let is_renaming = self
+                    .renaming_tab
+                    .as_ref()
+                    .is_some_and(|(rp, rt, _)| rp == &page_id && rt == &tab_id);
+                let has_waiting = pane_ids
+                    .iter()
+                    .any(|pid| self.pane_status_kind(pid) == Some("waiting"));
+                let has_working = pane_ids
+                    .iter()
+                    .any(|pid| self.pane_status_kind(pid) == Some("working"));
+
+                let tab_icon = self.render_tab_icon_cluster(
+                    &pane_ids,
+                    &tab.focused_pane,
+                    selected,
+                    has_waiting,
+                    has_working,
+                    cx,
+                );
+
+                let ws_weak = cx.entity().downgrade();
+                let page_id_click = page_id.clone();
+                let tab_id_click = tab_id.clone();
+                let title_click = title.to_string();
+
+                div()
+                    .id(("terminal-tab", ix))
+                    .group("terminal-tab")
+                    .relative()
+                    .w(px(210.))
+                    .flex_shrink(1.)
+                    .min_w(px(64.))
+                    .h(layout::CONTROL)
+                    .pl_2p5()
+                    .pr_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(RADIUS)
+                    .text_size(TEXT)
+                    .cursor_pointer()
+                    .map(|this| {
+                        if selected {
+                            this.bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_color(theme.foreground)
+                        } else {
+                            this.text_color(theme.muted_foreground)
+                                .hover(|this| this.bg(theme.list_hover).text_color(theme.foreground))
+                        }
+                    })
+                    .child(tab_icon)
+                    .child(if is_renaming {
+                        if let Some((_, _, input)) = &self.renaming_tab {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.finish_tab_rename(false, cx);
+                                    }
+                                }))
+                                .child(gpui_kit::component::Sizable::small(
+                                    Input::new(input).text_size(TEXT),
+                                ))
+                                .into_any_element()
+                        } else {
+                            div().flex_1().into_any_element()
+                        }
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(title.clone())
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .id(("terminal-tab-close", ix))
+                            .size(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .text_color(theme.muted_foreground)
+                            .hover(|this| {
+                                this.bg(theme.foreground.opacity(0.1))
+                                    .text_color(theme.foreground)
+                            })
+                            .child(Icon::new(IconName::X).size(TAB_ACTION_ICON))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(Some(ix), window, cx);
+                            })),
+                    )
+                    .when(rule, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .right(px(-3.))
+                                .top((layout::CONTROL - RULE_HEIGHT) / 2.)
+                                .w(px(1.))
+                                .h(RULE_HEIGHT)
+                                .bg(theme.border),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() == 2 {
+                            this.start_tab_rename(
+                                page_id_click.clone(),
+                                tab_id_click.clone(),
+                                title_click.clone(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.select_tab(ix, window, cx);
+                        }
+                    }))
+                    .context_menu({
+                        let page_id = page_id.clone();
+                        let tab_id = tab_id.clone();
+                        let title = title.to_string();
+                        move |menu, _, _| {
+                            let ws1 = ws_weak.clone();
+                            let ws2 = ws_weak.clone();
+                            let ws3 = ws_weak.clone();
+                            let ws4 = ws_weak.clone();
+                            let ws5 = ws_weak.clone();
+                            let ws6 = ws_weak.clone();
+                            let p1 = page_id.clone();
+                            let t1 = tab_id.clone();
+                            let title1 = title.clone();
+                            menu.item(crate::style::menu_item(t("Rename")).on_click(move |_, window, cx| {
+                                let _ = ws1.update(cx, |this, cx| {
+                                    this.start_tab_rename(p1.clone(), t1.clone(), title1.clone(), window, cx);
+                                });
+                            }))
+                            .item(crate::style::menu_item(t("Duplicate Tab")).on_click(move |_, window, cx| {
+                                let _ = ws2.update(cx, |this, cx| {
+                                    this.duplicate_tab(ix, window, cx);
+                                });
+                            }))
+                            .separator()
+                            .item(crate::style::menu_item(t("Close Tab")).on_click(move |_, window, cx| {
+                                let _ = ws3.update(cx, |this, cx| {
+                                    this.close_tab(Some(ix), window, cx);
+                                });
+                            }))
+                            .item(
+                                crate::style::menu_item(t("Close Other Tabs"))
+                                    .disabled(count < 2)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = ws4.update(cx, |this, cx| {
+                                            this.close_other_tabs(ix, window, cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                crate::style::menu_item(t("Close Tabs to the Right"))
+                                    .disabled(ix + 1 >= count)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = ws5.update(cx, |this, cx| {
+                                            this.close_tabs_to_right(ix, window, cx);
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(crate::style::menu_item(t("Reopen Closed Tab")).on_click(move |_, window, cx| {
+                                let _ = ws6.update(cx, |this, cx| {
+                                    this.reopen_tab(window, cx);
+                                });
+                            }))
+                        }
+                    })
+            }))
+            .child(
+                div()
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .pl_1()
+                    .child(
+                        chrome_button("new-terminal-tab")
+                            .text_color(theme.muted_foreground)
+                            .child(Icon::new(IconName::Plus).size(TAB_ACTION_ICON))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_tab(window, cx);
+                            }))
+                            .app_tooltip(t("New Tab (⌘T)")),
+                    ),
+            )
+            .child(Self::header_drag_region("terminal-tabs-drag"));
+
+        tabs_strip.into_any_element()
+    }
+
+    fn render_tab_icon_cluster(
+        &self,
+        pane_ids: &[String],
+        focused_pane: &str,
+        selected: bool,
+        has_waiting: bool,
+        has_working: bool,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let dot_color = if has_waiting {
+            Some(theme.warning)
+        } else if has_working {
+            Some(theme.success)
+        } else {
+            None
+        };
+
+        // Focused pane determines primary icon; if focused on a plain shell, show
+        // the clean toolbar terminal icon rather than another pane's agent.
+        let focused_agent = self.pane_agent(focused_pane);
+        let Some(first_agent) = focused_agent else {
+            return div()
+                .relative()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    crate::icons::terminal()
+                        .size(px(15.))
+                        .text_color(theme.muted_foreground),
+                )
+                .when_some(dot_color, |d, color| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(-1.))
+                            .right(px(-2.))
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                })
+                .into_any_element();
+        };
+
+        let mut agents: Vec<String> = vec![first_agent];
+        for id in pane_ids {
+            if id != focused_pane && agents.len() < 3 {
+                if let Some(a) = self.pane_agent(id) {
+                    if !agents.contains(&a) {
+                        agents.push(a);
+                    }
+                }
+            }
+        }
+
+        if agents.len() == 1 {
+            let icon = crate::agent_icons::agent_icon(&agents[0], px(15.), cx);
+            return div()
+                .relative()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(icon)
+                .when_some(dot_color, |d, color| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(-1.))
+                            .right(px(-2.))
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let tile = px(18.);
+        let step = px(9.);
+        let total_w = tile + step * (agents.len().saturating_sub(1) as f32);
+        let tile_bg = if selected { theme.background } else { theme.tab_bar };
+
+        div()
+            .relative()
+            .flex_none()
+            .w(total_w)
+            .h(tile)
+            .children(agents.iter().enumerate().rev().map(|(i, agent)| {
+                let glyph = crate::agent_icons::agent_icon(agent, px(13.), cx);
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(step * i as f32)
+                    .size(tile)
+                    .rounded(px(5.))
+                    .bg(tile_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(glyph)
+            }))
+            .when_some(dot_color, |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(-1.))
+                        .right(px(-1.))
+                        .size(px(5.5))
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(crate) fn render_pane_glyph(
+        &self,
+        pane_id: &str,
+        size: Pixels,
+        cx: &App,
+    ) -> AnyElement {
+        if let Some(agent) = self.pane_agent(pane_id) {
+            return crate::agent_icons::agent_icon(&agent, size, cx);
+        }
+        let theme = cx.theme();
+        crate::icons::terminal()
+            .size(size)
+            .text_color(theme.muted_foreground)
+            .into_any_element()
+    }
+
+    /// Main terminal area: Rex-style rounded pane cards separated by soft
+    /// drag-to-resize gutters.
+    pub fn render_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        self.ensure_active_tab_panes_spawned(cx);
+
+        let active_tab = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .and_then(TerminalPage::active_tab)
+            .cloned();
+
+        let Some(tab) = active_tab else {
+            return self.render_empty_state(cx);
+        };
+
+        let pane_count = tab.root.leaf_count();
+        let focused_pane = tab.focused_pane.clone();
+        let zoomed_pane = tab.zoomed_pane.clone();
+
+        let body = if let Some(zoomed_id) = zoomed_pane.as_deref() {
+            self.render_leaf_pane(zoomed_id, true, pane_count > 1, true, window, cx)
+        } else {
+            self.render_pane_node(&tab.root, &focused_pane, pane_count > 1, window, cx)
+        };
+
+        div()
+            .id("terminal-canvas")
+            .size_full()
+            .p(SPLIT_GAP)
+            .bg(theme.tab_bar)
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDividerDrag>, _, cx| {
+                let drag = event.drag(cx).clone();
+                this.resize_split_at(&drag.split_id, drag.axis, event.event.position, cx);
+            }))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        div()
+            .size_full()
+            .bg(theme.tab_bar)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                crate::icons::terminal()
+                    .size(px(28.))
+                    .text_color(theme.muted_foreground.opacity(0.6)),
+            )
+            .child(
+                div()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t("No terminal pages yet")),
+            )
+            .child(
+                Button::new("terminal-empty-new-page")
+                    .primary()
+                    .app_label(t("New Page"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.create_page(None, None, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_pane_node(
+        &self,
+        node: &PaneNode,
+        focused_pane: &str,
+        is_split: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf { id, .. } => {
+                let is_focused = id == focused_pane;
+                self.render_leaf_pane(id, is_focused, is_split, false, window, cx)
+            }
+            PaneNode::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let theme = cx.theme().clone();
+                let split_id = id.clone();
+                let split_bounds = self.split_bounds.clone();
+                let ratio = ratio.clamp(super::model::MIN_SPLIT_RATIO, super::model::MAX_SPLIT_RATIO);
+
+                let first_el = self.render_pane_node(first, focused_pane, is_split, window, cx);
+                let second_el = self.render_pane_node(second, focused_pane, is_split, window, cx);
+
+                let drag_info = SplitDividerDrag {
+                    split_id: split_id.clone(),
+                    axis: *axis,
+                };
+                let reset_id = split_id.clone();
+
+                // Soft gap gutter between pane cards; shows a crisp pill on hover.
+                let divider = match axis {
+                    SplitAxis::Horizontal => div()
+                        .id(SharedString::from(format!("split-gutter-{split_id}")))
+                        .group("split-gutter")
+                        .flex_none()
+                        .w(SPLIT_GAP)
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if event.click_count == 2 {
+                                cx.stop_propagation();
+                                this.reset_split_ratio(&reset_id, cx);
+                            }
+                        }))
+                        .on_drag(drag_info, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h(px(36.))
+                                .rounded_full()
+                                .bg(gpui_kit::transparent_black())
+                                .group_hover("split-gutter", |d| d.bg(theme.primary.opacity(0.45))),
+                        ),
+                    SplitAxis::Vertical => div()
+                        .id(SharedString::from(format!("split-gutter-{split_id}")))
+                        .group("split-gutter")
+                        .flex_none()
+                        .h(SPLIT_GAP)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if event.click_count == 2 {
+                                cx.stop_propagation();
+                                this.reset_split_ratio(&reset_id, cx);
+                            }
+                        }))
+                        .on_drag(drag_info, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .child(
+                            div()
+                                .h(px(3.))
+                                .w(px(36.))
+                                .rounded_full()
+                                .bg(gpui_kit::transparent_black())
+                                .group_hover("split-gutter", |d| d.bg(theme.primary.opacity(0.45))),
+                        ),
+                };
+
+                let (first_box, second_box) = match axis {
+                    SplitAxis::Horizontal => (
+                        div()
+                            .h_full()
+                            .min_w_0()
+                            .flex_grow(ratio)
+                            .flex_shrink(1.)
+                            .flex_basis(px(0.))
+                            .overflow_hidden()
+                            .child(first_el),
+                        div()
+                            .h_full()
+                            .min_w_0()
+                            .flex_grow(1.0 - ratio)
+                            .flex_shrink(1.)
+                            .flex_basis(px(0.))
+                            .overflow_hidden()
+                            .child(second_el),
+                    ),
+                    SplitAxis::Vertical => (
+                        div()
+                            .w_full()
+                            .min_h_0()
+                            .flex_grow(ratio)
+                            .flex_shrink(1.)
+                            .flex_basis(px(0.))
+                            .overflow_hidden()
+                            .child(first_el),
+                        div()
+                            .w_full()
+                            .min_h_0()
+                            .flex_grow(1.0 - ratio)
+                            .flex_shrink(1.)
+                            .flex_basis(px(0.))
+                            .overflow_hidden()
+                            .child(second_el),
+                    ),
+                };
+
+                let measure_id = split_id.clone();
+                let measure = canvas(
+                    move |bounds, _, _| {
+                        split_bounds.borrow_mut().insert(measure_id.clone(), bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0();
+
+                div()
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .when(*axis == SplitAxis::Vertical, |d| d.flex_col())
+                    .child(measure)
+                    .child(first_box)
+                    .child(divider)
+                    .child(second_box)
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_leaf_pane(
+        &self,
+        pane_id: &str,
+        is_focused: bool,
+        is_split: bool,
+        zoomed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let live = self.panes.get(pane_id);
+        let fallback = super::model::default_shell_name();
+        let title = self.pane_title(pane_id, &fallback);
+        let exited = live.is_some_and(|p| p.exited);
+        let status_text = live.and_then(|p| p.status.clone());
+        let status_kind = live.and_then(|p| p.status_kind.clone());
+        let term_focused = live
+            .and_then(|p| p.terminal.as_ref().ok())
+            .is_some_and(|t| t.read(cx).focus_handle(cx).is_focused(window));
+        let active_visual = is_focused || term_focused;
+        let group_name: SharedString = format!("pane-card-{pane_id}").into();
+
+        let click_pane_id = pane_id.to_string();
+        let pane_action = |suffix: &str, icon: IconName| {
+            Button::new(SharedString::from(format!("pane-{pane_id}-{suffix}")))
+                .ghost()
+                .w(px(22.))
+                .h(px(22.))
+                .p_0()
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(icon).size(px(13.)))
+        };
+
+        let status_pill = status_text.or_else(|| {
+            status_kind.as_deref().map(|k| match k {
+                "working" => t("Working").to_string(),
+                "waiting" => t("Waiting").to_string(),
+                "done" => t("Done").to_string(),
+                "error" => t("Error").to_string(),
+                other => other.to_string(),
+            })
+        }).map(|label| {
+            let color = match status_kind.as_deref() {
+                Some("waiting") => theme.warning,
+                Some("done") => theme.success,
+                Some("error") => theme.danger,
+                _ => theme.primary,
+            };
+            div()
+                .flex_none()
+                .px_1p5()
+                .py(px(1.))
+                .rounded_full()
+                .bg(color.opacity(0.14))
+                .text_xs()
+                .text_color(color)
+                .child(label)
+        });
+
+        let split_r_id = pane_id.to_string();
+        let split_d_id = pane_id.to_string();
+        let dup_id = pane_id.to_string();
+        let zoom_id = pane_id.to_string();
+        let restart_id = pane_id.to_string();
+        let close_id = pane_id.to_string();
+
+        // Rex-style clean card header: subtle muted action buttons always visible
+        // on the top-right (matching reference screenshot), brightening on hover.
+        let actions_bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .opacity(if active_visual || exited { 0.85 } else { 0.5 })
+            .group_hover(group_name.clone(), |d| d.opacity(1.0))
+            .when(exited, |bar| {
+                bar.child(
+                    pane_action("restart", IconName::RotateCw)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.restart_pane(&restart_id, window, cx);
+                        }))
+                        .app_tooltip(t("Restart shell")),
+                )
+            })
+            .child(
+                pane_action("split-r", IconName::Columns2)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.split_specific_pane(&split_r_id, SplitAxis::Horizontal, window, cx);
+                    }))
+                    .app_tooltip(t("Split Right (⌘D)")),
+            )
+            .child(
+                pane_action("split-d", IconName::Rows2)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.split_specific_pane(&split_d_id, SplitAxis::Vertical, window, cx);
+                    }))
+                    .app_tooltip(t("Split Down (⇧⌘D)")),
+            )
+            .child(
+                pane_action("dup", IconName::Copy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.split_specific_pane(&dup_id, SplitAxis::Horizontal, window, cx);
+                    }))
+                    .app_tooltip(t("Duplicate Pane")),
+            )
+            .when(is_split || zoomed, |bar| {
+                bar.child(
+                    pane_action(
+                        "zoom",
+                        if zoomed {
+                            IconName::Minimize
+                        } else {
+                            IconName::Maximize
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_zoom_specific_pane(&zoom_id, window, cx);
+                    }))
+                    .app_tooltip(if zoomed {
+                        t("Restore Pane (⇧⌘↩)")
+                    } else {
+                        t("Zoom Pane (⇧⌘↩)")
+                    }),
+                )
+            })
+            .child(
+                pane_action("close", IconName::X)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_pane(&close_id, window, cx);
+                    }))
+                    .app_tooltip(t("Close Pane (⌘W)")),
+            );
+
+        let glyph = self.render_pane_glyph(pane_id, px(16.), cx);
+
+        let header = div()
+            .h(PANE_HEADER_HEIGHT)
+            .flex_none()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border.opacity(0.55))
+            .child(glyph)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(TEXT)
+                    .when(active_visual, |d| d.font_weight(FontWeight::MEDIUM))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(if active_visual {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(title),
+            )
+            .children(status_pill)
+            .when(zoomed, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.14))
+                        .text_xs()
+                        .text_color(theme.primary)
+                        .child(t("Zoomed")),
+                )
+            })
+            .child(actions_bar);
+
+        let body: AnyElement = match live.map(|p| &p.terminal) {
+            Some(Ok(term)) => div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .px_1()
+                .pb_1()
+                .child(term.clone())
+                .into_any_element(),
+            Some(Err(err)) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_4()
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(err.clone())
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .bg(theme.background)
+                .into_any_element(),
+        };
+
+        div()
+            .id(SharedString::from(format!("terminal-pane-{pane_id}")))
+            .group(group_name)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .rounded(PANE_CARD_RADIUS)
+            .overflow_hidden()
+            .border_1()
+            .border_color(if active_visual && is_split {
+                theme.foreground.opacity(0.22)
+            } else {
+                theme.border.opacity(0.85)
+            })
+            .bg(theme.background)
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                this.set_focused_pane(&click_pane_id, window, cx);
+            }))
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn header_drag_region(id: &'static str) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex_1()
+            .h_full()
+            .when(cfg!(target_os = "windows"), |this| {
+                this.min_w(px(32.))
+                    .window_control_area(WindowControlArea::Drag)
+            })
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    if cfg!(target_os = "linux") {
+                        window.zoom_window();
+                    } else {
+                        window.titlebar_double_click();
+                    }
+                } else {
+                    window.start_window_move();
+                }
+            })
+    }
+}

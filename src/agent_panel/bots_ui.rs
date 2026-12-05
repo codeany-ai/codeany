@@ -410,8 +410,15 @@ impl AgentPanel {
         entries
     }
 
-    /// The Bots tab of the sidebar.
-    pub(crate) fn render_bots_section(&self, list: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The Bots section of the sidebar (standalone tab or collapsible section in unified List layout).
+    pub(crate) fn render_bots_section(
+        &self,
+        list: Stateful<Div>,
+        collapsible: bool,
+        collapsed: bool,
+        top_gap: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         if !self.workspace_has_bots() {
             return list;
         }
@@ -422,6 +429,7 @@ impl AgentPanel {
         let header = div()
             .id("bots-section-row")
             .flex_none()
+            .when(top_gap, |d| d.mt(layout::SPACE_3))
             .h(layout::SIDEBAR_NAV_ROW)
             .flex()
             .items_center()
@@ -433,8 +441,27 @@ impl AgentPanel {
                     .h_full()
                     .flex()
                     .items_center()
+                    .gap(layout::SPACE_1)
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
+                    .when(collapsible, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.text_color(theme.foreground))
+                            .child(
+                                Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(px(12.)),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.collapsed_sections.insert(super::SidebarTab::Bots) {
+                                    this.collapsed_sections.remove(&super::SidebarTab::Bots);
+                                }
+                                cx.notify();
+                            }))
+                    })
                     .child(t("Bots")),
             )
             .child(
@@ -459,6 +486,9 @@ impl AgentPanel {
                     ),
             );
         let mut list = list.child(header);
+        if collapsed {
+            return list;
+        }
         let entries = self.bot_entries();
         if entries.is_empty() {
             return list.child(
@@ -484,7 +514,9 @@ impl AgentPanel {
         let panel = cx.entity().downgrade();
         let s = self.s();
         // A chat is marked while it, or a thread of its bots' work, is shown.
-        let shown = self.active.and_then(|id| s.thread(id)).map(|t| t.member_of.unwrap_or(t.id));
+        let shown = (self.sidebar_tab() != super::SidebarTab::Terminal)
+            .then(|| self.active.and_then(|id| s.thread(id)).map(|t| t.member_of.unwrap_or(t.id)))
+            .flatten();
         let (key, face, title, subtitle, active, busy, unread): (SharedString, AnyElement, String, Option<String>, bool, bool, bool) =
             match &entry {
                 BotEntry::Bot(bot, chat, preview, _) => (

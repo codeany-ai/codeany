@@ -708,6 +708,7 @@ macro_rules! preference_fields {
             last_project,
             tab,
             sidebar_tabs,
+            sidebar_layout,
             theme,
             typography,
             machine,
@@ -1477,11 +1478,12 @@ mod tests {
         store.threads.push(t);
         set_preferences(
             &mut store,
-            &json!({"theme":"daylight","sidebar_tabs":{"projects":false,"chats":false,"bots":false},"threads":[],"tasks":[]}),
+            &json!({"theme":"daylight","sidebar_tabs":{"projects":false,"chats":false,"bots":false,"terminal":false},"sidebar_layout":"left","threads":[],"tasks":[]}),
         )
         .unwrap();
         assert_eq!(store.theme.as_deref(), Some("daylight"));
-        assert!(store.sidebar_tabs.projects && !store.sidebar_tabs.chats && !store.sidebar_tabs.bots);
+        assert!(store.sidebar_tabs.projects && !store.sidebar_tabs.chats && !store.sidebar_tabs.bots && !store.sidebar_tabs.terminal);
+        assert_eq!(store.sidebar_layout, crate::threads::SidebarLayout::Left);
         assert_eq!(store.threads.len(), 1);
         let fields = preferences(&store);
         assert!(fields.get("threads").is_none());

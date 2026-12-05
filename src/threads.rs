@@ -1348,6 +1348,19 @@ fn default_true() -> bool {
     true
 }
 
+/// How the Agent sidebar arranges its navigation tabs and content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarLayout {
+    /// Tabbar in a pill at the bottom of the sidebar (default).
+    #[default]
+    Bottom,
+    /// Vertical icon rail on the left edge of the sidebar.
+    Left,
+    /// No tabbar: show all enabled sections together in a single list.
+    List,
+}
+
 /// Which sections appear in the Agent sidebar's bottom tabbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebarTabs {
@@ -1357,6 +1370,8 @@ pub struct SidebarTabs {
     pub chats: bool,
     #[serde(default = "default_true")]
     pub bots: bool,
+    #[serde(default = "default_true")]
+    pub terminal: bool,
 }
 
 impl Default for SidebarTabs {
@@ -1365,20 +1380,24 @@ impl Default for SidebarTabs {
             projects: true,
             chats: true,
             bots: true,
+            terminal: true,
         }
     }
 }
 
 impl SidebarTabs {
     pub fn normalized(mut self) -> Self {
-        if !self.projects && !self.chats && !self.bots {
+        if !self.projects && !self.chats && !self.bots && !self.terminal {
             self.projects = true;
         }
         self
     }
 
     pub fn enabled_count(self) -> usize {
-        usize::from(self.projects) + usize::from(self.chats) + usize::from(self.bots)
+        usize::from(self.projects)
+            + usize::from(self.chats)
+            + usize::from(self.bots)
+            + usize::from(self.terminal)
     }
 }
 
@@ -1429,6 +1448,9 @@ pub struct Store {
     /// Which sidebar tabs (Projects, Chats, Bots) are shown.
     #[serde(default)]
     pub sidebar_tabs: SidebarTabs,
+    /// Where the sidebar tabbar is placed, or whether sections stack in one list.
+    #[serde(default)]
+    pub sidebar_layout: SidebarLayout,
     /// The interface language's tag, or `None` to follow the system.
     #[serde(default)]
     pub language: Option<String>,
@@ -1704,6 +1726,7 @@ impl Default for Store {
             machine: None,
             tabs: Vec::new(),
             sidebar_tabs: SidebarTabs::default(),
+            sidebar_layout: SidebarLayout::default(),
             language: None,
             flat_project_threads: false,
             project_sort: ProjectSort::default(),
@@ -1834,6 +1857,7 @@ impl Store {
                 last_project: db.setting("last_project").flatten(),
                 tab: db.setting("sidebar_tab").flatten(),
                 sidebar_tabs: db.setting::<SidebarTabs>("sidebar_tabs").unwrap_or_default().normalized(),
+                sidebar_layout: db.setting("sidebar_layout").unwrap_or_default(),
                 theme: db.setting("theme").flatten(),
                 typography: db.setting("typography").unwrap_or_default(),
                 threads: db.load_threads(),
@@ -2022,6 +2046,7 @@ impl Store {
         db.set_setting("last_project", &self.last_project);
         db.set_setting("sidebar_tab", &self.tab);
         db.set_setting("sidebar_tabs", &self.sidebar_tabs);
+        db.set_setting("sidebar_layout", &self.sidebar_layout);
         db.set_setting("theme", &self.theme);
         db.set_setting("typography", &self.typography);
         db.set_setting("machine", &self.machine);
