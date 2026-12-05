@@ -19,7 +19,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Editor, EditorState, InputEvent},
-    menu::DropdownMenu as _,
+    menu::{ContextMenuExt as _, DropdownMenu as _},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,6 +28,7 @@ use gpui_webview::WebView;
 use super::{Extension, Host, Manifest, Request, Surface, SurfaceContext, SurfaceView, empty_state};
 use crate::{
     i18n::{t, tf},
+    image_clipboard::copy_image_menu,
     style::{
         AppButtonStyle as _, layout,
         size::TEXT,
@@ -1113,6 +1114,7 @@ impl PreviewSurface {
             .bg(theme.secondary.opacity(0.25))
             .child(
                 div()
+                    .id("preview-image")
                     .max_w_full()
                     .max_h_full()
                     .rounded(layout::RADIUS)
@@ -1120,7 +1122,8 @@ impl PreviewSurface {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
-                    .child(img(display_path.to_path_buf()).max_w_full().max_h_full().object_fit(ObjectFit::Contain)),
+                    .child(img(display_path.to_path_buf()).max_w_full().max_h_full().object_fit(ObjectFit::Contain))
+                    .context_menu(copy_image_menu(display_path.to_path_buf())),
             )
             .into_any_element()
     }
