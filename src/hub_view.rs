@@ -297,6 +297,32 @@ impl Hub {
     pub fn bot_chat(&mut self, id: &str, cx: &mut Context<Self>) -> Option<u64> {
         self.ask_chat(Action::BotChat(id.into()), cx)
     }
+
+    pub fn import_cloud_bots(
+        &mut self,
+        base_url: String,
+        agents: Vec<crate::fastclaw::RemoteAgent>,
+        workspace: Option<String>,
+        device: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<crate::bots::Bot>> {
+        let result = self
+            .request(Action::ImportCloudBots { base_url, agents, workspace, device })
+            .and_then(|value| {
+                let bots: Vec<crate::bots::Bot> =
+                    serde_json::from_value(value).context("CodeAny returned invalid cloud bots")?;
+                let missing = bots
+                    .iter()
+                    .any(|b| self.shared.borrow().store.bot(&b.id).is_none());
+                if missing {
+                    let params = json!({"instance":self.instance,"since":self.revision,"deltas":true});
+                    let snapshot = crate::device_cli::desktop_call("snapshot", params)?;
+                    self.apply(serde_json::from_value(snapshot)?, cx);
+                }
+                Ok(bots)
+            });
+        Self::report(result, cx)
+    }
     pub fn save_group(
         &mut self,
         group: Group,

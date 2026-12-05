@@ -36,6 +36,7 @@ use crate::{
     git::ProjectGit,
     chat_tabs::TabSet,
     i18n::{t, tf},
+    image_clipboard::copy_image_menu,
     model_picker::{ModelPicker, ModelPickerEvent, model_display_name},
     project_avatar::{ProjectAvatar, avatar_size},
     project_dialog::{ProjectDialog, ProjectDialogEvent},
@@ -169,6 +170,9 @@ fn private_chat_selection(
     enabled: &[String],
     preferred: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
+    if thread.agent == crate::fastclaw::PROVIDER {
+        return (Some(thread.agent.clone()), thread.model.clone(), None);
+    }
     let agents = detected.unwrap_or_default();
     if agents.iter().any(|a| a.available && a.id == thread.agent) {
         return (Some(thread.agent.clone()), thread.model.clone(), thread.effort.clone());
@@ -177,6 +181,9 @@ fn private_chat_selection(
 }
 
 fn needs_private_agent_choice(thread: &Thread, offered: Option<&str>) -> bool {
+    if thread.agent == crate::fastclaw::PROVIDER {
+        return false;
+    }
     thread.is_bot_chat() && !thread.agent.is_empty() && offered != Some(thread.agent.as_str())
 }
 
@@ -208,6 +215,8 @@ pub enum AgentPanelEvent {
     ShowAgentOperation(SharedString, Entity<crate::surfaces::TerminalSurface>),
     /// Open Settings → Agents, to install or turn on an agent.
     OpenAgentSettings,
+    /// Open Settings → Integrations → Cloud Agent.
+    OpenCloudAgentSettings,
     /// Open Settings → Workspaces.
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.
@@ -1919,6 +1928,10 @@ impl AgentPanel {
     /// Pick the agent and model: for the open thread (a handoff when the
     /// agent changes), or for the next new one.
     fn choose_model(&mut self, agent: String, model: Option<String>, effort: Option<Option<String>>, cx: &mut Context<Self>) {
+        // Cloud-backed bots cannot have their model or runtime changed locally.
+        if self.active_bot().is_some_and(|b| b.is_cloud()) {
+            return;
+        }
         // The default model is the one with no explicit choice.
         let model = model.filter(|m| m != "default");
         let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
@@ -1989,6 +2002,9 @@ impl AgentPanel {
     }
 
     pub(crate) fn open_overview_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_bot().is_some_and(|b| b.is_cloud()) {
+            return false;
+        }
         let (agent, model, effort) = self.composer_selection(self.active_thread().as_deref());
         let Some(agent) = agent else {
             return false;
@@ -2006,6 +2022,9 @@ impl AgentPanel {
     /// Open the model picker for the active conversation (in the top-right
     /// overview popover for bot chats, or in the composer for normal chats).
     pub(crate) fn request_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_bot().is_some_and(|b| b.is_cloud()) {
+            return;
+        }
         if self.active_thread().as_deref().is_some_and(Thread::is_bot_chat) {
             cx.emit(AgentPanelEvent::OpenOverviewModelPicker);
         } else if self.composer_selection(self.active_thread().as_deref()).0.is_some() {
@@ -2071,6 +2090,18 @@ impl AgentPanel {
         let running = thread
             .as_ref()
             .is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty() || self.s().running.contains(&t.id));
+        if let Some(bot) = self.active_bot().filter(|b| b.is_cloud()) {
+            let label = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                Some(model) => format!("FastClaw · {model}"),
+                None => crate::i18n::t("FastClaw Cloud Agent").to_string(),
+            };
+            return BotModelState::Ready {
+                agent: crate::fastclaw::PROVIDER.to_string(),
+                label,
+                effort: None,
+                running,
+            };
+        }
         let (agent, model, effort) = self.composer_selection(thread.as_deref());
         let needs_choice = thread.as_deref().is_some_and(|t| needs_private_agent_choice(t, agent.as_deref()));
         match (&self.agents, agent) {
@@ -2145,6 +2176,9 @@ impl AgentPanel {
     }
 
     pub(crate) fn set_access(&mut self, access: &str, cx: &mut Context<Self>) {
+        if self.active_bot().is_some_and(|b| b.is_cloud()) {
+            return;
+        }
         let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
         if !private_chat {
             self.access = access.to_string();
@@ -5686,7 +5720,7 @@ impl AgentPanel {
                                     let panel = img_panel.clone();
                                     let machine = img_machine.clone();
                                     let has_pixels = is_image_path(&item.display);
-                                    div()
+                                    let thumbnail = div()
                                         .id(("tool-image", ix * 64 + n))
                                         .max_w(px(360.))
                                         .rounded(layout::RADIUS)
@@ -5716,7 +5750,12 @@ impl AgentPanel {
                                                     path: open_path.clone(),
                                                 });
                                             });
-                                        })
+                                        });
+                                    if has_pixels {
+                                        thumbnail.context_menu(copy_image_menu(item.display)).into_any_element()
+                                    } else {
+                                        thumbnail.into_any_element()
+                                    }
                                 })),
                         )
                     })
@@ -6332,6 +6371,9 @@ impl AgentPanel {
     /// in place of the project.
     pub fn work_dir(&self) -> Option<PathBuf> {
         let thread = self.active_thread().filter(|t| t.machine.is_none())?;
+        if thread.is_bot_chat() && self.active_bot().is_some_and(|b| b.is_cloud()) {
+            return None;
+        }
         if thread.is_bot_chat() || thread.is_group_chat() {
             let dir = thread.chat_workspace()?;
             let _ = std::fs::create_dir_all(&dir);
@@ -8310,6 +8352,7 @@ pub(super) fn render_attachment_items(
                             });
                         });
                     })
+                    .context_menu(copy_image_menu(item.display.clone()))
                     .into_any_element(),
             )
         }
@@ -8344,6 +8387,7 @@ pub(super) fn render_attachment_items(
                                     });
                                 });
                             })
+                            .context_menu(copy_image_menu(item.display.clone()))
                     }))
                     .into_any_element(),
             )

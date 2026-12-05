@@ -41,6 +41,18 @@ pub const PASS: &str = agc_core::PASS_TOKEN;
 
 pub use agc_core::{DispatchOrder, RoutingMode};
 
+/// Backing cloud runtime for an imported cloud agent bot (read-only locally).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAgent {
+    /// Cloud provider slug, e.g. `"fastclaw"`.
+    pub provider: String,
+    /// Remote agent identifier on the cloud provider (e.g. `"agt_..."`).
+    pub agent_id: String,
+    /// Normalized server origin this agent was imported from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bot {
     pub id: String,
@@ -71,6 +83,10 @@ pub struct Bot {
     /// The device this bot lives on; `None` when it lives here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Backing cloud agent when imported from a cloud provider (e.g. FastClaw).
+    /// Cloud bots are managed remotely and cannot be edited locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudAgent>,
     pub created_at: u64,
 }
 
@@ -89,8 +105,26 @@ impl Bot {
             folder: None,
             workspace: None,
             device: None,
+            cloud: None,
             created_at: crate::threads::now_secs(),
         }
+    }
+
+    /// True when this bot is backed by a remote cloud agent (read-only locally).
+    pub fn is_cloud(&self) -> bool {
+        self.cloud.is_some()
+    }
+
+    /// True when this bot is backed by FastClaw Cloud Agent.
+    pub fn is_fastclaw(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|c| c.provider == crate::fastclaw::PROVIDER)
+    }
+
+    /// The remote cloud agent identifier, if backed by a cloud provider.
+    pub fn cloud_agent_id(&self) -> Option<&str> {
+        self.cloud.as_ref().map(|c| c.agent_id.as_str())
     }
 
     /// The handle others mention it by.
@@ -806,7 +840,7 @@ pub fn chat_prompt(me: &Bot, earlier: &[GroupMessage], new: &[GroupMessage], fre
         })
         .collect();
     let said = said.join("\n\n");
-    if !fresh {
+    if !fresh || me.is_cloud() {
         return said;
     }
     let recap = recap(earlier, |from| (if from.is_some() { "You" } else { "User" }).to_string());

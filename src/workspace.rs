@@ -1243,6 +1243,13 @@ impl Workspace {
                 self.settings.update(cx, |settings, cx| settings.show_agents(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
+            AgentPanelEvent::OpenCloudAgentSettings => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                self.settings.update(cx, |settings, cx| settings.show_cloud_agents(cx));
+                self.open_settings(&OpenSettings, window, cx);
+            }
             AgentPanelEvent::OpenWorkspaceSettings => {
                 self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
                 self.open_settings(&OpenSettings, window, cx);
@@ -2367,13 +2374,17 @@ impl Workspace {
                     ChatTabIcon::Group(_) => t("Edit group chat…"),
                     _ => t("Rename"),
                 };
+                let tab_editable = tab.id.is_some()
+                    && !matches!(&tab.icon, ChatTabIcon::Bot { id, .. } if self.agent_panel.read(cx).is_cloud_bot(id));
                 let edit_tab = {
                     let id = tab.id;
                     let title = tab.title.clone();
                     let icon = tab.icon;
                     move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match &icon {
                         ChatTabIcon::Bot { id, .. } => {
-                            this.agent_panel.update(cx, |panel, cx| panel.open_bot_dialog(Some(id.clone()), window, cx));
+                            if !this.agent_panel.read(cx).is_cloud_bot(id) {
+                                this.agent_panel.update(cx, |panel, cx| panel.open_bot_dialog(Some(id.clone()), window, cx));
+                            }
                         }
                         ChatTabIcon::Group(id) => {
                             this.agent_panel.update(cx, |panel, cx| panel.open_group_dialog(Some(*id), window, cx));
@@ -2486,7 +2497,7 @@ impl Workspace {
                     }))
                     .context_menu({
                         let workspace = cx.entity().downgrade();
-                        let editable = tab.id.is_some();
+                        let editable = tab_editable;
                         move |menu, _, _| {
                             let (rename, close, others, right, reopen) =
                                 (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
@@ -2737,6 +2748,63 @@ impl Workspace {
         let ws = self.agent_panel.read(cx).active_bot_workspace();
         let custom_row = |id, leading, label, trailing| Self::bot_overview_row(id, leading, label, trailing, cx);
         let ellipsis = Self::bot_overview_label;
+
+        if let Some(cloud) = bot.cloud.as_ref() {
+            let bot_row = custom_row(
+                "overview-bot",
+                crate::bots::avatar(&bot.avatar, &bot.id, px(18.), cx).into_any_element(),
+                ellipsis(bot.name.clone()),
+                None,
+            );
+            let runtime_label = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                Some(model) => format!("FastClaw · {model}"),
+                None => t("FastClaw Cloud Agent").to_string(),
+            };
+            let runtime_row = custom_row(
+                "overview-bot-model",
+                Icon::new(IconName::Globe)
+                    .size(ICON)
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element(),
+                ellipsis(runtime_label),
+                None,
+            );
+            let readonly_row = custom_row(
+                "overview-bot-readonly",
+                Icon::new(IconName::Lock)
+                    .size(ICON)
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(t("Managed on FastClaw · Read-only"))
+                    .into_any_element(),
+                None,
+            );
+            let base_url = cloud.base_url.clone();
+            return Self::bot_overview_panel()
+                .child(Self::overview_workspace_row(workspace.clone(), ws.as_ref(), cx))
+                .child(bot_row)
+                .child(runtime_row)
+                .child(readonly_row)
+                .when(!base_url.is_empty(), |panel| {
+                    panel.child(
+                        div()
+                            .px(layout::SPACE_2)
+                            .pb(layout::SPACE_1)
+                            .text_size(rems(0.82))
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(base_url),
+                    )
+                })
+                .into_any_element();
+        }
 
         let bot_workspace = workspace.clone();
         let bot_id_for_edit = bot.id.clone();

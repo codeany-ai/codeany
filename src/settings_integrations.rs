@@ -10,20 +10,81 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::connany::{ConnectionInfo, ConnectorInfo, Overview, PublicConfig};
+use crate::fastclaw::{
+    Overview as FastClawOverview, PublicConfig as FastClawPublicConfig, RemoteAgent as FastClawAgent,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum IntegrationTab {
     #[default]
     Connectors,
+    CloudAgents,
 }
 
 impl IntegrationTab {
-    const ALL: [IntegrationTab; 1] = [IntegrationTab::Connectors];
+    const ALL: [IntegrationTab; 2] = [IntegrationTab::Connectors, IntegrationTab::CloudAgents];
 
     fn label(self) -> &'static str {
         match self {
             IntegrationTab::Connectors => "Connectors",
+            IntegrationTab::CloudAgents => "Cloud Agent",
         }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CloudAgentFilter {
+    #[default]
+    All,
+    Imported,
+    NotImported,
+}
+
+impl CloudAgentFilter {
+    const ALL: [CloudAgentFilter; 3] = [
+        CloudAgentFilter::All,
+        CloudAgentFilter::Imported,
+        CloudAgentFilter::NotImported,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            CloudAgentFilter::All => "All",
+            CloudAgentFilter::Imported => "Imported",
+            CloudAgentFilter::NotImported => "Not imported",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CloudAgentState {
+    pub(super) overview: Option<FastClawOverview>,
+    pub(super) loading: bool,
+    pub(super) saving: bool,
+    pub(super) importing: bool,
+    pub(super) editing_config: bool,
+    pub(super) confirm_remove: bool,
+    pub(super) filter: CloudAgentFilter,
+    pub(super) error: Option<String>,
+    pub(super) status_note: Option<String>,
+    pub(super) base_url_input: Option<Entity<InputState>>,
+    pub(super) api_key_input: Option<Entity<InputState>>,
+    pub(super) _input_subs: Vec<Subscription>,
+}
+
+impl CloudAgentState {
+    pub(super) fn reset_for_device(&mut self) {
+        self.overview = None;
+        self.loading = false;
+        self.saving = false;
+        self.importing = false;
+        self.editing_config = false;
+        self.confirm_remove = false;
+        self.error = None;
+        self.status_note = None;
+        self.base_url_input = None;
+        self.api_key_input = None;
+        self._input_subs.clear();
     }
 }
 
@@ -83,6 +144,9 @@ impl Default for ConnanyState {
     }
 }
 
+const FASTCLAW_DEFAULT_BASE_URL: &str = "https://cloud.fastclaw.ai";
+const FASTCLAW_APIKEYS_URL: &str = "https://cloud.fastclaw.ai/console/apikeys/";
+
 fn with_device(mut params: serde_json::Value, device: &Option<String>) -> serde_json::Value {
     if let Some(d) = device.as_deref().filter(|s| !s.is_empty()) {
         params["device"] = json!(d);
@@ -138,7 +202,9 @@ impl Settings {
     pub(super) fn on_integration_device_changed(&mut self, cx: &mut Context<Self>) {
         let tab = self.connany.tab;
         self.connany = ConnanyState { tab, ..Default::default() };
+        self.fastclaw.reset_for_device();
         self.load_connany_overview(cx);
+        self.load_fastclaw_overview(cx);
     }
 
     pub(super) fn load_connany_overview(&mut self, cx: &mut Context<Self>) {
@@ -465,18 +531,34 @@ impl Settings {
                     .child(t(tab.label()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.connany.tab = tab;
+                        if tab == IntegrationTab::CloudAgents
+                            && this.fastclaw.overview.is_none()
+                            && !this.fastclaw.loading
+                        {
+                            this.load_fastclaw_overview(cx);
+                        }
                         cx.notify();
                     }))
             }))
     }
 
     pub(super) fn render_integrations(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.connany.overview.is_none() && !self.connany.loading && self.connany.error.is_none() {
-            self.load_connany_overview(cx);
+        match self.connany.tab {
+            IntegrationTab::Connectors => {
+                if self.connany.overview.is_none() && !self.connany.loading && self.connany.error.is_none() {
+                    self.load_connany_overview(cx);
+                }
+            }
+            IntegrationTab::CloudAgents => {
+                if self.fastclaw.overview.is_none() && !self.fastclaw.loading && self.fastclaw.error.is_none() {
+                    self.load_fastclaw_overview(cx);
+                }
+            }
         }
 
         let tab_body = match self.connany.tab {
             IntegrationTab::Connectors => self.render_connectors_tab(window, cx),
+            IntegrationTab::CloudAgents => self.render_cloud_agents_tab(window, cx),
         };
 
         div()
@@ -1259,6 +1341,1080 @@ impl Settings {
                         ),
                 )
             })
+            .into_any_element()
+    }
+
+    // ---- Cloud Agent (FastClaw) ---------------------------------------------
+
+    pub(super) fn load_fastclaw_overview(&mut self, cx: &mut Context<Self>) {
+        let target = self.integration_device.clone();
+        self.fastclaw.loading = true;
+        self.fastclaw.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result =
+                device_call::<FastClawOverview>("fastclaw.overview", with_device(json!({}), &target)).await;
+            let fallback_cfg = if result.is_err() {
+                device_call::<FastClawPublicConfig>("fastclaw.config", with_device(json!({}), &target))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                this.fastclaw.loading = false;
+                match result {
+                    Ok(overview) => {
+                        let base_url = overview.config.base_url.clone();
+                        let agents = overview.agents.clone();
+                        let connected = overview.connected;
+                        this.fastclaw.overview = Some(overview);
+                        this.fastclaw.error = None;
+                        if connected {
+                            this.sync_imported_fastclaw_bots(&base_url, &agents, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(cfg) = fallback_cfg {
+                            this.fastclaw.overview = Some(FastClawOverview {
+                                config: cfg,
+                                connected: false,
+                                agents: Vec::new(),
+                            });
+                        }
+                        this.fastclaw.error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ensure_fastclaw_inputs(&mut self, cfg: &FastClawPublicConfig, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fastclaw.base_url_input.is_some() && self.fastclaw.api_key_input.is_some() {
+            return;
+        }
+        let base_url_val = if cfg.base_url.trim().is_empty() {
+            FASTCLAW_DEFAULT_BASE_URL.to_string()
+        } else {
+            cfg.base_url.clone()
+        };
+        let api_placeholder = if cfg.has_api_key && !cfg.api_key_hint.is_empty() {
+            tf("Leave blank to keep saved key ({hint})", &[("hint", cfg.api_key_hint.clone())])
+        } else {
+            "fc_…".to_string()
+        };
+        let base_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(FASTCLAW_DEFAULT_BASE_URL);
+            input.set_value(base_url_val, window, cx);
+            input
+        });
+        let api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(api_placeholder)
+                .masked(true)
+        });
+        let sub_url = cx.subscribe(&base_url_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.fastclaw.error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.save_fastclaw_config(cx),
+            _ => {}
+        });
+        let sub_key = cx.subscribe(&api_key_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.fastclaw.error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.save_fastclaw_config(cx),
+            _ => {}
+        });
+        self.fastclaw.base_url_input = Some(base_url_input);
+        self.fastclaw.api_key_input = Some(api_key_input);
+        self.fastclaw._input_subs = vec![sub_url, sub_key];
+    }
+
+    fn clear_fastclaw_inputs(&mut self) {
+        self.fastclaw.base_url_input = None;
+        self.fastclaw.api_key_input = None;
+        self.fastclaw._input_subs.clear();
+    }
+
+    fn save_fastclaw_config(&mut self, cx: &mut Context<Self>) {
+        if self.fastclaw.saving {
+            return;
+        }
+        let base_url = self
+            .fastclaw
+            .base_url_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let api_key = self
+            .fastclaw
+            .api_key_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let target = self.integration_device.clone();
+        self.fastclaw.saving = true;
+        self.fastclaw.error = None;
+        self.fastclaw.status_note = None;
+        self.fastclaw.confirm_remove = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<FastClawOverview>(
+                "fastclaw.save",
+                with_device(
+                    json!({
+                        "base_url": base_url,
+                        "api_key": api_key,
+                        "enabled": true,
+                    }),
+                    &target,
+                ),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                this.fastclaw.saving = false;
+                match result {
+                    Ok(overview) => {
+                        let count = overview.agents.len();
+                        let saved_url = overview.config.base_url.clone();
+                        let agents = overview.agents.clone();
+                        this.fastclaw.overview = Some(overview);
+                        this.fastclaw.editing_config = false;
+                        this.fastclaw.error = None;
+                        this.fastclaw.status_note = Some(tf(
+                            "FastClaw connected ({n} agents).",
+                            &[("n", count.to_string())],
+                        ));
+                        this.clear_fastclaw_inputs();
+                        this.sync_imported_fastclaw_bots(&saved_url, &agents, cx);
+                    }
+                    Err(err) => {
+                        this.fastclaw.error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_fastclaw_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let target = self.integration_device.clone();
+        self.fastclaw.error = None;
+        self.fastclaw.status_note = None;
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<FastClawPublicConfig>(
+                "fastclaw.set_enabled",
+                with_device(json!({ "enabled": enabled }), &target),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                match result {
+                    Ok(cfg) => {
+                        if let Some(overview) = &mut this.fastclaw.overview {
+                            overview.config = cfg;
+                            if !enabled {
+                                overview.connected = false;
+                            }
+                        }
+                        if enabled {
+                            this.load_fastclaw_overview(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        this.fastclaw.error = Some(format!("{err:#}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_fastclaw_config(&mut self, cx: &mut Context<Self>) {
+        let target = self.integration_device.clone();
+        self.fastclaw.confirm_remove = false;
+        self.fastclaw.error = None;
+        self.fastclaw.status_note = None;
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<serde_json::Value>(
+                "fastclaw.remove",
+                with_device(json!({}), &target),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        this.fastclaw.overview = Some(FastClawOverview {
+                            config: FastClawPublicConfig::default(),
+                            connected: false,
+                            agents: Vec::new(),
+                        });
+                        this.fastclaw.editing_config = false;
+                        this.clear_fastclaw_inputs();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.fastclaw.error = Some(format!("{err:#}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Refresh metadata of already-imported FastClaw bots when FastClaw's list refreshes.
+    fn sync_imported_fastclaw_bots(&mut self, base_url: &str, agents: &[FastClawAgent], cx: &mut Context<Self>) {
+        let Some(panel) = self.agent_panel.upgrade() else {
+            return;
+        };
+        let target = self.integration_device.clone();
+        let existing = panel.read(cx).imported_fastclaw_bots(target.as_deref());
+        let to_refresh: Vec<FastClawAgent> = agents
+            .iter()
+            .filter(|remote| {
+                existing.iter().any(|bot| {
+                    bot.cloud_agent_id() == Some(remote.id.as_str())
+                        && (bot.name != remote.title()
+                            || bot.description != remote.description
+                            || bot.model.as_deref().unwrap_or("") != remote.model.trim()
+                            || bot.cloud.as_ref().map(|c| c.base_url.as_str()) != Some(base_url))
+                })
+            })
+            .cloned()
+            .collect();
+        if !to_refresh.is_empty() {
+            let url = base_url.to_string();
+            panel.update(cx, |panel, cx| {
+                let _ = panel.import_fastclaw_bots(url, to_refresh, target, cx);
+            });
+        }
+    }
+
+    fn import_fastclaw_agents_ui(&mut self, agents: Vec<FastClawAgent>, cx: &mut Context<Self>) {
+        if agents.is_empty() {
+            return;
+        }
+        let Some(panel) = self.agent_panel.upgrade() else {
+            return;
+        };
+        let base_url = self
+            .fastclaw
+            .overview
+            .as_ref()
+            .map(|o| o.config.base_url.clone())
+            .unwrap_or_default();
+        let target = self.integration_device.clone();
+        let single_name = (agents.len() == 1).then(|| agents[0].title());
+        self.fastclaw.importing = true;
+        self.fastclaw.error = None;
+        let imported = panel.update(cx, |panel, cx| {
+            panel.import_fastclaw_bots(base_url, agents, target, cx)
+        });
+        self.fastclaw.importing = false;
+        if let Some(bots) = imported {
+            self.fastclaw.status_note = Some(match single_name {
+                Some(name) => tf("Imported {name}.", &[("name", name)]),
+                None => tf("Imported {n} cloud agents.", &[("n", bots.len().to_string())]),
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_fastclaw_agent_chat(
+        &mut self,
+        agent: FastClawAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.agent_panel.upgrade() else {
+            return;
+        };
+        let target = self.integration_device.clone();
+        let base_url = self
+            .fastclaw
+            .overview
+            .as_ref()
+            .map(|o| o.config.base_url.clone())
+            .unwrap_or_default();
+
+        // Ensure the agent is imported (or synced) as a read-only cloud bot first.
+        let existing_id = panel
+            .read(cx)
+            .imported_fastclaw_bots(target.as_deref())
+            .into_iter()
+            .find(|b| b.cloud_agent_id() == Some(agent.id.as_str()))
+            .map(|b| b.id);
+
+        let bot_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let imported = panel.update(cx, |panel, cx| {
+                    panel.import_fastclaw_bots(base_url, vec![agent], target, cx)
+                });
+                let Some(bot) = imported.and_then(|mut list| list.pop()) else {
+                    return;
+                };
+                bot.id
+            }
+        };
+
+        window.close_dialog(cx);
+        panel.update(cx, |panel, cx| {
+            panel.open_cloud_bot(&bot_id, window, cx);
+        });
+    }
+
+    fn render_fastclaw_brand_tile(&self, tile_size: Pixels, icon_size: Pixels, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let inner: AnyElement = if let Some(path) = self.product_icons.get("fastclaw") {
+            img(path.clone())
+                .size(icon_size)
+                .rounded(px(4.))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            Icon::new(IconName::Globe)
+                .size(icon_size)
+                .text_color(theme.foreground)
+                .into_any_element()
+        };
+        div()
+            .size(tile_size)
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(inner)
+            .into_any_element()
+    }
+
+    fn render_cloud_agents_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let overview = self.fastclaw.overview.clone();
+        let cfg = overview.as_ref().map(|o| o.config.clone()).unwrap_or_default();
+        let connected = overview.as_ref().is_some_and(|o| o.connected);
+        let show_form = !cfg.configured || self.fastclaw.editing_config;
+
+        if show_form {
+            self.ensure_fastclaw_inputs(&cfg, window, cx);
+        }
+
+        let mut root = div().flex().flex_col();
+
+        if let Some(error) = self.fastclaw.error.clone() {
+            root = root.child(Self::error_banner(crate::i18n::translate(&error), cx));
+        }
+
+        if overview.is_none() && self.fastclaw.loading {
+            return root
+                .child(Self::tab_toolbar(t("Loading…").into(), None, cx))
+                .into_any_element();
+        }
+
+        let (dot_color, status_label) = if !cfg.configured {
+            (theme.muted_foreground, t("Not configured"))
+        } else if !cfg.enabled {
+            (theme.muted_foreground, t("Disabled"))
+        } else if self.fastclaw.loading || self.fastclaw.saving {
+            (theme.muted_foreground, t("Connecting…"))
+        } else if connected {
+            (theme.success, t("Connected"))
+        } else {
+            (theme.danger, t("Not connected"))
+        };
+
+        let subtitle = if cfg.configured {
+            if !cfg.api_key_hint.is_empty() {
+                format!("{}  ·  {}", cfg.base_url, cfg.api_key_hint)
+            } else {
+                cfg.base_url.clone()
+            }
+        } else {
+            t("Connect your FastClaw server with Base URL and API Key to import cloud agents.").to_string()
+        };
+
+        let header_controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(cfg.configured && !show_form, |row| {
+                row.when(!connected && cfg.enabled && !self.fastclaw.loading, |row| {
+                    row.child(
+                        Button::new("retry-fastclaw")
+                            .small()
+                            .outline()
+                            .app_icon(IconName::RefreshCw)
+                            .app_label(t("Retry"))
+                            .on_click(cx.listener(|this, _, _, cx| this.load_fastclaw_overview(cx))),
+                    )
+                })
+                .child(
+                    Button::new("edit-fastclaw-config")
+                        .small()
+                        .outline()
+                        .app_icon(IconName::Pencil)
+                        .app_label(t("Configure"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.fastclaw.editing_config = true;
+                            this.fastclaw.confirm_remove = false;
+                            this.fastclaw.error = None;
+                            this.clear_fastclaw_inputs();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Switch::new("fastclaw-enabled")
+                        .checked(cfg.enabled)
+                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                            this.toggle_fastclaw_enabled(*enabled, cx);
+                        })),
+                )
+            });
+
+        let header_row = div()
+            .py_3p5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(self.render_fastclaw_brand_tile(px(38.), px(22.), cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(TEXT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("FastClaw"),
+                                    )
+                                    .child(Self::status_dot(dot_color))
+                                    .child(
+                                        div()
+                                            .text_size(TEXT)
+                                            .text_color(theme.muted_foreground)
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(TEXT)
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(header_controls);
+
+        let mut card_body = div().flex().flex_col().child(header_row);
+
+        if show_form {
+            let base_url_input = self.fastclaw.base_url_input.clone();
+            let api_key_input = self.fastclaw.api_key_input.clone();
+            let saving = self.fastclaw.saving;
+            let confirming_remove = self.fastclaw.confirm_remove;
+            let has_url = base_url_input
+                .as_ref()
+                .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+            let has_key = cfg.has_api_key
+                || api_key_input
+                    .as_ref()
+                    .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+
+            let form = div()
+                .pt_3()
+                .pb_4()
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(2)
+                        .gap_3()
+                        .when_some(base_url_input, |row, input| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(rems(0.88))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(t("Base URL")),
+                                    )
+                                    .child(Input::new(&input).cleanable(true)),
+                            )
+                        })
+                        .when_some(api_key_input, |row, input| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(rems(0.88))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child(t("API Key")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("fastclaw-get-api-key")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_size(rems(0.82))
+                                                    .text_color(theme.primary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.underline())
+                                                    .child(t("Get API Key"))
+                                                    .child(Icon::new(IconName::ExternalLink).size(px(12.)))
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.open_url(FASTCLAW_APIKEYS_URL);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(Input::new(&input).mask_toggle()),
+                            )
+                        }),
+                )
+                .child(if confirming_remove {
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(t("Remove FastClaw configuration?")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("cancel-remove-fastclaw")
+                                        .small()
+                                        .ghost()
+                                        .app_label(t("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fastclaw.confirm_remove = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("confirm-remove-fastclaw")
+                                        .small()
+                                        .primary()
+                                        .app_label(t("Disconnect"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.remove_fastclaw_config(cx);
+                                        })),
+                                ),
+                        )
+                } else {
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().when(cfg.configured, |left| {
+                            left.child(
+                                Button::new("remove-fastclaw")
+                                    .small()
+                                    .ghost()
+                                    .app_icon(IconName::Trash)
+                                    .app_label(t("Disconnect"))
+                                    .disabled(saving)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.fastclaw.confirm_remove = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(cfg.configured, |right| {
+                                    right.child(
+                                        Button::new("cancel-edit-fastclaw")
+                                            .small()
+                                            .ghost()
+                                            .app_label(t("Cancel"))
+                                            .disabled(saving)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fastclaw.editing_config = false;
+                                                this.fastclaw.confirm_remove = false;
+                                                this.fastclaw.error = None;
+                                                this.clear_fastclaw_inputs();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("save-fastclaw")
+                                        .small()
+                                        .primary()
+                                        .app_label(if saving {
+                                            t("Connecting…")
+                                        } else {
+                                            t("Save & Connect")
+                                        })
+                                        .disabled(saving || !has_url || !has_key)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_fastclaw_config(cx);
+                                        })),
+                                ),
+                        )
+                });
+
+            card_body = card_body.child(form);
+        }
+
+        root = root.child(Self::card(card_body, cx));
+
+        if let Some(note) = self.fastclaw.status_note.clone() {
+            root = root.child(
+                div()
+                    .mt_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .bg(theme.secondary.opacity(0.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::Check).size(px(14.)).flex_none().text_color(theme.success))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(TEXT)
+                                    .text_color(theme.foreground)
+                                    .child(note),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-fastclaw-note")
+                            .flex_none()
+                            .p(px(2.))
+                            .rounded_sm()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground).bg(theme.secondary))
+                            .child(Icon::new(IconName::X).size(px(13.)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fastclaw.status_note = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if connected && cfg.enabled {
+            if let Some(overview) = overview {
+                root = root.child(self.render_fastclaw_agents(&overview, cx));
+            }
+        }
+
+        root.into_any_element()
+    }
+
+    fn render_fastclaw_agents(&self, overview: &FastClawOverview, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let loading = self.fastclaw.loading;
+        let importing = self.fastclaw.importing;
+        let filter = self.fastclaw.filter;
+        let target = self.integration_device.as_deref();
+
+        let imported_bots = self
+            .agent_panel
+            .upgrade()
+            .map(|p| p.read(cx).imported_fastclaw_bots(target))
+            .unwrap_or_default();
+        let imported_by_remote_id: HashMap<&str, &crate::bots::Bot> = imported_bots
+            .iter()
+            .filter_map(|b| b.cloud_agent_id().map(|rid| (rid, b)))
+            .collect();
+
+        let total = overview.agents.len();
+        let imported_count = overview
+            .agents
+            .iter()
+            .filter(|a| imported_by_remote_id.contains_key(a.id.as_str()))
+            .count();
+        let not_imported_count = total.saturating_sub(imported_count);
+
+        let pill_height = px(28.);
+        let pill = |choice: CloudAgentFilter, count: usize, cx: &mut Context<Self>| {
+            let theme = cx.theme().clone();
+            let active = filter == choice;
+            div()
+                .id(SharedString::from(format!("fc-filter-{}", choice.label())))
+                .h(pill_height)
+                .px_3()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(rems(0.88))
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(theme.foreground)
+                        .text_color(theme.background)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |el| {
+                    el.border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .text_color(theme.foreground)
+                        .hover(|s| s.bg(theme.secondary))
+                })
+                .child(format!("{} ({count})", t(choice.label())))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.fastclaw.filter = choice;
+                    cx.notify();
+                }))
+        };
+
+        let pills = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .children(CloudAgentFilter::ALL.into_iter().map(|choice| {
+                let count = match choice {
+                    CloudAgentFilter::All => total,
+                    CloudAgentFilter::Imported => imported_count,
+                    CloudAgentFilter::NotImported => not_imported_count,
+                };
+                pill(choice, count, cx)
+            }));
+
+        let all_agents = overview.agents.clone();
+        let import_all_label = if importing {
+            t("Importing…")
+        } else if not_imported_count > 0 {
+            t("Import all")
+        } else {
+            t("Sync all")
+        };
+
+        let toolbar = div()
+            .mt_5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(pills)
+            .child(
+                div()
+                    .flex_none()
+                    .h(pill_height)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(!all_agents.is_empty(), |row| {
+                        let btn = Button::new("import-all-fastclaw")
+                            .small()
+                            .h(pill_height)
+                            .app_icon(IconName::Download)
+                            .app_label(import_all_label)
+                            .disabled(importing || loading)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.import_fastclaw_agents_ui(all_agents.clone(), cx);
+                            }));
+                        row.child(if not_imported_count > 0 { btn.primary() } else { btn.outline() })
+                    })
+                    .child(
+                        Button::new("refresh-fastclaw")
+                            .small()
+                            .ghost()
+                            .h(pill_height)
+                            .app_icon(IconName::RefreshCw)
+                            .disabled(loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_fastclaw_overview(cx)))
+                            .app_tooltip(t("Refresh")),
+                    ),
+            );
+
+        let mut section = div().flex().flex_col().child(toolbar);
+
+        if overview.agents.is_empty() {
+            let empty = div()
+                .py_3p5()
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(if loading {
+                    t("Loading cloud agents…")
+                } else {
+                    t("No agents are accessible with this API key.")
+                });
+            return section
+                .child(div().mt_3().child(Self::card(empty, cx)))
+                .into_any_element();
+        }
+
+        let visible: Vec<&FastClawAgent> = overview
+            .agents
+            .iter()
+            .filter(|a| {
+                let is_imported = imported_by_remote_id.contains_key(a.id.as_str());
+                match filter {
+                    CloudAgentFilter::All => true,
+                    CloudAgentFilter::Imported => is_imported,
+                    CloudAgentFilter::NotImported => !is_imported,
+                }
+            })
+            .collect();
+
+        if visible.is_empty() {
+            let empty = div()
+                .py_3p5()
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(t("No agents match the current filter."));
+            return section
+                .child(div().mt_3().child(Self::card(empty, cx)))
+                .into_any_element();
+        }
+
+        let mut grid = div().grid().grid_cols(2).gap_3();
+        for (ix, agent) in visible.into_iter().enumerate() {
+            let imported = imported_by_remote_id.get(agent.id.as_str()).copied();
+            grid = grid.child(self.render_fastclaw_agent_card(ix, agent, imported, cx));
+        }
+
+        section = section
+            .child(
+                div()
+                    .mt_5()
+                    .mb_2()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t("FastClaw Agents")),
+            )
+            .child(grid)
+            .child(
+                div()
+                    .mt_4()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t(
+                        "Tip: Click any agent card to enter Bot mode and start chatting. Cloud agents run on FastClaw and cannot be edited locally.",
+                    )),
+            );
+
+        section.into_any_element()
+    }
+
+    fn render_fastclaw_agent_card(
+        &self,
+        ix: usize,
+        agent: &FastClawAgent,
+        imported: Option<&crate::bots::Bot>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_imported = imported.is_some();
+        let (status_color, status_text) = if is_imported {
+            (theme.success, t("Imported"))
+        } else {
+            (theme.muted_foreground, t("Not imported"))
+        };
+        let avatar_code = imported.map(|b| b.avatar.clone()).unwrap_or_else(|| {
+            let hash = agent
+                .id
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            let (shape, color) = crate::bot_avatars::pick_default(hash);
+            crate::bot_avatars::encode(shape.id, color.id)
+        });
+        let avatar_id = imported.map(|b| b.id.as_str()).unwrap_or(agent.id.as_str());
+        let cleaned_desc = agent
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let model = agent.model.trim();
+        let subtitle = if !cleaned_desc.is_empty() {
+            cleaned_desc
+        } else if !model.is_empty() {
+            model.to_string()
+        } else {
+            t("FastClaw Cloud Agent").to_string()
+        };
+
+        let agent_for_card = agent.clone();
+        let agent_for_btn = agent.clone();
+        let action_btn = if is_imported {
+            Button::new(("chat-fastclaw-agent", ix))
+                .small()
+                .outline()
+                .app_icon(IconName::MessageCircle)
+                .app_label(t("Chat"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_fastclaw_agent_chat(agent_for_btn.clone(), window, cx);
+                }))
+        } else {
+            Button::new(("import-fastclaw-agent", ix))
+                .small()
+                .primary()
+                .app_label(t("Import"))
+                .disabled(self.fastclaw.importing)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.import_fastclaw_agents_ui(vec![agent_for_btn.clone()], cx);
+                }))
+        };
+
+        div()
+            .id(("fastclaw-agent-card", ix))
+            .min_w_0()
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.35))
+            .hover(|s| s.border_color(theme.primary.opacity(0.55)).bg(theme.secondary.opacity(0.55)))
+            .cursor_pointer()
+            .p_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_fastclaw_agent_chat(agent_for_card.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_none().child(crate::bots::avatar(&avatar_code, avatar_id, px(38.), cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(TEXT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(agent.title()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(rems(0.85))
+                                            .text_color(status_color)
+                                            .child(status_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(rems(0.88))
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(div().flex_none().child(action_btn))
             .into_any_element()
     }
 }

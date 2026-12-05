@@ -87,6 +87,10 @@ impl AgentPanel {
             Some(id) => {
                 let s = self.s();
                 let Some(mut bot) = s.store.bot(id).cloned() else { return };
+                // Cloud-backed bots (e.g. FastClaw) are managed remotely and cannot be edited locally.
+                if bot.is_cloud() {
+                    return;
+                }
                 // Prefer the live private chat's agent/model/effort if present.
                 if let Some(chat) = s.store.threads.iter().find(|t| {
                     t.machine == bot.device && t.is_bot_chat() && t.bot.as_deref() == Some(bot.id.as_str())
@@ -262,6 +266,54 @@ impl AgentPanel {
         if let Some(id) = self.hub.update(cx, |hub, cx| hub.bot_chat(bot, cx)) {
             self.select_thread(id, window, cx);
         }
+    }
+
+    /// Bots imported from FastClaw on `device` (`None` = this device).
+    pub(crate) fn imported_fastclaw_bots(&self, device: Option<&str>) -> Vec<Bot> {
+        self.s()
+            .store
+            .bots
+            .iter()
+            .filter(|b| b.device.as_deref() == device && b.is_fastclaw())
+            .cloned()
+            .collect()
+    }
+
+    /// Import or refresh FastClaw cloud agents as read-only bots on `device`.
+    pub(crate) fn import_fastclaw_bots(
+        &mut self,
+        base_url: String,
+        agents: Vec<crate::fastclaw::RemoteAgent>,
+        device: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<Bot>> {
+        let workspace = self
+            .workspace
+            .clone()
+            .filter(|ws_id| {
+                self.s()
+                    .store
+                    .workspaces
+                    .iter()
+                    .any(|w| &w.id == ws_id && w.device == device)
+            });
+        self.hub.update(cx, |hub, cx| {
+            hub.import_cloud_bots(base_url, agents, workspace, device, cx)
+        })
+    }
+
+    /// Enter Bot mode and open the private chat for cloud bot `bot_id`.
+    pub(crate) fn open_cloud_bot(&mut self, bot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_tabs().bots {
+            self.set_sidebar_tab_enabled(super::SidebarTab::Bots, true, cx);
+        }
+        self.set_sidebar_tab(super::SidebarTab::Bots, cx);
+        self.open_bot(bot_id, window, cx);
+    }
+
+    /// Whether bot `id` is backed by a cloud agent (read-only locally).
+    pub(crate) fn is_cloud_bot(&self, id: &str) -> bool {
+        self.s().store.bot(id).is_some_and(Bot::is_cloud)
     }
 
     fn confirm_delete_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -539,8 +591,9 @@ impl AgentPanel {
                 ),
             };
         drop(s);
+        let is_cloud = matches!(&entry, BotEntry::Bot(bot, _, _, _) if bot.is_cloud());
         let menu: Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu> = match &entry {
-            BotEntry::Bot(bot, _, _, _) => Box::new(bot_menu(panel.clone(), bot.id.clone())),
+            BotEntry::Bot(bot, _, _, _) => Box::new(bot_menu(panel.clone(), bot.id.clone(), bot.is_cloud())),
             BotEntry::Group(id, _, _, _, _) => Box::new(group_menu(panel.clone(), *id)),
         };
         let menu = std::rc::Rc::new(menu);
@@ -580,11 +633,31 @@ impl AgentPanel {
                     .child(
                         div()
                             .min_w_0()
-                            .truncate()
-                            .text_size(TEXT)
-                            .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(theme.foreground)
-                            .child(display_title(&title)),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(TEXT)
+                                    .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                    .text_color(theme.foreground)
+                                    .child(display_title(&title)),
+                            )
+                            .when(is_cloud, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_sm()
+                                        .bg(theme.secondary)
+                                        .text_size(rems(0.72))
+                                        .text_color(theme.muted_foreground)
+                                        .child(t("Cloud")),
+                                )
+                            }),
                     )
                     .when_some(subtitle, |this, preview| {
                         this.child(
@@ -1575,8 +1648,13 @@ impl AgentPanel {
                     let panel_for_menu = panel.clone();
 
                     let err_bot_id = bot_id_for_err.clone();
+                    let is_cloud_err = err_bot_id
+                        .as_deref()
+                        .is_some_and(|id| self.is_cloud_bot(id))
+                        || (!is_group_chat && self.active_bot().is_some_and(|b| b.is_cloud()));
                     let bubble: AnyElement = if is_error {
                         let show_switch = !is_group_chat || err_bot_id.is_some();
+                        let display_err = crate::i18n::translate(&segment);
                         div()
                             .max_w(relative(0.80))
                             .px(px(14.))
@@ -1595,9 +1673,25 @@ impl AgentPanel {
                                     .text_size(TEXT)
                                     .line_height(relative(1.55))
                                     .text_color(theme.danger)
-                                    .child(gpui_kit::base::SelectableText::new(("bot-err", ix * 64 + seg_ix), segment)),
+                                    .child(gpui_kit::base::SelectableText::new(
+                                        ("bot-err", ix * 64 + seg_ix),
+                                        display_err,
+                                    )),
                             )
-                            .when(show_switch, |this| {
+                            .when(is_cloud_err, |this| {
+                                this.child(
+                                    Button::new(("bot-err-cloud-settings", ix * 64 + seg_ix))
+                                        .outline()
+                                        .small()
+                                        .text_color(theme.foreground)
+                                        .app_icon(IconName::Settings)
+                                        .app_label(t("Configure Cloud Agent"))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(super::AgentPanelEvent::OpenCloudAgentSettings);
+                                        })),
+                                )
+                            })
+                            .when(!is_cloud_err && show_switch, |this| {
                                 this.child(
                                     Button::new(("bot-err-switch-model", ix * 64 + seg_ix))
                                         .outline()
@@ -2743,20 +2837,28 @@ fn stacked_avatars<'a>(members: impl Iterator<Item = &'a Bot>, size: Pixels, cx:
         .into_any_element()
 }
 
-fn bot_menu(panel: WeakEntity<AgentPanel>, id: String) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+fn bot_menu(
+    panel: WeakEntity<AgentPanel>,
+    id: String,
+    is_cloud: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
         let (open, edit, delete) = (panel.clone(), panel.clone(), panel.clone());
         let (a, c, d) = (id.clone(), id.clone(), id.clone());
-        menu.item(crate::style::menu_item_with_icon(t("Open chat"), IconName::MessageCircle).on_click(move |_, window, cx| {
+        let menu = menu.item(crate::style::menu_item_with_icon(t("Open chat"), IconName::MessageCircle).on_click(move |_, window, cx| {
             open.update(cx, |this, cx| this.open_bot(&a, window, cx)).ok();
-        }))
-        .item(crate::style::menu_item_with_icon(t("Edit bot…"), IconName::Pencil).on_click(move |_, window, cx| {
-            edit.update(cx, |this, cx| this.open_bot_dialog(Some(c.clone()), window, cx)).ok();
-        }))
-        .separator()
-        .item(crate::style::menu_item_with_icon(t("Delete…"), IconName::Trash).on_click(move |_, window, cx| {
-            delete.update(cx, |this, cx| this.confirm_delete_bot(d.clone(), window, cx)).ok();
-        }))
+        }));
+        let menu = if is_cloud {
+            menu
+        } else {
+            menu.item(crate::style::menu_item_with_icon(t("Edit bot…"), IconName::Pencil).on_click(move |_, window, cx| {
+                edit.update(cx, |this, cx| this.open_bot_dialog(Some(c.clone()), window, cx)).ok();
+            }))
+        };
+        menu.separator()
+            .item(crate::style::menu_item_with_icon(t("Delete…"), IconName::Trash).on_click(move |_, window, cx| {
+                delete.update(cx, |this, cx| this.confirm_delete_bot(d.clone(), window, cx)).ok();
+            }))
     }
 }
 

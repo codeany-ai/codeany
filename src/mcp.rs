@@ -1214,6 +1214,9 @@ pub(crate) fn update_bot_tool(device: Option<&str>, args: &Value) -> Result<Stri
     let (bots, _) = fetch_bots_and_groups(device)?;
     let existing = find_bot_ref(&bots, query)
         .ok_or_else(|| anyhow!("bot not found: {query}"))?;
+    if existing.is_cloud() {
+        anyhow::bail!("Cloud agents are managed on FastClaw and cannot be edited locally.");
+    }
 
     let profile = crate::desktop_core::BotProfile {
         name: args["name"]

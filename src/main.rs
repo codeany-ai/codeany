@@ -25,6 +25,7 @@ mod device_cli;
 mod desktop_core;
 mod desktop_devices;
 mod exec;
+mod fastclaw;
 #[cfg(feature = "app")]
 mod file_tree;
 mod git;
@@ -37,6 +38,8 @@ mod i18n;
 #[cfg(feature = "app")]
 mod icons;
 mod ids;
+#[cfg(feature = "app")]
+mod image_clipboard;
 #[cfg(feature = "app")]
 mod keymap;
 #[cfg(target_os = "macos")]
@@ -52,6 +55,7 @@ mod panel_views;
 mod paths;
 mod peer;
 mod peer_cli;
+mod power;
 #[cfg(feature = "app")]
 mod project_avatar;
 mod project_logo;

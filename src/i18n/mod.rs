@@ -208,6 +208,14 @@ pub fn t(text: &'static str) -> &'static str {
     }
 }
 
+/// Translate a runtime string if it matches a dictionary key, else keep it as-is.
+pub fn translate(text: &str) -> String {
+    match current() {
+        Language::En => text.to_string(),
+        language => language.table().get(text).copied().unwrap_or(text).to_string(),
+    }
+}
+
 /// `text` translated, then with each `{name}` replaced by its value.
 pub fn tf(text: &'static str, args: &[(&str, String)]) -> String {
     let mut out = t(text).to_string();

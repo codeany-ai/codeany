@@ -207,7 +207,7 @@ pub fn parse(avatar: &str) -> Option<(&'static AvatarShape, &'static ThemeColor)
 /// A fresh built-in animal + vibrant foreground color for a newly opened Create Bot dialog.
 pub fn pick_default(seed: usize) -> (&'static AvatarShape, &'static ThemeColor) {
     let shape = &SHAPES[seed % SHAPES.len()];
-    let color = &COLORS[DEFAULT_COLORS[(seed / SHAPES.len() + seed) % DEFAULT_COLORS.len()]];
+    let color = &COLORS[DEFAULT_COLORS[(seed / SHAPES.len()).wrapping_add(seed) % DEFAULT_COLORS.len()]];
     (shape, color)
 }
 

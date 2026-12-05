@@ -53,6 +53,7 @@ pub fn agent_name(id: &str) -> String {
         "cursor" => "Cursor Agent".into(),
         "kimi" => "Kimi Code".into(),
         "grok" => "Grok Build".into(),
+        "fastclaw" => "FastClaw".into(),
         other => other.into(),
     }
 }

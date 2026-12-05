@@ -346,6 +346,7 @@ pub struct Settings {
     product_icons: HashMap<String, PathBuf>,
     products_loaded: bool,
     connany: integrations_pane::ConnanyState,
+    fastclaw: integrations_pane::CloudAgentState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -437,6 +438,7 @@ impl Settings {
             product_icons,
             products_loaded: false,
             connany: integrations_pane::ConnanyState::default(),
+            fastclaw: integrations_pane::CloudAgentState::default(),
         }
     }
 
@@ -522,6 +524,11 @@ impl Settings {
         self.select_section(Section::Workspaces, cx);
     }
 
+    pub(crate) fn show_cloud_agents(&mut self, cx: &mut Context<Self>) {
+        self.connany.tab = integrations_pane::IntegrationTab::CloudAgents;
+        self.select_section(Section::Integrations, cx);
+    }
+
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
@@ -530,6 +537,7 @@ impl Settings {
         }
         if section == Section::Integrations {
             self.load_connany_overview(cx);
+            self.load_fastclaw_overview(cx);
         }
         if section == Section::Products && !self.products_loaded {
             self.products_loaded = true;
@@ -560,6 +568,7 @@ impl Settings {
         if self.integration_device != machine {
             self.integration_device = machine;
             self.connany.overview = None;
+            self.fastclaw.reset_for_device();
         }
         cx.notify();
     }

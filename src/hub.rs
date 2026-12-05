@@ -246,6 +246,8 @@ pub(crate) struct Shared {
     group_seen_backup: HashMap<u64, usize>,
     /// In-flight private peer exchanges initiated by an active member thread turn (keyed by member thread id).
     pub active_peer_exchanges: HashMap<u64, Vec<bots::PeerExchange>>,
+    /// Cancellation tokens for in-flight cloud agent turns (e.g. FastClaw).
+    cloud_cancels: HashMap<u64, tokio_util::sync::CancellationToken>,
     /// Remote threads whose metadata is in memory but whose transcript `items`
     /// have not been fetched yet (or were evicted to cap memory).
     pub unloaded_remote: HashMap<u64, RemoteTranscript>,
@@ -290,6 +292,7 @@ impl Shared {
             group_turn_can_plan: HashMap::new(),
             group_seen_backup: HashMap::new(),
             active_peer_exchanges: HashMap::new(),
+            cloud_cancels: HashMap::new(),
             unloaded_remote: HashMap::new(),
             loading_remote: HashSet::new(),
             load_errors: HashMap::new(),
@@ -475,12 +478,29 @@ impl Shared {
             || self.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(PendingPrompt::is_submitted)
     }
 
-    /// Whether no local agent turn, queued prompt, bot reply, or scheduled task is currently active.
+    /// Whether no local agent turn, queued prompt, bot reply, background task,
+    /// peer exchange, or scheduled task is currently active on this device.
+    /// Remote threads mirrored from other devices do not count as local work.
     pub fn is_idle(&self) -> bool {
-        self.running.is_empty()
-            && self.pending_prompts.is_empty()
-            && self.member_turns.is_empty()
+        let is_local = |id: u64| self.thread(id).is_some_and(|t| t.machine.is_none());
+        !self.running.iter().any(|&id| is_local(id))
+            && !self
+                .pending_prompts
+                .iter()
+                .any(|(&id, q)| !q.is_empty() && is_local(id))
+            && !self.member_turns.keys().any(|&id| is_local(id))
             && self.task_runs.is_empty()
+            && !self.store.tasks.iter().any(|task| {
+                task.device.is_none() && task.last_status == crate::tasks::RunStatus::Running
+            })
+            && !self
+                .tasks
+                .iter()
+                .any(|(&id, list)| is_local(id) && list.iter().any(BackgroundTask::running))
+            && !self
+                .active_peer_exchanges
+                .iter()
+                .any(|(&id, list)| !list.is_empty() && is_local(id))
     }
 
     /// The bots of group chat `id` at work on an answer, by bot id.
@@ -1223,6 +1243,22 @@ impl Engine {
         if fresh && s.has_running_task(id) {
             return;
         }
+        // Cloud-backed bots (e.g. FastClaw) run turns directly against their remote API.
+        let fastclaw_bot = s
+            .thread(id)
+            .filter(|t| t.machine.is_none())
+            .and_then(|t| t.bot.as_deref())
+            .and_then(|bid| s.store.bot(bid))
+            .filter(|b| b.device.is_none() && b.is_fastclaw())
+            .cloned();
+        if let Some(bot) = fastclaw_bot {
+            if running {
+                return;
+            }
+            drop(s);
+            self.dispatch_fastclaw_prompt(id, bot, cx);
+            return;
+        }
         let changed_settings = !running && s.sync_private_topic(id);
         let context = match s.thread(id) {
             Some(thread) if !fresh && !running => thread.handoff_context().unwrap_or_default(),
@@ -1322,6 +1358,223 @@ impl Engine {
                 })
                 .ok();
             }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Run a queued prompt on a FastClaw cloud agent bot directly via
+    /// FastClaw's `/v1/chat/completions` SSE endpoint.
+    fn dispatch_fastclaw_prompt(&mut self, id: u64, bot: Bot, cx: &mut Cx<Self>) {
+        let Some(agent_id) = bot.cloud_agent_id().map(str::to_string) else {
+            return;
+        };
+        let (turn_id, message, session_key) = {
+            let mut s = self.sm();
+            let Some(chat_id) = s.thread(id).map(|t| t.member_of.unwrap_or(t.id)) else {
+                return;
+            };
+            let Some(pending) = s.pending_prompts.get_mut(&id).and_then(VecDeque::front_mut) else {
+                return;
+            };
+            if !matches!(pending.state, PromptState::Waiting) {
+                return;
+            }
+            let turn_id = pending.turn_id.clone();
+            let message = pending.message.clone();
+            pending.state = PromptState::Sending;
+            let session_key = format!("codeany:{chat_id}:{id}");
+            (turn_id, message, session_key)
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.sm().cloud_cancels.insert(id, cancel.clone());
+        let started_at = std::time::Instant::now();
+
+        self.apply_event(id, AgentEvent::Status { status: "running".into() }, cx);
+        self.apply_event(id, AgentEvent::TurnStarted { turn_id: turn_id.clone() }, cx);
+
+        cx.spawn(async move |this, cx| {
+            let mut message = message;
+            let attachments_ok = if !message.images.is_empty() && !message.attachment_machines.is_empty() {
+                resolve_attachments_for_target(None, &message.images, &message.attachment_machines)
+                    .await
+                    .map(|paths| {
+                        message.images = paths;
+                        message.attachment_machines.clear();
+                    })
+            } else {
+                Ok(())
+            };
+
+            let prompt_text = if message.text.trim().is_empty() && !message.images.is_empty() {
+                "Please look at the attached image(s).".to_string()
+            } else {
+                message.text.clone()
+            };
+
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<crate::fastclaw::StreamEvent>();
+            let cancel_for_req = cancel.clone();
+            let images = message.images.clone();
+            let handle = agl_bridge::runtime().spawn(async move {
+                if let Err(err) = attachments_ok {
+                    return Err(anyhow::anyhow!(err));
+                }
+                let client = crate::fastclaw::active_client()?;
+                let outcome = client
+                    .stream_chat(
+                        &agent_id,
+                        &session_key,
+                        &prompt_text,
+                        &images,
+                        cancel_for_req,
+                        |ev| {
+                            let _ = tx.unbounded_send(ev);
+                        },
+                    )
+                    .await?;
+                let mut downloaded: Vec<(crate::fastclaw::ProducedFile, std::path::PathBuf)> = Vec::new();
+                if !outcome.files.is_empty() {
+                    let files_dir = crate::paths::thread_dir(id).join("files");
+                    let _ = std::fs::create_dir_all(&files_dir);
+                    for file in &outcome.files {
+                        if file.url.is_empty() {
+                            continue;
+                        }
+                        if let Ok(bytes) = client.download_file(&file.url).await {
+                            let raw_name = if !file.name.is_empty() {
+                                file.name.as_str()
+                            } else {
+                                file.path.rsplit('/').next().unwrap_or("file")
+                            };
+                            let safe_name: String = raw_name
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+                                .collect();
+                            let safe_name = if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+                                "file".to_string()
+                            } else {
+                                safe_name
+                            };
+                            let dest = files_dir.join(format!("{}_{}", crate::threads::now_secs(), safe_name));
+                            if std::fs::write(&dest, &bytes).is_ok() {
+                                downloaded.push((file.clone(), dest));
+                            }
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(downloaded)
+            });
+
+            while let Some(ev) = rx.next().await {
+                let agent_event = match ev {
+                    crate::fastclaw::StreamEvent::TextDelta(text) => {
+                        Some(AgentEvent::TextDelta { text, phase: None })
+                    }
+                    crate::fastclaw::StreamEvent::Reasoning(text) => {
+                        Some(AgentEvent::Reasoning { text })
+                    }
+                    crate::fastclaw::StreamEvent::ToolStart { id: call_id, name } => {
+                        Some(AgentEvent::ToolStart {
+                            call_id,
+                            name,
+                            input: serde_json::json!({}),
+                        })
+                    }
+                    crate::fastclaw::StreamEvent::ToolEnd { id: call_id, ok } => {
+                        Some(AgentEvent::ToolEnd {
+                            call_id,
+                            ok,
+                            output: String::new(),
+                            images: Vec::new(),
+                        })
+                    }
+                    crate::fastclaw::StreamEvent::Files(_) => None,
+                };
+                if let Some(agent_event) = agent_event {
+                    let ok = this.update(cx, |this, cx| {
+                        this.apply_event(id, agent_event, cx);
+                    });
+                    if ok.is_err() {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            }
+
+            let finished = handle.await;
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let was_cancelled = cancel.is_cancelled();
+
+            let _ = this.update(cx, |this, cx| {
+                this.sm().cloud_cancels.remove(&id);
+                let (outcome, error) = match finished {
+                    Ok(Ok(downloaded)) => {
+                        if !downloaded.is_empty() {
+                            let mut s = this.sm();
+                            if let Some(thread) = s.thread_mut(id) {
+                                let mut extra_links = Vec::new();
+                                for (file, dest) in downloaded {
+                                    let dest_str = dest.to_string_lossy().to_string();
+                                    let ws_ref = format!("/workspace/{}", file.path.trim_start_matches('/'));
+                                    let mut replaced = false;
+                                    for item in thread.items.iter_mut().rev() {
+                                        if let ChatItem::Assistant(text) = item {
+                                            if !file.path.is_empty() && text.contains(&ws_ref) {
+                                                *text = text.replace(&ws_ref, &dest_str);
+                                                replaced = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    if !replaced {
+                                        let label = if file.name.is_empty() { file.path.as_str() } else { file.name.as_str() };
+                                        if file.content_type.starts_with("image/") {
+                                            extra_links.push(format!("![{label}]({dest_str})"));
+                                        } else {
+                                            extra_links.push(format!("[{label}]({dest_str})"));
+                                        }
+                                    }
+                                }
+                                if !extra_links.is_empty() {
+                                    let suffix = extra_links.join("\n");
+                                    match thread.items.last_mut() {
+                                        Some(ChatItem::Assistant(text)) => {
+                                            if !text.is_empty() {
+                                                text.push_str("\n\n");
+                                            }
+                                            text.push_str(&suffix);
+                                        }
+                                        _ => thread.items.push(ChatItem::Assistant(suffix)),
+                                    }
+                                }
+                            }
+                        }
+                        ("completed".to_string(), None)
+                    }
+                    Ok(Err(_)) if was_cancelled => ("aborted".to_string(), None),
+                    Ok(Err(err)) => ("failed".to_string(), Some(format!("{err:#}"))),
+                    Err(err) if was_cancelled => {
+                        let _ = err;
+                        ("aborted".to_string(), None)
+                    }
+                    Err(err) => ("failed".to_string(), Some(format!("FastClaw task error: {err}"))),
+                };
+
+                this.apply_event(
+                    id,
+                    AgentEvent::TurnEnded {
+                        turn_id,
+                        outcome,
+                        error,
+                        usage: None,
+                        timing: Some(serde_json::json!({ "total_ms": elapsed_ms })),
+                        text: None,
+                    },
+                    cx,
+                );
+                this.apply_event(id, AgentEvent::Status { status: "idle".into() }, cx);
+            });
         })
         .detach();
         cx.notify();
@@ -1533,6 +1786,9 @@ impl Engine {
                 .filter(|b| b.device.is_none())
                 .cloned()
                 .ok_or("bot is gone")?;
+            if bot.is_cloud() {
+                return Err("Cloud agents are managed on FastClaw and cannot be edited locally.".into());
+            }
             bot.name = profile.name;
             if !profile.avatar.trim().is_empty() {
                 bot.avatar = profile.avatar;
@@ -1564,6 +1820,15 @@ impl Engine {
                 self.sync_bot_chat_access(&updated, cx);
             }
             return Ok(serde_json::json!({ "bot": updated }));
+        }
+        if method == "bots.import_cloud" {
+            let base_url = params["base_url"].as_str().unwrap_or("").to_string();
+            let agents: Vec<crate::fastclaw::RemoteAgent> =
+                serde_json::from_value(params["agents"].clone()).map_err(|e| e.to_string())?;
+            let workspace: Option<String> =
+                serde_json::from_value(params["workspace"].clone()).unwrap_or(None);
+            let bots = self.import_fastclaw_agents(&base_url, &agents, workspace, cx);
+            return Ok(serde_json::json!({ "bots": bots }));
         }
         if method == "bots.delete" {
             let id = params["id"].as_str().ok_or("id is required")?;
@@ -2321,6 +2586,11 @@ impl Engine {
             ask_owner(machine, "threads.stop", serde_json::json!({ "id": id }));
             return;
         }
+        if let Some(cancel) = self.sm().cloud_cancels.remove(&id) {
+            cancel.cancel();
+            cx.notify();
+            return;
+        }
         if let Some(session) = self.s().sessions.get(&id) {
             agl_bridge::backend(session.machine.as_deref()).abort(&session.id);
         }
@@ -2520,6 +2790,9 @@ impl Engine {
         self.sm().group_seen_backup.remove(&id);
         self.sm().active_peer_exchanges.remove(&id);
         let mut s = self.sm();
+        if let Some(cancel) = s.cloud_cancels.remove(&id) {
+            cancel.cancel();
+        }
         if let Some(session) = s.sessions.remove(&id) {
             agl_bridge::backend(session.machine.as_deref()).close(session.id);
         }
@@ -2611,13 +2884,89 @@ impl Engine {
             let s = self.s();
             let Some(Ok(agents)) = s.agents_cache.get(&None) else { return };
             let Some(agent) = bots::available_agent(agents, &s.store.enabled_agents, s.store.agent.as_deref()) else { return };
-            s.store.bots.iter().filter(|bot| bot.device.is_none() && bot.agent.is_empty()).map(|bot| {
+            s.store.bots.iter().filter(|bot| bot.device.is_none() && !bot.is_cloud() && bot.agent.is_empty()).map(|bot| {
                 Bot { agent: agent.id.clone(), ..bot.clone() }
             }).collect::<Vec<_>>()
         };
         for bot in pending {
             self.save_bot(bot, cx);
         }
+    }
+
+    /// Import or refresh FastClaw cloud agents as local read-only bots.
+    pub fn import_fastclaw_agents(
+        &mut self,
+        base_url: &str,
+        agents: &[crate::fastclaw::RemoteAgent],
+        requested_workspace: Option<String>,
+        cx: &mut Cx<Self>,
+    ) -> Vec<Bot> {
+        let workspace = {
+            let s = self.s();
+            requested_workspace.filter(|id| {
+                s.store
+                    .workspaces
+                    .iter()
+                    .any(|w| w.device.is_none() && &w.id == id)
+            })
+        };
+        let mut imported = Vec::with_capacity(agents.len());
+        for remote in agents {
+            let existing = self
+                .s()
+                .store
+                .bots
+                .iter()
+                .find(|b| {
+                    b.device.is_none()
+                        && b.cloud.as_ref().is_some_and(|c| {
+                            c.provider == crate::fastclaw::PROVIDER && c.agent_id == remote.id
+                        })
+                })
+                .cloned();
+            let model = (!remote.model.trim().is_empty()).then(|| remote.model.trim().to_string());
+            let cloud = bots::CloudAgent {
+                provider: crate::fastclaw::PROVIDER.to_string(),
+                agent_id: remote.id.clone(),
+                base_url: base_url.to_string(),
+            };
+            let bot = match existing {
+                Some(mut bot) => {
+                    bot.name = remote.title();
+                    bot.description = remote.description.clone();
+                    bot.agent = crate::fastclaw::PROVIDER.to_string();
+                    bot.model = model;
+                    bot.effort = None;
+                    bot.cloud = Some(cloud);
+                    bot
+                }
+                None => {
+                    let hash = remote
+                        .id
+                        .bytes()
+                        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+                    let (shape, color) = crate::bot_avatars::pick_default(hash);
+                    let avatar = crate::bot_avatars::encode(shape.id, color.id);
+                    Bot {
+                        description: remote.description.clone(),
+                        model,
+                        workspace: workspace.clone(),
+                        cloud: Some(cloud),
+                        ..Bot::new(
+                            remote.title(),
+                            avatar,
+                            crate::fastclaw::PROVIDER.to_string(),
+                            "full".to_string(),
+                        )
+                    }
+                }
+            };
+            let saved = bot.clone();
+            self.save_bot(bot, cx);
+            self.sync_bot_chat_model(&saved, cx);
+            imported.push(saved);
+        }
+        imported
     }
 
     /// Add a bot, or replace the one with its id. Its chats follow: the
@@ -3184,6 +3533,9 @@ impl Engine {
         let mut s = self.sm();
         let Some(thread) = s.thread(id) else { return };
         let Some(bot) = thread.bot.clone() else { return };
+        if s.store.bot(&bot).is_some_and(Bot::is_cloud) {
+            return;
+        }
         let chat = thread.member_of;
         let group_chat = chat.and_then(|c| s.thread(c)).filter(|t| t.is_group_chat());
         let group = group_chat.and_then(|t| t.group.as_ref()?.group.clone());
@@ -3911,6 +4263,11 @@ impl Engine {
 
     /// Start every task whose time has come.
     fn run_due_tasks(&mut self, cx: &mut Cx<Self>) {
+        // Hold off starting new scheduled tasks while draining for an upgrade;
+        // the incoming service picks them up immediately after restarting.
+        if crate::desktop_core::is_draining_for_upgrade() {
+            return;
+        }
         let now = chrono::Local::now();
         let mut to_run = Vec::new();
         let mut changed = false;

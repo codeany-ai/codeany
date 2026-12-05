@@ -167,6 +167,12 @@ pub enum Action {
         access: String,
         workspace: Option<String>,
     },
+    ImportCloudBots {
+        base_url: String,
+        agents: Vec<crate::fastclaw::RemoteAgent>,
+        workspace: Option<String>,
+        device: Option<String>,
+    },
     EditBotProfile {
         id: String,
         profile: BotProfile,
@@ -239,6 +245,15 @@ fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<Str
                 .as_ref()
                 .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
                 .and_then(|w| w.device.clone())
+                .filter(mirrored),
+            Action::ImportCloudBots { device, workspace, .. } => device
+                .clone()
+                .or_else(|| {
+                    workspace
+                        .as_ref()
+                        .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
+                        .and_then(|w| w.device.clone())
+                })
                 .filter(mirrored),
             Action::EditBotProfile { id, .. } | Action::DeleteBot(id) | Action::BotChat(id) => {
                 s.store.bot(id).and_then(|b| b.device.clone()).filter(mirrored)
@@ -337,6 +352,32 @@ async fn act_remote_bot(engine: rt::Model<Engine>, machine: String, action: Acti
                 }
                 json!(chat_id)
             }
+        }
+        Action::ImportCloudBots { base_url, agents, workspace, .. } => {
+            let reply = crate::live::ask(
+                machine.clone(),
+                "bots.import_cloud",
+                json!({
+                    "provider": crate::fastclaw::PROVIDER,
+                    "base_url": base_url,
+                    "agents": agents,
+                    "workspace": workspace,
+                }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            let bots: Vec<Bot> = serde_json::from_value(reply["bots"].clone())
+                .context("remote device returned invalid cloud bots")?;
+            let mut mirrored_bots = Vec::with_capacity(bots.len());
+            engine.update(|e, cx| {
+                for bot in bots {
+                    let mut tagged = bot.clone();
+                    tagged.device = Some(machine.clone());
+                    mirrored_bots.push(tagged);
+                    e.apply_remote_bot(machine.clone(), bot, cx);
+                }
+            });
+            json!(mirrored_bots)
         }
         Action::SaveGroup { mut group, workspace } => {
             check_profile_id(&group.id)?;
@@ -440,9 +481,17 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
             result = json!(bot.id);
             e.save_bot(bot, cx);
         }
+        Action::ImportCloudBots { base_url, agents, workspace, .. } => {
+            let bots = e.import_fastclaw_agents(&base_url, &agents, workspace, cx);
+            result = json!(bots);
+        }
         Action::EditBotProfile { id, profile } => {
             check_profile_id(&id)?;
             let mut bot = e.shared().borrow().store.bot(&id).filter(|b| b.device.is_none()).cloned().context("bot is gone")?;
+            anyhow::ensure!(
+                !bot.is_cloud(),
+                "Cloud agents are managed on FastClaw and cannot be edited locally."
+            );
             bot.name = profile.name;
             bot.avatar = profile.avatar;
             bot.description = profile.description;
@@ -475,6 +524,16 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::SaveBot { bot, memory } => {
             check_profile_id(&bot.id)?;
             anyhow::ensure!(bot.device.is_none(), "bot belongs to another device");
+            anyhow::ensure!(
+                !bot.is_cloud()
+                    && !e
+                        .shared()
+                        .borrow()
+                        .store
+                        .bot(&bot.id)
+                        .is_some_and(|existing| existing.is_cloud()),
+                "Cloud agents are managed on FastClaw and cannot be edited locally."
+            );
             if let Some((before, after)) = memory {
                 edit_memory(&bot.id, &before, &after)?;
             }
