@@ -1,0 +1,27 @@
+{
+  "name": "codeany-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "dev:firefox": "wxt -b firefox",
+    "build": "wxt build",
+    "build:firefox": "wxt build -b firefox",
+    "build:release": "CODEANY_RELEASE=1 wxt build",
+    "build:release:firefox": "CODEANY_RELEASE=1 wxt build -b firefox",
+    "zip": "CODEANY_RELEASE=1 wxt zip",
+    "zip:firefox": "CODEANY_RELEASE=1 wxt zip -b firefox",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev-key": "node scripts/dev-key.mjs",
+    "postinstall": "wxt prepare"
+  },
+  "devDependencies": {
+    "happy-dom": "21.0.4",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4",
+    "wxt": "^0.21.5"
+  },
+  "packageManager": "pnpm@10.34.9"
+}

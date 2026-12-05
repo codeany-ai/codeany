@@ -496,6 +496,52 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         tokio::task::spawn_blocking(move || crate::fs_ops::serve(&method, params))
             .await
             .unwrap_or_else(|err| Err(anyhow!("{err}")))
+    } else if method == "automation.config" {
+        if params.as_object().is_some_and(|m| !m.is_empty()) {
+            let updated = crate::automation::update_policy(&params)?;
+            Ok(serde_json::to_value(updated)?)
+        } else {
+            Ok(serde_json::to_value(crate::automation::policy())?)
+        }
+    } else if method == "computer.permissions" {
+        let request = params["request"].as_bool().unwrap_or(false);
+        crate::computer_use::permissions(request).await
+    } else if method == "computer.call" {
+        let action = params["action"]
+            .as_str()
+            .or_else(|| params["tool"].as_str())
+            .ok_or_else(|| anyhow!("action is required"))?;
+        let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+        let session = params["session"].as_str().unwrap_or("default");
+        let include_images = params["include_images"].as_bool().unwrap_or(false);
+        crate::computer_use::call(action, args, session, include_images).await
+    } else if method == "computer.stop" {
+        let session = params["session"].as_str().unwrap_or("default");
+        crate::computer_use::stop(session).await
+    } else if method == "computer.reset" {
+        let session = params["session"].as_str().unwrap_or("default");
+        crate::computer_use::reset(session).await
+    } else if method == "browser.status" {
+        Ok(crate::browser_use::status().await)
+    } else if method == "browser.call" {
+        let action = params["action"]
+            .as_str()
+            .or_else(|| params["tool"].as_str())
+            .ok_or_else(|| anyhow!("action is required"))?;
+        let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+        let mode = params["mode"].as_str().unwrap_or("auto");
+        let session = params["session"].as_str().unwrap_or("default");
+        let include_images = params["include_images"].as_bool().unwrap_or(false);
+        crate::browser_use::call(action, args, mode, session, include_images).await
+    } else if method == "browser.stop" {
+        let session = params["session"].as_str().unwrap_or("default");
+        Ok(crate::browser_use::stop(session).await)
+    } else if method == "browser.install_host" {
+        let ids: Vec<String> = params["extension_ids"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        crate::browser_bridge::install_manifests(&ids)
     } else if method == "agents.list" {
         let agents = crate::agl_bridge::backend(None).detect().await?;
         Ok(serde_json::to_value(agents)?)

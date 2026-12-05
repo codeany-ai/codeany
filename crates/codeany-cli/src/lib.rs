@@ -1,6 +1,8 @@
 //! CodeAny CLI subcommands: works identically on headless servers and desktop builds.
 
 pub mod agents_cli;
+pub mod browser_cli;
+pub mod computer_cli;
 pub mod connector_cli;
 pub mod fs_cli;
 pub mod peer_cli;
@@ -41,6 +43,12 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     }
     if fs_cli::is_command(first) {
         return Some(fs_cli::run(args));
+    }
+    if browser_cli::is_command(first) {
+        return Some(browser_cli::run(args));
+    }
+    if computer_cli::is_command(first) {
+        return Some(computer_cli::run(args));
     }
     if thread_cli::is_command(first) {
         return Some(thread_cli::run(args));

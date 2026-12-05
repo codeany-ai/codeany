@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header><img src="/icons/32.png" alt="" width="20" height="20" /><strong data-i18n="extName"></strong></header>
+    <p id="status" class="status"></p>
+    <p id="activity" class="muted"></p>
+    <div class="row">
+      <button id="stop" data-i18n="buttonStop"></button>
+      <button id="adopt" data-i18n="buttonAdopt"></button>
+      <button id="retry" data-i18n="buttonRetry" hidden></button>
+    </div>
+    <p id="notice" class="notice" hidden></p>
+    <section id="debug-note" class="note" hidden>
+      <strong data-i18n="debugNoteTitle"></strong>
+      <p data-i18n="debugNoteBody"></p>
+      <button id="dismiss" data-i18n="debugNoteDismiss"></button>
+    </section>
+    <p class="muted small" data-i18n="groupHint"></p>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

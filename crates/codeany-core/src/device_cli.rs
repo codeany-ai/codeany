@@ -58,6 +58,7 @@ pub enum Command {
     Desktop { method: String, params: Value },
     Shutdown,
     Authorize { device: String, action: Box<Command> },
+    ApproveAutomation { kind: String, target: String, label: String, tool: String },
     /// Ask the device whose authorization code this is to connect.
     Pair { code: String },
     /// Whether the device asked accepted; this one shares itself once it has.
@@ -540,7 +541,7 @@ pub struct Ask {
     pub thread: Option<u64>,
     pub command: Command,
     pub device: String,
-    pub reply: oneshot::Sender<Result<(), String>>,
+    pub reply: oneshot::Sender<Result<String, String>>,
 }
 
 static ASKS: OnceLock<mpsc::UnboundedSender<Ask>> = OnceLock::new();
@@ -567,7 +568,7 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
                 ask.thread.and_then(|id| s.thread(id).map(|t| t.access.clone()))
             });
             let answer = match access.as_deref() {
-                Some("full" | "edit") => Ok(()),
+                Some("full" | "edit") => Ok("allow".into()),
                 Some("read_only") => Err("this thread is read only".into()),
                 _ => {
                     // The desktop owns the prompt. Never block the engine
@@ -575,7 +576,7 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
                     tokio::task::spawn_blocking(move || {
                         let result = request_at(&window_file(), ask.thread, Command::Authorize {
                             device: ask.device, action: Box::new(ask.command),
-                        }).map(|_| ()).map_err(|e| format!("a CodeAny window must approve this transfer: {e}"));
+                        }).map_err(|e| format!("a CodeAny window must approve this transfer: {e}"));
                         let _ = ask.reply.send(result);
                     });
                     continue;
@@ -687,11 +688,36 @@ async fn handle_window(thread: Option<u64>, command: Command) -> Result<String> 
             let (reply, receiver) = oneshot::channel();
             ASKS.get().context("window is starting")?.unbounded_send(Ask { thread, command: *action, device, reply })
                 .map_err(|_| anyhow!("window closed"))?;
-            receiver.await?.map_err(|e| anyhow!(e))?;
+            return receiver.await?.map_err(|e| anyhow!(e));
+        }
+        Command::ApproveAutomation { .. } => {
+            let (reply, receiver) = oneshot::channel();
+            ASKS.get().context("window is starting")?.unbounded_send(Ask {
+                thread,
+                command,
+                device: String::new(),
+                reply,
+            })
+            .map_err(|_| anyhow!("window closed"))?;
+            return receiver.await?.map_err(|e| anyhow!(e));
         }
         _ => bail!("unknown window request"),
     }
     Ok(String::new())
+}
+
+/// Ask an open CodeAny Desktop window to approve a browser site or Computer Use
+/// app action, returning `"allow"`, `"allow_session"`, or `"allow_always"`.
+pub async fn request_automation_approval(kind: &str, target: &str, label: &str, tool: &str) -> Result<String> {
+    let cmd = Command::ApproveAutomation {
+        kind: kind.to_string(),
+        target: target.to_string(),
+        label: label.to_string(),
+        tool: tool.to_string(),
+    };
+    tokio::task::spawn_blocking(move || request_at(&window_file(), None, cmd))
+        .await
+        .map_err(|e| anyhow!("approval task failed: {e}"))?
 }
 
 async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
@@ -767,7 +793,7 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
         Command::Pair { .. } | Command::PairCheck { .. } | Command::Invite | Command::Requests | Command::Accept { .. } => {
             unreachable!("answered above")
         }
-        Command::Window | Command::CloseWindow | Command::Authorize { .. } | Command::Desktop { .. } | Command::Shutdown => bail!("unknown service request"),
+        Command::Window | Command::CloseWindow | Command::Authorize { .. } | Command::ApproveAutomation { .. } | Command::Desktop { .. } | Command::Shutdown => bail!("unknown service request"),
         // The service, here or on another device: what it answers.
         Command::Call { device, method, params } => {
             let reply = match device {

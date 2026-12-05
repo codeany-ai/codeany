@@ -1,0 +1,19 @@
+{
+  "extName": { "message": "CodeAny" },
+  "extDescription": { "message": "Lets your CodeAny agents work in your own browser, on the sites you allow." },
+  "statusConnected": { "message": "Connected to CodeAny" },
+  "statusConnecting": { "message": "Connecting to CodeAny…" },
+  "statusNotInstalled": { "message": "The CodeAny desktop app was not found. Install or open it, then retry." },
+  "statusDisconnected": { "message": "Not connected. Open the CodeAny desktop app, then retry." },
+  "statusIncompatible": { "message": "This extension and your CodeAny desktop app do not match. Update both." },
+  "activityIdle": { "message": "Nothing is running." },
+  "activityWorking": { "message": "An agent is working: $TOOL$", "placeholders": { "tool": { "content": "$1" } } },
+  "buttonStop": { "message": "Stop" },
+  "buttonAdopt": { "message": "Give this tab to CodeAny" },
+  "buttonRetry": { "message": "Retry" },
+  "groupHint": { "message": "Agents only see and use tabs in the CodeAny tab group, and only on sites you allow in that conversation." },
+  "debugNoteTitle": { "message": "About the bar at the top of Chrome" },
+  "debugNoteBody": { "message": "While an agent works in a tab, Chrome shows “CodeAny started debugging this browser”. That is how it clicks and types for you. Press Cancel on that bar, or Stop here, to stop it." },
+  "debugNoteDismiss": { "message": "Got it" },
+  "stopped": { "message": "Stopped. The agent waits for your next message." }
+}

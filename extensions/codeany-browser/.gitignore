@@ -1,0 +1,4 @@
+node_modules/
+dist/
+.wxt/
+keys/dev-private.pem

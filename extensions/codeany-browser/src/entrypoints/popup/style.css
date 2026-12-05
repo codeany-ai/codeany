@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; --fg: #1f1f1f; --muted: #6b6b6b; --bg: #ffffff; --border: #e3e3e3; --accent: #d97706; }
+@media (prefers-color-scheme: dark) { :root { --fg: #ececec; --muted: #a0a0a0; --bg: #1e1e1e; --border: #3a3a3a; } }
+body { margin: 0; padding: 14px; width: 300px; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 14px; }
+.status { margin: 0 0 4px; font-weight: 600; }
+.status.bad { color: var(--accent); }
+.muted { color: var(--muted); margin: 0 0 10px; }
+.small { font-size: 12px; margin-top: 10px; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; }
+button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--fg); cursor: pointer; }
+button#stop { border-color: var(--accent); color: var(--accent); }
+.note { margin-top: 12px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.note p { margin: 6px 0 8px; color: var(--muted); }
+.notice { margin: 8px 0 0; color: var(--muted); }

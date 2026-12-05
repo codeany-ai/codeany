@@ -274,6 +274,54 @@ pub mod device_cli {
     }
 
     fn authorize(ask: Ask, cx: &mut App) {
+        if let Command::ApproveAutomation { kind, target, label, tool } = &ask.command {
+            let is_browser = kind == "browser_site";
+            let message = if is_browser {
+                tf("Allow browser access to {target}?", &[("target", label.clone())])
+            } else {
+                tf("Allow Computer Use in {target}?", &[("target", label.clone())])
+            };
+            let detail = if is_browser {
+                tf(
+                    "An agent wants to run `{tool}` on {target} in your Chrome browser.",
+                    &[("tool", tool.clone()), ("target", target.clone())],
+                )
+            } else {
+                tf(
+                    "An agent wants to run `{tool}` in {target} on this Mac.",
+                    &[("tool", tool.clone()), ("target", label.clone())],
+                )
+            };
+            let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
+                let _ = ask.reply.send(Err("no CodeAny window is open to ask the person".into()));
+                return;
+            };
+            let buttons = vec![
+                PromptButton::ok(t("Allow once")),
+                PromptButton::new(t("Allow for session")),
+                PromptButton::new(t("Always allow")),
+                PromptButton::cancel(t("Deny")),
+            ];
+            cx.activate(true);
+            let answer = window.update(cx, |_, window, cx| {
+                window.prompt(PromptLevel::Info, &message, Some(&detail), &buttons, cx)
+            });
+            let Ok(answer) = answer else {
+                let _ = ask.reply.send(Err("no CodeAny window is open to ask the person".into()));
+                return;
+            };
+            cx.spawn(async move |_| {
+                let result = match answer.await {
+                    Ok(0) => Ok("allow".to_string()),
+                    Ok(1) => Ok("allow_session".to_string()),
+                    Ok(2) => Ok("allow_always".to_string()),
+                    _ => Err("the person declined".to_string()),
+                };
+                let _ = ask.reply.send(result);
+            })
+            .detach();
+            return;
+        }
         let thread = ask.thread.and_then(|id| {
             let hub = crate::hub::hub(cx);
             let shared = hub.read(cx).shared();
@@ -282,7 +330,7 @@ pub mod device_cli {
         });
         let id = thread.as_ref().map(|(id, _)| *id);
         if id.is_some_and(|id| ALWAYS.lock().unwrap().as_ref().is_some_and(|s| s.contains(&id))) {
-            let _ = ask.reply.send(Ok(()));
+            let _ = ask.reply.send(Ok("allow".into()));
             return;
         }
         let (message, detail) = match &ask.command {
@@ -357,7 +405,7 @@ pub mod device_cli {
                     {
                         ALWAYS.lock().unwrap().get_or_insert_with(HashSet::new).insert(id);
                     }
-                    Ok(())
+                    Ok("allow".to_string())
                 }
                 Err(_) => Err("the person declined".to_string()),
             };

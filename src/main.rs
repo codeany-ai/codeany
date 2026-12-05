@@ -24,6 +24,9 @@ fn main() {
         }
     }
     codeany_core::set_server_mode(!cfg!(feature = "app"));
+    if std::env::args().nth(1).as_deref() == Some(codeany_core::browser_bridge::NATIVE_HOST_ARG) {
+        std::process::exit(codeany_core::browser_bridge::run_native_host());
+    }
     codeany_core::agl_bridge::set_home();
     if let Some(code) = codeany_core::agl_bridge::helper_from_args() {
         std::process::exit(code);

@@ -64,6 +64,12 @@ pub fn collect(doctor: bool) -> Result<Value> {
             report["ready_agents"] = json!(ready);
         }
         report["computer_use_supported"] = json!(agl::computer::supported());
+        if let Ok(browser) = codeany_core::device_cli::call(None, "browser.status", json!({})) {
+            report["browser"] = browser;
+        }
+        if let Ok(computer) = codeany_core::device_cli::call(None, "computer.permissions", json!({ "request": false })) {
+            report["computer"] = computer;
+        }
     }
     Ok(report)
 }
@@ -93,12 +99,23 @@ fn print_human(report: &Value, doctor: bool) {
             println!("  agents:  {}", if list.is_empty() { "none".into() } else { list.join(", ") });
         }
         println!(
-            "  computer_use: {}",
+            "  computer_use: {} (enabled: {}, accessibility: {}, screen_recording: {})",
             if report["computer_use_supported"].as_bool().unwrap_or(false) {
                 "supported"
             } else {
-                "unsupported on this platform"
-            }
+                "unsupported"
+            },
+            report["computer"]["enabled"].as_bool().unwrap_or(false),
+            report["computer"]["accessibility"].as_bool().unwrap_or(false),
+            report["computer"]["screen_recording"].as_bool().unwrap_or(false),
         );
+        if report.get("browser").is_some() {
+            println!(
+                "  browser_use:  mode={} (extension_connected: {}, headless_available: {})",
+                report["browser"]["default_mode"].as_str().unwrap_or("unknown"),
+                report["browser"]["extension_connected"].as_bool().unwrap_or(false),
+                report["browser"]["headless_available"].as_bool().unwrap_or(false),
+            );
+        }
     }
 }

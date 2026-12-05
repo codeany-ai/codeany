@@ -62,6 +62,8 @@ pub const USAGE: &str = "usage:
   codeany connectors [list|connect|wait|access|search|describe|call]
   codeany term [list|new|split|send|read|status|close]
   codeany fs [ls|stat|read|write|edit|search|mkdir|rm]
+  codeany browser [status|tabs|open|snapshot|click|type|screenshot|eval|close|allow-site|install-host]
+  codeany computer [permissions|apps|state|open|click|type|key|scroll|drag|steps|enable|disable|allow-app]
   codeany agents [list|models|test] | usage        inspect installed agents, models, and usage
   codeany ssh [list|add|test|remove|share]         manage SSH servers
   codeany device [state|list|rename|revoke|unpair|measure]

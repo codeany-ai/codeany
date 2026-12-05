@@ -471,6 +471,7 @@ pub fn set_home() {
     // SAFETY: called once at process startup before creating any threads.
     unsafe { std::env::remove_var("AGL_HOME") };
     ensure_agent_runtime_env();
+    crate::browser_bridge::register_agl_provider();
 }
 
 /// Default installation directories for CLIs whose installers may not be on a

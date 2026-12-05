@@ -22,7 +22,16 @@ pub fn session_extra_args(
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
     let home = std::env::var_os("CODEANY_HOME").map(|v| v.to_string_lossy().into_owned());
     let with_connectors = crate::connany::is_enabled();
-    Some(build_session_extra_args(
+    let policy = crate::automation::policy();
+    // Codex already loads its native bundled browser & computer-use plugins
+    // (fixed in sync_codex_dir), so auto-inject CodeAny's browser/computer MCP
+    // tools into Claude sessions (where native computer/browser tools aren't
+    // bundled) while keeping CLI/skills available to all agents.
+    let with_browser = protocol == agl::agents::Protocol::Claude && policy.browser_use_enabled;
+    let with_computer = protocol == agl::agents::Protocol::Claude
+        && crate::computer_use::supported()
+        && policy.computer_use_enabled;
+    Some(build_session_extra_args_with_automation(
         protocol,
         &exe,
         home.as_deref(),
@@ -30,6 +39,8 @@ pub fn session_extra_args(
         access,
         from_agent,
         with_connectors,
+        with_browser,
+        with_computer,
     ))
 }
 
@@ -42,6 +53,31 @@ pub fn build_session_extra_args(
     from_agent: Option<&str>,
     with_connectors: bool,
 ) -> Vec<String> {
+    build_session_extra_args_with_automation(
+        protocol,
+        exe,
+        codeany_home,
+        thread_id,
+        access,
+        from_agent,
+        with_connectors,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_extra_args_with_automation(
+    protocol: agl::agents::Protocol,
+    exe: &str,
+    codeany_home: Option<&str>,
+    thread_id: u64,
+    access: &str,
+    from_agent: Option<&str>,
+    with_connectors: bool,
+    with_browser: bool,
+    with_computer: bool,
+) -> Vec<String> {
     let mut mcp_args = vec![
         "mcp".to_string(),
         "--tasks-only".to_string(),
@@ -51,6 +87,12 @@ pub fn build_session_extra_args(
     ];
     if with_connectors {
         mcp_args.push("--with-connectors".to_string());
+    }
+    if with_browser {
+        mcp_args.push("--with-browser".to_string());
+    }
+    if with_computer {
+        mcp_args.push("--with-computer".to_string());
     }
     if let Some(from) = from_agent.filter(|s| !s.trim().is_empty()) {
         mcp_args.push("--from".to_string());

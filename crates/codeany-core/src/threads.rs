@@ -1164,6 +1164,25 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
             .or_else(|| code.lines().next().map(String::from));
         return (kind.to_string(), detail, None);
     }
+    let bare_name = name.rsplit("__").next().unwrap_or(name);
+    if bare_name == "codeany_browser" || bare_name.starts_with("browser_") {
+        let action = str_field(input, "action")
+            .unwrap_or_else(|| bare_name.strip_prefix("browser_").unwrap_or("browser"));
+        let target = str_field(input, "url")
+            .or_else(|| str_field(input, "text"))
+            .or_else(|| str_field(input, "key"))
+            .map(|s| format!("{action} {s}"))
+            .unwrap_or_else(|| action.to_string());
+        return ("Browser".to_string(), Some(target), None);
+    }
+    if bare_name == "codeany_computer" || bare_name.starts_with("computer_") {
+        let action = str_field(input, "action")
+            .unwrap_or_else(|| bare_name.strip_prefix("computer_").unwrap_or("computer"));
+        let target = str_field(input, "app")
+            .map(|app| format!("{action} {app}"))
+            .unwrap_or_else(|| action.to_string());
+        return ("Computer".to_string(), Some(target), None);
+    }
     let mut path = [
         "file_path",
         "path",

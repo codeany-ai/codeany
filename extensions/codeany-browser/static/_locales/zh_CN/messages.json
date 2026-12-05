@@ -1,0 +1,19 @@
+{
+  "extName": { "message": "CodeAny" },
+  "extDescription": { "message": "让你的 CodeAny 智能体在你自己的浏览器里、在你允许的网站上工作。" },
+  "statusConnected": { "message": "已连接 CodeAny" },
+  "statusConnecting": { "message": "正在连接 CodeAny…" },
+  "statusNotInstalled": { "message": "没有找到 CodeAny 桌面版。请安装或打开它，然后重试。" },
+  "statusDisconnected": { "message": "未连接。请打开 CodeAny 桌面版，然后重试。" },
+  "statusIncompatible": { "message": "扩展和 CodeAny 桌面版的版本不匹配，请都更新到最新版。" },
+  "activityIdle": { "message": "当前没有任务在运行。" },
+  "activityWorking": { "message": "智能体正在工作：$TOOL$", "placeholders": { "tool": { "content": "$1" } } },
+  "buttonStop": { "message": "停止" },
+  "buttonAdopt": { "message": "把这个标签页交给 CodeAny" },
+  "buttonRetry": { "message": "重试" },
+  "groupHint": { "message": "智能体只能看到和使用 CodeAny 标签组里的标签页，并且只能在你在该对话中允许的网站上操作。" },
+  "debugNoteTitle": { "message": "关于 Chrome 顶部的提示条" },
+  "debugNoteBody": { "message": "智能体在标签页里工作时，Chrome 会显示「CodeAny 已开始调试此浏览器」。它就是这样替你点击和输入的。点提示条上的「取消」，或这里的「停止」，即可让它停下。" },
+  "debugNoteDismiss": { "message": "知道了" },
+  "stopped": { "message": "已停止。智能体会等你的下一条消息。" }
+}

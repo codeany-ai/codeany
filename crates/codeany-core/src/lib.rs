@@ -3,11 +3,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod agl_bridge;
+pub mod automation;
 pub mod bot_avatars;
 pub mod bots;
 pub mod briefing;
+pub mod browser_bridge;
 pub mod browser_host;
+pub mod browser_use;
 pub mod chat_tabs;
+pub mod computer_use;
 pub mod connany;
 pub mod db;
 pub mod desktop_core;

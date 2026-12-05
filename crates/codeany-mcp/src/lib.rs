@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use codeany_cli::{
-    agents_cli, connector_cli, fs_cli,
+    agents_cli, browser_cli, computer_cli, connector_cli, fs_cli,
     peer_ops::{self, PeerContext},
     ssh_cli, status_cli, task_cli, term_cli,
     thread_cli::{self, Start},
@@ -27,6 +27,8 @@ struct Options {
     tasks_only: bool,
     with_peers: bool,
     with_connectors: bool,
+    with_browser: bool,
+    with_computer: bool,
     domains: Option<Vec<String>>,
     thread: Option<u64>,
     from_agent: Option<String>,
@@ -44,6 +46,8 @@ impl Options {
                 "tasks" => true,
                 "peers" => self.with_peers,
                 "connectors" => self.with_connectors,
+                "browser" => self.with_browser,
+                "computer" => self.with_computer,
                 _ => false,
             };
         }
@@ -85,6 +89,8 @@ fn parse_options(args: &[String]) -> Options {
         tasks_only: false,
         with_peers: false,
         with_connectors: false,
+        with_browser: false,
+        with_computer: false,
         domains: None,
         thread: std::env::var("CODEANY_THREAD").ok().and_then(|v| v.parse().ok()),
         from_agent: std::env::var("AGC_FROM_AGENT").ok().filter(|v| !v.trim().is_empty()),
@@ -102,6 +108,10 @@ fn parse_options(args: &[String]) -> Options {
             opts.with_peers = true;
         } else if arg == "--with-connectors" {
             opts.with_connectors = true;
+        } else if arg == "--with-browser" {
+            opts.with_browser = true;
+        } else if arg == "--with-computer" {
+            opts.with_computer = true;
         } else if arg == "--domains" {
             if let Some(v) = it.next() {
                 let parsed: Vec<String> = v
@@ -778,6 +788,84 @@ fn agent_tools() -> Vec<Value> {
     })]
 }
 
+fn browser_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![json!({
+        "name": "codeany_browser",
+        "description": "Control a browser on this machine or a remote CodeAny device (uses the user's real Chrome via CodeAny Browser Extension when connected, or falls back to headless Chromium CDP). Returns numbered element snapshots [n] and inline screenshots.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "tabs", "open", "navigate", "snapshot", "read", "click", "type", "key", "scroll", "select", "wait", "screenshot", "eval", "close", "stop", "install_host", "allow_site", "revoke_site"],
+                    "description": "Browser operation to perform."
+                },
+                "device": device,
+                "mode": { "type": "string", "enum": ["auto", "user", "headless"], "description": "Default 'auto' (user extension if connected, else headless Chromium)." },
+                "tab_id": { "type": "integer", "description": "Target tab id from tabs/open." },
+                "url": { "type": "string", "description": "URL for open/navigate, or origin for allow_site/revoke_site." },
+                "element": { "type": "integer", "description": "Numbered element [n] from snapshot for click/type/select." },
+                "x": { "type": "number", "description": "Pixel X coordinate for click." },
+                "y": { "type": "number", "description": "Pixel Y coordinate for click." },
+                "text": { "type": "string", "description": "Text to type, or text to wait for." },
+                "key": { "type": "string", "description": "Key name for key action (e.g. 'Enter', 'Escape', 'Tab')." },
+                "value": { "type": "string", "description": "Option value/label for select." },
+                "direction": { "type": "string", "enum": ["up", "down"], "description": "Scroll direction." },
+                "amount": { "type": "number", "description": "Scroll pixels." },
+                "offset": { "type": "integer", "description": "Character offset for read." },
+                "ms": { "type": "integer", "description": "Wait duration in milliseconds." },
+                "expression": { "type": "string", "description": "JavaScript expression for eval (headless mode)." },
+                "screenshot": { "type": "boolean", "description": "Attach an inline screenshot alongside the snapshot." },
+                "clear": { "type": "boolean", "description": "Clear input field before typing." },
+                "submit": { "type": "boolean", "description": "Press Enter after typing." },
+                "extension_ids": { "type": "array", "items": { "type": "string" }, "description": "Extra Chrome extension IDs for install_host." }
+            }
+        }
+    })]
+}
+
+fn computer_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target macOS device name; leave out for this machine." });
+    vec![json!({
+        "name": "codeany_computer",
+        "description": "macOS Computer Use: inspect running apps, read window accessibility trees [n] with inline screenshots, and click/type/key/scroll/drag/set_value/steps in apps (backed by agl __computer with per-app approvals).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["permissions", "apps", "state", "open", "click", "type", "key", "scroll", "drag", "set_value", "ax_action", "steps", "stop", "reset", "enable", "disable", "allow_app", "revoke_app"],
+                    "description": "Computer Use operation to perform."
+                },
+                "device": device,
+                "request": { "type": "boolean", "description": "For permissions: prompt macOS Accessibility / Screen Recording dialog." },
+                "app": { "type": "string", "description": "Target app name or bundle_id (from apps)." },
+                "window": { "description": "Optional window id or title." },
+                "element": { "type": "integer", "description": "Element [n] from state." },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "from_x": { "type": "number" },
+                "from_y": { "type": "number" },
+                "to_x": { "type": "number" },
+                "to_y": { "type": "number" },
+                "text": { "type": "string" },
+                "key": { "type": "string" },
+                "value": { "type": "string" },
+                "ax_action": { "type": "string", "description": "Accessibility action name for ax_action." },
+                "state_id": { "type": "string", "description": "State token from previous state/action for stale-state safety." },
+                "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                "amount": { "type": "number" },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Batch steps for steps action." },
+                "foreground": { "type": "boolean" },
+                "submit": { "type": "boolean" }
+            }
+        }
+    })]
+}
+
 fn skills_tools() -> Vec<Value> {
     vec![json!({
         "name": "codeany_skills",
@@ -802,6 +890,12 @@ fn tools(opts: &Options) -> Value {
         }
         if opts.with_connectors {
             list.extend(connector_tools());
+        }
+        if opts.with_browser {
+            list.extend(browser_tools());
+        }
+        if opts.with_computer {
+            list.extend(computer_tools());
         }
         return Value::Array(list);
     }
@@ -902,6 +996,12 @@ fn tools(opts: &Options) -> Value {
     }
     if opts.includes_domain("agents") {
         all.extend(agent_tools());
+    }
+    if opts.includes_domain("browser") {
+        all.extend(browser_tools());
+    }
+    if opts.includes_domain("computer") {
+        all.extend(computer_tools());
     }
     if opts.includes_domain("skills") {
         all.extend(skills_tools());
@@ -1159,6 +1259,62 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
             };
             return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));
         }
+        "codeany_browser" if opts.includes_domain("browser") => {
+            let action = req_str("action")?;
+            let session = opts
+                .thread
+                .map(|t| format!("thread:{t}"))
+                .unwrap_or_else(|| "mcp".to_string());
+            let mode = args["mode"].as_str();
+            let reply = match action {
+                "status" => browser_cli::status(device)?,
+                "stop" => browser_cli::stop(device, Some(&session))?,
+                "install_host" => {
+                    let ids: Vec<String> = args["extension_ids"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    browser_cli::install_host(device, ids)?
+                }
+                "allow_site" => browser_cli::config(device, json!({ "allow_site": req_str("url")? }))?,
+                "revoke_site" => browser_cli::config(device, json!({ "revoke_site": req_str("url")? }))?,
+                other => {
+                    let mut p = args.as_object().cloned().unwrap_or_default();
+                    p.remove("action");
+                    p.remove("device");
+                    p.remove("mode");
+                    browser_cli::call_action(device, other, Value::Object(p), mode, Some(&session), true)?
+                }
+            };
+            return Ok(extract_tool_output_with_images(reply));
+        }
+        "codeany_computer" if opts.includes_domain("computer") => {
+            let action = req_str("action")?;
+            let session = opts
+                .thread
+                .map(|t| format!("thread:{t}"))
+                .unwrap_or_else(|| "mcp".to_string());
+            let reply = match action {
+                "permissions" => computer_cli::permissions(device, args["request"].as_bool().unwrap_or(false))?,
+                "stop" => computer_cli::stop(device, Some(&session))?,
+                "reset" => computer_cli::reset(device, Some(&session))?,
+                "enable" => computer_cli::config(device, json!({ "computer_use_enabled": true }))?,
+                "disable" => computer_cli::config(device, json!({ "computer_use_enabled": false }))?,
+                "allow_app" => computer_cli::config(device, json!({ "allow_app": req_str("app")? }))?,
+                "revoke_app" => computer_cli::config(device, json!({ "revoke_app": req_str("app")? }))?,
+                other => {
+                    let mapped = if other == "ax_action" { "action" } else { other };
+                    let mut p = args.as_object().cloned().unwrap_or_default();
+                    p.remove("action");
+                    p.remove("device");
+                    if let Some(ax) = p.remove("ax_action") {
+                        p.insert("action".into(), ax);
+                    }
+                    computer_cli::call_action(device, mapped, Value::Object(p), Some(&session), true)?
+                }
+            };
+            return Ok(extract_tool_output_with_images(reply));
+        }
         "codeany_skills" if opts.includes_domain("skills") => {
             let action = req_str("action")?;
             let text = match action {
@@ -1242,6 +1398,26 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
         }
         other => Err(anyhow!("unknown tool {other}")),
     }
+}
+
+fn extract_tool_output_with_images(mut value: Value) -> ToolOutput {
+    let mut images = Vec::new();
+    if let Some(obj) = value.as_object_mut()
+        && let Some(arr) = obj.remove("images").and_then(|v| v.as_array().cloned())
+    {
+        for img in arr {
+            let mime = img["mime_type"]
+                .as_str()
+                .or_else(|| img["mimeType"].as_str())
+                .unwrap_or("image/png")
+                .to_string();
+            if let Some(data) = img["data"].as_str().filter(|s| !s.is_empty()) {
+                images.push((mime, data.to_string()));
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    ToolOutput { text, images }
 }
 
 fn format_connector_call_output(reply: &Value) -> String {
@@ -1459,6 +1635,8 @@ mod tests {
             "codeany_fs",
             "codeany_term",
             "codeany_agents",
+            "codeany_browser",
+            "codeany_computer",
             "codeany_skills",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
@@ -1477,5 +1655,35 @@ mod tests {
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
+
+        let extracted = extract_tool_output_with_images(json!({
+            "tab_id": 1,
+            "images": [{ "mime_type": "image/jpeg", "data": "/9j/4AAQ" }]
+        }));
+        assert_eq!(extracted.images.len(), 1);
+        assert_eq!(extracted.images[0].0, "image/jpeg");
+        assert!(!extracted.text.contains("/9j/4AAQ"));
+    }
+
+    #[test]
+    fn tasks_only_flags_control_browser_and_computer_tools() {
+        let args: Vec<String> = [
+            "--tasks-only",
+            "--with-peers",
+            "--with-browser",
+            "--with-computer",
+            "--thread",
+            "7",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let opts = parse_options(&args);
+        assert!(opts.with_browser);
+        assert!(opts.with_computer);
+        let list = answer("tools/list", &json!({}), &opts).unwrap();
+        let names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"codeany_browser"));
+        assert!(names.contains(&"codeany_computer"));
     }
 }

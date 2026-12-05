@@ -485,7 +485,7 @@ async fn apply_viewport(
     Ok(())
 }
 
-async fn ensure_chromium() -> Result<u16> {
+pub(crate) async fn ensure_chromium() -> Result<u16> {
     let mut guard = CHROMIUM.lock().await;
     if let Some(daemon) = guard.as_mut() {
         let alive = matches!(daemon.child.try_wait(), Ok(None));
@@ -576,7 +576,7 @@ async fn cdp_alive(port: u16) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
-async fn create_page_target(port: u16) -> Result<(String, String)> {
+pub(crate) async fn create_page_target(port: u16) -> Result<(String, String)> {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
     let url = format!("http://127.0.0.1:{port}/json/new?about:blank");
     let resp = match client.put(&url).send().await {
@@ -595,7 +595,7 @@ async fn create_page_target(port: u16) -> Result<(String, String)> {
     Ok((id, ws_url))
 }
 
-async fn close_page_target(port: u16, target_id: &str) {
+pub(crate) async fn close_page_target(port: u16, target_id: &str) {
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() else {
         return;
     };
