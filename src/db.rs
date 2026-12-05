@@ -14,6 +14,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tasks::{Owner, RunStatus, ScheduledTask, Target};
@@ -61,7 +62,25 @@ const SCHEMA: &str = "
         UNIQUE (task_id, due_at)
     );
     CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs (task_id, started_at);
+    CREATE TABLE IF NOT EXISTS integrations (
+        provider TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        config TEXT NOT NULL DEFAULT '{}',
+        secrets TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL
+    );
 ";
+
+/// One integration provider row stored in the `integrations` table.
+/// Non-secret settings live in `config`; API keys / tokens live in `secrets`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntegrationRecord {
+    pub provider: String,
+    pub enabled: bool,
+    pub config: Value,
+    pub secrets: Value,
+    pub updated_at: i64,
+}
 
 /// How long a task's runs are kept.
 const RUN_HISTORY_SECS: i64 = 90 * 24 * 60 * 60;
@@ -207,6 +226,78 @@ impl Db {
         {
             self.settings.borrow_mut().insert(key.to_string(), digest);
         }
+    }
+
+    pub fn load_integration(&self, provider: &str) -> Option<IntegrationRecord> {
+        self.conn
+            .query_row(
+                "SELECT provider, enabled, config, secrets, updated_at FROM integrations WHERE provider = ?1",
+                [provider],
+                |row| {
+                    let config_str: String = row.get(2)?;
+                    let secrets_str: String = row.get(3)?;
+                    Ok(IntegrationRecord {
+                        provider: row.get(0)?,
+                        enabled: row.get::<_, i64>(1)? != 0,
+                        config: serde_json::from_str(&config_str).unwrap_or_else(|_| Value::Object(Default::default())),
+                        secrets: serde_json::from_str(&secrets_str).unwrap_or_else(|_| Value::Object(Default::default())),
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()?
+    }
+
+    #[allow(dead_code)]
+    pub fn list_integrations(&self) -> Vec<IntegrationRecord> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT provider, enabled, config, secrets, updated_at FROM integrations ORDER BY provider")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| {
+            let config_str: String = row.get(2)?;
+            let secrets_str: String = row.get(3)?;
+            Ok(IntegrationRecord {
+                provider: row.get(0)?,
+                enabled: row.get::<_, i64>(1)? != 0,
+                config: serde_json::from_str(&config_str).unwrap_or_else(|_| Value::Object(Default::default())),
+                secrets: serde_json::from_str(&secrets_str).unwrap_or_else(|_| Value::Object(Default::default())),
+                updated_at: row.get(4)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn save_integration(
+        &self,
+        provider: &str,
+        enabled: bool,
+        config: &Value,
+        secrets: &Value,
+    ) -> rusqlite::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let config_str = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
+        let secrets_str = serde_json::to_string(secrets).unwrap_or_else(|_| "{}".into());
+        self.conn.execute(
+            "INSERT INTO integrations (provider, enabled, config, secrets, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 config = excluded.config,
+                 secrets = excluded.secrets,
+                 updated_at = excluded.updated_at",
+            params![provider, enabled as i64, config_str, secrets_str, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_integration(&self, provider: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM integrations WHERE provider = ?1", [provider])?;
+        Ok(())
     }
 
     /// Every scheduled task, in the order they were made.
@@ -577,6 +668,37 @@ mod tests {
         // `a` never saw `theirs`, so saving its own list must not drop it.
         a.save_threads(std::slice::from_ref(&mine)).unwrap();
         assert_eq!(Db::open(&path).unwrap().load_threads().len(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn integrations_store_config_and_secrets_by_provider() {
+        let (db, path) = temp_db("integrations");
+        assert!(db.load_integration("connany").is_none());
+        db.save_integration(
+            "connany",
+            true,
+            &serde_json::json!({ "base_url": "https://connany.example.com", "user_id": "u1" }),
+            &serde_json::json!({ "api_key": "cn_live_secret" }),
+        )
+        .unwrap();
+        let rec = db.load_integration("connany").unwrap();
+        assert!(rec.enabled);
+        assert_eq!(rec.config["base_url"], "https://connany.example.com");
+        assert_eq!(rec.secrets["api_key"], "cn_live_secret");
+        assert_eq!(db.list_integrations().len(), 1);
+
+        db.save_integration(
+            "connany",
+            false,
+            &serde_json::json!({ "base_url": "https://connany.example.com", "user_id": "u1" }),
+            &serde_json::json!({ "api_key": "cn_live_secret" }),
+        )
+        .unwrap();
+        assert!(!db.load_integration("connany").unwrap().enabled);
+
+        db.delete_integration("connany").unwrap();
+        assert!(db.load_integration("connany").is_none());
         let _ = std::fs::remove_file(path);
     }
 }

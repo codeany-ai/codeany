@@ -66,7 +66,7 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
-agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.26" }
+agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.27" }
 agc-core = { git = "https://github.com/thinkany-ai/agc", tag = "v0.1.0" }
 nex = { git = "https://github.com/thinkany-ai/nex", rev = "12ea252" }
 tokio-tungstenite = "0.26"

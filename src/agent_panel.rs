@@ -352,7 +352,32 @@ pub struct AgentPanel {
     /// Bumped whenever an async remote workspace or mtime lookup completes so
     /// virtualized remote chat rows re-measure.
     remote_probe_rev: u64,
+    /// Interactive state of inline connector authorization cards, keyed by `session_id`.
+    connector_card_states: HashMap<String, ConnectorCardStatus>,
+    /// Connector slugs whose SVG icon fetch has already been queued.
+    connector_icon_fetches: RefCell<HashSet<String>>,
+    /// Bumped whenever a connector card's status or icon updates so virtualized rows re-measure.
+    connector_card_rev: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConnectorCardData {
+    session_id: String,
+    connector: String,
+    title: String,
+    avatar_url: String,
+    connect_url: String,
+    tool_status: Option<ConnectorCardStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConnectorCardStatus {
+    Waiting,
+    Connected { account: Option<String>, add_url: Option<String> },
+    Cancelled,
+    Expired,
+    Failed(String),
 }
 
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
@@ -574,6 +599,9 @@ impl AgentPanel {
             remote_file_mtimes: RefCell::new(HashMap::new()),
             remote_image_previews: RefCell::new(HashMap::new()),
             remote_probe_rev: 0,
+            connector_card_states: HashMap::new(),
+            connector_icon_fetches: RefCell::new(HashSet::new()),
+            connector_card_rev: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -4264,7 +4292,7 @@ impl AgentPanel {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 let live = n == last && running && turn.end.is_none();
                 let probe_rev = if thread.machine.is_some() { self.remote_probe_rev } else { 0 };
-                (n, turn.user, live, turn.end, turn.ms, probe_rev).hash(&mut h);
+                (n, turn.user, live, turn.end, turn.ms, probe_rev, self.connector_card_rev).hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
                     (ix, std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
@@ -4494,14 +4522,307 @@ impl AgentPanel {
                     "turn-file-card",
                     card_key,
                     &deliverables,
-                    machine,
+                    machine.clone(),
                     workspace.as_deref(),
                     cx.entity().downgrade(),
                     &theme,
                 )),
             );
         }
+        let connector_cards = extract_connector_cards(&thread.items, &turn.work);
+        for (card_ix, card) in connector_cards.iter().enumerate() {
+            if !card.avatar_url.is_empty() {
+                self.ensure_connector_icon(&card.connector, &card.avatar_url, cx);
+            }
+            row = row.child(self.render_connector_card(card_key, card_ix, card, machine.clone(), cx));
+        }
         row
+    }
+
+    fn ensure_connector_icon(&self, name: &str, avatar_url: &str, cx: &Context<Self>) {
+        if crate::connany::icon_image(name, cx.theme().is_dark()).is_some() {
+            return;
+        }
+        if !self.connector_icon_fetches.borrow_mut().insert(name.to_string()) {
+            return;
+        }
+        let item = (name.to_string(), avatar_url.to_string());
+        cx.spawn(async move |this, cx| {
+            let handle = crate::agl_bridge::runtime().spawn(crate::connany::fetch_missing_icons(vec![item]));
+            if let Ok(fetched) = handle.await
+                && fetched > 0
+            {
+                this.update(cx, |this, cx| {
+                    this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start_chat_connector_card(
+        &mut self,
+        card: ConnectorCardData,
+        machine: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.open_url(&card.connect_url);
+        let session_id = card.session_id.clone();
+        let connector = card.connector.clone();
+        self.connector_card_states
+            .insert(session_id.clone(), ConnectorCardStatus::Waiting);
+        self.connector_card_rev = self.connector_card_rev.wrapping_add(1);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            for _ in 0..8 {
+                let mut params = serde_json::json!({
+                    "session_id": session_id,
+                    "connector": connector,
+                    "timeout_secs": 40,
+                });
+                if let Some(ref dev) = machine {
+                    params["device"] = serde_json::json!(dev);
+                }
+                let waited = crate::desktop_devices::call::<serde_json::Value>("connectors.wait", params).await;
+                let next_state = match waited {
+                    Ok(res) => match res["status"].as_str().unwrap_or("") {
+                        "connected" => Some(ConnectorCardStatus::Connected {
+                            account: res["connection"]["account"].as_str().map(str::to_string),
+                            add_url: res["add_url"]
+                                .as_str()
+                                .filter(|u| !u.is_empty())
+                                .map(str::to_string),
+                        }),
+                        "expired" => Some(ConnectorCardStatus::Expired),
+                        "failed" => Some(ConnectorCardStatus::Failed(
+                            res["error_code"]
+                                .as_str()
+                                .unwrap_or("authorization failed")
+                                .to_string(),
+                        )),
+                        _ => None,
+                    },
+                    Err(err) => Some(ConnectorCardStatus::Failed(format!("{err:#}"))),
+                };
+                if let Some(status) = next_state {
+                    this.update(cx, |this, cx| {
+                        // Do not overwrite if user explicitly cancelled unless now connected.
+                        let cancelled = matches!(
+                            this.connector_card_states.get(&session_id),
+                            Some(ConnectorCardStatus::Cancelled)
+                        );
+                        if !cancelled || matches!(status, ConnectorCardStatus::Connected { .. }) {
+                            this.connector_card_states.insert(session_id.clone(), status);
+                            this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_connector_card(
+        &self,
+        turn_key: usize,
+        card_ix: usize,
+        card: &ConnectorCardData,
+        machine: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        // Prefer connected state from either the turn's wait tool or our live poll.
+        let local_state = self.connector_card_states.get(&card.session_id).cloned();
+        let status = match (&card.tool_status, &local_state) {
+            (Some(s @ ConnectorCardStatus::Connected { .. }), _) => Some(s.clone()),
+            (_, Some(s @ ConnectorCardStatus::Connected { .. })) => Some(s.clone()),
+            (_, Some(s)) => Some(s.clone()),
+            (Some(s), None) => Some(s.clone()),
+            (None, None) => None,
+        };
+
+        let key = turn_key * 64 + card_ix;
+        let card_for_connect = card.clone();
+        let machine_for_connect = machine.clone();
+        let sid_cancel = card.session_id.clone();
+
+        let actions: AnyElement = match status {
+            None => div()
+                .pt_1()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    Button::new(("chat-connect-btn", key))
+                        .primary()
+                        .app_label(t("Connect"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_chat_connector_card(
+                                card_for_connect.clone(),
+                                machine_for_connect.clone(),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new(("chat-connect-cancel", key))
+                        .ghost()
+                        .app_label(t("Cancel"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connector_card_states
+                                .insert(sid_cancel.clone(), ConnectorCardStatus::Cancelled);
+                            this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            Some(ConnectorCardStatus::Waiting) => div()
+                .pt_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(("chat-connect-reopen", key))
+                        .outline()
+                        .app_label(t("Connect"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_chat_connector_card(
+                                card_for_connect.clone(),
+                                machine_for_connect.clone(),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(t("Waiting for browser…")),
+                )
+                .child(
+                    Button::new(("chat-connect-cancel-wait", key))
+                        .ghost()
+                        .app_label(t("Cancel"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connector_card_states
+                                .insert(sid_cancel.clone(), ConnectorCardStatus::Cancelled);
+                            this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            Some(ConnectorCardStatus::Connected { account, add_url }) => div()
+                .pt_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Icon::new(IconName::CircleCheck).size(ICON).text_color(theme.success))
+                .child(div().text_size(TEXT).text_color(theme.success).child(match account {
+                    Some(acc) if !acc.is_empty() => tf(
+                        "Connected ({account})",
+                        &[("account", acc)],
+                    ),
+                    _ => tf("{name} connected.", &[("name", card.title.clone())]),
+                }))
+                .when_some(add_url, |row, url| {
+                    row.child(
+                        Button::new(("chat-connect-access", key))
+                            .small()
+                            .outline()
+                            .app_icon(IconName::ExternalLink)
+                            .app_label(t("Grant access"))
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                })
+                .into_any_element(),
+            Some(ConnectorCardStatus::Cancelled) => div()
+                .pt_1()
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(t("Cancelled"))
+                .into_any_element(),
+            Some(ConnectorCardStatus::Expired) => div()
+                .pt_1()
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(t("Authorization link expired."))
+                .into_any_element(),
+            Some(ConnectorCardStatus::Failed(err)) => div()
+                .pt_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().text_size(TEXT).text_color(theme.danger).child(err))
+                .child(
+                    Button::new(("chat-connect-retry", key))
+                        .small()
+                        .outline()
+                        .app_label(t("Retry"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_chat_connector_card(
+                                card_for_connect.clone(),
+                                machine_for_connect.clone(),
+                                cx,
+                            );
+                        })),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .mt(layout::SPACE_3)
+            .max_w(px(460.))
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .p_4()
+            .flex()
+            .items_start()
+            .gap_3p5()
+            .child(crate::settings::render_connector_avatar(
+                &card.connector,
+                &card.title,
+                px(40.),
+                px(22.),
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(tf("Connect {name}", &[("name", card.title.clone())])),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .line_height(relative(1.5))
+                            .child(tf(
+                                "The agent needs your {name} account to continue. Your account belongs only to you and is only used in your conversations.",
+                                &[("name", card.title.clone())],
+                            )),
+                    )
+                    .child(actions),
+            )
+            .into_any_element()
     }
 
     fn cached_remote_bot_workspace(&self, machine: &str, bot: &str) -> Option<PathBuf> {
@@ -9342,4 +9663,151 @@ fn attachment_name(path: &std::path::Path) -> String {
     let head: String = chars[..HEAD].iter().collect();
     let tail: String = chars[chars.len() - TAIL..].iter().collect();
     format!("{head}…{tail}")
+}
+
+fn parse_embedded_json(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && val.is_object()
+    {
+        return Some(val);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&trimmed[start..=end])
+        .ok()
+        .filter(|v| v.is_object())
+}
+
+/// Extract interactive Connany connect cards from a turn's tool outputs
+/// (supports both `connect_connector` MCP tool and `codeany connectors connect` CLI).
+fn extract_connector_cards(items: &[ChatItem], work: &[usize]) -> Vec<ConnectorCardData> {
+    let mut cards: Vec<ConnectorCardData> = Vec::new();
+    for &ix in work {
+        let Some(ChatItem::Tool { output: Some(output), .. }) = items.get(ix) else {
+            continue;
+        };
+        let Some(val) = parse_embedded_json(output) else {
+            continue;
+        };
+        // Connect session result: has session_id + connector + connect_url.
+        if let (Some(sid), Some(connector), Some(url)) = (
+            val["session_id"].as_str().filter(|s| !s.is_empty()),
+            val["connector"].as_str().filter(|s| !s.is_empty()),
+            val["connect_url"]
+                .as_str()
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+        ) {
+            let title = val["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::connany::pretty_connector_title(connector));
+            let avatar_url = val["avatar_url"].as_str().unwrap_or("").to_string();
+            if let Some(existing) = cards.iter_mut().find(|c| c.session_id == sid) {
+                existing.connect_url = url.to_string();
+                if !avatar_url.is_empty() {
+                    existing.avatar_url = avatar_url;
+                }
+            } else {
+                cards.push(ConnectorCardData {
+                    session_id: sid.to_string(),
+                    connector: connector.to_string(),
+                    title,
+                    avatar_url,
+                    connect_url: url.to_string(),
+                    tool_status: None,
+                });
+            }
+            continue;
+        }
+        // Wait result: updates the latest card for that connector.
+        if let (Some(status), Some(connector)) = (
+            val["status"].as_str(),
+            val["connector"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            let parsed = match status {
+                "connected" => Some(ConnectorCardStatus::Connected {
+                    account: val["connection"]["account"].as_str().map(str::to_string),
+                    add_url: val["add_url"].as_str().filter(|u| !u.is_empty()).map(str::to_string),
+                }),
+                "expired" => Some(ConnectorCardStatus::Expired),
+                "failed" => Some(ConnectorCardStatus::Failed(
+                    val["error_code"].as_str().unwrap_or("authorization failed").to_string(),
+                )),
+                _ => None,
+            };
+            if let Some(parsed) = parsed
+                && let Some(card) = cards.iter_mut().rev().find(|c| c.connector == connector)
+            {
+                card.tool_status = Some(parsed);
+            }
+        }
+    }
+    cards
+}
+
+#[cfg(test)]
+mod connector_card_tests {
+    use super::{ConnectorCardStatus, extract_connector_cards};
+    use crate::threads::{ChatItem, ToolStatus};
+
+    #[test]
+    fn extracts_connect_card_and_updates_status_from_wait_output() {
+        let items = vec![
+            ChatItem::Tool {
+                id: "1".into(),
+                title: "connect_connector".into(),
+                detail: None,
+                path: None,
+                output: Some(
+                    serde_json::json!({
+                        "session_id": "sess_gmail_1",
+                        "connector": "gmail",
+                        "title": "Gmail",
+                        "avatar_url": "https://api.connany.com/connectors/gmail/avatar.svg",
+                        "connect_url": "https://api.connany.com/connect/tok_abc"
+                    })
+                    .to_string(),
+                ),
+                status: ToolStatus::Done,
+                code: None,
+                images: Vec::new(),
+            },
+            ChatItem::Tool {
+                id: "2".into(),
+                title: "wait_for_connector".into(),
+                detail: None,
+                path: None,
+                output: Some(
+                    serde_json::json!({
+                        "status": "connected",
+                        "connector": "gmail",
+                        "connection": { "id": "conn_1", "account": "alice@gmail.com" }
+                    })
+                    .to_string(),
+                ),
+                status: ToolStatus::Done,
+                code: None,
+                images: Vec::new(),
+            },
+        ];
+        let cards = extract_connector_cards(&items, &[0, 1]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "Gmail");
+        assert_eq!(cards[0].connect_url, "https://api.connany.com/connect/tok_abc");
+        assert_eq!(
+            cards[0].tool_status,
+            Some(ConnectorCardStatus::Connected {
+                account: Some("alice@gmail.com".into()),
+                add_url: None,
+            })
+        );
+    }
 }

@@ -132,7 +132,13 @@ impl UserMessage {
     /// out into `images`.
     pub fn from_prompt(prompt: &str) -> Self {
         let mut text = prompt;
-        for (start, end) in [("<codeany-devices>", "</codeany-devices>\n\n"), ("Context handoff:", "</transcript>\n\n")] {
+        for (start, end) in [
+            ("<codeany-devices>", "</codeany-devices>\n\n"),
+            ("<codeany-tasks>", "</codeany-tasks>\n\n"),
+            ("<codeany-peers>", "</codeany-peers>\n\n"),
+            ("<codeany-connectors>", "</codeany-connectors>\n\n"),
+            ("Context handoff:", "</transcript>\n\n"),
+        ] {
             if text.starts_with(start)
                 && let Some(at) = text.find(end)
             {

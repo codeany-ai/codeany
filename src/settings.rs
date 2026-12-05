@@ -40,6 +40,10 @@ mod ssh_pane;
 mod script_pane;
 #[path = "settings_workspaces.rs"]
 mod workspaces_pane;
+#[path = "settings_integrations.rs"]
+mod integrations_pane;
+
+pub(crate) use integrations_pane::render_connector_avatar;
 
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;
@@ -62,6 +66,7 @@ const CARD_BORDER: Pixels = px(2.);
 enum Section {
     General,
     Appearance,
+    Integrations,
     Agents,
     Tasks,
     Devices,
@@ -101,15 +106,31 @@ enum DeviceFilter {
     Agents,
     Tasks,
     Workspaces,
+    Integrations,
 }
 
 impl Section {
     /// The sidebar's groups: the app itself, then what spans devices.
     const GROUPS: [(Option<&'static str>, &'static [Section]); 2] = [
-        (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About, Section::Products]),
+        (
+            None,
+            &[
+                Section::General,
+                Section::Appearance,
+                Section::Shortcuts,
+                Section::About,
+                Section::Products,
+            ],
+        ),
         (
             Some("Multi-device sync"),
-            &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks],
+            &[
+                Section::Devices,
+                Section::Workspaces,
+                Section::Agents,
+                Section::Tasks,
+                Section::Integrations,
+            ],
         ),
     ];
 
@@ -117,6 +138,7 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Appearance => "Appearance",
+            Section::Integrations => "Integrations",
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
             Section::Devices => "Devices",
@@ -131,6 +153,7 @@ impl Section {
         match self {
             Section::General => IconName::Settings,
             Section::Appearance => IconName::Palette,
+            Section::Integrations => IconName::Wrench,
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
             Section::Devices => IconName::Monitor,
@@ -287,6 +310,8 @@ pub struct Settings {
     task_device: Option<String>,
     /// The device whose workspaces show; None is this one.
     workspace_device: Option<String>,
+    /// The device whose integrations show; None is this one.
+    integration_device: Option<String>,
     /// The tab Settings → Devices shows.
     device_tab: DeviceTab,
     /// The workspace being made or changed.
@@ -320,6 +345,7 @@ pub struct Settings {
     products: Vec<crate::products::Product>,
     product_icons: HashMap<String, PathBuf>,
     products_loaded: bool,
+    connany: integrations_pane::ConnanyState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -386,6 +412,7 @@ impl Settings {
             agent_device: None,
             task_device: None,
             workspace_device: None,
+            integration_device: None,
             device_tab: DeviceTab::Account,
             workspace_editor: None,
             workspace_delete: None,
@@ -409,6 +436,7 @@ impl Settings {
             products,
             product_icons,
             products_loaded: false,
+            connany: integrations_pane::ConnanyState::default(),
         }
     }
 
@@ -497,8 +525,11 @@ impl Settings {
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
-        if matches!(section, Section::Devices | Section::General) {
+        if matches!(section, Section::Devices | Section::General | Section::Integrations) {
             self.watch_devices(cx);
+        }
+        if section == Section::Integrations {
+            self.load_connany_overview(cx);
         }
         if section == Section::Products && !self.products_loaded {
             self.products_loaded = true;
@@ -524,7 +555,11 @@ impl Settings {
             self.workspace_device = machine.clone();
         }
         if self.task_editor.is_none() {
-            self.task_device = machine;
+            self.task_device = machine.clone();
+        }
+        if self.integration_device != machine {
+            self.integration_device = machine;
+            self.connany.overview = None;
         }
         cx.notify();
     }
@@ -534,6 +569,7 @@ impl Settings {
             DeviceFilter::Agents => self.agent_device.clone(),
             DeviceFilter::Tasks => self.task_device.clone(),
             DeviceFilter::Workspaces => self.workspace_device.clone(),
+            DeviceFilter::Integrations => self.integration_device.clone(),
         };
         // This device goes by its name, tagged as this one in the menu.
         let mut choices = vec![(None, remote::this_name())];
@@ -557,7 +593,7 @@ impl Settings {
                 }
                 // Only the devices online now, as for agents: a workspace
                 // added through another route to one shows under it.
-                DeviceFilter::Workspaces | DeviceFilter::Agents => {}
+                DeviceFilter::Workspaces | DeviceFilter::Agents | DeviceFilter::Integrations => {}
             }
             if let Some(id) = &selected
                 && !devices.iter().any(|(device, _)| device == id)
@@ -578,12 +614,13 @@ impl Settings {
                     DeviceFilter::Agents => "agent-device-filter",
                     DeviceFilter::Tasks => "task-device-filter",
                     DeviceFilter::Workspaces => "workspace-device-filter",
+                    DeviceFilter::Integrations => "integration-device-filter",
                 })
                 .outline().app_icon(IconName::Monitor).app_label(label).dropdown_caret(true)
                 .disabled(match filter {
                     DeviceFilter::Tasks => self.task_editor.is_some(),
                     DeviceFilter::Workspaces => self.workspace_editor.is_some(),
-                    DeviceFilter::Agents => false,
+                    DeviceFilter::Agents | DeviceFilter::Integrations => false,
                 })
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, (choice, name)| {
@@ -608,6 +645,12 @@ impl Settings {
                                         this.workspace_error = None;
                                     }
                                     DeviceFilter::Agents => this.agent_device = choice.clone(),
+                                    DeviceFilter::Integrations => {
+                                        if this.integration_device != choice {
+                                            this.integration_device = choice.clone();
+                                            this.on_integration_device_changed(cx);
+                                        }
+                                    }
                                 }
                                 cx.notify();
                             }).ok();
@@ -2861,6 +2904,7 @@ impl Render for Settings {
         let content = match self.section {
             Section::General => self.render_general(window, cx),
             Section::Appearance => self.render_appearance(window, cx),
+            Section::Integrations => self.render_integrations(window, cx),
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
             Section::Devices => self.render_devices(window, cx),
@@ -2932,7 +2976,7 @@ impl Settings {
             loop {
                 let state = device_call::<desktop_devices::State>("devices.state", json!({})).await;
                 let Ok(showing) = this.update(cx, |this, cx| {
-                    let showing = matches!(this.section, Section::General | Section::Devices);
+                    let showing = matches!(this.section, Section::General | Section::Devices | Section::Integrations);
                     if !showing {
                         this._devices_poll = None;
                         return false;
@@ -3060,6 +3104,11 @@ impl Settings {
 
     fn after_account_change(&mut self, cx: &mut Context<Self>) {
         self.load_devices(cx);
+        if self.section == Section::Integrations {
+            self.load_connany_overview(cx);
+        } else {
+            self.connany.overview = None;
+        }
         if let Some(panel) = self.agent_panel.upgrade() {
             panel.update(cx, |panel, cx| panel.refresh_hosts(cx));
         }

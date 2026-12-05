@@ -153,6 +153,29 @@ pub(crate) fn set_test_account(signed_in: bool) {
     });
 }
 
+/// Credentials of the signed-in codeany.ai account for calling codeany.ai APIs.
+#[derive(Clone, Debug)]
+pub struct CloudAuth {
+    pub site_url: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub device_token: String,
+    pub account_email: Option<String>,
+}
+
+/// Signed-in codeany.ai credentials on this device, if any.
+pub fn cloud_auth() -> Option<CloudAuth> {
+    let state = STATE.lock().unwrap();
+    let account = state.account.as_ref()?;
+    Some(CloudAuth {
+        site_url: site_url(),
+        account_id: account.credential.account_id.clone(),
+        device_id: account.credential.device_id.clone(),
+        device_token: account.credential.device_token.clone(),
+        account_email: account.account.clone(),
+    })
+}
+
 /// This device's link, when signed in.
 pub fn status() -> Option<Status> {
     let state = STATE.lock().unwrap();

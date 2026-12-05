@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::{
+    connector_cli,
     task_cli,
     thread_cli::{self, Start},
 };
@@ -24,6 +25,7 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 struct Options {
     tasks_only: bool,
     with_peers: bool,
+    with_connectors: bool,
     thread: Option<u64>,
     from_agent: Option<String>,
     depth: u32,
@@ -34,6 +36,7 @@ fn parse_options(args: &[String]) -> Options {
     let mut opts = Options {
         tasks_only: false,
         with_peers: false,
+        with_connectors: false,
         thread: std::env::var("CODEANY_THREAD").ok().and_then(|v| v.parse().ok()),
         from_agent: std::env::var("AGC_FROM_AGENT").ok().filter(|v| !v.trim().is_empty()),
         depth: std::env::var("AGC_DELEGATION_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -48,6 +51,8 @@ fn parse_options(args: &[String]) -> Options {
             opts.tasks_only = true;
         } else if arg == "--with-peers" {
             opts.with_peers = true;
+        } else if arg == "--with-connectors" {
+            opts.with_connectors = true;
         } else if arg == "--thread" {
             if let Some(v) = it.next().and_then(|v| v.parse().ok()) {
                 opts.thread = Some(v);
@@ -88,7 +93,8 @@ pub fn session_extra_args(
     }
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
     let home = std::env::var_os("CODEANY_HOME").map(|v| v.to_string_lossy().into_owned());
-    Some(build_session_extra_args(protocol, &exe, home.as_deref(), thread_id, access, from_agent))
+    let with_connectors = crate::connany::is_enabled();
+    Some(build_session_extra_args(protocol, &exe, home.as_deref(), thread_id, access, from_agent, with_connectors))
 }
 
 fn build_session_extra_args(
@@ -98,6 +104,7 @@ fn build_session_extra_args(
     thread_id: u64,
     access: &str,
     from_agent: Option<&str>,
+    with_connectors: bool,
 ) -> Vec<String> {
     let mut mcp_args = vec![
         "mcp".to_string(),
@@ -106,6 +113,9 @@ fn build_session_extra_args(
         "--thread".to_string(),
         thread_id.to_string(),
     ];
+    if with_connectors {
+        mcp_args.push("--with-connectors".to_string());
+    }
     if let Some(from) = from_agent.filter(|s| !s.trim().is_empty()) {
         mcp_args.push("--from".to_string());
         mcp_args.push(from.to_string());
@@ -128,7 +138,15 @@ fn build_session_extra_args(
                 }
                 "read_only" => {
                     args.push("--allowedTools".to_string());
-                    args.push("mcp__codeany_tasks__list_scheduled_tasks,mcp__codeany_tasks__list_peers,mcp__codeany_tasks__list_groups".to_string());
+                    let mut allowed = String::from(
+                        "mcp__codeany_tasks__list_scheduled_tasks,mcp__codeany_tasks__list_peers,mcp__codeany_tasks__list_groups",
+                    );
+                    if with_connectors {
+                        allowed.push_str(
+                            ",mcp__codeany_tasks__list_connectors,mcp__codeany_tasks__search_connector_tools,mcp__codeany_tasks__describe_connector_tool,mcp__codeany_tasks__call_connector_read_tool",
+                        );
+                    }
+                    args.push(allowed);
                 }
                 _ => {}
             }
@@ -219,6 +237,14 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
                     ),
                 )
             };
+            let mut instructions = instructions;
+            if connectors_available(opts) {
+                instructions.push_str(
+                    " Connany connectors are enabled: use list_connectors, connect_connector, wait_for_connector, \
+                     search_connector_tools, describe_connector_tool, call_connector_read_tool, and call_connector_write_tool \
+                     to connect third-party accounts in chat and invoke their tools (confirm with the user before write tools).",
+                );
+            }
             Ok(json!({
                 "protocolVersion": match params["protocolVersion"].as_str() { Some(version @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => version, _ => PROTOCOL },
                 "capabilities": { "tools": {} },
@@ -471,11 +497,123 @@ fn peer_tools() -> Vec<Value> {
     ]
 }
 
+fn connector_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_connectors",
+            "title": "List connectors",
+            "description": "List the third-party services available through Connany and the accounts already connected (with connection ids, status, and needs_access). Call this first.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "connect_connector",
+            "title": "Connect a connector account",
+            "description": "Start a Connany OAuth authorization session for a connector (or reconnect an expired connection). CodeAny automatically renders an interactive Connect button card in the chat; tell the user to click the button below (no need to paste the raw URL) and immediately call wait_for_connector.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["connector"],
+                "properties": {
+                    "connector": { "type": "string", "description": "Connector name from list_connectors (e.g. 'notion', 'linear', 'github', 'gmail')." },
+                    "connection_id": { "type": "string", "description": "Optional existing connection_id to reconnect instead of adding a new account." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+        }),
+        json!({
+            "name": "wait_for_connector",
+            "title": "Wait for connector authorization",
+            "description": "Wait until the user finishes authorizing in the browser (up to ~45s per call). Returns the connected account (and add_url if extra resource access is needed); if still pending, call it again.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "session_id returned by connect_connector." },
+                    "connector": { "type": "string", "description": "Connector name returned by connect_connector." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "search_connector_tools",
+            "title": "Search connector tools",
+            "description": "Search tools available on the user's connected Connany accounts by keywords (English works best). Returns tool names, read_only flags, and short descriptions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords, e.g. 'issues list' or 'search messages'." },
+                    "connector": { "type": "string", "description": "Optional connector name filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "describe_connector_tool",
+            "title": "Describe a connector tool",
+            "description": "Return the full description, input_schema, read_only status, and connected accounts for one connector tool. Call before invoking a tool for the first time.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Tool name from search_connector_tools, e.g. 'notion.notion-search'." },
+                    "connection_id": { "type": "string", "description": "Optional connection_id when several accounts are connected." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "call_connector_read_tool",
+            "title": "Call a read-only connector tool",
+            "description": "Call a read-only tool (read_only: true) on a connected Connany account and return its result.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Tool name from search_connector_tools." },
+                    "arguments": { "type": "object", "description": "Arguments matching the tool's input_schema.", "additionalProperties": true },
+                    "connection_id": { "type": "string", "description": "Required only when several accounts of the same connector are connected." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true },
+        }),
+        json!({
+            "name": "call_connector_write_tool",
+            "title": "Call a write connector tool",
+            "description": "Call a connector tool that creates, updates, or deletes data (read_only: false). Only use for changes the user explicitly asked for, and confirm details with the user first.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Tool name from search_connector_tools." },
+                    "arguments": { "type": "object", "description": "Arguments matching the tool's input_schema.", "additionalProperties": true },
+                    "connection_id": { "type": "string", "description": "Required only when several accounts of the same connector are connected." },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+        }),
+    ]
+}
+
+fn connectors_available(opts: &Options) -> bool {
+    opts.with_connectors || (!opts.tasks_only && crate::connany::is_enabled())
+}
+
 fn tools(opts: &Options) -> Value {
     if opts.tasks_only {
         let mut list = task_tools(false);
         if opts.with_peers {
             list.extend(peer_tools());
+        }
+        if opts.with_connectors {
+            list.extend(connector_tools());
         }
         return Value::Array(list);
     }
@@ -544,6 +682,9 @@ fn tools(opts: &Options) -> Value {
     ];
     all.extend(task_tools(true));
     all.extend(peer_tools());
+    if connectors_available(opts) {
+        all.extend(connector_tools());
+    }
     Value::Array(all)
 }
 
@@ -612,6 +753,58 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<String> {
         "update_group" if !opts.tasks_only || opts.with_peers => {
             return update_group_tool(device, args, opts.thread);
         }
+        "list_connectors" if connectors_available(opts) => {
+            let reply = connector_cli::list(device)?;
+            return Ok(serde_json::to_string_pretty(&reply)?);
+        }
+        "connect_connector" if connectors_available(opts) => {
+            let connector = args["connector"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("connector is required"))?;
+            let reply = connector_cli::connect(device, connector, args["connection_id"].as_str())?;
+            return Ok(serde_json::to_string_pretty(&reply)?);
+        }
+        "wait_for_connector" if connectors_available(opts) => {
+            let session_id = args["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("session_id is required"))?;
+            let reply = connector_cli::wait(device, session_id, args["connector"].as_str(), None)?;
+            return Ok(serde_json::to_string_pretty(&reply)?);
+        }
+        "search_connector_tools" if connectors_available(opts) => {
+            let reply = connector_cli::search_tools(
+                device,
+                args["query"].as_str(),
+                args["connector"].as_str(),
+                args["limit"].as_u64(),
+                args["offset"].as_u64(),
+            )?;
+            return Ok(serde_json::to_string_pretty(&reply)?);
+        }
+        "describe_connector_tool" if connectors_available(opts) => {
+            let tool = args["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("name is required"))?;
+            let reply = connector_cli::describe_tool(device, tool, args["connection_id"].as_str())?;
+            return Ok(serde_json::to_string_pretty(&reply)?);
+        }
+        "call_connector_read_tool" | "call_connector_write_tool" if connectors_available(opts) => {
+            let tool = args["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("name is required"))?;
+            let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let write = name == "call_connector_write_tool";
+            let reply = connector_cli::call_tool(device, tool, arguments, args["connection_id"].as_str(), write)?;
+            return Ok(format_connector_call_output(&reply));
+        }
         _ if opts.tasks_only => return Err(anyhow!("unknown tool {name}")),
         _ => {}
     }
@@ -673,6 +866,20 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<String> {
     }
 }
 
+fn format_connector_call_output(reply: &Value) -> String {
+    if let Some(items) = reply["data"]["content"].as_array() {
+        let texts: Vec<&str> = items
+            .iter()
+            .filter(|item| item["type"].as_str() == Some("text"))
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        if !texts.is_empty() && texts.len() == items.len() {
+            return texts.join("\n");
+        }
+    }
+    serde_json::to_string_pretty(&reply["data"]).unwrap_or_else(|_| reply.to_string())
+}
+
 pub(crate) fn list_peers_tool(device: Option<&str>) -> Result<String> {
     let mut peers: Vec<Value> = Vec::new();
     if let Ok(resp) = crate::device_cli::call(device, "bots.list", json!({}))
@@ -714,6 +921,7 @@ pub(crate) fn ask_peer_direct(
     let opts = Options {
         tasks_only: false,
         with_peers: true,
+        with_connectors: false,
         thread: source_thread,
         from_agent: from_agent.map(str::to_string),
         depth: std::env::var("AGC_DELEGATION_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -1338,6 +1546,7 @@ mod tests {
             42,
             "edit",
             Some("claude"),
+            false,
         );
         assert_eq!(claude[0], "--mcp-config");
         let cfg: Value = serde_json::from_str(&claude[1]).unwrap();
@@ -1349,6 +1558,23 @@ mod tests {
         assert_eq!(cfg["mcpServers"]["codeany_tasks"]["env"]["CODEANY_HOME"], "/tmp/home");
         assert_eq!(&claude[2..], &["--allowedTools", "mcp__codeany_tasks__*"]);
 
+        let claude_conn = build_session_extra_args(
+            agl::agents::Protocol::Claude,
+            "/Applications/CodeAny.app/Contents/MacOS/codeany",
+            Some("/tmp/home"),
+            42,
+            "read_only",
+            Some("claude"),
+            true,
+        );
+        let cfg_conn: Value = serde_json::from_str(&claude_conn[1]).unwrap();
+        assert_eq!(
+            cfg_conn["mcpServers"]["codeany_tasks"]["args"],
+            json!(["mcp", "--tasks-only", "--with-peers", "--thread", "42", "--with-connectors", "--from", "claude"])
+        );
+        assert!(claude_conn[3].contains("mcp__codeany_tasks__call_connector_read_tool"));
+        assert!(!claude_conn[3].contains("call_connector_write_tool"));
+
         let codex = build_session_extra_args(
             agl::agents::Protocol::Codex,
             "/Applications/CodeAny.app/Contents/MacOS/codeany",
@@ -1356,6 +1582,7 @@ mod tests {
             42,
             "full",
             Some("codex"),
+            false,
         );
         assert_eq!(codex[0], "-c");
         assert_eq!(codex[1], r#"mcp_servers.codeany_tasks.command="/Applications/CodeAny.app/Contents/MacOS/codeany""#);
@@ -1368,5 +1595,14 @@ mod tests {
         assert_eq!(codex[5], r#"mcp_servers.codeany_tasks.env.CODEANY_HOME="/tmp/home""#);
 
         assert!(!supports_auto_inject(agl::agents::Protocol::Acp));
+
+        let with_conn = Options { tasks_only: true, with_peers: true, with_connectors: true, ..Default::default() };
+        let list = answer("tools/list", &json!({}), &with_conn).unwrap();
+        let names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"list_connectors"));
+        assert!(names.contains(&"connect_connector"));
+        assert!(names.contains(&"wait_for_connector"));
+        assert!(names.contains(&"call_connector_read_tool"));
+        assert!(names.contains(&"call_connector_write_tool"));
     }
 }

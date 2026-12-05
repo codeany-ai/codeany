@@ -18,6 +18,8 @@ mod bots;
 mod bot_dialog;
 mod browser_host;
 mod chat_tabs;
+mod connany;
+mod connector_cli;
 mod db;
 mod device_cli;
 mod desktop_core;
@@ -279,6 +281,10 @@ fn main() {
     // `codeany term …`: persistent terminal multiplexer control for agents and scripts.
     if args.first().is_some_and(|a| term_cli::is_command(a)) {
         std::process::exit(term_cli::run(&args));
+    }
+    // `codeany connectors …`: Connany connectors (OAuth + tools).
+    if args.first().is_some_and(|a| connector_cli::is_command(a)) {
+        std::process::exit(connector_cli::run(&args));
     }
     // `codeany peers | ask …`: bot-to-bot / agent-to-agent private messaging.
     if args.first().is_some_and(|a| peer_cli::is_command(a)) {
