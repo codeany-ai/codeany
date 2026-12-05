@@ -6495,4 +6495,44 @@ mod bot_tests {
             });
         });
     }
+
+    #[test]
+    fn shared_is_idle_tracks_only_local_work() {
+        use super::{BackgroundTask, Shared, Store, Thread};
+        let mut store = Store::default();
+        let local = Thread::new(None, "codex".into(), "ask".into());
+        let local_id = local.id;
+        let mut remote = Thread::new(None, "codex".into(), "ask".into());
+        remote.machine = Some("mini".into());
+        let remote_id = remote.id;
+        store.threads.push(local);
+        store.threads.push(remote);
+
+        let mut s = Shared::new(store);
+        assert!(s.is_idle());
+
+        // Remote running thread does not block local idle.
+        s.running.insert(remote_id);
+        assert!(s.is_idle());
+
+        // Local running thread blocks idle.
+        s.running.insert(local_id);
+        assert!(!s.is_idle());
+        s.running.remove(&local_id);
+        assert!(s.is_idle());
+
+        // Local running background task blocks idle; ended one does not.
+        let bg: BackgroundTask = serde_json::from_value(serde_json::json!({
+            "id": "bg1",
+            "kind": "shell",
+            "label": "build",
+            "status": "running",
+        }))
+        .unwrap();
+        s.tasks.insert(local_id, vec![bg]);
+        assert!(!s.is_idle());
+        s.tasks.get_mut(&local_id).unwrap()[0].status = "completed".into();
+        s.tasks.get_mut(&local_id).unwrap()[0].ended_at = Some(2);
+        assert!(s.is_idle());
+    }
 }

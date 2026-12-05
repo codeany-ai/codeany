@@ -281,7 +281,7 @@ impl Socket {
 
     fn request(&self, thread: Option<u64>, command: Command) -> Result<String> {
         let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
-            else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act") { Duration::from_secs(2) }
+            else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act" || method == "defer_restart") { Duration::from_secs(2) }
             else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
             else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));

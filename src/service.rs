@@ -455,12 +455,34 @@ fn windows_stop_owner(target: Option<PathBuf>) -> Result<bool> {
     let Some(owner_path) = owner["executable"].as_str() else {
         return Ok(false);
     };
+    let is_upgrade = target.is_some();
     let target = match target {
         Some(path) => path,
         None => executable()?,
     };
     if std::fs::canonicalize(owner_path)? != target.canonicalize()? {
         return Ok(false);
+    }
+    // During an in-place Windows upgrade, if a protocol-compatible background
+    // service has active local work, move its running executable aside so the
+    // installer can drop the new `codeany.exe` without interrupting tasks.
+    if is_upgrade
+        && owner["protocol"].as_u64() == Some(crate::desktop_core::PROTOCOL)
+        && owner["local_idle"].as_bool() == Some(false)
+    {
+        let backup = target.with_extension("exe.old");
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::rename(&target, &backup).is_ok() {
+            if crate::device_cli::desktop_call(
+                "defer_restart",
+                serde_json::json!({ "executable": &target }),
+            )
+            .is_ok()
+            {
+                return Ok(false);
+            }
+            let _ = std::fs::rename(&backup, &target);
+        }
     }
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{

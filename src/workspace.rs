@@ -399,6 +399,9 @@ impl Workspace {
             subscriptions.push(
                 cx.observe_global::<crate::updater::AvailableUpdate>(|_, cx| cx.notify()),
             );
+            subscriptions.push(
+                cx.observe_global::<crate::desktop_core::ServiceUpgradeStatus>(|_, cx| cx.notify()),
+            );
             subscriptions.push(cx.subscribe_in(&agent_panel, window, Self::on_agent_event));
             subscriptions.push(cx.observe_in(&agent_panel, window, |this, _, window, cx| {
                 this.sync_agent_surface_location(window, cx);
@@ -1911,6 +1914,74 @@ impl Workspace {
             ),
             SidebarLayout::List => sidebar.child(body).child(self.render_sidebar_list_footer(cx)),
         }
+    }
+
+    fn render_service_upgrade_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.mode != Mode::Agent {
+            return None;
+        }
+        let pending = cx
+            .try_global::<crate::desktop_core::ServiceUpgradeStatus>()
+            .and_then(|s| s.0.clone())?;
+        let theme = cx.theme().clone();
+        let message = if pending.switching {
+            crate::i18n::tf(
+                "Switching background service to v{version}…",
+                &[("version", pending.target_version.clone())],
+            )
+        } else {
+            crate::i18n::tf(
+                "Updated to v{version}. The background service will switch automatically after active tasks finish.",
+                &[("version", pending.target_version.clone())],
+            )
+        };
+        Some(
+            div()
+                .flex_none()
+                .px(layout::SPACE_4)
+                .py(px(7.))
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.secondary.opacity(0.45))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(layout::SPACE_3)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(layout::SPACE_2)
+                        .min_w_0()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            Icon::new(IconName::RefreshCw)
+                                .size(ICON)
+                                .flex_none()
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(message),
+                        ),
+                )
+                .when(!pending.switching, |this| {
+                    this.child(
+                        gpui_kit::component::Sizable::xsmall(
+                            Button::new("restart-service-now")
+                                .outline()
+                                .app_label(t("Restart Now"))
+                                .on_click(|_, _, cx| crate::hub_view::restart_service_now(cx)),
+                        )
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_update_button(&self, version: String, rounded: Pixels, cx: &Context<Self>) -> impl IntoElement {
@@ -3570,6 +3641,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.render_header(reserve_window_buttons, cx))
+            .when_some(self.render_service_upgrade_banner(cx), |this, banner| this.child(banner))
             .child(div().flex_1().min_h_0().min_w_0().child(content));
 
         let surfaces_visible = self.surfaces.read(cx).is_visible();

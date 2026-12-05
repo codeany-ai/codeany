@@ -336,6 +336,8 @@ pub struct Settings {
     _link_poll: Option<Task<()>>,
     /// Re-render About when an update turns up.
     _update_watch: Option<Subscription>,
+    /// Re-render About when a deferred background-service upgrade changes state.
+    _service_upgrade_watch: Option<Subscription>,
     /// Redraws About as a Windows or Linux update progresses.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     _update_activity_watch: Option<Subscription>,
@@ -431,6 +433,7 @@ impl Settings {
             _devices_poll: None,
             _link_poll: None,
             _update_watch: None,
+            _service_upgrade_watch: None,
             _update_activity_watch: None,
             recording: None,
             _recorder: None,
@@ -2737,6 +2740,59 @@ impl Settings {
                 .child(Icon::new(IconName::ExternalLink).size(ICON).text_color(theme.muted_foreground))
                 .on_click(move |_, _, cx| cx.open_url(url))
         });
+        let pending_upgrade = cx
+            .try_global::<crate::desktop_core::ServiceUpgradeStatus>()
+            .and_then(|status| status.0.clone());
+        if cx.has_global::<crate::desktop_core::ServiceUpgradeStatus>()
+            && self._service_upgrade_watch.is_none()
+        {
+            self._service_upgrade_watch = Some(
+                cx.observe_global::<crate::desktop_core::ServiceUpgradeStatus>(|_, cx| cx.notify()),
+            );
+        }
+        let pending_upgrade_row: Option<AnyElement> = pending_upgrade.map(|pending| {
+            let note = if pending.switching {
+                tf(
+                    "Switching background service to v{version}…",
+                    &[("version", pending.target_version.clone())],
+                )
+            } else {
+                tf(
+                    "Updated to v{version}. The background service will switch automatically after active tasks finish.",
+                    &[("version", pending.target_version.clone())],
+                )
+            };
+            div()
+                .mb(px(14.))
+                .px(px(12.))
+                .py(px(10.))
+                .border_1()
+                .border_color(theme.border)
+                .rounded_lg()
+                .bg(theme.secondary.opacity(0.4))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(note),
+                )
+                .when(!pending.switching, |this| {
+                    this.child(
+                        Button::new("about-restart-service-now")
+                            .outline()
+                            .small()
+                            .app_label(t("Restart Now"))
+                            .on_click(|_, _, cx| crate::hub_view::restart_service_now(cx)),
+                    )
+                })
+                .into_any_element()
+        });
         div()
             .child(Self::heading("About", cx))
             .child(
@@ -2761,6 +2817,7 @@ impl Settings {
             )
             // A row, so the button keeps its own width.
             .child(div().mt(px(10.)).mb(px(14.)).flex().child(update_row))
+            .when_some(pending_upgrade_row, |this, row| this.child(row))
             .child(
                 div()
                     .mb(px(18.))

@@ -21,8 +21,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 1;
 const BUILD_ID: &str = env!("CODEANY_BUILD_ID");
+const DEFERRED_IDLE_DEBOUNCE: Duration = Duration::from_secs(2);
 static CLIENT: AtomicBool = AtomicBool::new(false);
 pub fn is_client() -> bool {
     CLIENT.load(Ordering::Acquire)
@@ -36,6 +37,40 @@ static CLOCK: LazyLock<tokio::sync::watch::Sender<u64>> =
     LazyLock::new(|| tokio::sync::watch::channel(1).0);
 static EVENTS: Mutex<VecDeque<(u64, HubEvent)>> = Mutex::new(VecDeque::new());
 static FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAINING_FOR_UPGRADE: AtomicBool = AtomicBool::new(false);
+static DEFERRED_RESTART_READY: AtomicBool = AtomicBool::new(false);
+static DEFERRED_WAITER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEFERRED_RESTART_NOTIFY: LazyLock<tokio::sync::Notify> =
+    LazyLock::new(tokio::sync::Notify::new);
+static DEFERRED_RESTART_EXE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+pub fn subscribe_clock() -> tokio::sync::watch::Receiver<u64> {
+    CLOCK.subscribe()
+}
+
+/// True once a newer desktop has asked this service to hand off after current
+/// local work finishes. Used to pause starting new scheduled tasks while draining.
+pub fn is_draining_for_upgrade() -> bool {
+    DRAINING_FOR_UPGRADE.load(Ordering::Acquire)
+}
+
+/// True only when the deferred-restart waiter has confirmed local work is idle
+/// and signaled `serve::run` to exit and hand off to the updated binary.
+pub fn is_deferred_restarting() -> bool {
+    DEFERRED_RESTART_READY.load(Ordering::Acquire)
+}
+
+pub fn take_deferred_restart_exe() -> Option<std::path::PathBuf> {
+    DEFERRED_RESTART_EXE.lock().unwrap().take()
+}
+
+/// Future resolved once a deferred desktop upgrade is ready to swap binaries.
+pub async fn deferred_restart_requested() {
+    if DEFERRED_RESTART_READY.load(Ordering::Acquire) {
+        return;
+    }
+    DEFERRED_RESTART_NOTIFY.notified().await;
+}
 
 pub fn changed(signal: Signal<HubEvent>) {
     CLOCK.send_modify(|rev| {
@@ -50,7 +85,7 @@ pub fn changed(signal: Signal<HubEvent>) {
     });
 }
 
-fn hello_payload() -> Value {
+fn hello_payload(local_idle: bool, deferred_upgrade: bool) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
@@ -58,7 +93,66 @@ fn hello_payload() -> Value {
         "pid": std::process::id(),
         "instance": *INSTANCE,
         "executable": std::env::current_exe().ok(),
+        "local_idle": local_idle,
+        "deferred_upgrade": deferred_upgrade,
     })
+}
+
+fn schedule_deferred_restart(
+    engine: &rt::Model<Engine>,
+    target_exe: Option<std::path::PathBuf>,
+) -> Result<Value> {
+    if let Some(ref exe) = target_exe {
+        anyhow::ensure!(
+            exe.is_absolute() && exe.parent().is_some_and(|dir| dir.is_dir()),
+            "invalid restart target executable"
+        );
+    }
+    *DEFERRED_RESTART_EXE.lock().unwrap() = target_exe;
+    DRAINING_FOR_UPGRADE.store(true, Ordering::Release);
+    let local_idle = engine.update(|e, _| e.shared().borrow().is_idle());
+    if !DEFERRED_WAITER_ACTIVE.swap(true, Ordering::AcqRel) {
+        let engine = engine.clone();
+        tokio::task::spawn_local(async move {
+            let mut clock = CLOCK.subscribe();
+            let mut idle_since: Option<std::time::Instant> = None;
+            loop {
+                let idle = engine.update(|e, _| e.shared().borrow().is_idle());
+                if idle {
+                    let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                    let elapsed = since.elapsed();
+                    if elapsed >= DEFERRED_IDLE_DEBOUNCE {
+                        let target_ready = DEFERRED_RESTART_EXE
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_none_or(|p| p.is_file());
+                        if !target_ready && elapsed < Duration::from_secs(30) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                clock.changed(),
+                            )
+                            .await;
+                            continue;
+                        }
+                        eprintln!("codeany: local work finished; handing off to updated service");
+                        DEFERRED_RESTART_READY.store(true, Ordering::SeqCst);
+                        DEFERRED_RESTART_NOTIFY.notify_waiters();
+                        break;
+                    }
+                    let _ = tokio::time::timeout(
+                        DEFERRED_IDLE_DEBOUNCE - elapsed,
+                        clock.changed(),
+                    )
+                    .await;
+                } else {
+                    idle_since = None;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), clock.changed()).await;
+                }
+            }
+        });
+    }
+    Ok(json!({ "scheduled": true, "local_idle": local_idle }))
 }
 
 pub fn start(engine: &rt::Model<Engine>) {
@@ -69,7 +163,17 @@ pub fn start(engine: &rt::Model<Engine>) {
         let mut history = DesktopHistory::default();
         while let Some((method, params, reply)) = rx.recv().await {
             if method == "hello" {
-                let _ = reply.send(Ok(hello_payload()));
+                let local_idle = engine.update(|e, _| e.shared().borrow().is_idle());
+                let _ = reply.send(Ok(hello_payload(local_idle, is_draining_for_upgrade())));
+                continue;
+            }
+            if method == "defer_restart" {
+                let target = params["executable"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let result = schedule_deferred_restart(&engine, target);
+                let _ = reply.send(result);
                 continue;
             }
             if method == "act" {
@@ -1025,28 +1129,124 @@ pub(crate) mod client {
     }
 }
 
+#[cfg(any(feature = "app", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildDecision {
+    /// Use the running service as-is (exact match, or compatible newer release).
+    Use,
+    /// Running service is an older version with the same protocol:
+    /// can defer replacement while it has active local work.
+    UpgradeCompatible,
+    /// Running service is an older version with an older protocol:
+    /// must be replaced before this desktop can talk to it.
+    UpgradeIncompatible,
+}
+
+#[cfg(any(feature = "app", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingServiceUpgrade {
+    pub running_version: String,
+    pub target_version: String,
+    pub pid: Option<u32>,
+    pub server_managed: bool,
+    pub switching: bool,
+}
+
+#[cfg(feature = "app")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceUpgradeStatus(pub Option<PendingServiceUpgrade>);
+
+#[cfg(feature = "app")]
+impl gpui_kit::Global for ServiceUpgradeStatus {}
+
+#[cfg(feature = "app")]
+static PENDING_UPGRADE: Mutex<Option<PendingServiceUpgrade>> = Mutex::new(None);
+#[cfg(feature = "app")]
+static ATTACH_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(feature = "app")]
+pub fn pending_upgrade() -> Option<PendingServiceUpgrade> {
+    PENDING_UPGRADE.lock().unwrap().clone()
+}
+
+#[cfg(feature = "app")]
+fn set_pending_upgrade(status: Option<PendingServiceUpgrade>) {
+    *PENDING_UPGRADE.lock().unwrap() = status;
+}
+
+#[cfg(feature = "app")]
+pub fn set_pending_upgrade_switching(switching: bool) {
+    if let Some(pending) = PENDING_UPGRADE.lock().unwrap().as_mut() {
+        pending.switching = switching;
+    }
+}
+
+/// Inspect a full (non-delta) snapshot to determine whether any local work is
+/// currently active. Used as a compatibility probe when attaching to an older
+/// `codeany serve` whose `hello` payload does not report `local_idle`.
+#[cfg(any(feature = "app", test))]
+pub(crate) fn snapshot_is_local_idle(snapshot: &Snapshot) -> bool {
+    let local_threads: HashSet<u64> = snapshot
+        .threads
+        .iter()
+        .filter(|t| t.machine.is_none())
+        .map(|t| t.id)
+        .collect();
+    !snapshot.running.iter().any(|id| local_threads.contains(id))
+        && !snapshot
+            .pending
+            .iter()
+            .any(|(id, q)| !q.is_empty() && local_threads.contains(id))
+        && !snapshot
+            .member_turns
+            .keys()
+            .any(|id| local_threads.contains(id))
+        && !snapshot
+            .active_peer_exchanges
+            .iter()
+            .any(|(id, list)| !list.is_empty() && local_threads.contains(id))
+        && !snapshot.background.iter().any(|(id, list)| {
+            local_threads.contains(id) && list.iter().any(agl::protocol::BackgroundTask::running)
+        })
+        && !snapshot.tasks.iter().any(|task| {
+            task.device.is_none() && task.last_status == crate::tasks::RunStatus::Running
+        })
+}
+
 /// A package upgrade follows the service manager's normal restart path.
 /// Equal-version preview builds may be unrelated, with active work in
 /// either one. Only the same build can supply this desktop's sessions.
 #[cfg(any(feature = "app", test))]
-fn use_running_build(info: &Value, current: &str, build: &str) -> Result<bool> {
+fn classify_running_build(info: &Value, current: &str, build: &str) -> Result<BuildDecision> {
     let version = info["version"].as_str().context("missing service version")?;
     let protocol = info["protocol"].as_u64().context("missing service protocol")?;
     let service = info["executable"].as_str().unwrap_or("the running CodeAny service");
     let order = semver::Version::parse(version)?.cmp_precedence(&semver::Version::parse(current)?);
     if order.is_gt() && protocol == PROTOCOL {
         // An older desktop can still use a newer protocol-compatible release.
-        return Ok(true);
+        return Ok(BuildDecision::Use);
     }
     if order.is_gt() || protocol > PROTOCOL {
         bail!("A newer CodeAny background service is running ({version}, {service}). Open its matching desktop or update this app.");
     }
     if order.is_lt() {
-        return Ok(false);
+        return Ok(if protocol == PROTOCOL {
+            BuildDecision::UpgradeCompatible
+        } else {
+            BuildDecision::UpgradeIncompatible
+        });
     }
     anyhow::ensure!(protocol == PROTOCOL && info["build"] == build,
         "A different build of CodeAny {version} is running at {service}. After its tasks finish, stop that background service and reopen this app.");
-    Ok(true)
+    Ok(BuildDecision::Use)
+}
+
+#[cfg(test)]
+fn use_running_build(info: &Value, current: &str, build: &str) -> Result<bool> {
+    Ok(matches!(
+        classify_running_build(info, current, build)?,
+        BuildDecision::Use
+    ))
 }
 
 #[cfg(any(feature = "app", test))]
@@ -1181,6 +1381,72 @@ fn spawn_serve_directly() -> Result<std::process::Child> {
 
 #[cfg(feature = "app")]
 pub fn attach() -> Result<()> {
+    attach_inner(true)
+}
+
+/// Complete a previously deferred service upgrade once the running older
+/// service is confirmed locally idle. If new local work arrived in the
+/// meantime, leaves the service running and returns `Ok(())`.
+#[cfg(feature = "app")]
+pub fn complete_pending_upgrade() -> Result<()> {
+    let _guard = ATTACH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok((endpoint, info)) = crate::device_cli::desktop_hello()
+        && matches!(
+            classify_running_build(&info, env!("CARGO_PKG_VERSION"), BUILD_ID)?,
+            BuildDecision::UpgradeCompatible
+        )
+    {
+        let idle = probe_running_local_idle(&endpoint, &info);
+        if idle == Some(false) {
+            set_pending_upgrade_switching(false);
+            return Ok(());
+        }
+    }
+    set_pending_upgrade_switching(true);
+    let result = attach_locked(false);
+    if result.is_err() {
+        set_pending_upgrade_switching(false);
+    }
+    result
+}
+
+/// Immediately replace a running older service without waiting for local tasks
+/// to finish (invoked when the user explicitly clicks "Restart Now").
+#[cfg(feature = "app")]
+pub fn force_upgrade_service() -> Result<()> {
+    let _guard = ATTACH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_pending_upgrade_switching(true);
+    let result = attach_locked(false);
+    if result.is_err() {
+        set_pending_upgrade_switching(false);
+    }
+    result
+}
+
+#[cfg(feature = "app")]
+fn probe_running_local_idle(
+    endpoint: &crate::device_cli::Socket,
+    info: &Value,
+) -> Option<bool> {
+    if let Some(idle) = info["local_idle"].as_bool() {
+        return Some(idle);
+    }
+    // Older `codeany serve` builds do not include `local_idle` in `hello`.
+    // Fetch one full snapshot: this both verifies Snapshot deserialization
+    // compatibility and checks whether local work is active.
+    let value = endpoint.desktop_call("snapshot", json!({})).ok()?;
+    let snapshot: Snapshot = serde_json::from_value(value).ok()?;
+    Some(snapshot_is_local_idle(&snapshot))
+}
+
+#[cfg(feature = "app")]
+fn attach_inner(allow_defer: bool) -> Result<()> {
+    let _guard = ATTACH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    attach_locked(allow_defer)
+}
+
+#[cfg(feature = "app")]
+fn attach_locked(allow_defer: bool) -> Result<()> {
     use std::time::Instant;
     CLIENT.store(true, Ordering::Release);
     let mut deadline = Instant::now() + ATTACH_TIMEOUT;
@@ -1198,14 +1464,56 @@ pub fn attach() -> Result<()> {
             );
         }
         if let Ok((endpoint, info)) = crate::device_cli::desktop_hello() {
-            if use_running_build(&info, env!("CARGO_PKG_VERSION"), BUILD_ID)? {
-                crate::device_cli::use_desktop_endpoint(endpoint);
-                if let Some(mut child) = child.take() {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
+            match classify_running_build(&info, env!("CARGO_PKG_VERSION"), BUILD_ID)? {
+                BuildDecision::Use => {
+                    set_pending_upgrade(None);
+                    crate::device_cli::use_desktop_endpoint(endpoint);
+                    if let Some(mut child) = child.take() {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                BuildDecision::UpgradeCompatible if allow_defer && matches!(state, ServiceStart::Idle) => {
+                    if probe_running_local_idle(&endpoint, &info) == Some(false) {
+                        let running_version = info["version"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let pid = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                        let exe = std::env::current_exe().ok();
+                        let server_managed = endpoint
+                            .desktop_call(
+                                "defer_restart",
+                                json!({
+                                    "executable": exe,
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "build": BUILD_ID,
+                                }),
+                            )
+                            .is_ok();
+                        eprintln!(
+                            "codeany: background service v{running_version} has active local tasks; deferring upgrade to v{} (server_managed={server_managed})",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        set_pending_upgrade(Some(PendingServiceUpgrade {
+                            running_version,
+                            target_version: env!("CARGO_PKG_VERSION").to_string(),
+                            pid,
+                            server_managed,
+                            switching: false,
+                        }));
+                        crate::device_cli::use_desktop_endpoint(endpoint);
+                        if let Some(mut child) = child.take() {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                        }
+                        return Ok(());
+                    }
+                }
+                BuildDecision::UpgradeCompatible | BuildDecision::UpgradeIncompatible => {}
             }
             if matches!(state, ServiceStart::Idle) {
                 let pid = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
@@ -1566,5 +1874,96 @@ mod tests {
         let (record, _) = history.thread(&thread, true);
         assert!(record.items.is_empty());
         assert_eq!(record.group.unwrap().messages[0].text, "hello");
+    }
+
+    #[test]
+    fn classify_running_build_distinguishes_compatible_and_incompatible_upgrades() {
+        let same_proto = json!({"version":"0.1.33", "protocol":PROTOCOL, "build":"old"});
+        assert_eq!(
+            classify_running_build(&same_proto, "0.1.34", "new").unwrap(),
+            BuildDecision::UpgradeCompatible
+        );
+
+        let old_proto = json!({"version":"0.1.33", "protocol":0, "build":"old"});
+        assert_eq!(
+            classify_running_build(&old_proto, "0.1.34", "new").unwrap(),
+            BuildDecision::UpgradeIncompatible
+        );
+
+        let newer_compatible = json!({"version":"0.1.35", "protocol":PROTOCOL, "build":"newer"});
+        assert_eq!(
+            classify_running_build(&newer_compatible, "0.1.34", "cur").unwrap(),
+            BuildDecision::Use
+        );
+
+        let exact = json!({"version":"0.1.34", "protocol":PROTOCOL, "build":"cur"});
+        assert_eq!(
+            classify_running_build(&exact, "0.1.34", "cur").unwrap(),
+            BuildDecision::Use
+        );
+    }
+
+    #[test]
+    fn snapshot_is_local_idle_ignores_remote_work_and_catches_local_work() {
+        let mut store = Store::default();
+        let local = Thread::new(None, "codex".into(), "ask".into());
+        let local_id = local.id;
+        let mut remote = Thread::new(None, "codex".into(), "ask".into());
+        remote.machine = Some("mbp".into());
+        let remote_id = remote.id;
+        store.threads.push(local);
+        store.threads.push(remote);
+
+        let mut shared = Shared::new(store);
+        let mut history = DesktopHistory::default();
+
+        // Running remote thread does not block local idle.
+        shared.running.insert(remote_id);
+        let snap: Snapshot = serde_json::from_value(
+            snapshot(&shared, &json!({}), &mut history).unwrap(),
+        )
+        .unwrap();
+        assert!(snapshot_is_local_idle(&snap));
+
+        // Running local thread marks service busy.
+        shared.running.insert(local_id);
+        let snap: Snapshot = serde_json::from_value(
+            snapshot(&shared, &json!({}), &mut history).unwrap(),
+        )
+        .unwrap();
+        assert!(!snapshot_is_local_idle(&snap));
+        shared.running.remove(&local_id);
+
+        // Local running scheduled task marks service busy, remote one does not.
+        let mut remote_task = crate::tasks::ScheduledTask::new(
+            "remote".into(),
+            "ping".into(),
+            crate::tasks::Schedule::every(300),
+            crate::tasks::Target::NewThread,
+            crate::tasks::RunContext::default(),
+        );
+        remote_task.device = Some("mbp".into());
+        remote_task.last_status = crate::tasks::RunStatus::Running;
+        shared.store.tasks.push(remote_task);
+        let snap: Snapshot = serde_json::from_value(
+            snapshot(&shared, &json!({}), &mut history).unwrap(),
+        )
+        .unwrap();
+        assert!(snapshot_is_local_idle(&snap));
+
+        let mut local_task = crate::tasks::ScheduledTask::new(
+            "local".into(),
+            "ping".into(),
+            crate::tasks::Schedule::every(300),
+            crate::tasks::Target::NewThread,
+            crate::tasks::RunContext::default(),
+        );
+        local_task.last_status = crate::tasks::RunStatus::Running;
+        shared.store.tasks.push(local_task);
+        let snap: Snapshot = serde_json::from_value(
+            snapshot(&shared, &json!({}), &mut history).unwrap(),
+        )
+        .unwrap();
+        assert!(!snapshot_is_local_idle(&snap));
     }
 }

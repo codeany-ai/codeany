@@ -194,6 +194,10 @@ pub fn run() -> i32 {
         return 1;
     }
 
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+    }
     let local = tokio::task::LocalSet::new();
     let code = agl_bridge::runtime().block_on(local.run_until(async move {
         let spawner: rt::Spawner = Rc::new(|future| {
@@ -212,6 +216,39 @@ pub fn run() -> i32 {
         {
             let engine = engine.clone();
             server_updater::start_background(move || engine.update(|e, _| e.shared().borrow().is_idle()));
+        }
+        // Prevent idle system sleep while local agent work is active; release
+        // shortly after local work finishes (and automatically on shutdown).
+        {
+            let engine = engine.clone();
+            tokio::task::spawn_local(async move {
+                const SLEEP_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+                const SLEEP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+                let mut guard = crate::power::SleepGuard::new();
+                let mut clock = crate::desktop_core::subscribe_clock();
+                let mut idle_since: Option<std::time::Instant> = None;
+                loop {
+                    let busy = !engine.update(|e, _| e.shared().borrow().is_idle());
+                    if busy {
+                        idle_since = None;
+                        guard.set_busy(true);
+                        let _ = tokio::time::timeout(SLEEP_POLL_INTERVAL, clock.changed()).await;
+                    } else {
+                        let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                        let elapsed = since.elapsed();
+                        if elapsed >= SLEEP_RELEASE_GRACE {
+                            guard.set_busy(false);
+                            let _ = tokio::time::timeout(SLEEP_POLL_INTERVAL, clock.changed()).await;
+                        } else {
+                            let _ = tokio::time::timeout(
+                                SLEEP_RELEASE_GRACE - elapsed,
+                                clock.changed(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
         }
         println!("CodeAny is running. Ctrl-C stops the service.");
         #[cfg(unix)]
@@ -234,8 +271,11 @@ pub fn run() -> i32 {
             } => 0,
             _ = device_cli::yielded() => 0,
             _ = server_updater::restart_requested() => 0,
+            _ = crate::desktop_core::deferred_restart_requested() => 0,
         }
     }));
+    // Drop local tasks (including SleepGuard) before draining and optional exec.
+    drop(local);
     // Stop advertising local control and sync endpoints as soon as the event
     // loop exits so a launching desktop does not attach to a shutting-down
     // service while the SDK drains.
@@ -252,8 +292,40 @@ pub fn run() -> i32 {
         server_updater::exec_self();
         #[cfg(windows)]
         server_updater::finish_windows_restart();
+    } else if crate::desktop_core::is_deferred_restarting() {
+        exec_deferred_restart(crate::desktop_core::take_deferred_restart_exe());
     }
     code
+}
+
+#[cfg(unix)]
+fn exec_deferred_restart(target: Option<PathBuf>) -> ! {
+    use std::os::unix::process::CommandExt as _;
+    let exe = target
+        .filter(|p| p.is_absolute() && p.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.canonicalize().ok().or(Some(p)))
+        })
+        .unwrap_or_else(|| PathBuf::from("codeany"));
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let err = std::process::Command::new(&exe).args(&args).exec();
+    eprintln!("codeany: failed to restart into {}: {err}", exe.display());
+    // Non-zero exit lets launchd/systemd restart the service cleanly.
+    std::process::exit(75);
+}
+
+#[cfg(windows)]
+fn exec_deferred_restart(target: Option<PathBuf>) {
+    let exe = target
+        .filter(|p| p.is_absolute() && p.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("codeany"));
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Err(err) = crate::command(&exe).args(&args).spawn() {
+        eprintln!("codeany: failed to restart into {}: {err}", exe.display());
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -28,14 +28,51 @@ pub fn hub(cx: &mut App) -> Entity<Hub> {
 }
 
 pub fn init(snapshot: Snapshot, cx: &mut App) {
+    cx.set_global(crate::desktop_core::ServiceUpgradeStatus(
+        crate::desktop_core::pending_upgrade(),
+    ));
     let hub = cx.new(|cx| Hub::new(snapshot, cx));
     cx.set_global(GlobalHub(hub));
+}
+
+fn sync_service_upgrade_status(cx: &mut App) {
+    let next = crate::desktop_core::pending_upgrade();
+    let changed = cx
+        .try_global::<crate::desktop_core::ServiceUpgradeStatus>()
+        .is_none_or(|current| current.0 != next);
+    if changed {
+        cx.set_global(crate::desktop_core::ServiceUpgradeStatus(next));
+    }
+}
+
+/// Immediately switch to the updated background service instead of waiting for
+/// active local tasks to finish.
+pub fn restart_service_now(cx: &mut App) {
+    if crate::desktop_core::pending_upgrade().is_none_or(|p| p.switching) {
+        return;
+    }
+    crate::desktop_core::set_pending_upgrade_switching(true);
+    sync_service_upgrade_status(cx);
+    cx.spawn(async move |cx| {
+        let result = crate::rt::blocking(crate::desktop_core::force_upgrade_service).await;
+        cx.update(|cx| {
+            sync_service_upgrade_status(cx);
+            if let Err(err) = result {
+                let hub = hub(cx);
+                hub.update(cx, |_, cx| {
+                    Hub::report::<()>(Err(err), cx);
+                });
+            }
+        });
+    })
+    .detach();
 }
 
 impl Hub {
     fn new(initial: Snapshot, cx: &mut Context<Self>) -> Self {
         let updates = cx.spawn(async move |this, cx| {
             let mut last_attach_error = None;
+            let mut idle_since: Option<std::time::Instant> = None;
             loop {
                 let Ok((base_instance, base_revision)) = this.update(cx, |h, _| (h.instance.clone(), h.revision)) else {
                     break;
@@ -60,8 +97,16 @@ impl Hub {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        eprintln!("codeany: lost connection to the background service: {err:#}");
-                        crate::rt::sleep(std::time::Duration::from_secs(1)).await;
+                        idle_since = None;
+                        let pending = crate::desktop_core::pending_upgrade().is_some();
+                        if pending {
+                            crate::desktop_core::set_pending_upgrade_switching(true);
+                            let _ = cx.update(sync_service_upgrade_status);
+                            crate::rt::sleep(std::time::Duration::from_millis(250)).await;
+                        } else {
+                            eprintln!("codeany: lost connection to the background service: {err:#}");
+                            crate::rt::sleep(std::time::Duration::from_secs(1)).await;
+                        }
                         match crate::rt::blocking(crate::desktop_core::attach).await {
                             Ok(()) => last_attach_error = None,
                             Err(err) => {
@@ -72,8 +117,45 @@ impl Hub {
                                 }
                             }
                         }
+                        let _ = cx.update(sync_service_upgrade_status);
+                        continue;
                     }
                 }
+                if let Some(pending) = crate::desktop_core::pending_upgrade() {
+                    let local_idle = this
+                        .read_with(cx, |h, _| h.shared.borrow().is_idle())
+                        .unwrap_or(false);
+                    if local_idle && !pending.switching {
+                        let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                        // Client-driven handoff for older services that do not
+                        // support `defer_restart`; also a safety fallback if a
+                        // server-managed handoff has been idle for an unusually
+                        // long time.
+                        let wait = if pending.server_managed {
+                            std::time::Duration::from_secs(12)
+                        } else {
+                            std::time::Duration::from_secs(2)
+                        };
+                        if since.elapsed() >= wait {
+                            crate::desktop_core::set_pending_upgrade_switching(true);
+                            let _ = cx.update(sync_service_upgrade_status);
+                            if let Err(err) =
+                                crate::rt::blocking(crate::desktop_core::complete_pending_upgrade)
+                                    .await
+                            {
+                                eprintln!(
+                                    "codeany: deferred service upgrade handoff failed: {err:#}"
+                                );
+                            }
+                            idle_since = None;
+                        }
+                    } else if !local_idle {
+                        idle_since = None;
+                    }
+                } else {
+                    idle_since = None;
+                }
+                let _ = cx.update(sync_service_upgrade_status);
             }
         });
         let mut hub = Self {
