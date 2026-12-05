@@ -756,7 +756,6 @@ const CODEX_SESSION_DIRS: &[&str] = &[
     "logs",
     "tmp",
     "temp",
-    "cache",
     "caches",
     "sqlite",
     "db",
@@ -764,6 +763,7 @@ const CODEX_SESSION_DIRS: &[&str] = &[
     "locks",
     "lock",
     "conversations",
+    "thread-writer-locks",
 ];
 
 fn is_codex_session_entry(name: &str, is_dir: bool) -> bool {
@@ -773,21 +773,206 @@ fn is_codex_session_entry(name: &str, is_dir: bool) -> bool {
     }
     matches!(
         lower.as_str(),
-        "history.jsonl"
+        // `config.toml` is synced as a rewritten copy in `sync_codex_config`
+        // rather than a symlink (see below).
+        "config.toml"
+            | "history.jsonl"
             | "session_index.jsonl"
-            | "models_cache.json"
             | "version.json"
-            | "installation_id"
             | "internal_storage.json"
     ) || has_runtime_file_suffix(&lower)
 }
 
 fn is_codex_refresh_entry(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "auth.json" | "config.toml")
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "auth.json" | "models_cache.json" | "installation_id"
+    )
+}
+
+/// Rewrite bundled marketplace paths inside Codex's `config.toml` so they live
+/// under the isolated `CODEX_HOME`. Codex refuses to load bundled plugins
+/// (`browser`, `chrome`, `computer-use`, `unified-computer-use`, etc.) from a
+/// `.tmp/bundled-marketplaces` path outside its active `CODEX_HOME`.
+fn rewrite_codex_config(text: &str, source: &std::path::Path, target: &std::path::Path) -> String {
+    let bundled = std::path::Path::new(".tmp").join("bundled-marketplaces");
+    let to = target.join(&bundled).display().to_string();
+    let mut from_candidates = vec![source.join(&bundled).display().to_string()];
+    if let Ok(canon) = std::fs::canonicalize(source) {
+        let canon_from = canon.join(&bundled).display().to_string();
+        if !from_candidates.contains(&canon_from) {
+            from_candidates.push(canon_from);
+        }
+    }
+    let mut rewritten = text.to_string();
+    for from in from_candidates {
+        if from == to {
+            continue;
+        }
+        rewritten = rewritten.replace(&from, &to);
+        // On Windows, TOML basic strings escape backslashes (`\\`).
+        if from.contains('\\') {
+            let escaped_from = from.replace('\\', "\\\\");
+            let escaped_to = to.replace('\\', "\\\\");
+            rewritten = rewritten.replace(&escaped_from, &escaped_to);
+        }
+    }
+    rewritten
+}
+
+static CODEX_CONFIG_SOURCES: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Copy `source/config.toml` into `target/config.toml` with bundled marketplace
+/// paths rewritten to `target`. Keeps Codex's own writes (e.g. `[projects]`
+/// trust entries) out of the user's `config.toml` and avoids rewriting on every
+/// periodic sync when the user's file has not changed.
+fn sync_codex_config(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    let src = source.join("config.toml");
+    let dst = target.join("config.toml");
+    let text = match std::fs::read_to_string(&src) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(&dst).is_ok() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            if let Some(sources) = CODEX_CONFIG_SOURCES.lock().unwrap().as_mut() {
+                sources.remove(&dst);
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let dst_needs_replace = match std::fs::symlink_metadata(&dst) {
+        Ok(m) => m.file_type().is_symlink() || !m.is_file(),
+        Err(_) => true,
+    };
+    if !dst_needs_replace {
+        let already_synced = CODEX_CONFIG_SOURCES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|map| map.get(&dst))
+            .is_some_and(|prev| *prev == text);
+        if already_synced {
+            return Ok(());
+        }
+    }
+    let rewritten = rewrite_codex_config(&text, source, target);
+    write_private_atomic(&dst, rewritten.as_bytes())?;
+    CODEX_CONFIG_SOURCES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(dst, text);
+    Ok(())
+}
+
+/// Upgrade an existing isolated directory (created by an older CodeAny version
+/// before it was shared) to a symlink pointing at `source/<name>`.
+#[cfg(unix)]
+fn upgrade_codex_shared_dir(source: &std::path::Path, target: &std::path::Path, name: &str) {
+    let src = source.join(name);
+    if !src.is_dir() {
+        return;
+    }
+    let dst = target.join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+        if meta.file_type().is_symlink() {
+            if std::fs::read_link(&dst).ok().as_deref() == Some(src.as_path()) {
+                return;
+            }
+            let _ = std::fs::remove_file(&dst);
+        } else if meta.is_dir() {
+            if std::fs::remove_dir_all(&dst).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    let _ = std::os::unix::fs::symlink(&src, &dst);
+}
+
+/// Link an auth lock file into the isolated Codex home so token refreshes share
+/// the same lock as the user's home (even before `auth.lock` exists).
+#[cfg(unix)]
+fn link_codex_lock(source: &std::path::Path, target: &std::path::Path, name: &str, link_before_exists: bool) {
+    let src = source.join(name);
+    if !link_before_exists && !src.exists() {
+        return;
+    }
+    let dst = target.join(name);
+    if std::fs::read_link(&dst).ok().as_deref() == Some(src.as_path()) {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+        if meta.is_dir() {
+            return;
+        }
+        let _ = std::fs::remove_file(&dst);
+    }
+    let _ = std::os::unix::fs::symlink(&src, &dst);
 }
 
 fn sync_codex_dir(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
-    sync_isolated_dir(source, target, is_codex_session_entry, is_codex_refresh_entry)
+    if same_path(source, target) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(target)?;
+    #[cfg(unix)]
+    {
+        // `cache` holds Codex's remote plugin catalog and app tool caches;
+        // sharing it avoids 25s+ cold-start timeouts when listing plugins.
+        upgrade_codex_shared_dir(source, target, "cache");
+    }
+    sync_isolated_dir(source, target, is_codex_session_entry, is_codex_refresh_entry)?;
+    #[cfg(unix)]
+    {
+        link_codex_lock(source, target, "auth.lock", true);
+        link_codex_lock(source, target, "auth.json.lock", false);
+    }
+    sync_codex_config(source, target)?;
+    Ok(())
 }
 
 const CLAUDE_SESSION_DIRS: &[&str] = &[
@@ -2854,20 +3039,77 @@ mod antigravity_compat_tests {
         std::fs::create_dir_all(codex_src.join("sessions/2026")).unwrap();
         std::fs::create_dir_all(codex_src.join("archived_sessions")).unwrap();
         std::fs::create_dir_all(codex_src.join("skills/my-skill")).unwrap();
-        std::fs::create_dir_all(&codex_dst).unwrap();
+        std::fs::create_dir_all(codex_src.join(".tmp/bundled-marketplaces/openai-bundled")).unwrap();
+        std::fs::create_dir_all(codex_src.join("cache/remote_plugin_catalog")).unwrap();
+        // Simulate an older CodeAny install with a real `cache` dir and a
+        // symlinked `config.toml` pointing back to the user's file.
+        std::fs::create_dir_all(codex_dst.join("cache/old-local")).unwrap();
         std::fs::write(codex_src.join("auth.json"), r#"{"access":"fresh"}"#).unwrap();
-        std::fs::write(codex_src.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+        let src_bundled = codex_src.join(".tmp/bundled-marketplaces/openai-bundled");
+        let dst_bundled = codex_dst.join(".tmp/bundled-marketplaces/openai-bundled");
+        std::fs::write(
+            codex_src.join("config.toml"),
+            format!(
+                "model = \"gpt-5\"\n[marketplaces.openai-bundled]\nsource = \"{}\"\n",
+                src_bundled.display()
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(codex_src.join("config.toml"), codex_dst.join("config.toml")).unwrap();
         std::fs::write(codex_src.join("AGENTS.md"), "rules").unwrap();
+        std::fs::write(codex_src.join("models_cache.json"), "{}").unwrap();
+        std::fs::write(codex_src.join("installation_id"), "id-123").unwrap();
         std::fs::write(codex_src.join("state_5.sqlite"), "db").unwrap();
         std::fs::write(codex_src.join("state_5.sqlite-wal"), "wal").unwrap();
         std::fs::write(codex_src.join("history.jsonl"), "{}\n").unwrap();
         std::fs::write(codex_dst.join("auth.json"), "stale").unwrap();
+        std::fs::write(codex_dst.join("models_cache.json"), "stale").unwrap();
 
         sync_codex_dir(&codex_src, &codex_dst).unwrap();
         assert_eq!(std::fs::read_link(codex_dst.join("auth.json")).unwrap(), codex_src.join("auth.json"));
-        assert_eq!(std::fs::read_link(codex_dst.join("config.toml")).unwrap(), codex_src.join("config.toml"));
+        assert_eq!(std::fs::read_link(codex_dst.join("auth.lock")).unwrap(), codex_src.join("auth.lock"));
         assert_eq!(std::fs::read_link(codex_dst.join("AGENTS.md")).unwrap(), codex_src.join("AGENTS.md"));
         assert_eq!(std::fs::read_link(codex_dst.join("skills")).unwrap(), codex_src.join("skills"));
+        assert_eq!(std::fs::read_link(codex_dst.join(".tmp")).unwrap(), codex_src.join(".tmp"));
+        assert_eq!(std::fs::read_link(codex_dst.join("cache")).unwrap(), codex_src.join("cache"));
+        assert_eq!(
+            std::fs::read_link(codex_dst.join("models_cache.json")).unwrap(),
+            codex_src.join("models_cache.json")
+        );
+        assert_eq!(
+            std::fs::read_link(codex_dst.join("installation_id")).unwrap(),
+            codex_src.join("installation_id")
+        );
+        // `config.toml` is a regular copy (not a symlink) with bundled
+        // marketplace paths rewritten to the isolated home.
+        assert!(std::fs::symlink_metadata(codex_dst.join("config.toml")).unwrap().is_file());
+        let dst_cfg = std::fs::read_to_string(codex_dst.join("config.toml")).unwrap();
+        assert!(dst_cfg.contains("model = \"gpt-5\""));
+        assert!(dst_cfg.contains(&dst_bundled.display().to_string()), "{dst_cfg}");
+        assert!(!dst_cfg.contains(&src_bundled.display().to_string()), "{dst_cfg}");
+        // Local Codex writes to the copy stay isolated and are preserved across
+        // periodic syncs while the user's `config.toml` is unchanged.
+        std::fs::write(
+            codex_dst.join("config.toml"),
+            format!("{dst_cfg}\n[projects.\"/isolated/work\"]\ntrust_level = \"trusted\"\n"),
+        )
+        .unwrap();
+        sync_codex_dir(&codex_src, &codex_dst).unwrap();
+        assert!(std::fs::read_to_string(codex_dst.join("config.toml")).unwrap().contains("/isolated/work"));
+        assert!(!std::fs::read_to_string(codex_src.join("config.toml")).unwrap().contains("/isolated/work"));
+        // Updating the user's `config.toml` refreshes the isolated copy.
+        std::fs::write(
+            codex_src.join("config.toml"),
+            format!(
+                "model = \"gpt-6\"\n[marketplaces.openai-bundled]\nsource = \"{}\"\n",
+                src_bundled.display()
+            ),
+        )
+        .unwrap();
+        sync_codex_dir(&codex_src, &codex_dst).unwrap();
+        let refreshed_cfg = std::fs::read_to_string(codex_dst.join("config.toml")).unwrap();
+        assert!(refreshed_cfg.contains("model = \"gpt-6\""));
+        assert!(refreshed_cfg.contains(&dst_bundled.display().to_string()));
         assert!(!codex_dst.join("sessions").exists());
         assert!(!codex_dst.join("archived_sessions").exists());
         assert!(!codex_dst.join("state_5.sqlite").exists());
