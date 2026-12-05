@@ -42,6 +42,8 @@ mod script_pane;
 mod workspaces_pane;
 #[path = "settings_integrations.rs"]
 mod integrations_pane;
+#[path = "settings_automation.rs"]
+mod automation_pane;
 
 pub(crate) use integrations_pane::render_connector_avatar;
 
@@ -66,6 +68,7 @@ const CARD_BORDER: Pixels = px(2.);
 enum Section {
     General,
     Appearance,
+    Automation,
     Integrations,
     Agents,
     Tasks,
@@ -117,6 +120,7 @@ impl Section {
             &[
                 Section::General,
                 Section::Appearance,
+                Section::Automation,
                 Section::Shortcuts,
                 Section::About,
                 Section::Products,
@@ -138,6 +142,7 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Appearance => "Appearance",
+            Section::Automation => "Browser & Computer",
             Section::Integrations => "Integrations",
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
@@ -153,6 +158,7 @@ impl Section {
         match self {
             Section::General => IconName::Settings,
             Section::Appearance => IconName::Palette,
+            Section::Automation => IconName::Globe,
             Section::Integrations => IconName::Wrench,
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
@@ -349,6 +355,7 @@ pub struct Settings {
     products_loaded: bool,
     connany: integrations_pane::ConnanyState,
     fastclaw: integrations_pane::CloudAgentState,
+    automation: automation_pane::AutomationState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -442,6 +449,7 @@ impl Settings {
             products_loaded: false,
             connany: integrations_pane::ConnanyState::default(),
             fastclaw: integrations_pane::CloudAgentState::default(),
+            automation: automation_pane::AutomationState::default(),
         }
     }
 
@@ -537,6 +545,9 @@ impl Settings {
         self.stop_recording(cx);
         if matches!(section, Section::Devices | Section::General | Section::Integrations) {
             self.watch_devices(cx);
+        }
+        if section == Section::Automation {
+            self.load_automation(cx);
         }
         if section == Section::Integrations {
             self.load_connany_overview(cx);
@@ -2970,6 +2981,7 @@ impl Render for Settings {
         let content = match self.section {
             Section::General => self.render_general(window, cx),
             Section::Appearance => self.render_appearance(window, cx),
+            Section::Automation => self.render_automation(window, cx),
             Section::Integrations => self.render_integrations(window, cx),
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
