@@ -1,0 +1,14 @@
+[package]
+name = "codeany-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codeany-core.workspace = true
+codeany-cli.workspace = true
+codeany-skills.workspace = true
+agl.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

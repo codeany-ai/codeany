@@ -1,0 +1,51 @@
+[package]
+name = "codeany-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+bot-groups = []
+
+[dependencies]
+codeany-skills.workspace = true
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+libc.workspace = true
+regex.workspace = true
+image.workspace = true
+resvg.workspace = true
+rusqlite.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+agl.workspace = true
+agc-core.workspace = true
+nex.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+url.workspace = true
+uuid.workspace = true
+base64.workspace = true
+tokio.workspace = true
+snow.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+local-ip-address.workspace = true
+croner.workspace = true
+chrono-tz.workspace = true
+iana-time-zone.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

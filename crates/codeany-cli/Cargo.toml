@@ -1,0 +1,18 @@
+[package]
+name = "codeany-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codeany-core.workspace = true
+codeany-skills.workspace = true
+agl.workspace = true
+agc-core.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true

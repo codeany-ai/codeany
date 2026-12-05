@@ -1201,6 +1201,35 @@ dependencies = [
 name = "codeany"
 version = "0.1.36"
 dependencies = [
+ "codeany-cli",
+ "codeany-core",
+ "codeany-desktop",
+ "codeany-mcp",
+ "libc",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "codeany-cli"
+version = "0.1.36"
+dependencies = [
+ "agc-core",
+ "agl",
+ "anyhow",
+ "codeany-core",
+ "codeany-skills",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "uuid",
+]
+
+[[package]]
+name = "codeany-core"
+version = "0.1.36"
+dependencies = [
  "agc-core",
  "agl",
  "alacritty_terminal",
@@ -1208,21 +1237,17 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "codeany-skills",
  "croner",
  "futures",
- "gpui-kit",
- "gpui-webview",
  "hkdf",
  "iana-time-zone",
  "image",
- "lb-wry",
  "libc",
  "local-ip-address",
- "markdown",
  "nex",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
- "qrcode",
  "regex",
  "reqwest",
  "resvg 0.46.0",
@@ -1231,7 +1256,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
  "snow",
  "tokio",
  "tokio-tungstenite 0.26.2",
@@ -1239,6 +1263,67 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "codeany-desktop"
+version = "0.1.36"
+dependencies = [
+ "agc-core",
+ "agl",
+ "alacritty_terminal",
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "codeany-cli",
+ "codeany-core",
+ "codeany-mcp",
+ "codeany-skills",
+ "croner",
+ "futures",
+ "gpui-kit",
+ "gpui-webview",
+ "iana-time-zone",
+ "image",
+ "lb-wry",
+ "libc",
+ "markdown",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "qrcode",
+ "regex",
+ "reqwest",
+ "resvg 0.46.0",
+ "semver",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "url",
+ "uuid",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "codeany-mcp"
+version = "0.1.36"
+dependencies = [
+ "agl",
+ "anyhow",
+ "codeany-cli",
+ "codeany-core",
+ "codeany-skills",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "codeany-skills"
+version = "0.1.36"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

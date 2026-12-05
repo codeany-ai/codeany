@@ -1,0 +1,63 @@
+//! CodeAny CLI subcommands: works identically on headless servers and desktop builds.
+
+pub mod connector_cli;
+pub mod peer_cli;
+pub mod peer_ops;
+pub mod skills_cmd;
+pub mod task_cli;
+pub mod term_cli;
+pub mod thread_cli;
+
+pub use thread_cli::USAGE;
+
+/// Dispatch CLI subcommands. Returns `Some(exit_code)` if `args` matched a CLI
+/// command, or `None` when the caller should launch the desktop UI (or print
+/// headless usage).
+pub fn dispatch(args: &[String]) -> Option<i32> {
+    let first = args.first().map(String::as_str)?;
+    if matches!(first, "--version" | "-V") {
+        println!("codeany {}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
+    if matches!(first, "help" | "--help" | "-h") {
+        println!("codeany {}\n\n{}", env!("CARGO_PKG_VERSION"), USAGE);
+        return Some(0);
+    }
+    if codeany_core::device_cli::is_command(first) {
+        return Some(codeany_core::device_cli::run_cli(args));
+    }
+    if thread_cli::is_command(first) {
+        return Some(thread_cli::run(args));
+    }
+    if task_cli::is_command(first) {
+        return Some(task_cli::run(args));
+    }
+    if term_cli::is_command(first) {
+        return Some(term_cli::run(args));
+    }
+    if connector_cli::is_command(first) {
+        return Some(connector_cli::run(args));
+    }
+    if peer_cli::is_command(first) {
+        return Some(peer_cli::run(args));
+    }
+    if skills_cmd::is_command(first) {
+        return Some(skills_cmd::run(args));
+    }
+    if first == "service" {
+        return Some(codeany_core::service::run(args));
+    }
+    if first == "serve" {
+        return Some(codeany_core::serve::run());
+    }
+    if first == "link" {
+        return Some(codeany_core::remote::serve_cli(args));
+    }
+    if first == "login" {
+        return Some(codeany_core::remote::login_cli(args));
+    }
+    if first == "update" {
+        return Some(codeany_core::server_updater::cli(args));
+    }
+    None
+}
