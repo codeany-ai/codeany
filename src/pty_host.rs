@@ -372,6 +372,7 @@ mod shell {
         builder.env("TERM_PROGRAM", "codeany");
         builder.env_remove("XDG_ACTIVATION_TOKEN");
         builder.env_remove("DESKTOP_STARTUP_ID");
+        crate::agl_bridge::restore_agent_env(&mut builder);
 
         // SAFETY: only async-signal-safe syscalls are invoked in `pre_exec`.
         unsafe {

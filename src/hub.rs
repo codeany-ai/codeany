@@ -1086,6 +1086,7 @@ impl Engine {
             } else {
                 Vec::new()
             },
+            ephemeral: false,
         };
         let worktree = thread.worktree.clone();
         let branch = thread.start_branch.clone();

@@ -16,6 +16,7 @@ use std::{
     fs::File,
     io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -780,15 +781,7 @@ pub fn format_reset_countdown(resets_at: Option<i64>, now: i64) -> String {
 /// `fallback_threads` are this device's CodeAny threads (used for agents
 /// without native log parsers, or if native logs yielded no events).
 /// When `force_limits` is false, recently cached live quota snapshots are
-/// reused to avoid tripping strict upstream rate limits (such as Anthropic's
-/// OAuth usage endpoint).
-pub async fn collect_local_snapshot(
-    enabled_agents: Vec<String>,
-    fallback_threads: Vec<Thread>,
-) -> DeviceUsageSnapshot {
-    collect_local_snapshot_with_options(enabled_agents, fallback_threads, false).await
-}
-
+/// reused to avoid tripping strict upstream rate limits.
 pub async fn collect_local_snapshot_with_options(
     enabled_agents: Vec<String>,
     fallback_threads: Vec<Thread>,
@@ -851,6 +844,102 @@ pub fn snapshot_from_threads(
         limits: Vec::new(),
         collected_at: now,
     }
+}
+
+/// Load the last persisted usage & limits snapshots from disk so the Usage
+/// panel renders immediately on open (stale-while-revalidate).
+pub fn load_cached_snapshots() -> Vec<DeviceUsageSnapshot> {
+    let path = crate::paths::home().join("usage-snapshot-cache.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the latest usage & limits snapshots to disk for instant next open.
+pub fn save_cached_snapshots(snapshots: &[DeviceUsageSnapshot]) {
+    let path = crate::paths::home().join("usage-snapshot-cache.json");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(snapshots) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+// ---- Incremental Per-File Parse Cache ---------------------------------------
+
+#[derive(Clone)]
+struct ParsedFileEntry {
+    mtime_secs: i64,
+    size: u64,
+    events: Vec<UsageEvent>,
+    codex_rl: Option<(i64, Vec<LimitWindow>)>,
+}
+
+fn file_parse_cache() -> &'static Mutex<HashMap<PathBuf, ParsedFileEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ParsedFileEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<(i64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some((mtime_secs, meta.len()))
+}
+
+/// Return cached parsed events for `path` if `(mtime, size)` is unchanged;
+/// otherwise invoke `parse` and cache the result in memory.
+fn cached_parse_file<F>(
+    path: &Path,
+    cutoff: i64,
+    parse: F,
+) -> (Vec<UsageEvent>, Option<(i64, Vec<LimitWindow>)>)
+where
+    F: FnOnce(&Path) -> (Vec<UsageEvent>, Option<(i64, Vec<LimitWindow>)>),
+{
+    let Some((mtime_secs, size)) = file_stamp(path) else {
+        return (Vec::new(), None);
+    };
+    if let Ok(guard) = file_parse_cache().lock()
+        && let Some(entry) = guard.get(path)
+        && entry.mtime_secs == mtime_secs
+        && entry.size == size
+    {
+        let events = entry
+            .events
+            .iter()
+            .filter(|e| e.timestamp >= cutoff)
+            .cloned()
+            .collect();
+        return (events, entry.codex_rl.clone());
+    }
+    let (all_events, codex_rl) = parse(path);
+    if let Ok(mut guard) = file_parse_cache().lock() {
+        // Keep cache bounded if a machine accumulates huge numbers of files.
+        if guard.len() > 8_000 {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            ParsedFileEntry {
+                mtime_secs,
+                size,
+                events: all_events.clone(),
+                codex_rl: codex_rl.clone(),
+            },
+        );
+    }
+    let filtered = all_events
+        .into_iter()
+        .filter(|e| e.timestamp >= cutoff)
+        .collect();
+    (filtered, codex_rl)
 }
 
 // ---- Native Log Scanners ----------------------------------------------------
@@ -1037,9 +1126,7 @@ fn scan_codex(
     cutoff: i64,
 ) -> (Vec<UsageEvent>, Option<Vec<LimitWindow>>) {
     let mut roots = Vec::new();
-    if let Ok(custom) = std::env::var("CODEX_HOME")
-        && !custom.trim().is_empty()
-    {
+    if let Some(custom) = crate::agl_bridge::original_agent_env("CODEX_HOME") {
         roots.push(PathBuf::from(custom));
     }
     roots.push(user_home.join(".codex"));
@@ -1065,7 +1152,18 @@ fn scan_codex(
     let mut latest_rl: Option<(i64, Vec<LimitWindow>)> = None;
 
     for path in files {
-        parse_codex_file(&path, cutoff, &mut events, &mut latest_rl);
+        let (file_events, file_rl) = cached_parse_file(&path, cutoff, |p| {
+            let mut evs = Vec::new();
+            let mut rl = None;
+            parse_codex_file(p, 0, &mut evs, &mut rl);
+            (evs, rl)
+        });
+        events.extend(file_events);
+        if let Some((ts, windows)) = file_rl
+            && latest_rl.as_ref().is_none_or(|(prev_ts, _)| ts >= *prev_ts)
+        {
+            latest_rl = Some((ts, windows));
+        }
     }
 
     (events, latest_rl.map(|(_, w)| w))
@@ -1225,9 +1323,7 @@ fn parse_codex_rollout_rate_limits(rl: &Value) -> Vec<LimitWindow> {
 
 fn scan_claude(user_home: &Path, agl_agents: &Path, cutoff: i64) -> Vec<UsageEvent> {
     let mut roots = Vec::new();
-    if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !custom.trim().is_empty()
-    {
+    if let Some(custom) = crate::agl_bridge::original_agent_env("CLAUDE_CONFIG_DIR") {
         roots.push(PathBuf::from(custom).join("projects"));
     }
     roots.push(user_home.join(".claude").join("projects"));
@@ -1247,17 +1343,18 @@ fn scan_claude(user_home: &Path, agl_agents: &Path, cutoff: i64) -> Vec<UsageEve
         }
     }
 
-    // Deduplicate streaming assistant frames globally by (message_id, request_id)
-    // keeping the final/largest token snapshot.
-    let mut deduped: HashMap<String, UsageEvent> = HashMap::new();
-    let mut undeduped: Vec<UsageEvent> = Vec::new();
-
+    let mut events = Vec::new();
     for path in files {
-        parse_claude_file(&path, cutoff, &mut deduped, &mut undeduped);
+        let (file_events, _) = cached_parse_file(&path, cutoff, |p| {
+            let mut deduped = HashMap::new();
+            let mut undeduped = Vec::new();
+            parse_claude_file(p, 0, &mut deduped, &mut undeduped);
+            undeduped.extend(deduped.into_values());
+            (undeduped, None)
+        });
+        events.extend(file_events);
     }
-
-    undeduped.extend(deduped.into_values());
-    undeduped
+    events
 }
 
 fn parse_claude_file(
@@ -1376,7 +1473,12 @@ fn scan_antigravity(user_home: &Path, agl_agents: &Path, cutoff: i64) -> Vec<Usa
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            parse_antigravity_transcript(&canon, &session_id, cutoff, &mut events);
+            let (file_events, _) = cached_parse_file(&canon, cutoff, |p| {
+                let mut evs = Vec::new();
+                parse_antigravity_transcript(p, &session_id, 0, &mut evs);
+                (evs, None)
+            });
+            events.extend(file_events);
         }
     }
 
@@ -1440,55 +1542,58 @@ fn scan_gemini(user_home: &Path, cutoff: i64) -> Vec<UsageEvent> {
 
     let mut events = Vec::new();
     for path in files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
         if !name.starts_with("session-") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let session_id = v["sessionId"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| name.to_string());
-        let Some(messages) = v["messages"].as_array() else { continue };
-        for msg in messages {
-            if msg["type"].as_str() != Some("gemini") {
-                continue;
-            }
-            let Some(tokens) = msg.get("tokens").filter(|t| t.is_object()) else {
-                continue;
-            };
-            let Some(ts) = parse_iso_timestamp(msg.get("timestamp")) else {
-                continue;
-            };
-            if ts < cutoff {
-                continue;
-            }
-            let input_raw = tokens["input"].as_u64().unwrap_or(0);
-            let cached = tokens["cached"].as_u64().unwrap_or(0).min(input_raw);
-            let output = tokens["output"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(tokens["thoughts"].as_u64().unwrap_or(0));
-            if input_raw + output == 0 {
-                continue;
-            }
-            let model = msg["model"]
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        let (file_events, _) = cached_parse_file(&canon, cutoff, |p| {
+            let mut evs = Vec::new();
+            let Ok(bytes) = std::fs::read(p) else { return (evs, None) };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return (evs, None) };
+            let session_id = v["sessionId"]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("gemini-2.5-pro")
-                .to_string();
-            events.push(UsageEvent {
-                timestamp: ts,
-                agent: "gemini".into(),
-                model,
-                session_id: session_id.clone(),
-                uncached_input: input_raw.saturating_sub(cached),
-                cache_read: cached,
-                cache_write: 0,
-                output,
-            });
-        }
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| name.clone());
+            let Some(messages) = v["messages"].as_array() else { return (evs, None) };
+            for msg in messages {
+                if msg["type"].as_str() != Some("gemini") {
+                    continue;
+                }
+                let Some(tokens) = msg.get("tokens").filter(|t| t.is_object()) else {
+                    continue;
+                };
+                let Some(ts) = parse_iso_timestamp(msg.get("timestamp")) else {
+                    continue;
+                };
+                let input_raw = tokens["input"].as_u64().unwrap_or(0);
+                let cached = tokens["cached"].as_u64().unwrap_or(0).min(input_raw);
+                let output = tokens["output"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(tokens["thoughts"].as_u64().unwrap_or(0));
+                if input_raw + output == 0 {
+                    continue;
+                }
+                let model = msg["model"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gemini-2.5-pro")
+                    .to_string();
+                evs.push(UsageEvent {
+                    timestamp: ts,
+                    agent: "gemini".into(),
+                    model,
+                    session_id: session_id.clone(),
+                    uncached_input: input_raw.saturating_sub(cached),
+                    cache_read: cached,
+                    cache_write: 0,
+                    output,
+                });
+            }
+            (evs, None)
+        });
+        events.extend(file_events);
     }
     events
 }
@@ -1597,50 +1702,52 @@ fn scan_pi(user_home: &Path, agl_agents: &Path, cutoff: i64) -> Vec<UsageEvent> 
     }
     let mut events = Vec::new();
     for path in files {
-        let Ok(file) = File::open(&path) else { continue };
-        let session_id = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if !line.contains("\"usage\"") {
-                continue;
+        let (file_events, _) = cached_parse_file(&path, cutoff, |p| {
+            let mut evs = Vec::new();
+            let Ok(file) = File::open(p) else { return (evs, None) };
+            let session_id = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if !line.contains("\"usage\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let msg = &v["message"];
+                if msg["role"].as_str() != Some("assistant") {
+                    continue;
+                }
+                let Some(u) = msg.get("usage").filter(|u| u.is_object()) else { continue };
+                let Some(ts) = parse_iso_timestamp(v.get("timestamp").or_else(|| msg.get("timestamp"))) else {
+                    continue;
+                };
+                let uncached_input = u["input"].as_u64().unwrap_or(0);
+                let output = u["output"].as_u64().unwrap_or(0);
+                let cache_read = u["cacheRead"].as_u64().unwrap_or(0);
+                let cache_write = u["cacheWrite"].as_u64().unwrap_or(0);
+                if uncached_input + cache_read + cache_write + output == 0 {
+                    continue;
+                }
+                let model = msg["model"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
+                evs.push(UsageEvent {
+                    timestamp: ts,
+                    agent: "pi".into(),
+                    model,
+                    session_id: session_id.clone(),
+                    uncached_input,
+                    cache_read,
+                    cache_write,
+                    output,
+                });
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            let msg = &v["message"];
-            if msg["role"].as_str() != Some("assistant") {
-                continue;
-            }
-            let Some(u) = msg.get("usage").filter(|u| u.is_object()) else { continue };
-            let Some(ts) = parse_iso_timestamp(v.get("timestamp").or_else(|| msg.get("timestamp"))) else {
-                continue;
-            };
-            if ts < cutoff {
-                continue;
-            }
-            let uncached_input = u["input"].as_u64().unwrap_or(0);
-            let output = u["output"].as_u64().unwrap_or(0);
-            let cache_read = u["cacheRead"].as_u64().unwrap_or(0);
-            let cache_write = u["cacheWrite"].as_u64().unwrap_or(0);
-            if uncached_input + cache_read + cache_write + output == 0 {
-                continue;
-            }
-            let model = msg["model"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string();
-            events.push(UsageEvent {
-                timestamp: ts,
-                agent: "pi".into(),
-                model,
-                session_id: session_id.clone(),
-                uncached_input,
-                cache_read,
-                cache_write,
-                output,
-            });
-        }
+            (evs, None)
+        });
+        events.extend(file_events);
     }
     events
 }
@@ -1690,7 +1797,12 @@ fn scan_grok(user_home: &Path, agl_agents: &Path, cutoff: i64) -> Vec<UsageEvent
 
     let mut events = Vec::new();
     for path in files {
-        parse_grok_usage_file(&path, cutoff, &mut events);
+        let (file_events, _) = cached_parse_file(&path, cutoff, |p| {
+            let mut evs = Vec::new();
+            parse_grok_usage_file(p, 0, &mut evs);
+            (evs, None)
+        });
+        events.extend(file_events);
     }
     events
 }
@@ -1800,14 +1912,31 @@ fn save_limits_cache(cache: &HashMap<String, CachedProviderLimits>) {
     }
 }
 
+fn limits_cache_mem() -> &'static Mutex<HashMap<String, CachedProviderLimits>> {
+    static MEM: OnceLock<Mutex<HashMap<String, CachedProviderLimits>>> = OnceLock::new();
+    MEM.get_or_init(|| Mutex::new(load_limits_cache()))
+}
+
 fn cached_limits_for(agent: &str) -> Option<CachedProviderLimits> {
-    load_limits_cache().remove(agent)
+    limits_cache_mem().lock().ok()?.get(agent).cloned()
 }
 
 fn store_cached_limits(agent: &str, entry: CachedProviderLimits) {
-    let mut cache = load_limits_cache();
-    cache.insert(agent.to_string(), entry);
-    save_limits_cache(&cache);
+    if let Ok(mut guard) = limits_cache_mem().lock() {
+        guard.insert(agent.to_string(), entry);
+        save_limits_cache(&guard);
+    }
+}
+
+fn provider_limits_ttl(agent: &str) -> i64 {
+    match agent {
+        "claude" => 180,
+        "antigravity" => 180,
+        "gemini" => 180,
+        "codex" => 120,
+        "grok" => 90,
+        _ => 120,
+    }
 }
 
 async fn fetch_provider_limits(
@@ -1815,18 +1944,64 @@ async fn fetch_provider_limits(
     codex_fallback: Option<Vec<LimitWindow>>,
     force: bool,
 ) -> ProviderLimits {
-    match agent {
-        "codex" => fetch_codex_limits(codex_fallback).await,
-        "claude" => fetch_claude_limits(force).await,
-        "antigravity" => fetch_antigravity_limits().await,
-        "gemini" => fetch_gemini_limits().await,
-        "grok" => fetch_grok_limits().await,
-        _ => ProviderLimits {
+    if !matches!(agent, "codex" | "claude" | "antigravity" | "gemini" | "grok") {
+        return ProviderLimits {
             agent: agent.to_string(),
             windows: Vec::new(),
             status: LimitStatus::Unsupported,
-        },
+        };
     }
+
+    let now = Utc::now().timestamp();
+    let ttl = provider_limits_ttl(agent);
+    let cached = cached_limits_for(agent);
+
+    // Reuse cached limits when within TTL (on passive opens) or while inside a 429 cooldown.
+    if let Some(ref c) = cached {
+        let within_retry_after = c.retry_after.is_some_and(|until| now < until);
+        let fresh_ok = !force && c.limits.is_some() && (now - c.fetched_at) < ttl;
+        if fresh_ok || within_retry_after {
+            if let Some(limits) = c.limits.clone() {
+                return limits;
+            }
+            if within_retry_after {
+                return ProviderLimits {
+                    agent: agent.to_string(),
+                    windows: Vec::new(),
+                    status: LimitStatus::Unavailable(
+                        "Quota API is temporarily rate-limited — try again shortly".into(),
+                    ),
+                };
+            }
+        }
+    }
+
+    let fetched = match agent {
+        "codex" => fetch_codex_limits(codex_fallback).await,
+        "claude" => fetch_claude_limits(cached.as_ref()).await,
+        "antigravity" => fetch_antigravity_limits().await,
+        "gemini" => fetch_gemini_limits().await,
+        "grok" => fetch_grok_limits().await,
+        _ => unreachable!(),
+    };
+
+    // Persist successful results; on transient errors preserve last known good limits.
+    if matches!(fetched.status, LimitStatus::Ok) && !fetched.windows.is_empty() {
+        store_cached_limits(
+            agent,
+            CachedProviderLimits {
+                fetched_at: now,
+                retry_after: None,
+                limits: Some(fetched.clone()),
+            },
+        );
+        return fetched;
+    }
+
+    if let Some(prev_ok) = cached.and_then(|c| c.limits) {
+        return prev_ok;
+    }
+    fetched
 }
 
 fn find_grok_binary() -> Option<PathBuf> {
@@ -2144,9 +2319,7 @@ async fn fetch_codex_limits(fallback: Option<Vec<LimitWindow>>) -> ProviderLimit
 fn read_codex_auth() -> Option<(String, Option<String>)> {
     let user_home = crate::paths::user_home();
     let mut candidates = Vec::new();
-    if let Ok(custom) = std::env::var("CODEX_HOME")
-        && !custom.trim().is_empty()
-    {
+    if let Some(custom) = crate::agl_bridge::original_agent_env("CODEX_HOME") {
         candidates.push(PathBuf::from(custom).join("auth.json"));
     }
     candidates.push(user_home.join(".codex").join("auth.json"));
@@ -2267,57 +2440,21 @@ fn parse_codex_api_usage(body: &Value) -> Vec<LimitWindow> {
     windows
 }
 
-async fn fetch_claude_limits(force: bool) -> ProviderLimits {
-    const CLAUDE_CACHE_TTL_SECS: i64 = 120;
+async fn fetch_claude_limits(cached: Option<&CachedProviderLimits>) -> ProviderLimits {
     let now = Utc::now().timestamp();
-    let cached = cached_limits_for("claude");
-
-    // Reuse recent good snapshot on passive opens, or while inside a 429 Retry-After window.
-    if let Some(ref c) = cached {
-        let within_retry_after = c.retry_after.is_some_and(|until| now < until);
-        let fresh_ok = !force
-            && c.limits.is_some()
-            && (now - c.fetched_at) < CLAUDE_CACHE_TTL_SECS;
-        if fresh_ok || within_retry_after {
-            if let Some(limits) = c.limits.clone() {
-                return limits;
-            }
-            if within_retry_after {
-                return ProviderLimits {
-                    agent: "claude".into(),
-                    windows: Vec::new(),
-                    status: LimitStatus::Unavailable(
-                        "Claude quota API is temporarily rate-limited — try again shortly".into(),
-                    ),
-                };
-            }
-        }
-    }
-
     match fetch_claude_limits_api().await {
-        Ok(windows) if !windows.is_empty() => {
-            let limits = ProviderLimits {
-                agent: "claude".into(),
-                windows,
-                status: LimitStatus::Ok,
-            };
-            store_cached_limits(
-                "claude",
-                CachedProviderLimits {
-                    fetched_at: now,
-                    retry_after: None,
-                    limits: Some(limits.clone()),
-                },
-            );
-            limits
-        }
+        Ok(windows) if !windows.is_empty() => ProviderLimits {
+            agent: "claude".into(),
+            windows,
+            status: LimitStatus::Ok,
+        },
         Ok(_) => ProviderLimits {
             agent: "claude".into(),
             windows: Vec::new(),
             status: LimitStatus::Unavailable("No active Claude rate-limit window".into()),
         },
         Err(ClaudeFetchError::RateLimited(retry_secs)) => {
-            let prev_limits = cached.and_then(|c| c.limits);
+            let prev_limits = cached.and_then(|c| c.limits.clone());
             store_cached_limits(
                 "claude",
                 CachedProviderLimits {
@@ -2337,16 +2474,11 @@ async fn fetch_claude_limits(force: bool) -> ProviderLimits {
                 ),
             }
         }
-        Err(ClaudeFetchError::Other(err)) => {
-            if let Some(limits) = cached.and_then(|c| c.limits) {
-                return limits;
-            }
-            ProviderLimits {
-                agent: "claude".into(),
-                windows: Vec::new(),
-                status: LimitStatus::Unavailable(err),
-            }
-        }
+        Err(ClaudeFetchError::Other(err)) => ProviderLimits {
+            agent: "claude".into(),
+            windows: Vec::new(),
+            status: LimitStatus::Unavailable(err),
+        },
     }
 }
 
@@ -2391,9 +2523,7 @@ fn read_claude_oauth_token() -> Option<String> {
 
     let user_home = crate::paths::user_home();
     let mut paths = Vec::new();
-    if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !custom.trim().is_empty()
-    {
+    if let Some(custom) = crate::agl_bridge::original_agent_env("CLAUDE_CONFIG_DIR") {
         paths.push(PathBuf::from(custom).join(".credentials.json"));
     }
     paths.push(user_home.join(".claude").join(".credentials.json"));
@@ -2837,6 +2967,24 @@ mod tests {
         assert_eq!(grok_events[0].agent, "grok");
         assert_eq!(grok_events[0].model, "grok-4.7-build");
         assert_eq!((grok_events[0].uncached_input, grok_events[0].cache_read, grok_events[0].output), (33045, 117504, 1708));
+
+        // Incremental file parse cache hits on unchanged file and invalidates on write
+        let mut parses = 0usize;
+        let (first, _) = cached_parse_file(&grok_path, 0, |p| {
+            parses += 1;
+            let mut evs = Vec::new();
+            parse_grok_usage_file(p, 0, &mut evs);
+            (evs, None)
+        });
+        let (second, _) = cached_parse_file(&grok_path, 0, |p| {
+            parses += 1;
+            let mut evs = Vec::new();
+            parse_grok_usage_file(p, 0, &mut evs);
+            (evs, None)
+        });
+        assert_eq!(parses, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

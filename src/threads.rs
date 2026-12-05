@@ -1862,6 +1862,7 @@ impl Store {
             }
         };
         store.drop_other_devices();
+        store.migrate_isolated_agent_sessions();
         // Threads are written off the UI thread from now on.
         if let Some(db) = &store.db {
             crate::db::start_writer(db, &path);
@@ -1880,6 +1881,51 @@ impl Store {
         self.bots.retain(|b| b.device.is_none());
         self.groups.retain(|g| g.device.is_none());
     }
+
+    /// One-time migration when local agents move to isolated data homes under
+    /// `~/.codeany/agent/agents/<agent>`: clears pre-isolation `native_ids` and
+    /// `seen` cursors for isolated local agents so existing threads seamlessly
+    /// continue via `handoff_context` in the isolated home instead of failing
+    /// to resume an old native conversation from the user's own home.
+    fn migrate_isolated_agent_sessions(&mut self) {
+        let Some(db) = self.db.as_ref() else { return };
+        if db.setting::<u32>("agent_isolation_version").unwrap_or(0) >= 1 {
+            return;
+        }
+        let changed = clear_legacy_isolated_native_ids(&mut self.threads, crate::agl_bridge::is_agent_isolated);
+        if changed && let Err(err) = db.save_threads(&self.threads) {
+            eprintln!("codeany: could not save migrated threads for agent isolation: {err}");
+            return;
+        }
+        db.set_setting("agent_isolation_version", &1u32);
+    }
+}
+
+fn clear_legacy_isolated_native_ids(
+    threads: &mut [Thread],
+    is_isolated: impl Fn(&str) -> bool,
+) -> bool {
+    let mut changed = false;
+    for thread in threads.iter_mut() {
+        if thread.machine.is_some() {
+            continue;
+        }
+        let to_clear: Vec<String> = thread
+            .native_ids
+            .keys()
+            .filter(|agent| is_isolated(agent))
+            .cloned()
+            .collect();
+        for agent in to_clear {
+            thread.native_ids.remove(&agent);
+            thread.seen.remove(&agent);
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl Store {
 
     /// Drop ordinary threads that have no transcript items (e.g. left over
     /// after a first turn failed before starting and the service restarted).
@@ -2921,5 +2967,32 @@ mod other_devices_tests {
         assert_eq!(saved_bots.len(), 1);
         assert_eq!(saved_bots[0].id, local_bot.id);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn isolation_migration_clears_only_local_isolated_native_ids_and_seen() {
+        let mut local = Thread::new(None, "codex".into(), "edit".into());
+        local.native_ids.insert("codex".into(), "old-codex-thread".into());
+        local.native_ids.insert("gemini".into(), "keep-gemini".into());
+        local.seen.insert("codex".into(), 4);
+        local.seen.insert("gemini".into(), 4);
+
+        let mut remote = Thread::new(None, "codex".into(), "edit".into());
+        remote.machine = Some("dev_mini".into());
+        remote.native_ids.insert("codex".into(), "remote-codex".into());
+        remote.seen.insert("codex".into(), 2);
+
+        let mut threads = vec![local, remote];
+        let changed = clear_legacy_isolated_native_ids(&mut threads, |agent| agent == "codex");
+        assert!(changed);
+        assert!(!threads[0].native_ids.contains_key("codex"));
+        assert!(!threads[0].seen.contains_key("codex"));
+        assert_eq!(threads[0].native_ids.get("gemini").map(String::as_str), Some("keep-gemini"));
+        assert_eq!(threads[0].seen.get("gemini"), Some(&4));
+        // Remote threads stay untouched on this device.
+        assert_eq!(threads[1].native_ids.get("codex").map(String::as_str), Some("remote-codex"));
+        assert_eq!(threads[1].seen.get("codex"), Some(&2));
+        // Running again is a no-op.
+        assert!(!clear_legacy_isolated_native_ids(&mut threads, |agent| agent == "codex"));
     }
 }

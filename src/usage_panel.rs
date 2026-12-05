@@ -26,7 +26,7 @@ use crate::{
         AggregatedUsage, DeviceUsageSnapshot, LimitStatus, LimitWindow, ProviderLimits,
         UsageRange, aggregate_usage, canonical_agent_id, collect_local_snapshot_with_options,
         format_pct, format_reset_countdown, format_tokens_compact, format_usd,
-        snapshot_from_threads,
+        load_cached_snapshots, save_cached_snapshots, snapshot_from_threads,
     },
 };
 
@@ -67,6 +67,7 @@ pub struct UsagePanel {
     breakdown: BreakdownKind,
     device_scope: DeviceScope,
     snapshots: Vec<DeviceUsageSnapshot>,
+    last_refreshed_at: Option<i64>,
     loading: bool,
     generation: u64,
 }
@@ -74,6 +75,7 @@ pub struct UsagePanel {
 impl UsagePanel {
     pub fn new(agent_panel: &Entity<AgentPanel>, cx: &mut Context<Self>) -> Self {
         cx.observe(agent_panel, |_, _, cx| cx.notify()).detach();
+        let cached = load_cached_snapshots();
         Self {
             agent_panel: agent_panel.downgrade(),
             selected_agent: None,
@@ -81,7 +83,8 @@ impl UsagePanel {
             range: UsageRange::Past24h,
             breakdown: BreakdownKind::Model,
             device_scope: DeviceScope::All,
-            snapshots: Vec::new(),
+            snapshots: cached,
+            last_refreshed_at: None,
             loading: false,
             generation: 0,
         }
@@ -90,6 +93,14 @@ impl UsagePanel {
     /// Refresh usage logs and live quota limits from this device and connected devices.
     /// Pass `force = true` when the user clicks Refresh explicitly.
     pub fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        // Skip redundant work if the user reopens the modal within 30s of the last refresh.
+        let now = chrono::Utc::now().timestamp();
+        if !force
+            && !self.snapshots.is_empty()
+            && self.last_refreshed_at.is_some_and(|ts| now - ts < 30)
+        {
+            return;
+        }
         let Some(panel) = self.agent_panel.upgrade() else {
             return;
         };
@@ -128,7 +139,7 @@ impl UsagePanel {
             let local_fut =
                 collect_local_snapshot_with_options(local_enabled, local_threads, force);
             let remote_futs = remote_devices.into_iter().map(|(id, name, enabled, threads)| async move {
-                match crate::sync::fetch_remote_usage(&id, name.clone(), enabled).await {
+                match crate::sync::fetch_remote_usage(&id, name.clone(), enabled, force).await {
                     Ok(snap) => snap,
                     Err(_) => snapshot_from_threads(Some(id), name, &threads),
                 }
@@ -138,6 +149,7 @@ impl UsagePanel {
             let mut all = Vec::with_capacity(1 + remote_snaps.len());
             all.push(local_snap);
             all.extend(remote_snaps);
+            save_cached_snapshots(&all);
             let _ = tx.send(all);
         });
 
@@ -148,6 +160,7 @@ impl UsagePanel {
                     return;
                 }
                 this.snapshots = snapshots;
+                this.last_refreshed_at = Some(chrono::Utc::now().timestamp());
                 this.loading = false;
                 cx.notify();
             });

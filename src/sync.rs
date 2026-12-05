@@ -481,8 +481,9 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         Ok(serde_json::to_value(crate::server_updater::trigger_update().await?)?)
     } else if method == "usage.snapshot" {
         let enabled: Vec<String> = serde_json::from_value(params["enabled_agents"].clone()).unwrap_or_default();
+        let force = params["force"].as_bool().unwrap_or(false);
         let threads: Vec<Thread> = STATE.lock().unwrap().local.values().cloned().collect();
-        let snapshot = crate::usage::collect_local_snapshot(enabled, threads).await;
+        let snapshot = crate::usage::collect_local_snapshot_with_options(enabled, threads, force).await;
         Ok(serde_json::to_value(snapshot)?)
     } else if method == "projects.logo" {
         // It walks the project's folder: off the socket's thread.
@@ -788,11 +789,12 @@ pub async fn fetch_remote_usage(
     machine: &str,
     device_name: String,
     enabled_agents: Vec<String>,
+    force: bool,
 ) -> Result<crate::usage::DeviceUsageSnapshot> {
     let backend = agl_bridge::backend_for(Some(machine), SERVICE);
     let reply = tokio::time::timeout(
         Duration::from_secs(12),
-        backend.call("usage.snapshot", json!({ "enabled_agents": enabled_agents })),
+        backend.call("usage.snapshot", json!({ "enabled_agents": enabled_agents, "force": force })),
     )
     .await
     .map_err(|_| anyhow!("timed out waiting for usage from {device_name}"))??;
