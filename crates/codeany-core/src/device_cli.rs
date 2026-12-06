@@ -297,8 +297,8 @@ impl Socket {
         on_connect_err: fn() -> anyhow::Error,
     ) -> Result<String> {
         let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
-            else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act" || method == "defer_restart") { Duration::from_secs(2) }
-            else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
+            else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "defer_restart") { Duration::from_secs(2) }
+            else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot" || method == "act") { Duration::from_secs(30) }
             else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(3)))

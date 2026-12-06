@@ -11,6 +11,7 @@
     "build:release": "CODEANY_RELEASE=1 wxt build",
     "build:release:firefox": "CODEANY_RELEASE=1 wxt build -b firefox",
     "zip": "CODEANY_RELEASE=1 wxt zip",
+    "zip:store": "CODEANY_RELEASE=1 CODEANY_STORE=1 wxt zip",
     "zip:firefox": "CODEANY_RELEASE=1 wxt zip -b firefox",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

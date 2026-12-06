@@ -175,6 +175,36 @@ impl SurfaceView for FilesSurface {
         self.tree.update(cx, |tree, cx| tree.refresh(cx));
         self.load_status(cx);
     }
+
+    fn open_directory(
+        &mut self,
+        machine: Option<String>,
+        dir: &std::path::Path,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctx.machine == machine
+            && let Some(root) = self.resolved_root.as_ref()
+            && dir.starts_with(root)
+        {
+            self.tree.update(cx, |tree, cx| tree.reveal_dir(dir, cx));
+            self.load_status(cx);
+            return;
+        }
+        self.resolve_generation += 1;
+        let same_machine = self.ctx.machine == machine;
+        self.resolved_root = Some(dir.to_path_buf());
+        self.tree.update(cx, |tree, cx| {
+            tree.set_title_project(None, cx);
+            tree.set_location(machine, Some(dir.to_path_buf()), cx);
+            if !same_machine {
+                tree.set_git(Default::default(), cx);
+            }
+        });
+        if same_machine {
+            self.load_status(cx);
+        }
+    }
 }
 
 impl Render for FilesSurface {

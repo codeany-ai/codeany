@@ -380,6 +380,26 @@ impl Hub {
         self.ask_chat(Action::BotChat(id.into()), cx)
     }
 
+    pub fn bot_chat_result(&mut self, id: &str, cx: &mut Context<Self>) -> Result<u64, String> {
+        self.request(Action::BotChat(id.into()))
+            .and_then(|value| {
+                let chat_id = value
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("CodeAny returned no chat ID"))?;
+                if self.shared.borrow().thread(chat_id).is_none() {
+                    let params = json!({"instance":self.instance,"since":self.revision,"deltas":true});
+                    let snapshot = crate::device_cli::desktop_call("snapshot", params)?;
+                    self.apply(serde_json::from_value(snapshot)?, cx);
+                    anyhow::ensure!(
+                        self.shared.borrow().thread(chat_id).is_some(),
+                        "the chat is no longer available"
+                    );
+                }
+                Ok(chat_id)
+            })
+            .map_err(|err| format!("{err:#}"))
+    }
+
     pub fn import_cloud_bots(
         &mut self,
         base_url: String,
@@ -387,9 +407,8 @@ impl Hub {
         workspace: Option<String>,
         device: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<Vec<crate::bots::Bot>> {
-        let result = self
-            .request(Action::ImportCloudBots { base_url, agents, workspace, device })
+    ) -> Result<Vec<crate::bots::Bot>, String> {
+        self.request(Action::ImportCloudBots { base_url, agents, workspace, device })
             .and_then(|value| {
                 let bots: Vec<crate::bots::Bot> =
                     serde_json::from_value(value).context("CodeAny returned invalid cloud bots")?;
@@ -402,8 +421,8 @@ impl Hub {
                     self.apply(serde_json::from_value(snapshot)?, cx);
                 }
                 Ok(bots)
-            });
-        Self::report(result, cx)
+            })
+            .map_err(|err| format!("{err:#}"))
     }
 
     pub fn sync_grok_bot(
@@ -412,9 +431,8 @@ impl Hub {
         workspace: Option<String>,
         device: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<crate::bots::Bot> {
-        let result = self
-            .request(Action::SyncGrokBot { entry, workspace, device })
+    ) -> Result<crate::bots::Bot, String> {
+        self.request(Action::SyncGrokBot { entry, workspace, device })
             .and_then(|value| {
                 let bot: crate::bots::Bot =
                     serde_json::from_value(value).context("CodeAny returned invalid Grok Bot")?;
@@ -424,8 +442,8 @@ impl Hub {
                     self.apply(serde_json::from_value(snapshot)?, cx);
                 }
                 Ok(bot)
-            });
-        Self::report(result, cx)
+            })
+            .map_err(|err| format!("{err:#}"))
     }
 
     pub fn delete_grok_bot(&mut self, entry_id: String, device: Option<String>, cx: &mut Context<Self>) {

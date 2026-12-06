@@ -174,7 +174,7 @@ pub fn agent_command_editable(agent: &str) -> bool {
 }
 
 /// A protocol's name in a `custom_agents` entry.
-fn protocol_name(protocol: agl::agents::Protocol) -> &'static str {
+pub fn protocol_name(protocol: agl::agents::Protocol) -> &'static str {
     use agl::agents::Protocol;
     match protocol {
         Protocol::Claude => "claude",
@@ -182,6 +182,160 @@ fn protocol_name(protocol: agl::agents::Protocol) -> &'static str {
         Protocol::Acp => "acp",
         Protocol::Cursor => "cursor",
         Protocol::Pi => "pi",
+    }
+}
+
+pub fn parse_protocol(name: &str) -> Option<agl::agents::Protocol> {
+    use agl::agents::Protocol;
+    match name {
+        "claude" => Some(Protocol::Claude),
+        "codex" => Some(Protocol::Codex),
+        "acp" => Some(Protocol::Acp),
+        "cursor" => Some(Protocol::Cursor),
+        "pi" => Some(Protocol::Pi),
+        _ => None,
+    }
+}
+
+/// Editable configuration for one agent on a machine (local or remote).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AgentConfigSnapshot {
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub custom_command: bool,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub editable: bool,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Snapshot of an agent's local configuration (without `args`, which live in `Store`).
+pub fn local_agent_config(agent: &str, args: Vec<String>) -> AgentConfigSnapshot {
+    let command = agent_command(agent);
+    let custom_command = command.is_some();
+    AgentConfigSnapshot {
+        command,
+        custom_command,
+        env: agent_env(agent),
+        args,
+        editable: agent_command_editable(agent),
+        base: agent_base(agent),
+        builtin: builtin_agent_ids().contains(agent),
+    }
+}
+
+/// Read an agent's editable configuration on `machine` (`None` = this device).
+pub fn agent_config_on(
+    machine: Option<String>,
+    agent: String,
+) -> impl Future<Output = Result<AgentConfigSnapshot>> + Send + 'static {
+    spawn(async move {
+        match machine {
+            None => {
+                let args = crate::db::Db::open(&crate::paths::database())
+                    .ok()
+                    .and_then(|db| db.setting::<HashMap<String, Vec<String>>>("agent_args"))
+                    .and_then(|mut map| map.remove(&agent))
+                    .unwrap_or_default();
+                Ok(local_agent_config(&agent, args))
+            }
+            Some(machine) => {
+                let reply = backend_for(Some(&machine), crate::sync::SERVICE)
+                    .call("agents.config_get", json!({ "agent": agent }))
+                    .await?;
+                Ok(serde_json::from_value(reply)?)
+            }
+        }
+    })
+}
+
+/// Save an agent's executable, environment, name, protocol, and extra arguments
+/// on `machine` (`None` = this device).
+#[allow(clippy::too_many_arguments)]
+pub fn set_agent_launch_on(
+    machine: Option<String>,
+    agent: String,
+    source: Option<String>,
+    new_protocol: Option<agl::agents::Protocol>,
+    name: String,
+    command: Option<String>,
+    env: Vec<(String, String)>,
+    args: Vec<String>,
+    set_launch: bool,
+) -> impl Future<Output = Result<()>> + Send + 'static {
+    spawn(async move {
+        match machine {
+            None => {
+                if set_launch {
+                    set_agent_launch(agent, source, new_protocol, name, command, env).await?;
+                }
+                Ok(())
+            }
+            Some(machine) => {
+                let proto = new_protocol.map(protocol_name);
+                backend_for(Some(&machine), crate::sync::SERVICE)
+                    .call(
+                        "agents.launch_set",
+                        json!({
+                            "agent": agent,
+                            "source": source,
+                            "new_protocol": proto,
+                            "name": name,
+                            "command": command,
+                            "env": env,
+                            "args": args,
+                            "set_launch": set_launch,
+                        }),
+                    )
+                    .await?;
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Delete a custom or duplicated agent on `machine` (`None` = this device).
+pub fn delete_agent_on(
+    machine: Option<String>,
+    agent: String,
+) -> impl Future<Output = Result<()>> + Send + 'static {
+    spawn(async move {
+        match machine {
+            None => delete_agent(agent).await,
+            Some(machine) => {
+                backend_for(Some(&machine), crate::sync::SERVICE)
+                    .call("agents.delete", json!({ "agent": agent }))
+                    .await?;
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Reload agent homes and shell PATH on `machine` (`None` = this device).
+pub async fn reload_environment_on(machine: Option<String>) {
+    match machine {
+        None => reload_environment().await,
+        Some(machine) => {
+            if backend_for(Some(&machine), crate::sync::SERVICE)
+                .call("agents.reload_env", json!({}))
+                .await
+                .is_err()
+            {
+                let _ = backend(Some(&machine)).call("env.reload", json!({})).await;
+            }
+        }
     }
 }
 
@@ -444,6 +598,27 @@ pub fn test_agent(agent: String, extra_args: Vec<String>) -> impl Future<Output 
     })
 }
 
+/// Run one short connection test with `agent` on `machine` (`None` = this device).
+pub fn test_agent_on(
+    machine: Option<String>,
+    agent: String,
+    extra_args: Vec<String>,
+) -> impl Future<Output = Result<Duration>> + Send + 'static {
+    spawn(async move {
+        let Some(machine) = machine else {
+            return test_agent(agent, extra_args).await;
+        };
+        let reply = backend_for(Some(&machine), crate::sync::SERVICE)
+            .call(
+                "agents.test",
+                json!({ "agent": agent, "extra_args": extra_args }),
+            )
+            .await?;
+        let ms = reply["elapsed_ms"].as_u64().unwrap_or(0);
+        Ok(Duration::from_millis(ms))
+    })
+}
+
 /// Set the SDK identity and its private data home before dispatching any
 /// command, including a re-exec as an agent or computer-use helper.
 pub fn set_home() {
@@ -611,6 +786,23 @@ pub fn original_agent_env(key: &str) -> Option<String> {
         }
     }
     std::env::var(key).ok().filter(|s| !s.trim().is_empty())
+}
+
+/// Resolve the user's real (non-isolated) agent config directories for linking
+/// built-in skills so external TUI agents discover `~/.codeany/skills/codeany`.
+pub fn user_skill_home_overrides() -> codeany_skills::AgentHomeOverrides {
+    if let Some(orig) = ORIGINAL_AGENT_ENV.get() {
+        return codeany_skills::AgentHomeOverrides {
+            claude_dir: Some(orig.claude_source.clone()),
+            codex_dir: Some(orig.codex_source.clone()),
+            kiro_dir: Some(orig.kiro_source.clone()),
+        };
+    }
+    codeany_skills::AgentHomeOverrides {
+        claude_dir: original_agent_env("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+        codex_dir: original_agent_env("CODEX_HOME").map(PathBuf::from),
+        kiro_dir: original_agent_env("KIRO_HOME").map(PathBuf::from),
+    }
 }
 
 /// Restore user-facing agent environment variables on a child command (such as

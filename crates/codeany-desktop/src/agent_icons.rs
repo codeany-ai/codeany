@@ -25,8 +25,32 @@ const LOGOS: &[(&str, &[u8], ImageFormat)] = &[
     ("opencode", include_bytes!("../../../assets/agents/opencode.svg"), ImageFormat::Svg),
 ];
 
+/// Monochrome SVG marks using `currentColor`, tinted for light and dark themes.
+const THEMED_SVGS: &[(&str, &str)] = &[
+    ("grok_bot", include_str!("../../../assets/agents/grok-bot.svg")),
+];
+
 /// White marks that need a dark tile to be seen, as in douchat.
 const ON_DARK: &[&str] = &["cursor", "droid", "grok", "kilocode", "opencode"];
+
+fn themed_logo(agent: &str, dark: bool) -> Option<Arc<Image>> {
+    static THEMED: OnceLock<HashMap<(&'static str, bool), Arc<Image>>> = OnceLock::new();
+    let map = THEMED.get_or_init(|| {
+        let mut out = HashMap::new();
+        for &(id, svg) in THEMED_SVGS {
+            for is_dark in [false, true] {
+                let ink = if is_dark { "#f4f4f5" } else { "#18181b" };
+                let tinted = svg.replace("currentColor", ink);
+                out.insert(
+                    (id, is_dark),
+                    Arc::new(Image::from_bytes(ImageFormat::Svg, tinted.into_bytes())),
+                );
+            }
+        }
+        out
+    });
+    map.get(&(agent, dark)).cloned()
+}
 
 /// An agent's logo: ours, else the one agl ships for it (agl 0.3.19 has a
 /// mark for every built-in agent, so new agents get theirs with an update).
@@ -120,7 +144,7 @@ pub fn builtin_icon(agent: &str, size: Pixels, cx: &App) -> AnyElement {
     // A copy shows the mark of the agent it copies.
     let base = crate::agl_bridge::agent_base(agent);
     let agent = base.as_str();
-    let Some(image) = logo(agent) else {
+    let Some(image) = themed_logo(agent, cx.theme().is_dark()).or_else(|| logo(agent)) else {
         return Icon::new(IconName::Bot)
             .size(size)
             .flex_none()

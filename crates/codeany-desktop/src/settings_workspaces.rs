@@ -121,6 +121,7 @@ impl Settings {
         for (ix, w) in workspaces.iter().enumerate() {
             let id = w.id.clone();
             let deletable = Workspace::deletable(&all, &id);
+            let w_ssh = w.on_ssh_server();
             let editing = self.workspace_editor.as_ref().is_some_and(|editor| editor.id.as_ref() == Some(&id));
             let threads = panel.read(cx).workspace_thread_count(&id);
             let detail = tf(
@@ -152,9 +153,11 @@ impl Settings {
                                     .ok();
                             }
                         };
-                        menu.item(style::menu_item_with_icon(t("Edit"), IconName::Pencil).on_click(edit))
+                        let can_edit = online || w_ssh;
+                        let can_delete = deletable && (online || w_ssh);
+                        menu.item(style::menu_item_with_icon(t("Edit"), IconName::Pencil).disabled(!can_edit).on_click(edit))
                             .separator()
-                            .item(style::menu_item_with_icon(t("Delete"), IconName::Trash).disabled(!deletable).on_click(delete))
+                            .item(style::menu_item_with_icon(t("Delete"), IconName::Trash).disabled(!can_delete).on_click(delete))
                     }
                 });
             let mut row = div()

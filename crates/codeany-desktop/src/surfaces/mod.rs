@@ -117,9 +117,14 @@ pub trait SurfaceView: Render {
     /// Called when the user asks to open a URL.
     fn open_url(&mut self, _url: &str, _window: &mut Window, _cx: &mut Context<Self>) {}
 
-    /// Run a command on this device (the terminal); whether it was run.
-    fn run_command(&mut self, _command: &str, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        false
+    /// Called when the user asks to reveal/open a directory in the Files surface.
+    fn open_directory(
+        &mut self,
+        _machine: Option<String>,
+        _dir: &std::path::Path,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
     }
 
     /// Whether this surface is previewing `(machine, path)`.
@@ -140,7 +145,7 @@ pub trait Surface {
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn refresh(&self, window: &mut Window, cx: &mut App);
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut App);
-    fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool;
+    fn open_directory(&self, machine: Option<String>, dir: &std::path::Path, window: &mut Window, cx: &mut App);
     fn matches_file(&self, machine: &Option<String>, path: &std::path::Path, cx: &App) -> bool;
     fn save(&self, window: &mut Window, cx: &mut App) -> bool;
 }
@@ -166,8 +171,8 @@ impl<V: SurfaceView> Surface for Entity<V> {
         self.update(cx, |view, cx| view.open_url(url, window, cx));
     }
 
-    fn run_command(&self, command: &str, window: &mut Window, cx: &mut App) -> bool {
-        self.update(cx, |view, cx| view.run_command(command, window, cx))
+    fn open_directory(&self, machine: Option<String>, dir: &std::path::Path, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.open_directory(machine, dir, window, cx));
     }
 
     fn matches_file(&self, machine: &Option<String>, path: &std::path::Path, cx: &App) -> bool {

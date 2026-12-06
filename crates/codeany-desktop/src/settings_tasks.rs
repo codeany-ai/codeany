@@ -275,6 +275,11 @@ impl Settings {
         tasks.retain(|task| task.context.machine == self.task_device);
         let now = chrono::Local::now().timestamp();
         let editing = self.task_editor.as_ref().map(|editor| (editor.task.id.clone(), editor.is_new));
+        let online = self.task_device.as_deref().is_none_or(|id| {
+            self.agent_panel
+                .upgrade()
+                .is_some_and(|panel| panel.read(cx).machine_online(id))
+        });
         let toolbar = div()
             .py_3()
             .flex()
@@ -293,7 +298,7 @@ impl Settings {
                     .outline()
                     .app_icon(IconName::Plus)
                     .app_label(t("New task"))
-                    .disabled(editing.is_some())
+                    .disabled(editing.is_some() || !online)
                     .on_click(cx.listener(|this, _, window, cx| this.new_task(None, window, cx))),
             );
         let description = self.device_description(
@@ -741,7 +746,13 @@ impl Settings {
                                         .ghost()
                                         .app_label(t("Use the composer's settings"))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let context = this.agent_panel.upgrade().and_then(|panel| panel.read(cx).task_context(None));
+                                            let target_device = this.task_device.clone();
+                                            let context = this
+                                                .agent_panel
+                                                .upgrade()
+                                                .and_then(|panel| {
+                                                    panel.read(cx).task_context_for_device(None, target_device.as_deref())
+                                                });
                                             if let Some(editor) = &mut this.task_editor {
                                                 match context {
                                                     Some(context) => editor.context = context,

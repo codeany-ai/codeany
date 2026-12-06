@@ -412,7 +412,12 @@ pub(crate) async fn serve(mut ws: WebSocketStream<TcpStream>) {
             }
         };
         let size = (cells(&open["cols"], 80), cells(&open["rows"], 24));
-        shell::run(ws, cwd, size).await;
+        let command = open["command"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        shell::run(ws, cwd, size, command).await;
         return;
     }
 
@@ -543,7 +548,12 @@ fn cells(value: &Value, default: u16) -> u16 {
 mod shell {
     use super::*;
 
-    pub async fn run(mut ws: WebSocketStream<TcpStream>, _cwd: Option<std::path::PathBuf>, _size: (u16, u16)) {
+    pub async fn run(
+        mut ws: WebSocketStream<TcpStream>,
+        _cwd: Option<std::path::PathBuf>,
+        _size: (u16, u16),
+        _command: Option<String>,
+    ) {
         let error = "that device cannot share its terminal yet (Windows)";
         let _ = ws.send(Message::Text(json!({ "error": error }).to_string().into())).await;
     }
@@ -762,6 +772,17 @@ mod shell {
                 }
             }
         }
+        fn wait_success(&mut self) -> Option<bool> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => return Some(status.success()),
+                    Ok(None) if std::time::Instant::now() >= deadline => return None,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(_) => return None,
+                }
+            }
+        }
     }
 
     impl Drop for UnixPty {
@@ -794,15 +815,35 @@ mod shell {
         }
     }
 
-    /// The login shell on a new PTY, and the PTY's end to read and write.
+    /// The login shell (or one-shot command) on a new PTY, and the PTY's end to read and write.
     fn spawn(cwd: Option<PathBuf>, size: (u16, u16), extra_env: &[(&str, &str)]) -> Result<(UnixPty, File)> {
+        spawn_inner(cwd, size, extra_env, None)
+    }
+
+    fn spawn_inner(
+        cwd: Option<PathBuf>,
+        size: (u16, u16),
+        extra_env: &[(&str, &str)],
+        command: Option<&str>,
+    ) -> Result<(UnixPty, File)> {
         let (master, slave) = open_pty(size)?;
         let user = ShellUser::from_env()?;
         let working_directory = cwd
             .or_else(|| Some(PathBuf::from(&user.home)))
             .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
 
-        let mut builder = default_shell_command(&user.shell, &user.user, &user.home);
+        let mut builder = match command {
+            Some(cmd) => {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", cmd]);
+                let path = agl::shellenv::path_var();
+                if !path.is_empty() {
+                    c.env("PATH", path);
+                }
+                c
+            }
+            None => default_shell_command(&user.shell, &user.user, &user.home),
+        };
         builder.stdin(Stdio::from(slave.try_clone()?));
         builder.stderr(Stdio::from(slave.try_clone()?));
         builder.stdout(Stdio::from(slave));
@@ -846,17 +887,29 @@ mod shell {
         Ok((UnixPty { child, file: Some(master_file) }, file))
     }
 
-    pub async fn run(ws: WebSocketStream<TcpStream>, cwd: Option<PathBuf>, size: (u16, u16)) {
+    pub async fn run(
+        ws: WebSocketStream<TcpStream>,
+        cwd: Option<PathBuf>,
+        size: (u16, u16),
+        command: Option<String>,
+    ) {
         let (mut sink, mut stream) = ws.split();
-        let spawned = spawn(cwd, size, &[]).and_then(|(pty, file)| Ok((pty, file.try_clone()?, file)));
-        let (pty, mut reader, mut writer) = match spawned {
+        let has_command = command.is_some();
+        let spawned = spawn_inner(cwd, size, &[], command.as_deref())
+            .and_then(|(pty, file)| Ok((pty, file.try_clone()?, file)));
+        let (mut pty, mut reader, mut writer) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
                 let _ = sink.send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into())).await;
                 return;
             }
         };
-        if sink.send(Message::Text(json!({ "ok": true }).to_string().into())).await.is_err() {
+        let ok_reply = if has_command {
+            json!({ "ok": true, "command": true })
+        } else {
+            json!({ "ok": true })
+        };
+        if sink.send(Message::Text(ok_reply.to_string().into())).await.is_err() {
             tokio::task::spawn_blocking(move || drop(pty));
             return;
         }
@@ -891,6 +944,7 @@ mod shell {
             }
         });
 
+        let mut exited_naturally = false;
         loop {
             tokio::select! {
                 chunk = out_rx.recv() => match chunk {
@@ -900,8 +954,7 @@ mod shell {
                         }
                     }
                     None => {
-                        let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
-                        let _ = sink.close().await;
+                        exited_naturally = true;
                         break;
                     }
                 },
@@ -923,8 +976,23 @@ mod shell {
                 },
             }
         }
-        // Hangs the shell up and waits for it: off the runtime's threads.
-        tokio::task::spawn_blocking(move || drop(pty));
+        if exited_naturally {
+            let success = tokio::task::spawn_blocking(move || {
+                let s = pty.wait_success();
+                drop(pty);
+                s
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = sink
+                .send(Message::Text(json!({ "exit": true, "success": success }).to_string().into()))
+                .await;
+            let _ = sink.close().await;
+        } else {
+            // Hangs the shell up and waits for it: off the runtime's threads.
+            tokio::task::spawn_blocking(move || drop(pty));
+        }
     }
 
     // ---- Persistent Multiplexer Sessions (Rex-style) ------------------------

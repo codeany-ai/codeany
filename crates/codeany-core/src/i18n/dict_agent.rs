@@ -120,6 +120,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Agent settings", "智能体设置"),
     ("Connection failed", "连接失败"),
     ("Open in terminal", "在终端中打开"),
+    ("Update CodeAny on that device to edit its agents.", "请更新该设备上的 CodeAny 以编辑其智能体。"),
     ("Expand panel", "展开面板"),
     ("Show the conversation", "显示对话"),
     ("Current branch", "当前分支"),
@@ -275,6 +276,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("The agent or model changed, so the cache was not used: {tokens} tokens were sent again in full.", "切换了智能体或模型，没能沿用缓存，{tokens} token 被重新完整计费。"),
     ("This turn missed the cache ({idle} after the last one): {tokens} tokens were sent again in full.", "本轮没有命中缓存（距上一轮 {idle}），{tokens} token 被重新完整计费。"),
     ("This turn missed the cache: {tokens} tokens were sent again in full.", "本轮没有命中缓存，{tokens} token 被重新完整计费。"),
+    ("{name} ({count} files)", "{name} 等 {count} 个文件"),
 ];
 
 pub const ZH_TW: &[(&str, &str)] = &[
@@ -397,6 +399,7 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("Agent settings", "代理設定"),
     ("Connection failed", "連線失敗"),
     ("Open in terminal", "在終端機中開啟"),
+    ("Update CodeAny on that device to edit its agents.", "請更新該裝置上的 CodeAny 以編輯其智能體。"),
     ("Expand panel", "展開面板"),
     ("Show the conversation", "顯示對話"),
     ("Current branch", "目前分支"),
@@ -552,6 +555,7 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("The agent or model changed, so the cache was not used: {tokens} tokens were sent again in full.", "切換了智慧體或模型，未能沿用快取，{tokens} token 被重新完整計費。"),
     ("This turn missed the cache ({idle} after the last one): {tokens} tokens were sent again in full.", "本輪沒有命中快取（距上一輪 {idle}），{tokens} token 被重新完整計費。"),
     ("This turn missed the cache: {tokens} tokens were sent again in full.", "本輪沒有命中快取，{tokens} token 被重新完整計費。"),
+    ("{name} ({count} files)", "{name} 等 {count} 個檔案"),
 ];
 
 pub const JA: &[(&str, &str)] = &[
@@ -674,6 +678,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Agent settings", "エージェント設定"),
     ("Connection failed", "接続に失敗しました"),
     ("Open in terminal", "ターミナルで開く"),
+    ("Update CodeAny on that device to edit its agents.", "そのデバイスのエージェントを編集するには CodeAny を更新してください。"),
     ("Expand panel", "パネルを広げる"),
     ("Show the conversation", "会話を表示"),
     ("Current branch", "現在のブランチ"),
@@ -829,6 +834,7 @@ pub const JA: &[(&str, &str)] = &[
     ("The agent or model changed, so the cache was not used: {tokens} tokens were sent again in full.", "エージェントまたはモデルが変わったためキャッシュは使われず、{tokens} トークンが改めて全額課金されました。"),
     ("This turn missed the cache ({idle} after the last one): {tokens} tokens were sent again in full.", "このターンはキャッシュに当たりませんでした（前回から {idle}）。{tokens} トークンが改めて全額課金されました。"),
     ("This turn missed the cache: {tokens} tokens were sent again in full.", "このターンはキャッシュに当たりませんでした。{tokens} トークンが改めて全額課金されました。"),
+    ("{name} ({count} files)", "{name} など {count} 件"),
 ];
 
 pub const KO: &[(&str, &str)] = &[
@@ -951,6 +957,7 @@ pub const KO: &[(&str, &str)] = &[
     ("Agent settings", "에이전트 설정"),
     ("Connection failed", "연결 실패"),
     ("Open in terminal", "터미널에서 열기"),
+    ("Update CodeAny on that device to edit its agents.", "해당 기기의 에이전트를 편집하려면 CodeAny를 업데이트하세요."),
     ("Expand panel", "패널 펼치기"),
     ("Show the conversation", "대화 보기"),
     ("Current branch", "현재 브랜치"),
@@ -1106,4 +1113,5 @@ pub const KO: &[(&str, &str)] = &[
     ("The agent or model changed, so the cache was not used: {tokens} tokens were sent again in full.", "에이전트나 모델이 바뀌어 캐시를 쓰지 못했고, {tokens} 토큰이 다시 전액 과금되었습니다."),
     ("This turn missed the cache ({idle} after the last one): {tokens} tokens were sent again in full.", "이번 턴은 캐시에 적중하지 못했습니다(이전 턴 후 {idle}). {tokens} 토큰이 다시 전액 과금되었습니다."),
     ("This turn missed the cache: {tokens} tokens were sent again in full.", "이번 턴은 캐시에 적중하지 못했고, {tokens} 토큰이 다시 전액 과금되었습니다."),
+    ("{name} ({count} files)", "{name} 등 {count}개 파일"),
 ];

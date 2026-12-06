@@ -97,6 +97,10 @@ impl Settings {
                         }
                         if let Ok(computer) = computer_res {
                             this.automation.computer_perms = Some(computer);
+                        } else if this.automation.error.is_none()
+                            && let Err(err) = computer_res
+                        {
+                            this.automation.error = Some(format!("{err:#}"));
                         }
                     }
                     Err(err) => {
@@ -315,6 +319,8 @@ impl Settings {
                     &[("app", app_label.clone())],
                 )
             }
+        } else if is_remote && computer.is_none() && self.automation.error.is_some() {
+            t("Could not check Computer Use permissions on this device.").to_string()
         } else {
             t("Computer Use is currently available on macOS devices only.").to_string()
         };

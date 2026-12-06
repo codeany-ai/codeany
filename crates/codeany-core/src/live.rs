@@ -438,12 +438,17 @@ pub fn serves(method: &str) -> bool {
             | "threads.patch"
             | "bots.create"
             | "bots.edit_profile"
+            | "bots.import_cloud"
+            | "bots.sync_grok_bot"
+            | "bots.delete_grok_bot"
             | "bots.delete"
             | "bots.chat"
             | "bots.send"
             | "bots.stop"
             | "bots.peer_message"
             | "bots.record_peer_exchange"
+            | "agents.args_get"
+            | "agents.args_set"
             | "groups.save"
             | "groups.current"
             | "tasks.list"
@@ -1081,5 +1086,20 @@ mod tests {
         }));
         assert!(result.is_err(), "hash mismatch after mid-transfer rewrite must fail so retry restarts");
         publish(std::iter::empty());
+    }
+
+    #[test]
+    fn serves_includes_cross_device_bot_and_agent_methods() {
+        for method in [
+            "bots.import_cloud",
+            "bots.sync_grok_bot",
+            "bots.delete_grok_bot",
+            "bots.chat",
+            "bots.send",
+            "agents.args_get",
+            "agents.args_set",
+        ] {
+            assert!(serves(method), "live::serves must accept {method}");
+        }
     }
 }

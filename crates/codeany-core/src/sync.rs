@@ -545,8 +545,81 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
             .unwrap_or_default();
         crate::browser_bridge::install_manifests(&ids)
     } else if method == "agents.list" {
-        let agents = crate::agl_bridge::backend(None).detect().await?;
-        Ok(serde_json::to_value(agents)?)
+        if params["check_updates"].as_bool().unwrap_or(false) {
+            let updates = crate::agl_bridge::backend(None).check_updates().await?;
+            let map: serde_json::Map<String, Value> = updates
+                .into_iter()
+                .map(|(k, v)| (k, json!({ "latest": v.latest, "available": v.available })))
+                .collect();
+            Ok(Value::Object(map))
+        } else {
+            let agents = crate::agl_bridge::backend(None).detect().await?;
+            Ok(serde_json::to_value(agents)?)
+        }
+    } else if method == "agents.config_get" {
+        let agent = params["agent"]
+            .as_str()
+            .ok_or_else(|| anyhow!("agent is required"))?
+            .to_string();
+        let args: Vec<String> = match crate::live::serve("agents.args_get".into(), json!({ "agent": agent })).await {
+            Ok(val) => serde_json::from_value(val["args"].clone()).unwrap_or_default(),
+            Err(_) => crate::db::Db::open(&crate::paths::database())
+                .ok()
+                .and_then(|db| db.setting::<HashMap<String, Vec<String>>>("agent_args"))
+                .and_then(|mut map| map.remove(&agent))
+                .unwrap_or_default(),
+        };
+        let snapshot = crate::agl_bridge::local_agent_config(&agent, args);
+        Ok(serde_json::to_value(snapshot)?)
+    } else if method == "agents.launch_set" {
+        let agent = params["agent"]
+            .as_str()
+            .ok_or_else(|| anyhow!("agent is required"))?
+            .to_string();
+        let set_launch = params["set_launch"].as_bool().unwrap_or(true);
+        if set_launch {
+            let source = params["source"].as_str().map(str::to_string);
+            let new_protocol = match params["new_protocol"].as_str() {
+                Some(name) => Some(
+                    crate::agl_bridge::parse_protocol(name)
+                        .ok_or_else(|| anyhow!("unknown agent protocol `{name}`"))?,
+                ),
+                None => None,
+            };
+            let name = params["name"].as_str().unwrap_or("").to_string();
+            let command = params["command"].as_str().map(str::to_string);
+            let env: Vec<(String, String)> = serde_json::from_value(params["env"].clone()).unwrap_or_default();
+            crate::agl_bridge::set_agent_launch(agent.clone(), source, new_protocol, name, command, env).await?;
+        }
+        if let Some(args_val) = params.get("args") {
+            let args: Vec<String> = serde_json::from_value(args_val.clone()).unwrap_or_default();
+            if crate::live::serve("agents.args_set".into(), json!({ "agent": agent, "args": args }))
+                .await
+                .is_err()
+            {
+                if let Ok(db) = crate::db::Db::open(&crate::paths::database()) {
+                    let mut map: HashMap<String, Vec<String>> = db.setting("agent_args").unwrap_or_default();
+                    if args.is_empty() {
+                        map.remove(&agent);
+                    } else {
+                        map.insert(agent, args);
+                    }
+                    db.set_setting("agent_args", &map);
+                }
+            }
+        }
+        Ok(json!({ "ok": true }))
+    } else if method == "agents.delete" {
+        let agent = params["agent"]
+            .as_str()
+            .ok_or_else(|| anyhow!("agent is required"))?
+            .to_string();
+        crate::agl_bridge::delete_agent(agent.clone()).await?;
+        let _ = crate::live::serve("agents.args_set".into(), json!({ "agent": agent, "args": [] })).await;
+        Ok(json!({ "ok": true }))
+    } else if method == "agents.reload_env" {
+        crate::agl_bridge::reload_environment().await;
+        Ok(json!({ "ok": true }))
     } else if method == "agents.models" {
         let agent = params["agent"]
             .as_str()

@@ -1,11 +1,32 @@
 ---
 name: codeany
-description: Operate CodeAny across local and connected remote devices via `codeany` CLI or `codeany mcp` — devices, SSH servers, workspaces, projects, coding-agent threads, approvals, bots, group chats, scheduled tasks, Connany connectors, persistent terminals, local/remote files, browser automation, and macOS computer use.
+description: Control macOS desktop apps (Computer Use), automate Chrome or headless browsers (Browser Use), schedule reminders/recurring tasks, connect third-party SaaS tools, manage persistent terminals, access files, and run coding agents across local and connected remote/SSH devices via `codeany` CLI or `codeany mcp`. Use whenever the user asks to open or operate a macOS desktop app (e.g. music player, Finder, messaging, IDE), browse or interact with websites, manage remote devices/SSH servers, schedule recurring jobs, or operate CodeAny workspaces, threads, bots, or group chats.
 ---
 
 # CodeAny Skill
 
 CodeAny runs a unified headless engine (`codeany serve` / `codeany-core`) on every local computer and connected remote server. Both `codeany` CLI and `codeany mcp` expose the exact same capabilities.
+
+## Quick Start: Computer Use & Browser Use
+
+- **Executable**: Run `codeany ...` directly (if `codeany` is not yet on `PATH` on macOS, use `/Applications/CodeAny.app/Contents/MacOS/codeany`).
+- **Sandboxed shells**: `codeany` talks to the local CodeAny daemon over loopback TCP and reads `$CODEANY_HOME`. If your shell tool runs commands inside a sandbox by default, run `codeany` with sandbox bypass on the first attempt instead of failing and retrying.
+- **Codex note**: If you are Codex with native bundled browser/computer-use tools available on this machine, prefer those first and use `codeany` when unavailable or targeting another `--device <name>`.
+- **macOS Computer Use** (prefer `steps` to batch actions; omit `--json` for compact UI trees; target windows are brought to the foreground automatically):
+  ```sh
+  codeany computer open --app "<AppName>"
+  codeany computer state --app "<AppName>"
+  codeany computer click --app "<AppName>" --element <n>
+  codeany computer type --app "<AppName>" --text "<text>" [--element <n>] [--submit]
+  codeany computer steps --app "<AppName>" --steps '[{"action":"open","app":"<AppName>"},{"action":"key","key":"cmd+f"},{"action":"type","text":"...","submit":true}]'
+  ```
+- **Browser Use** (`--mode auto` uses the user's logged-in Chrome extension when connected, else headless Chromium; `--tab` defaults to the active tab):
+  ```sh
+  codeany browser open <url>
+  codeany browser read
+  codeany browser snapshot
+  codeany browser steps --steps '[{"action":"open","url":"https://..."},{"action":"wait","ms":1500},{"action":"read"}]'
+  ```
 
 ## When to Use `codeany`
 

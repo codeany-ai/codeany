@@ -75,6 +75,7 @@ pub struct FileTree {
     expanded: HashSet<PathBuf>,
     rows: Vec<Row>,
     selected: Option<PathBuf>,
+    pending_scroll: Option<PathBuf>,
     git: RepoSnapshot,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -159,6 +160,7 @@ impl FileTree {
             expanded: HashSet::new(),
             rows: Vec::new(),
             selected: None,
+            pending_scroll: None,
             git: RepoSnapshot::default(),
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -192,6 +194,7 @@ impl FileTree {
         self.children.clear();
         self.expanded.clear();
         self.selected = None;
+        self.pending_scroll = None;
         if let Some(root) = self.root.clone() {
             self.expanded.insert(root.clone());
             self.load_dir(root, cx);
@@ -238,6 +241,12 @@ impl FileTree {
                     }
                 }
                 this.rebuild_rows();
+                if let Some(target) = this.pending_scroll.as_ref()
+                    && let Some(ix) = this.rows.iter().position(|row| row.entry.path == *target)
+                {
+                    this.scroll_handle.scroll_to_item(ix, ScrollStrategy::Center);
+                    this.pending_scroll = None;
+                }
                 cx.notify();
             })
             .ok();
@@ -349,6 +358,50 @@ impl FileTree {
         self.rebuild_rows();
         if let Some(ix) = self.rows.iter().position(|row| row.entry.path == path) {
             self.scroll_handle.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    /// Expand every ancestor down to `dir` (and `dir` itself), refresh its
+    /// listing so newly created files appear immediately, and scroll to it.
+    pub fn reveal_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if !dir.starts_with(&root) {
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(d) = cur {
+            chain.push(d.to_path_buf());
+            if d == root {
+                break;
+            }
+            cur = d.parent();
+        }
+        chain.reverse();
+        let is_local = self.machine.is_none();
+        for d in chain {
+            self.expanded.insert(d.clone());
+            if is_local || d == dir || !self.children.contains_key(&d) {
+                self.load_dir(d, cx);
+            }
+        }
+        if dir == root {
+            self.selected = None;
+            self.pending_scroll = None;
+        } else {
+            self.selected = Some(dir.to_path_buf());
+        }
+        self.rebuild_rows();
+        if dir != root {
+            if let Some(ix) = self.rows.iter().position(|row| row.entry.path == dir) {
+                self.scroll_handle.scroll_to_item(ix, ScrollStrategy::Center);
+                self.pending_scroll = None;
+            } else {
+                self.pending_scroll = Some(dir.to_path_buf());
+            }
         }
         cx.notify();
     }

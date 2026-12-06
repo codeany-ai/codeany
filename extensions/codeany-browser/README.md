@@ -37,5 +37,7 @@ Lets any CodeAny agent (Claude, Codex, Antigravity, Gemini, Pi, or external MCP/
 pnpm typecheck
 pnpm test
 pnpm build          # dev flavor (host: ai.codeany.browser.dev)
-pnpm build:release  # release flavor (host: ai.codeany.browser)
+pnpm build:release  # direct-distribution release (host: ai.codeany.browser, fixed extension ID)
+pnpm zip            # direct-distribution release zip (load unpacked without binding commands)
+pnpm zip:store      # Chrome Web Store zip (omits manifest key)
 ```

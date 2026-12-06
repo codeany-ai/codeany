@@ -187,17 +187,20 @@ impl AgentPanel {
                 cx.notify();
                 return;
             }
-            BotDialogEvent::OpenAgentSettings => {
+            BotDialogEvent::OpenAgentSettings(machine) => {
                 window.close_dialog(cx);
                 self.bot_dialog = None;
-                cx.emit(super::AgentPanelEvent::OpenAgentSettings);
+                cx.emit(super::AgentPanelEvent::OpenAgentSettings(machine.clone()));
                 cx.notify();
                 return;
             }
-            BotDialogEvent::SignIn(command) => {
+            BotDialogEvent::SignIn { machine, command } => {
                 window.close_dialog(cx);
                 self.bot_dialog = None;
-                cx.emit(super::AgentPanelEvent::RunInTerminal(command.clone()));
+                cx.emit(super::AgentPanelEvent::RunInTerminal {
+                    machine: machine.clone(),
+                    command: command.clone(),
+                });
                 cx.notify();
                 return;
             }
@@ -286,7 +289,7 @@ impl AgentPanel {
         agents: Vec<crate::fastclaw::RemoteAgent>,
         device: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<Vec<Bot>> {
+    ) -> Result<Vec<Bot>, String> {
         let workspace = self
             .workspace
             .clone()
@@ -303,12 +306,11 @@ impl AgentPanel {
     }
 
     /// Enter Bot mode and open the private chat for cloud bot `bot_id`.
-    pub(crate) fn open_cloud_bot(&mut self, bot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sidebar_tabs().bots {
-            self.set_sidebar_tab_enabled(super::SidebarTab::Bots, true, cx);
-        }
-        self.set_sidebar_tab(super::SidebarTab::Bots, cx);
-        self.open_bot(bot_id, window, cx);
+    /// Returns `Ok(())` when the chat opened, or `Err(msg)` if opening failed.
+    pub(crate) fn open_cloud_bot(&mut self, bot_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let id = self.hub.update(cx, |hub, cx| hub.bot_chat_result(bot_id, cx))?;
+        self.select_thread(id, window, cx);
+        Ok(())
     }
 
     /// Whether bot `id` is backed by a cloud agent (read-only locally).
@@ -333,7 +335,7 @@ impl AgentPanel {
         entry: crate::grok_bot::PublicBotEntry,
         device: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<Bot> {
+    ) -> Result<Bot, String> {
         let workspace = self.workspace.clone().filter(|ws_id| {
             self.s()
                 .store
@@ -1071,7 +1073,7 @@ impl AgentPanel {
                     for img in super::generated_tool_images(item) {
                         super::push_unique_file(&mut linked_images, img, remote);
                     }
-                    super::collect_written_file_from_item(item, workspace, remote, false, &mut file_cards);
+                    super::collect_written_file_from_item(item, workspace, remote, &mut file_cards);
                 }
                 let scope = super::TurnGenerationScope::from_slice(slice, None, None, true);
                 live_bubbles = turn_bubbles(slice);
@@ -1547,7 +1549,7 @@ impl AgentPanel {
                             for img in super::generated_tool_images(item) {
                                 super::push_unique_file(&mut imgs, img, remote);
                             }
-                            super::collect_written_file_from_item(item, workspace, remote, false, &mut files);
+                            super::collect_written_file_from_item(item, workspace, remote, &mut files);
                         }
                         ChatItem::TurnEnd { ms: turn_ms, .. } => ms = *turn_ms,
                         _ => {}
@@ -1693,6 +1695,9 @@ impl AgentPanel {
                         });
                     let is_cloud_err = err_cloud_provider.is_some();
                     let is_grok_err = err_cloud_provider.as_deref() == Some(crate::grok_bot::PROVIDER);
+                    let is_grok_no_reply = !is_error
+                        && is_grok_err
+                        && crate::grok_bot::is_forwarded_no_reply_message(&segment);
                     let bubble: AnyElement = if is_error {
                         let is_interrupted = super::is_interrupted_error(&segment);
                         let show_cloud_settings = !is_interrupted && is_cloud_err;
@@ -1727,6 +1732,7 @@ impl AgentPanel {
                                 } else {
                                     t("Configure Cloud Agent")
                                 };
+                                let target_machine = machine.map(str::to_string);
                                 this.child(
                                     Button::new(("bot-err-cloud-settings", ix * 64 + seg_ix))
                                         .outline()
@@ -1736,9 +1742,9 @@ impl AgentPanel {
                                         .app_label(label)
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             if is_grok_err {
-                                                cx.emit(super::AgentPanelEvent::OpenGrokBotSettings);
+                                                cx.emit(super::AgentPanelEvent::OpenGrokBotSettings(target_machine.clone()));
                                             } else {
-                                                cx.emit(super::AgentPanelEvent::OpenCloudAgentSettings);
+                                                cx.emit(super::AgentPanelEvent::OpenCloudAgentSettings(target_machine.clone()));
                                             }
                                         })),
                                 )
@@ -1762,6 +1768,84 @@ impl AgentPanel {
                                         })),
                                 )
                             })
+                            .into_any_element()
+                    } else if is_grok_no_reply {
+                        let prompt_copy_key = (chat_id, 200_000 + ix * 64 + seg_ix);
+                        let prompt_copied = self.copied == Some(prompt_copy_key);
+                        div()
+                            .max_w(relative(0.80))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(16.))
+                            .bg(theme.secondary.opacity(0.6))
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(layout::SPACE_2)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(TEXT)
+                                    .line_height(relative(1.55))
+                                    .text_color(theme.foreground)
+                                    .child(gpui_kit::base::SelectableText::new(
+                                        ("grok-no-reply", ix * 64 + seg_ix),
+                                        t(crate::grok_bot::FORWARDED_NO_REPLY_MESSAGE),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(("grok-copy-reply-prompt", ix * 64 + seg_ix))
+                                            .outline()
+                                            .small()
+                                            .text_color(theme.foreground)
+                                            .app_icon(if prompt_copied { IconName::Check } else { IconName::Copy })
+                                            .app_label(if prompt_copied {
+                                                t("Copied")
+                                            } else {
+                                                t("Copy auto-reply prompt")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    crate::grok_bot::reply_rule_prompt(),
+                                                ));
+                                                this.copied = Some(prompt_copy_key);
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    cx.background_executor()
+                                                        .timer(std::time::Duration::from_millis(2000))
+                                                        .await;
+                                                    this.update(cx, |this, cx| {
+                                                        if this.copied == Some(prompt_copy_key) {
+                                                            this.copied = None;
+                                                            cx.notify();
+                                                        }
+                                                    })
+                                                    .ok();
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                    .child({
+                                        let target_machine = machine.map(str::to_string);
+                                        Button::new(("grok-no-reply-settings", ix * 64 + seg_ix))
+                                            .ghost()
+                                            .small()
+                                            .text_color(theme.muted_foreground)
+                                            .app_icon(IconName::Settings)
+                                            .app_label(t("Configure Grok Bot"))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(super::AgentPanelEvent::OpenGrokBotSettings(target_machine.clone()));
+                                            }))
+                                    }),
+                            )
                             .into_any_element()
                     } else {
                         render_markdown_bubble(
@@ -2482,6 +2566,7 @@ fn prepare_reply_bubbles(
         if let Some(resolved) = crate::style::resolve_file_link(url, workspace, false)
             && !resolved.has_line_anchor
             && !super::is_image_path(&resolved.path)
+            && super::is_deliverable_extension(&resolved.path)
             && scope.produced_local_file(&resolved.path)
         {
             super::push_unique_file(files, resolved.path, false);
@@ -2956,14 +3041,17 @@ mod tests {
         image::RgbImage::new(4, 3).save(&path).unwrap();
         let doc = workspace.join("outline.md");
         std::fs::write(&doc, "# Outline\n").unwrap();
+        let code = workspace.join("computer.rs");
+        std::fs::write(&code, "fn main() {}\n").unwrap();
         let doc_url = url::Url::from_file_path(&doc).unwrap();
+        let code_url = url::Url::from_file_path(&code).unwrap();
         let file_url = url::Url::from_file_path(&path).unwrap();
         let mut bubbles = vec![
             "   ".into(),
             "<!-- hidden -->".into(),
             "Here it is.".into(),
             "![Kitten](cute%20kitten.png)".into(),
-            format!("Saved as [cute kitten.png]({file_url}) and [outline.md]({doc_url})."),
+            format!("Saved as [cute kitten.png]({file_url}), [outline.md]({doc_url}), and [computer.rs]({code_url})."),
             format!("Line ref [outline.md:1]({doc_url}#L1)."),
             "![Missing preview](missing.png)".into(),
             "![](missing.png)".into(),
@@ -2984,7 +3072,7 @@ mod tests {
         assert_eq!(files, [doc.clone()]);
         assert_eq!(bubbles, [
             "Here it is.".to_string(),
-            format!("Saved as [cute kitten.png]({file_url}) and [outline.md]({doc_url})."),
+            format!("Saved as [cute kitten.png]({file_url}), [outline.md]({doc_url}), and [computer.rs]({code_url})."),
             format!("Line ref [outline.md:1]({doc_url}#L1)."),
             "Missing preview".into(),
             "`![code](cute%20kitten.png)`".into(),

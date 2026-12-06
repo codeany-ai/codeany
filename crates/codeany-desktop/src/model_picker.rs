@@ -53,10 +53,11 @@ pub enum ModelPickerEvent {
     /// to pick, so there is nothing left to choose.
     Select { agent: String, model: Option<String>, effort: Option<Option<String>>, done: bool },
     ToggleFavorite { agent: String, model: String },
-    /// Run the agent's CLI in a terminal, to sign in there.
-    SignIn { command: String },
-    /// Open Settings → Agents.
-    OpenAgentSettings,
+    /// Open a terminal on `machine` (`None` = this device), optionally running
+    /// `command` (e.g. an agent's login CLI).
+    SignIn { machine: Option<String>, command: Option<String> },
+    /// Open Settings → Agents for `machine` (`None` = this device).
+    OpenAgentSettings(Option<String>),
 }
 
 /// Whether listing models failed because the agent is not signed in.
@@ -243,18 +244,16 @@ impl ModelPicker {
         cx.notify();
     }
 
-    /// How to sign in to a local agent from a terminal: its CLI, which asks
-    /// to sign in when it has no credentials.
+    /// How to sign in to an agent from a terminal on its device: its CLI, which
+    /// asks to sign in when it has no credentials.
     fn sign_in_command(&self, agent: &str) -> Option<String> {
-        if self.machine.is_some() {
-            return None;
-        }
         let path = self.agents.iter().find(|a| a.id == agent)?.path.clone()?;
-        let args: &[&str] = match agent {
-            "codex" => &["login"],
+        let base = crate::agl_bridge::agent_base(agent);
+        let args: &[&str] = match base.as_str() {
+            "codex" | "kiro" => &["login"],
             _ => &[],
         };
-        Some(crate::terminal::shell_command(&path, args, &[]))
+        Some(crate::terminal::shell_command_for(self.machine.as_deref(), &path, args, &[]))
     }
 
     fn agent_label(&self, id: &str) -> String {
@@ -472,7 +471,9 @@ impl ModelPicker {
                     .h(px(40.))
                     .text_color(theme.muted_foreground)
                     .app_icon(IconName::Settings)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ModelPickerEvent::OpenAgentSettings)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.emit(ModelPickerEvent::OpenAgentSettings(this.machine.clone()));
+                    }))
                     .app_tooltip(t("Agent settings")),
             )
     }
@@ -683,12 +684,33 @@ pub fn effort_label(effort: Option<&str>) -> String {
 }
 
 impl ModelPicker {
-    /// Models could not be listed: say why, and offer to sign in in a
-    /// terminal when that is what is missing, and to try again.
+    /// Models could not be listed: say why, offer to sign in or open a terminal
+    /// on the agent's device to inspect/fix it, and offer to reload.
     fn render_failure(&self, agent: &str, error: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let sign_in = needs_sign_in(error).then(|| self.sign_in_command(agent)).flatten();
+        let auth_needed = needs_sign_in(error);
+        let sign_in = auth_needed.then(|| self.sign_in_command(agent)).flatten();
         let name = self.agent_label(agent);
+        let machine = self.machine.clone();
+        let (term_label, term_primary, term_command) = match sign_in {
+            Some(command) => (t("Sign in in terminal"), true, Some(command)),
+            None => (t("Open in terminal"), auth_needed, None),
+        };
+        let mut term_button = Button::new("model-sign-in")
+            .small()
+            .app_icon(IconName::SquareTerminal)
+            .app_label(term_label)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(ModelPickerEvent::SignIn {
+                    machine: machine.clone(),
+                    command: term_command.clone(),
+                });
+            }));
+        if term_primary {
+            term_button = term_button.primary();
+        } else {
+            term_button = term_button.outline();
+        }
         div()
             .py_6()
             .px_4()
@@ -698,25 +720,14 @@ impl ModelPicker {
             .gap_3()
             .text_size(TEXT)
             .child(div().text_color(theme.muted_foreground).text_center().child(error.to_string()))
-            .when(sign_in.is_some(), |this| {
+            .when(auth_needed, |this| {
                 this.child(div().text_center().child(tf("Sign in to {agent} in the terminal, then reload.", &[("agent", name)])))
             })
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .when_some(sign_in, |this, command| {
-                        this.child(
-                            Button::new("model-sign-in")
-                                .primary()
-                                .small()
-                                .app_icon(IconName::SquareTerminal)
-                                .app_label(t("Sign in in terminal"))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(ModelPickerEvent::SignIn { command: command.clone() });
-                                })),
-                        )
-                    })
+                    .child(term_button)
                     .child(
                         Button::new("model-reload")
                             .outline()
@@ -903,6 +914,9 @@ mod sign_in_tests {
     fn spots_a_missing_sign_in() {
         assert!(needs_sign_in("acp session/new: Authentication required"));
         assert!(needs_sign_in("Not logged in · Please run /login"));
+        assert!(needs_sign_in(
+            "acp session/new: Authentication required. Not logged in. Set the KIRO_API_KEY environment variable or run `kiro-cli login` first."
+        ));
         assert!(!needs_sign_in("agent `x` is not installed"));
     }
 }

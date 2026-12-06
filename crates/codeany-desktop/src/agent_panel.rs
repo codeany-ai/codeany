@@ -213,22 +213,23 @@ pub(crate) enum BotModelState {
 
 pub enum AgentPanelEvent {
     OpenFile { machine: Option<String>, path: PathBuf },
+    OpenDirectory { machine: Option<String>, path: PathBuf },
     OpenUrl { machine: Option<String>, url: String },
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
     TurnFinished,
     /// A scheduled task was added, changed, removed, or ran.
     TasksChanged,
-    /// Run a command in the terminal on this device.
-    RunInTerminal(String),
+    /// Open a terminal on `machine` (`None` = this device), optionally running `command`.
+    RunInTerminal { machine: Option<String>, command: Option<String> },
     /// Move an existing agent operation into a terminal tab.
     ShowAgentOperation(SharedString, Entity<crate::surfaces::TerminalSurface>),
-    /// Open Settings → Agents, to install or turn on an agent.
-    OpenAgentSettings,
-    /// Open Settings → Integrations → Cloud Agent.
-    OpenCloudAgentSettings,
-    /// Open Settings → Integrations → Grok Bot.
-    OpenGrokBotSettings,
+    /// Open Settings → Agents for `machine` (`None` = this device).
+    OpenAgentSettings(Option<String>),
+    /// Open Settings → Integrations → Cloud Agent for `machine` (`None` = this device).
+    OpenCloudAgentSettings(Option<String>),
+    /// Open Settings → Integrations → Grok Bot for `machine` (`None` = this device).
+    OpenGrokBotSettings(Option<String>),
     /// Open Settings → Browser & Computer (for the given device, or this device).
     OpenAutomationSettings(Option<String>),
     /// Open Settings → Workspaces.
@@ -942,10 +943,15 @@ impl AgentPanel {
             self.shown_project = ProjectSelection::All;
             self.machine = machine;
             self.remember_workspace();
+        } else if home.is_none() && self.machine != machine {
+            self.machine = machine;
         }
         self.active = Some(id);
         self.picked_bot = None;
         let preferred_tab = if is_bot_space {
+            if !self.sidebar_tabs().bots {
+                self.set_sidebar_tab_enabled(SidebarTab::Bots, true, cx);
+            }
             SidebarTab::Bots
         } else if project.is_some() {
             SidebarTab::Projects
@@ -959,8 +965,13 @@ impl AgentPanel {
         if remote {
             self.request_remote_thread(id, true);
         }
-        // A folder on another machine is not one to open here.
-        if !remote && project != self.project {
+        // A folder on another machine is not one to open here: clear any stale
+        // local project when moving onto a remote thread so tabs aren't filed under it.
+        if remote && self.project.is_some() {
+            cx.emit(AgentPanelEvent::SwitchProject(None));
+            self.project = None;
+            self.tab_set_mut().open(id);
+        } else if !remote && project != self.project {
             cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
             self.project = project;
             // Another project's thread gets a tab there, beside its others.
@@ -1884,21 +1895,24 @@ impl AgentPanel {
                     self.focus_composer(window, cx);
                 }
             }
-            ModelPickerEvent::OpenAgentSettings => {
+            ModelPickerEvent::OpenAgentSettings(machine) => {
                 self.picker_open = false;
                 if self.overview_picker_open {
                     self.overview_picker_open = false;
                     cx.emit(AgentPanelEvent::CloseOverview);
                 }
-                cx.emit(AgentPanelEvent::OpenAgentSettings);
+                cx.emit(AgentPanelEvent::OpenAgentSettings(machine.clone()));
             }
-            ModelPickerEvent::SignIn { command } => {
+            ModelPickerEvent::SignIn { machine, command } => {
                 self.picker_open = false;
                 if self.overview_picker_open {
                     self.overview_picker_open = false;
                     cx.emit(AgentPanelEvent::CloseOverview);
                 }
-                cx.emit(AgentPanelEvent::RunInTerminal(command.clone()));
+                cx.emit(AgentPanelEvent::RunInTerminal {
+                    machine: machine.clone(),
+                    command: command.clone(),
+                });
             }
             ModelPickerEvent::ToggleFavorite { agent, model } => {
                 let key = (agent.clone(), model.clone());
@@ -2049,7 +2063,7 @@ impl AgentPanel {
         } else if self.composer_selection(self.active_thread().as_deref()).0.is_some() {
             self.set_picker_open(true, window, cx);
         } else {
-            cx.emit(AgentPanelEvent::OpenAgentSettings);
+            cx.emit(AgentPanelEvent::OpenAgentSettings(self.agents_machine.clone()));
         }
     }
 
@@ -4552,7 +4566,7 @@ impl AgentPanel {
         let mut gallery_images = Vec::new();
         for &ix in &turn.work {
             if let Some(item) = thread.items.get(ix) {
-                collect_written_file_from_item(item, workspace.as_deref(), remote, true, &mut deliverables);
+                collect_written_file_from_item(item, workspace.as_deref(), remote, &mut deliverables);
                 gallery_images.extend(generated_images(item));
             }
         }
@@ -5399,7 +5413,7 @@ impl AgentPanel {
                         if scope.matches_mtime(*mtime) {
                             if is_image_path(&path) {
                                 confirmed_images.push(path);
-                            } else {
+                            } else if is_deliverable_extension(&path) {
                                 push_unique_file(files_out, path, true);
                             }
                         }
@@ -6893,22 +6907,24 @@ impl AgentPanel {
                 .text_color(theme.muted_foreground)
                 .app_icon(IconName::Bot)
                 .app_label(t("Enable an agent first"))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentPanelEvent::OpenAgentSettings)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(AgentPanelEvent::OpenAgentSettings(this.agents_machine.clone()));
+                }))
                 .into_any_element(),
-            // Settings → Agents installs this device's agents.
-            (Some(Ok(_)), None) if self.agents_machine.is_none() => Button::new("install-agents")
+            // Settings → Agents installs or configures agents on the active device.
+            (Some(Ok(_)), None) => Button::new("install-agents")
                 .ghost()
                 .small()
                 .text_color(theme.muted_foreground)
                 .app_icon(IconName::Bot)
-                .app_label(t("Install a local agent first"))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentPanelEvent::OpenAgentSettings)))
-                .into_any_element(),
-            (Some(Ok(_)), None) => div()
-                .px_2()
-                .text_size(TEXT)
-                .text_color(theme.muted_foreground)
-                .child(t("No agent installed"))
+                .app_label(if self.agents_machine.is_none() {
+                    t("Install a local agent first")
+                } else {
+                    t("No agent installed")
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(AgentPanelEvent::OpenAgentSettings(this.agents_machine.clone()));
+                }))
                 .into_any_element(),
             (Some(Ok(_)), Some(agent)) => {
                 // A new bot runs the provider's default. Only name that model
@@ -8328,7 +8344,7 @@ fn extract_generated_links(
                         if cached_image_dimensions(&resolved.path).is_some() {
                             push_unique_file(images_out, resolved.path, false);
                         }
-                    } else {
+                    } else if is_deliverable_extension(&resolved.path) {
                         push_unique_file(files_out, resolved.path, false);
                     }
                 }
@@ -8370,6 +8386,7 @@ fn extract_remote_link_candidates(
             Node::Link(link) => {
                 if let Some(resolved) = crate::style::resolve_file_link(&link.url, workspace, true)
                     && !resolved.has_line_anchor
+                    && (is_image_path(&resolved.path) || is_deliverable_extension(&resolved.path))
                 {
                     push_unique_file(out, resolved.path, true);
                 }
@@ -8437,7 +8454,7 @@ fn parse_mtime_lines(stdout: &str, expected: usize) -> Vec<Option<u64>> {
     results
 }
 
-fn is_deliverable_extension(path: &std::path::Path) -> bool {
+pub(super) fn is_deliverable_extension(path: &std::path::Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -8453,20 +8470,26 @@ fn is_deliverable_extension(path: &std::path::Path) -> bool {
             | "pdf"
             | "csv"
             | "tsv"
+            | "doc"
             | "docx"
+            | "xls"
             | "xlsx"
+            | "ppt"
             | "pptx"
+            | "key"
+            | "pages"
+            | "numbers"
+            | "epub"
             | "txt"
             | "rtf"
     )
 }
 
-/// Extract a written/edited file path from a completed `ChatItem::Tool` item.
+/// Extract a written/edited deliverable file path from a completed `ChatItem::Tool` item.
 pub(super) fn collect_written_file_from_item(
     item: &ChatItem,
     workspace: Option<&std::path::Path>,
     remote: bool,
-    deliverables_only: bool,
     out: &mut Vec<PathBuf>,
 ) {
     let ChatItem::Tool {
@@ -8498,10 +8521,7 @@ pub(super) fn collect_written_file_from_item(
         };
         resolved = base.join(resolved);
     }
-    if is_image_path(&resolved) {
-        return;
-    }
-    if deliverables_only && !is_deliverable_extension(&resolved) {
+    if is_image_path(&resolved) || !is_deliverable_extension(&resolved) {
         return;
     }
     if !remote && !resolved.is_file() {
@@ -8510,9 +8530,73 @@ pub(super) fn collect_written_file_from_item(
     push_unique_file(out, resolved, remote);
 }
 
-/// Render clickable file cards under a message. Clicking a card opens the file
-/// in the right-hand Preview surface; local cards also offer a one-click Reveal
-/// in Finder button.
+/// Find the deepest common parent directory of `paths`. Falls back to
+/// `workspace` or the first file's parent when paths only share the filesystem root.
+fn common_parent_dir(paths: &[PathBuf], workspace: Option<&std::path::Path>) -> PathBuf {
+    let mut parents = paths
+        .iter()
+        .map(|p| p.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(p.as_path()));
+    let Some(first) = parents.next() else {
+        return workspace.map(PathBuf::from).unwrap_or_default();
+    };
+    let mut common: Vec<std::path::Component<'_>> = first.components().collect();
+    for parent in parents {
+        let matched = common
+            .iter()
+            .zip(parent.components())
+            .take_while(|(a, b)| *a == b)
+            .count();
+        common.truncate(matched);
+        if common.is_empty() {
+            break;
+        }
+    }
+    let dir: PathBuf = common.into_iter().collect();
+    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+        return workspace
+            .map(PathBuf::from)
+            .unwrap_or_else(|| first.to_path_buf());
+    }
+    dir
+}
+
+fn directory_card_subtitle(
+    dir: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+    is_local: bool,
+) -> String {
+    if let Some(root) = workspace
+        && let Ok(rel) = dir.strip_prefix(root)
+    {
+        if rel.as_os_str().is_empty() {
+            return root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| root.display().to_string());
+        }
+        return rel.display().to_string();
+    }
+    if is_local
+        && let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        && let Ok(rel) = dir.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    dir.display().to_string()
+}
+
+/// Render clickable file cards under a message.
+///
+/// - 1–2 deliverable files: show individual file cards (clicking opens the file
+///   in the right-hand Preview surface; local cards also offer Reveal in Finder).
+/// - 3+ deliverable files: collapse into a single summary card (`xxx 等 N 个文件`)
+///   whose click opens their common directory in the right-hand Files panel.
 pub(super) fn render_file_cards(
     id_prefix: &'static str,
     ix: usize,
@@ -8522,15 +8606,112 @@ pub(super) fn render_file_cards(
     panel: WeakEntity<AgentPanel>,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
-    const MAX_CARDS: usize = 8;
+    const COLLAPSE_AT: usize = 3;
     let is_local = machine.is_none();
+    if paths.len() >= COLLAPSE_AT {
+        let first_name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| paths[0].display().to_string());
+        let title = tf(
+            "{name} ({count} files)",
+            &[("name", first_name), ("count", paths.len().to_string())],
+        );
+        let target_dir = common_parent_dir(paths, workspace);
+        let subtitle = directory_card_subtitle(&target_dir, workspace, is_local);
+        let open_dir = target_dir.clone();
+        let card_machine = machine;
+        let card_panel = panel;
+
+        return div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(layout::SPACE_2)
+            .child(
+                div()
+                    .id((id_prefix, ix * 64))
+                    .min_w(px(210.))
+                    .max_w(px(360.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .cursor_pointer()
+                    .hover(|this| this.bg(theme.list_hover).border_color(theme.foreground.opacity(0.2)))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(move |_, _, cx| {
+                        let _ = card_panel.update(cx, |_, cx| {
+                            cx.emit(AgentPanelEvent::OpenDirectory {
+                                machine: card_machine.clone(),
+                                path: open_dir.clone(),
+                            });
+                        });
+                    })
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex_none()
+                            .rounded(px(8.))
+                            .bg(theme.secondary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(ICON)
+                                    .text_color(theme.foreground.opacity(0.8)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(TEXT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(ICON)
+                            .flex_none()
+                            .text_color(theme.muted_foreground.opacity(0.7)),
+                    ),
+            )
+            .into_any_element();
+    }
+
     let reveal_tooltip = crate::surfaces::preview::reveal_label();
     div()
         .w_full()
         .flex()
         .flex_wrap()
         .gap(layout::SPACE_2)
-        .children(paths.iter().take(MAX_CARDS).enumerate().map(|(n, path)| {
+        .children(paths.iter().enumerate().map(|(n, path)| {
             let open_path = path.clone();
             let reveal_path = path.clone();
             let card_machine = machine.clone();
@@ -9738,7 +9919,7 @@ mod group_tests {
             &mut files,
         );
         assert_eq!(imgs, vec![img]);
-        assert_eq!(files, vec![doc]);
+        assert_eq!(files, vec![doc.clone()]);
 
         // 3. Even with a mutating tool, files whose mtime is outside the turn window are ignored.
         let old_scope = TurnGenerationScope::from_slice(&mutating_items, Some(now.saturating_sub(3600)), Some(5000), false);
@@ -9772,7 +9953,96 @@ mod group_tests {
             vec![Some(1700000123), None, None, None]
         );
 
+        // 5. Code files (.rs, .ts, .py) are excluded from written-file cards and link extraction.
+        let code_file = dir.join("computer.rs");
+        std::fs::write(&code_file, "fn main() {}\n").unwrap();
+        let edit_code = ChatItem::Tool {
+            id: "5".into(),
+            title: "Edit".into(),
+            detail: Some("computer.rs".into()),
+            path: Some(code_file.clone()),
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let edit_doc = ChatItem::Tool {
+            id: "6".into(),
+            title: "Write".into(),
+            detail: Some("说明.md".into()),
+            path: Some(doc.clone()),
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let mut written = Vec::new();
+        super::collect_written_file_from_item(&edit_code, Some(&dir), false, &mut written);
+        super::collect_written_file_from_item(&edit_doc, Some(&dir), false, &mut written);
+        assert_eq!(written, vec![doc.clone()]);
+
+        let (mut code_imgs, mut code_files) = (Vec::new(), Vec::new());
+        extract_generated_links(
+            "Updated [computer.rs](computer.rs) and [说明.md](说明.md)",
+            Some(&dir),
+            gen_scope,
+            &mut code_imgs,
+            &mut code_files,
+        );
+        assert!(code_imgs.is_empty());
+        assert_eq!(code_files, vec![doc.clone()]);
+
+        let mut remote_code = Vec::new();
+        super::extract_remote_link_candidates(
+            "Changed [daemon.rs](src/daemon.rs) and [deck.ppt](out/deck.ppt)",
+            Some(std::path::Path::new("/remote/ws")),
+            &mut remote_code,
+        );
+        assert_eq!(remote_code, vec![std::path::PathBuf::from("/remote/ws/out/deck.ppt")]);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_file_summary_computes_common_directory_and_subtitle() {
+        use super::{common_parent_dir, directory_card_subtitle};
+        use std::path::{Path, PathBuf};
+
+        let ws = Path::new("/Users/dev/project");
+        let same_dir = vec![
+            PathBuf::from("/Users/dev/project/docs/a.md"),
+            PathBuf::from("/Users/dev/project/docs/b.html"),
+            PathBuf::from("/Users/dev/project/docs/c.pdf"),
+        ];
+        let common = common_parent_dir(&same_dir, Some(ws));
+        assert_eq!(common, PathBuf::from("/Users/dev/project/docs"));
+        assert_eq!(directory_card_subtitle(&common, Some(ws), true), "docs");
+
+        let nested = vec![
+            PathBuf::from("/Users/dev/project/out/slides/a.pptx"),
+            PathBuf::from("/Users/dev/project/out/reports/b.html"),
+            PathBuf::from("/Users/dev/project/out/c.md"),
+        ];
+        let common_nested = common_parent_dir(&nested, Some(ws));
+        assert_eq!(common_nested, PathBuf::from("/Users/dev/project/out"));
+        assert_eq!(directory_card_subtitle(&common_nested, Some(ws), true), "out");
+
+        let root_spread = vec![
+            PathBuf::from("/Users/dev/project/a.md"),
+            PathBuf::from("/Users/dev/project/docs/b.md"),
+            PathBuf::from("/Users/dev/project/slides/c.pptx"),
+        ];
+        let common_root = common_parent_dir(&root_spread, Some(ws));
+        assert_eq!(common_root, PathBuf::from("/Users/dev/project"));
+        assert_eq!(directory_card_subtitle(&common_root, Some(ws), true), "project");
+
+        // Disjoint roots fall back to workspace instead of filesystem root "/".
+        let disjoint = vec![
+            PathBuf::from("/tmp/a.md"),
+            PathBuf::from("/var/b.html"),
+            PathBuf::from("/opt/c.pdf"),
+        ];
+        assert_eq!(common_parent_dir(&disjoint, Some(ws)), PathBuf::from("/Users/dev/project"));
     }
 }
 

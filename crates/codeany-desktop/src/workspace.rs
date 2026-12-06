@@ -1226,6 +1226,39 @@ impl Workspace {
                 }
                 self.preview_or_open_file(machine, path, window, cx);
             }
+            AgentPanelEvent::OpenDirectory { machine, path } => {
+                let (default_machine, root) = match self.remote.clone() {
+                    Some((machine, dir)) => (Some(machine), dir),
+                    None => (None, self.shown_dir()),
+                };
+                let machine = machine.clone().or(default_machine);
+                let path = match (&root, path.is_relative()) {
+                    (Some(root), true) => root.join(path),
+                    _ => path.clone(),
+                };
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                match self.mode {
+                    Mode::Agent => {
+                        self.surfaces.update(cx, |surfaces, cx| {
+                            surfaces.open_directory(machine, path, window, cx);
+                        });
+                    }
+                    Mode::Editor => {
+                        self.show_sidebar = true;
+                        self.file_tree.update(cx, |tree, cx| {
+                            if self.root.as_ref().is_some_and(|root| machine.is_none() && path.starts_with(root)) {
+                                tree.reveal_dir(&path, cx);
+                            } else {
+                                tree.set_title_project(None, cx);
+                                tree.set_location(machine, Some(path), cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                }
+            }
             AgentPanelEvent::OpenUrl { machine, url } => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
@@ -1244,26 +1277,32 @@ impl Workspace {
             AgentPanelEvent::OpenProjectInEditor { machine, project } => {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
             }
-            AgentPanelEvent::OpenAgentSettings => {
+            AgentPanelEvent::OpenAgentSettings(machine) => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
-                self.settings.update(cx, |settings, cx| settings.show_agents(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                let machine = machine.clone();
+                self.settings
+                    .update(cx, |settings, cx| settings.show_agents_for(machine, cx));
+                self.open_settings_dialog(window, cx);
             }
-            AgentPanelEvent::OpenCloudAgentSettings => {
+            AgentPanelEvent::OpenCloudAgentSettings(machine) => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
-                self.settings.update(cx, |settings, cx| settings.show_cloud_agents(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                let machine = machine.clone();
+                self.settings
+                    .update(cx, |settings, cx| settings.show_cloud_agents_for(machine, cx));
+                self.open_settings_dialog(window, cx);
             }
-            AgentPanelEvent::OpenGrokBotSettings => {
+            AgentPanelEvent::OpenGrokBotSettings(machine) => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
-                self.settings.update(cx, |settings, cx| settings.show_grok_bots(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                let machine = machine.clone();
+                self.settings
+                    .update(cx, |settings, cx| settings.show_grok_bots_for(machine, cx));
+                self.open_settings_dialog(window, cx);
             }
             AgentPanelEvent::OpenAutomationSettings(machine) => {
                 if self.overview_open {
@@ -1272,11 +1311,15 @@ impl Workspace {
                 let machine = machine.clone();
                 self.settings
                     .update(cx, |settings, cx| settings.show_automation(machine, cx));
-                self.open_settings(&OpenSettings, window, cx);
+                self.open_settings_dialog(window, cx);
             }
             AgentPanelEvent::OpenWorkspaceSettings => {
-                self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                let machine = self.agent_panel.read(cx).workspace_machine();
+                self.settings.update(cx, |settings, cx| {
+                    settings.reset_device_filters(machine, cx);
+                    settings.show_workspaces(cx);
+                });
+                self.open_settings_dialog(window, cx);
             }
             AgentPanelEvent::CloseOverview => {
                 self.set_overview_open(false, cx);
@@ -1289,8 +1332,10 @@ impl Workspace {
                     self.overview_access_picker = false;
                     cx.notify();
                 } else {
-                    self.settings.update(cx, |settings, cx| settings.show_agents(cx));
-                    self.open_settings(&OpenSettings, window, cx);
+                    let machine = self.agent_panel.read(cx).workspace_machine();
+                    self.settings
+                        .update(cx, |settings, cx| settings.show_agents_for(machine, cx));
+                    self.open_settings_dialog(window, cx);
                 }
             }
             AgentPanelEvent::OpenTask(id) => {
@@ -1299,13 +1344,15 @@ impl Workspace {
                     settings.show_tasks(cx);
                     settings.edit_task(&id, window, cx);
                 });
-                self.open_settings(&OpenSettings, window, cx);
+                self.open_settings_dialog(window, cx);
             }
-            AgentPanelEvent::RunInTerminal(command) => {
+            AgentPanelEvent::RunInTerminal { machine, command } => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
-                self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
+                self.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.run_in_terminal(machine.clone(), command.as_deref(), window, cx);
+                });
             }
             AgentPanelEvent::ShowAgentOperation(title, terminal) => {
                 window.close_dialog(cx);
@@ -1448,9 +1495,13 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.settings.clone();
         let machine = self.agent_panel.read(cx).workspace_machine();
-        settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
+        self.settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
+        self.open_settings_dialog(window, cx);
+    }
+
+    fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
         window.open_dialog(cx, move |dialog, window, _| {
             // Centre it vertically; the dialog snaps up itself when it overflows.
             let top = ((window.viewport_size().height - px(crate::settings::HEIGHT)) / 2.).max(px(24.));
@@ -2914,13 +2965,18 @@ impl Workspace {
                     None => t("FastClaw Cloud Agent").to_string(),
                 }
             };
-            let runtime_row = custom_row(
-                "overview-bot-model",
+            let runtime_icon = if is_grok {
+                crate::agent_icons::agent_icon(crate::grok_bot::PROVIDER, icon_px, cx)
+            } else {
                 Icon::new(IconName::Globe)
                     .size(ICON)
                     .flex_none()
                     .text_color(theme.muted_foreground)
-                    .into_any_element(),
+                    .into_any_element()
+            };
+            let runtime_row = custom_row(
+                "overview-bot-model",
+                runtime_icon,
                 ellipsis(runtime_label),
                 None,
             );
@@ -3006,10 +3062,11 @@ impl Workspace {
                     .into_any_element(),
                 None,
             ),
-            BotModelState::EnableAgents | BotModelState::InstallLocal => {
+            BotModelState::EnableAgents | BotModelState::InstallLocal | BotModelState::NoneInstalled => {
                 let text = match self.agent_panel.read(cx).active_bot_model_state(cx) {
                     BotModelState::EnableAgents => t("Enable an agent first"),
-                    _ => t("Install a local agent first"),
+                    BotModelState::InstallLocal => t("Install a local agent first"),
+                    _ => t("No agent installed"),
                 };
                 let settings_workspace = workspace.clone();
                 custom_row(
@@ -3031,22 +3088,12 @@ impl Workspace {
                 .on_click(move |_, window, cx| {
                     let _ = settings_workspace.update(cx, |this, cx| {
                         this.set_overview_open(false, cx);
-                        this.settings.update(cx, |settings, cx| settings.show_agents(cx));
-                        this.open_settings(&OpenSettings, window, cx);
+                        let machine = this.agent_panel.read(cx).workspace_machine();
+                        this.settings.update(cx, |settings, cx| settings.show_agents_for(machine, cx));
+                        this.open_settings_dialog(window, cx);
                     });
                 })
             }
-            BotModelState::NoneInstalled => custom_row(
-                "overview-bot-model",
-                Icon::new(IconName::Bot).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element(),
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(theme.muted_foreground)
-                    .child(t("No agent installed"))
-                    .into_any_element(),
-                None,
-            ),
             BotModelState::Ready { agent, label, effort, running } => {
                 let picker_workspace = workspace.clone();
                 let label_el = div()
@@ -3392,7 +3439,7 @@ impl Workspace {
                         settings.show_tasks_for(thread_machine.clone(), cx);
                         then(settings, window, cx);
                     });
-                    this.open_settings(&OpenSettings, window, cx);
+                    this.open_settings_dialog(window, cx);
                 });
             }
         };

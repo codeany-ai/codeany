@@ -600,18 +600,23 @@ pub fn say_bot_tool(device: Option<&str>, bot_query: &str, message: &str) -> Res
     let (bots, _) = fetch_bots_and_groups(device)?;
     let bot = find_bot_ref(&bots, bot_query)
         .ok_or_else(|| anyhow!("bot `{bot_query}` not found"))?;
-    let chat = codeany_core::device_cli::call(device, "bots.chat", json!({ "bot": bot.id }))?;
+    let chat = codeany_core::device_cli::call(device, "bots.chat", json!({ "id": bot.id }))?;
     let thread_id = chat["thread"]["id"]
         .as_u64()
         .or_else(|| chat["thread_id"].as_u64())
         .or_else(|| chat["id"].as_u64())
         .ok_or_else(|| anyhow!("failed to open chat for bot `{}`", bot.name))?;
-    let turn_id = crate::thread_cli::say(device, thread_id, message)?;
+    let msg: codeany_core::threads::UserMessage = message.into();
+    let resp = codeany_core::device_cli::call(
+        device,
+        "bots.send",
+        json!({ "id": thread_id, "message": msg }),
+    )?;
     Ok(serde_json::to_string_pretty(&json!({
         "sent": true,
         "bot": bot.name,
         "thread_id": thread_id,
-        "turn_id": turn_id,
+        "turns": resp["turns"],
     }))?)
 }
 
@@ -638,7 +643,10 @@ pub fn bot_memory_set_tool(device: Option<&str>, bot_query: &str, content: &str)
 fn resolve_group_thread_id(device: Option<&str>, group_id: &str) -> Result<u64> {
     let reply = codeany_core::device_cli::call(device, "threads.changes", json!({ "epoch": "", "cursor": 0 }))?;
     for u in reply["updates"].as_array().into_iter().flatten() {
-        if u["meta"]["group"].as_str() == Some(group_id) {
+        let meta_group = u["meta"]["group"]["group"]
+            .as_str()
+            .or_else(|| u["meta"]["group"].as_str());
+        if meta_group == Some(group_id) {
             if let Some(id) = u["meta"]["id"].as_u64() {
                 return Ok(id);
             }

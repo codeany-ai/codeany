@@ -59,6 +59,38 @@ impl TerminalSurface {
         Self { machine: None, cwd: None, bot: None, thread: None, terminal: Ok(terminal), pinned: true }
     }
 
+    /// Open a dedicated pinned terminal on `machine` (`None` = this device),
+    /// optionally running `command` immediately while keeping the shell open.
+    pub(crate) fn for_command(
+        machine: Option<String>,
+        command: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        match machine {
+            None => {
+                // Run where chats without a project do, not in the project:
+                // signing in to an agent has nothing to do with it, and the CLI
+                // would otherwise ask to trust the project's folder.
+                let chats = crate::paths::home().join("threads");
+                let cwd = std::fs::create_dir_all(&chats).ok().map(|_| chats);
+                let terminal = TerminalView::new(cwd.clone(), cx)
+                    .map_err(|err| tf("Failed to start a shell: {err}", &[("err", format!("{err:#}"))]));
+                if let (Ok(terminal), Some(cmd)) = (&terminal, command) {
+                    terminal.update(cx, |terminal, _| terminal.run_command(cmd));
+                }
+                Self { machine: None, cwd, bot: None, thread: None, terminal, pinned: true }
+            }
+            Some(machine) => {
+                let terminal = Ok(TerminalView::remote_interactive(
+                    machine.clone(),
+                    command.map(str::to_string),
+                    cx,
+                ));
+                Self { machine: Some(machine), cwd: None, bot: None, thread: None, terminal, pinned: true }
+            }
+        }
+    }
+
     fn new(
         machine: Option<String>,
         cwd: Option<PathBuf>,
@@ -155,31 +187,6 @@ impl SurfaceView for TerminalSurface {
         if active {
             self.focus(window, cx);
         }
-    }
-
-    /// The host opens a new terminal for each command, so it never types
-    /// into a program already running in one (an agent's CLI, say).
-    fn run_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // The command names this device's programs: not for a shell elsewhere.
-        if self.machine.is_some() {
-            return false;
-        }
-        // It runs where chats without a project do, not in the project:
-        // signing in to an agent has nothing to do with it, and the CLI
-        // would otherwise ask to trust the project's folder.
-        let chats = crate::paths::home().join("threads");
-        let cwd = std::fs::create_dir_all(&chats).ok().map(|_| chats);
-        let terminal = match TerminalView::new(cwd.clone(), cx) {
-            Ok(terminal) => terminal,
-            Err(_) => return false,
-        };
-        terminal.update(cx, |terminal, _| terminal.run_command(command));
-        self.terminal = Ok(terminal);
-        self.cwd = cwd;
-        self.pinned = true;
-        self.focus(window, cx);
-        cx.notify();
-        true
     }
 }
 

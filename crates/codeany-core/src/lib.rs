@@ -11,6 +11,7 @@ pub mod browser_bridge;
 pub mod browser_host;
 pub mod browser_use;
 pub mod chat_tabs;
+pub mod cli_install;
 pub mod computer_use;
 pub mod connany;
 pub mod db;

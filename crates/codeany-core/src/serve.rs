@@ -195,6 +195,7 @@ pub fn run() -> i32 {
         eprintln!("codeany: {err:#}");
         return 1;
     }
+    crate::cli_install::sync_global_integrations();
 
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {

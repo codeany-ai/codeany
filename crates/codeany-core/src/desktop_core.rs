@@ -179,16 +179,23 @@ pub fn start(engine: &rt::Model<Engine>) {
             if method == "act" {
                 match serde_json::from_value::<Action>(params) {
                     Ok(action) => {
-                        if let Some(machine) = remote_bot_machine(&engine, &action) {
-                            let engine = engine.clone();
-                            tokio::task::spawn_local(async move {
-                                let result = act_remote_bot(engine, machine, action).await;
+                        match remote_bot_machine(&engine, &action) {
+                            Ok(Some(machine)) => {
+                                let engine = engine.clone();
+                                tokio::task::spawn_local(async move {
+                                    let result = act_remote_bot(engine, machine, action).await;
+                                    let _ = reply.send(result);
+                                });
+                                continue;
+                            }
+                            Ok(None) => {
+                                let result = engine.update(|engine, cx| act(engine, cx, action));
                                 let _ = reply.send(result);
-                            });
-                            continue;
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
                         }
-                        let result = engine.update(|engine, cx| act(engine, cx, action));
-                        let _ = reply.send(result);
                     }
                     Err(err) => {
                         let _ = reply.send(Err(err.into()));
@@ -348,41 +355,42 @@ fn check_chat(s: &Shared, id: u64) -> Result<()> {
 
 /// If `action` targets a bot, group, or bot/group chat on another device,
 /// return that device's machine id so the action runs there via RPC.
-fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<String> {
-    let mirrored = |m: &String| !crate::ssh::is_ssh(m) || crate::ssh::keeps_own(m);
+/// Returns `Err` when an action explicitly targets an SSH server that does not
+/// host its own CodeAny service, rather than silently mutating local state.
+fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Result<Option<String>> {
+    let check_remote = |machine: Option<String>| -> Result<Option<String>> {
+        let Some(m) = machine else { return Ok(None) };
+        if crate::ssh::is_ssh(&m) && !crate::ssh::keeps_own(&m) {
+            let name = crate::remote::name_of(&m);
+            bail!("{name} does not run a CodeAny service that hosts bots yet.");
+        }
+        Ok(Some(m))
+    };
     engine.update(|e, _| {
         let shared = e.shared();
         let s = shared.borrow();
-        match action {
+        let target = match action {
             Action::CreateBot { workspace, .. } => workspace
                 .as_ref()
                 .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
-                .and_then(|w| w.device.clone())
-                .filter(mirrored),
+                .and_then(|w| w.device.clone()),
             Action::ImportCloudBots { device, workspace, .. }
-            | Action::SyncGrokBot { device, workspace, .. } => device
-                .clone()
-                .or_else(|| {
-                    workspace
-                        .as_ref()
-                        .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
-                        .and_then(|w| w.device.clone())
-                })
-                .filter(mirrored),
-            Action::DeleteGrokBot { device, .. } => device.clone().filter(mirrored),
+            | Action::SyncGrokBot { device, workspace, .. } => device.clone().or_else(|| {
+                workspace
+                    .as_ref()
+                    .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
+                    .and_then(|w| w.device.clone())
+            }),
+            Action::DeleteGrokBot { device, .. } => device.clone(),
             Action::EditBotProfile { id, .. } | Action::DeleteBot(id) | Action::BotChat(id) => {
-                s.store.bot(id).and_then(|b| b.device.clone()).filter(mirrored)
+                s.store.bot(id).and_then(|b| b.device.clone())
             }
-            Action::SaveGroup { group, workspace } => group
-                .device
-                .clone()
-                .or_else(|| {
-                    workspace
-                        .as_ref()
-                        .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
-                        .and_then(|w| w.device.clone())
-                })
-                .filter(mirrored),
+            Action::SaveGroup { group, workspace } => group.device.clone().or_else(|| {
+                workspace
+                    .as_ref()
+                    .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
+                    .and_then(|w| w.device.clone())
+            }),
             Action::SendToGroup(id, _) | Action::StopGroup(id) => {
                 if s.thread(*id).is_some_and(|t| t.group.is_some()) {
                     s.remote_owner(*id)
@@ -391,7 +399,8 @@ fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<Str
                 }
             }
             _ => None,
-        }
+        };
+        check_remote(target)
     })
 }
 
@@ -640,7 +649,11 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
             let mut bot = e.shared().borrow().store.bot(&id).filter(|b| b.device.is_none()).cloned().context("bot is gone")?;
             anyhow::ensure!(
                 !bot.is_cloud(),
-                "Cloud agents are managed on FastClaw and cannot be edited locally."
+                if bot.is_grok_bot() {
+                    "Grok Bots are managed in Settings → Integrations and cannot be edited here."
+                } else {
+                    "Cloud agents are managed on FastClaw and cannot be edited locally."
+                }
             );
             bot.name = profile.name;
             bot.avatar = profile.avatar;
@@ -674,6 +687,12 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::SaveBot { bot, memory } => {
             check_profile_id(&bot.id)?;
             anyhow::ensure!(bot.device.is_none(), "bot belongs to another device");
+            let existing_is_grok = e
+                .shared()
+                .borrow()
+                .store
+                .bot(&bot.id)
+                .is_some_and(|existing| existing.is_grok_bot());
             anyhow::ensure!(
                 !bot.is_cloud()
                     && !e
@@ -682,7 +701,11 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
                         .store
                         .bot(&bot.id)
                         .is_some_and(|existing| existing.is_cloud()),
-                "Cloud agents are managed on FastClaw and cannot be edited locally."
+                if bot.is_grok_bot() || existing_is_grok {
+                    "Grok Bots are managed in Settings → Integrations and cannot be edited here."
+                } else {
+                    "Cloud agents are managed on FastClaw and cannot be edited locally."
+                }
             );
             if let Some((before, after)) = memory {
                 edit_memory(&bot.id, &before, &after)?;

@@ -39,6 +39,25 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Please check Grok Bot.",
         "已将消息转发给 Grok Bot，但 2 分钟内未收到回复，请前往 Grok Bot 检查。",
     ),
+    (
+        "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Grok Bot may default to notify-only for incoming webhooks — send it the auto-reply prompt so it replies back to CodeAny automatically.",
+        "已将消息转发给 Grok Bot，但 2 分钟内未收到回复。Grok Bot 默认可能仅通知而不自动回传，请把自动回复提示词发给 Grok Bot 以开启自动回复。",
+    ),
+    ("Grok Bot Setup Prompt", "Grok Bot 配置提示词"),
+    (
+        "Copy and send to your Grok Bot to create the webhook and enable automatic replies back to CodeAny.",
+        "复制并发送给你的 Grok Bot，让它创建 Webhook 并配置自动回复到 CodeAny。",
+    ),
+    ("Copy prompt", "复制提示词"),
+    ("Copy auto-reply prompt", "复制自动回复提示词"),
+    (
+        "Please set up an incoming webhook for CodeAny Desktop (create one if it doesn't exist yet) and send me the Webhook POST URL, Auth Method (Bearer Token or Standard Webhooks HMAC), and Secret / Key so I can paste them into CodeAny.\n\nAlso save this permanent rule for this webhook: whenever a verified message arrives from CodeAny Desktop (`event: \"codeany.message\"`), automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop instead of only notifying me here. Send ONE HTTP POST to the payload's `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "请帮我为 CodeAny Desktop 配置一个接收 Webhook（如尚未创建请新建一个），并把 Webhook POST URL、认证方式（Bearer Token 或 Standard Webhooks HMAC）和 Secret / Key 发给我，方便我填入 CodeAny。\n\n同时请为这个 Webhook 保存一条长期规则：以后凡是收到来自 CodeAny Desktop 的已验证消息（`event: \"codeany.message\"`），不要只在这个聊天里通知我，请直接自动处理我的请求（如有 `history` 请结合上下文），并自动回传给 CodeAny Desktop——向消息里的 `callback_url` 发送一次 HTTP POST 请求，请求头带上 `Authorization: Bearer <callback_token>` 和 `Content-Type: application/json`，JSON 请求体为 `{\"reply\": \"<markdown>\"}`（无法完成时发送 `{\"error\": \"<reason>\"}`）。",
+    ),
+    (
+        "Please update your rule for incoming webhooks from CodeAny Desktop (`event: \"codeany.message\"`): instead of only notifying me here, automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop by sending ONE HTTP POST to `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "请修改来自 CodeAny Desktop 的 Webhook（`event: \"codeany.message\"`）处理规则：以后收到消息不要只在这里通知我，请直接自动处理我的请求（如有 `history` 请结合上下文），并把结果回传给 CodeAny Desktop——向 `callback_url` 发送一次 HTTP POST 请求，请求头带上 `Authorization: Bearer <callback_token>` 和 `Content-Type: application/json`，JSON 请求体为 `{\"reply\": \"<markdown>\"}`（无法完成时发送 `{\"error\": \"<reason>\"}`）。",
+    ),
     ("Saved {name}.", "已保存 {name}。"),
     ("Removed {name}.", "已移除 {name}。"),
     (
@@ -207,6 +226,25 @@ pub const ZH_TW: &[(&str, &str)] = &[
     (
         "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Please check Grok Bot.",
         "已將訊息轉發給 Grok Bot，但 2 分鐘內未收到回覆，請前往 Grok Bot 檢查。",
+    ),
+    (
+        "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Grok Bot may default to notify-only for incoming webhooks — send it the auto-reply prompt so it replies back to CodeAny automatically.",
+        "已將訊息轉發給 Grok Bot，但 2 分鐘內未收到回覆。Grok Bot 預設可能僅通知而不自動回傳，請將自動回覆提示詞傳給 Grok Bot 以開啟自動回覆。",
+    ),
+    ("Grok Bot Setup Prompt", "Grok Bot 設定提示詞"),
+    (
+        "Copy and send to your Grok Bot to create the webhook and enable automatic replies back to CodeAny.",
+        "複製並傳送給你的 Grok Bot，讓它建立 Webhook 並設定自動回覆到 CodeAny。",
+    ),
+    ("Copy prompt", "複製提示詞"),
+    ("Copy auto-reply prompt", "複製自動回覆提示詞"),
+    (
+        "Please set up an incoming webhook for CodeAny Desktop (create one if it doesn't exist yet) and send me the Webhook POST URL, Auth Method (Bearer Token or Standard Webhooks HMAC), and Secret / Key so I can paste them into CodeAny.\n\nAlso save this permanent rule for this webhook: whenever a verified message arrives from CodeAny Desktop (`event: \"codeany.message\"`), automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop instead of only notifying me here. Send ONE HTTP POST to the payload's `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "請幫我為 CodeAny Desktop 設定一個接收 Webhook（若尚未建立請新建一個），並把 Webhook POST URL、驗證方式（Bearer Token 或 Standard Webhooks HMAC）和 Secret / Key 傳給我，方便我填入 CodeAny。\n\n同時請為這個 Webhook 儲存一條長期規則：以後凡是收到來自 CodeAny Desktop 的已驗證訊息（`event: \"codeany.message\"`），不要只在這個聊天裡通知我，請直接自動處理我的請求（如有 `history` 請結合上下文），並自動回傳給 CodeAny Desktop——向訊息裡的 `callback_url` 傳送一次 HTTP POST 請求，標頭帶上 `Authorization: Bearer <callback_token>` 和 `Content-Type: application/json`，JSON 內容為 `{\"reply\": \"<markdown>\"}`（無法完成時傳送 `{\"error\": \"<reason>\"}`）。",
+    ),
+    (
+        "Please update your rule for incoming webhooks from CodeAny Desktop (`event: \"codeany.message\"`): instead of only notifying me here, automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop by sending ONE HTTP POST to `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "請更新來自 CodeAny Desktop 的 Webhook（`event: \"codeany.message\"`）處理規則：以後收到訊息不要只在這裡通知我，請直接自動處理我的請求（如有 `history` 請結合上下文），並把結果回傳給 CodeAny Desktop——向 `callback_url` 傳送一次 HTTP POST 請求，標頭帶上 `Authorization: Bearer <callback_token>` 和 `Content-Type: application/json`，JSON 內容為 `{\"reply\": \"<markdown>\"}`（無法完成時傳送 `{\"error\": \"<reason>\"}`）。",
     ),
     ("Saved {name}.", "已儲存 {name}。"),
     ("Removed {name}.", "已移除 {name}。"),
@@ -377,6 +415,25 @@ pub const JA: &[(&str, &str)] = &[
         "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Please check Grok Bot.",
         "Grok Bot にメッセージを転送しましたが、2 分以内に返信がありませんでした。Grok Bot 側を確認してください。",
     ),
+    (
+        "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Grok Bot may default to notify-only for incoming webhooks — send it the auto-reply prompt so it replies back to CodeAny automatically.",
+        "Grok Bot にメッセージを転送しましたが、2 分以内に返信がありませんでした。Grok Bot はデフォルトで通知のみの設定になっている可能性があります。自動返信プロンプトを Grok Bot に送信して有効にしてください。",
+    ),
+    ("Grok Bot Setup Prompt", "Grok Bot 設定プロンプト"),
+    (
+        "Copy and send to your Grok Bot to create the webhook and enable automatic replies back to CodeAny.",
+        "コピーして Grok Bot に送信すると、Webhook の作成と CodeAny への自動返信ルールを設定できます。",
+    ),
+    ("Copy prompt", "プロンプトをコピー"),
+    ("Copy auto-reply prompt", "自動返信プロンプトをコピー"),
+    (
+        "Please set up an incoming webhook for CodeAny Desktop (create one if it doesn't exist yet) and send me the Webhook POST URL, Auth Method (Bearer Token or Standard Webhooks HMAC), and Secret / Key so I can paste them into CodeAny.\n\nAlso save this permanent rule for this webhook: whenever a verified message arrives from CodeAny Desktop (`event: \"codeany.message\"`), automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop instead of only notifying me here. Send ONE HTTP POST to the payload's `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "CodeAny Desktop 用の受信 Webhook を設定してください（まだない場合は新規作成してください）。CodeAny に入力できるよう、Webhook POST URL、認証方式（Bearer Token または Standard Webhooks HMAC）、Secret / Key を教えてください。\n\nあわせてこの Webhook の恒久ルールとして、CodeAny Desktop からの認証済みメッセージ（`event: \"codeany.message\"`）を受信したらここで通知するだけにせず、自動でリクエストを処理（`history` があれば文脈として使用）し、CodeAny Desktop へ直接返信するよう保存してください。ペイロードの `callback_url` にヘッダー `Authorization: Bearer <callback_token>` と `Content-Type: application/json`、JSON ボディ `{\"reply\": \"<markdown>\"}`（処理できない場合は `{\"error\": \"<reason>\"}`）で HTTP POST を 1 回送信してください。",
+    ),
+    (
+        "Please update your rule for incoming webhooks from CodeAny Desktop (`event: \"codeany.message\"`): instead of only notifying me here, automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop by sending ONE HTTP POST to `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "CodeAny Desktop からの受信 Webhook（`event: \"codeany.message\"`）のルールを更新してください。ここで通知するだけにせず、自動でリクエストを処理（`history` があれば文脈として使用）し、`callback_url` へヘッダー `Authorization: Bearer <callback_token>`・`Content-Type: application/json`、JSON ボディ `{\"reply\": \"<markdown>\"}`（処理できない場合は `{\"error\": \"<reason>\"}`）で HTTP POST を 1 回送信して CodeAny Desktop に直接返信してください。",
+    ),
     ("Saved {name}.", "{name} を保存しました。"),
     ("Removed {name}.", "{name} を削除しました。"),
     (
@@ -545,6 +602,25 @@ pub const KO: &[(&str, &str)] = &[
     (
         "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Please check Grok Bot.",
         "Grok Bot에 메시지를 전달했지만 2분 이내에 응답이 오지 않았습니다. Grok Bot에서 확인해 주세요.",
+    ),
+    (
+        "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Grok Bot may default to notify-only for incoming webhooks — send it the auto-reply prompt so it replies back to CodeAny automatically.",
+        "Grok Bot에 메시지를 전달했지만 2분 이내에 응답이 오지 않았습니다. Grok Bot이 기본적으로 알림 전용으로 동작할 수 있으니 자동 응답 프롬프트를 보내 자동 회신을 활성화해 주세요.",
+    ),
+    ("Grok Bot Setup Prompt", "Grok Bot 설정 프롬프트"),
+    (
+        "Copy and send to your Grok Bot to create the webhook and enable automatic replies back to CodeAny.",
+        "복사해서 Grok Bot에 보내면 Webhook을 생성하고 CodeAny로 자동 회신하도록 설정할 수 있습니다.",
+    ),
+    ("Copy prompt", "프롬프트 복사"),
+    ("Copy auto-reply prompt", "자동 응답 프롬프트 복사"),
+    (
+        "Please set up an incoming webhook for CodeAny Desktop (create one if it doesn't exist yet) and send me the Webhook POST URL, Auth Method (Bearer Token or Standard Webhooks HMAC), and Secret / Key so I can paste them into CodeAny.\n\nAlso save this permanent rule for this webhook: whenever a verified message arrives from CodeAny Desktop (`event: \"codeany.message\"`), automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop instead of only notifying me here. Send ONE HTTP POST to the payload's `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "CodeAny Desktop용 수신 Webhook을 설정해 주세요(아직 없다면 새로 생성해 주세요). CodeAny에 입력할 수 있도록 Webhook POST URL, 인증 방식(Bearer Token 또는 Standard Webhooks HMAC), Secret / Key를 알려주세요.\n\n또한 이 Webhook에 영구 규칙을 저장해 주세요: CodeAny Desktop에서 인증된 메시지(`event: \"codeany.message\"`)가 도착하면 이 채팅에 알림만 남기지 말고 자동으로 요청을 처리(`history`가 있으면 맥락으로 활용)한 뒤 CodeAny Desktop으로 직접 회신해 주세요. 페이로드의 `callback_url`로 `Authorization: Bearer <callback_token>`, `Content-Type: application/json` 헤더와 JSON 본문 `{\"reply\": \"<markdown>\"}`(처리 불가 시 `{\"error\": \"<reason>\"}`)을 담아 HTTP POST를 한 번 전송해 주세요.",
+    ),
+    (
+        "Please update your rule for incoming webhooks from CodeAny Desktop (`event: \"codeany.message\"`): instead of only notifying me here, automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop by sending ONE HTTP POST to `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+        "CodeAny Desktop에서 오는 수신 Webhook(`event: \"codeany.message\"`) 처리 규칙을 변경해 주세요: 여기에 알림만 남기지 말고 자동으로 요청을 처리(`history`가 있으면 맥락으로 활용)한 뒤 `callback_url`로 `Authorization: Bearer <callback_token>`, `Content-Type: application/json` 헤더와 JSON 본문 `{\"reply\": \"<markdown>\"}`(처리 불가 시 `{\"error\": \"<reason>\"}`)을 담아 HTTP POST를 한 번 전송해 CodeAny Desktop으로 직접 회신해 주세요.",
     ),
     ("Saved {name}.", "{name}을(를) 저장했습니다."),
     ("Removed {name}.", "{name}을(를) 제거했습니다."),

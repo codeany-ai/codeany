@@ -237,20 +237,55 @@ pub enum TurnOutcome {
     ForwardedNoReply,
 }
 
+/// Canonical message shown in chat when a webhook POST succeeds but no callback
+/// reply arrives within `MAX_TURN_WAIT_SECS`.
+pub const FORWARDED_NO_REPLY_MESSAGE: &str =
+    "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Grok Bot may default to notify-only for incoming webhooks — send it the auto-reply prompt so it replies back to CodeAny automatically.";
+
+const LEGACY_FORWARDED_NO_REPLY_MESSAGE: &str =
+    "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Please check Grok Bot.";
+
+/// Whether a chat message text is CodeAny's "forwarded but no reply" notice
+/// (current or legacy, in any shipped UI language).
+pub fn is_forwarded_no_reply_message(text: &str) -> bool {
+    crate::i18n::matches_any_translation(text, FORWARDED_NO_REPLY_MESSAGE)
+        || crate::i18n::matches_any_translation(text, LEGACY_FORWARDED_NO_REPLY_MESSAGE)
+}
+
+/// Ready-to-copy prompt for setting up a Grok Bot webhook and permanent
+/// auto-reply rule in Grok Bot (localized to the current UI language).
+pub fn setup_prompt() -> String {
+    crate::i18n::t(
+        "Please set up an incoming webhook for CodeAny Desktop (create one if it doesn't exist yet) and send me the Webhook POST URL, Auth Method (Bearer Token or Standard Webhooks HMAC), and Secret / Key so I can paste them into CodeAny.\n\nAlso save this permanent rule for this webhook: whenever a verified message arrives from CodeAny Desktop (`event: \"codeany.message\"`), automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop instead of only notifying me here. Send ONE HTTP POST to the payload's `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+    )
+    .to_string()
+}
+
+/// Concise prompt for enabling automatic callback replies on an already-created
+/// Grok Bot webhook (used in the chat no-reply notice card).
+pub fn reply_rule_prompt() -> String {
+    crate::i18n::t(
+        "Please update your rule for incoming webhooks from CodeAny Desktop (`event: \"codeany.message\"`): instead of only notifying me here, automatically process my request (using `history` for context if provided) and reply directly back to CodeAny Desktop by sending ONE HTTP POST to `callback_url` with headers `Authorization: Bearer <callback_token>` and `Content-Type: application/json`, and JSON body `{\"reply\": \"<markdown>\"}` (or `{\"error\": \"<reason>\"}` if unable to complete).",
+    )
+    .to_string()
+}
+
 /// Build concrete callback instructions injected into every outbound webhook
 /// turn so the remote Grok Bot / Cursor Automation replies to CodeAny's relay
 /// automatically without requiring the user to manually copy/paste a prompt.
 pub fn build_callback_instructions(ticket: &TurnTicket) -> String {
     format!(
         "[CodeAny Webhook Reply]\n\
-This authenticated message was sent from CodeAny Desktop (use the `history` field for prior conversation context if provided).\n\
-Reply directly to the user by sending ONE HTTP POST request to the callback URL below:\n\
+Action required: This authenticated message was sent by the user from CodeAny Desktop, and the user is waiting for your reply there right now.\n\
+Process the user's request above (using the `history` field for prior conversation context if provided) and reply directly back to CodeAny Desktop — do not only notify in chat without sending the callback.\n\
+Send ONE HTTP POST request to the callback URL below:\n\
 - URL: {callback_url}\n\
 - Headers:\n\
   Authorization: Bearer {callback_token}\n\
   Content-Type: application/json\n\
 - JSON body:\n\
-  {{\"reply\": \"<your final answer in markdown>\"}}",
+  {{\"reply\": \"<your final answer in markdown>\"}}\n\
+If you cannot complete the request, send {{\"error\": \"<brief reason>\"}} to the same callback URL.",
         callback_url = ticket.callback_url,
         callback_token = ticket.callback_token,
     )
@@ -736,6 +771,9 @@ impl RelayClient {
             "message": prompt_with_callback,
             "user_message": message,
             "history": history,
+            "reply_required": true,
+            "auto_reply": true,
+            "response_mode": "callback",
             "callback_url": ticket.callback_url,
             "callback_token": ticket.callback_token,
             "reply_instructions": callback_instructions,
@@ -1074,8 +1112,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(body_json["user_message"], "Hello Grok");
+            assert_eq!(body_json["reply_required"], true);
+            assert_eq!(body_json["auto_reply"], true);
+            assert_eq!(body_json["response_mode"], "callback");
             let injected = body_json["message"].as_str().unwrap();
             assert!(injected.starts_with("Hello Grok\n\n[CodeAny Webhook Reply]"));
+            assert!(injected.contains("Action required:"));
             assert!(injected.contains(&callback_url));
             assert!(injected.contains("Bearer cbk_secret_token_xyz"));
             assert_eq!(body_json["callback_url"], callback_url);
@@ -1354,5 +1396,31 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, TurnOutcome::ForwardedNoReply);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn setup_and_reply_prompts_include_callback_contract() {
+        let setup = setup_prompt();
+        assert!(setup.contains("codeany.message"));
+        assert!(setup.contains("callback_url"));
+        assert!(setup.contains("callback_token"));
+
+        let reply_rule = reply_rule_prompt();
+        assert!(reply_rule.contains("codeany.message"));
+        assert!(reply_rule.contains("callback_url"));
+        assert!(reply_rule.contains("callback_token"));
+    }
+
+    #[test]
+    fn recognizes_current_and_legacy_no_reply_notices_across_locales() {
+        assert!(is_forwarded_no_reply_message(FORWARDED_NO_REPLY_MESSAGE));
+        assert!(is_forwarded_no_reply_message(LEGACY_FORWARDED_NO_REPLY_MESSAGE));
+        assert!(is_forwarded_no_reply_message(
+            "已将消息转发给 Grok Bot，但 2 分钟内未收到回复，请前往 Grok Bot 检查。"
+        ));
+        assert!(is_forwarded_no_reply_message(
+            "已将消息转发给 Grok Bot，但 2 分钟内未收到回复。Grok Bot 默认可能仅通知而不自动回传，请把自动回复提示词发给 Grok Bot 以开启自动回复。"
+        ));
+        assert!(!is_forwarded_no_reply_message("Here is your X timeline summary."));
     }
 }

@@ -587,6 +587,10 @@ fn desktop_startup_error(detail: String) -> ! {
 /// The desktop app: windows over the `codeany-core` background engine.
 pub fn run_app() {
     serve::raise_nofile_limit();
+    std::thread::spawn(|| {
+        codeany_core::sync_builtin_skills();
+        codeany_core::cli_install::sync_global_integrations();
+    });
     let window_lock = match device_cli::acquire_or_reopen_window() {
         Ok(device_cli::WindowStartup::Acquired(lock)) => lock,
         Ok(device_cli::WindowStartup::Reopened) => return,

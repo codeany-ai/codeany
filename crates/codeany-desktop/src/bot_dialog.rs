@@ -28,8 +28,8 @@ pub const BOT_WIDTH: f32 = 440.;
 pub enum BotDialogEvent {
     Save(BotProfile),
     ToggleFavorite { agent: String, model: String },
-    OpenAgentSettings,
-    SignIn(String),
+    OpenAgentSettings(Option<String>),
+    SignIn { machine: Option<String>, command: Option<String> },
     Cancel,
 }
 
@@ -226,13 +226,16 @@ impl BotDialog {
             ModelPickerEvent::ToggleFavorite { agent, model } => {
                 cx.emit(BotDialogEvent::ToggleFavorite { agent: agent.clone(), model: model.clone() });
             }
-            ModelPickerEvent::OpenAgentSettings => {
+            ModelPickerEvent::OpenAgentSettings(machine) => {
                 self.picker_open = false;
-                cx.emit(BotDialogEvent::OpenAgentSettings);
+                cx.emit(BotDialogEvent::OpenAgentSettings(machine.clone()));
             }
-            ModelPickerEvent::SignIn { command } => {
+            ModelPickerEvent::SignIn { machine, command } => {
                 self.picker_open = false;
-                cx.emit(BotDialogEvent::SignIn(command.clone()));
+                cx.emit(BotDialogEvent::SignIn {
+                    machine: machine.clone(),
+                    command: command.clone(),
+                });
             }
         }
         cx.notify();
@@ -324,7 +327,9 @@ impl BotDialog {
                 .when(clickable, |this| {
                     this.cursor_pointer()
                         .hover(|this| this.bg(theme.list_hover))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BotDialogEvent::OpenAgentSettings)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.emit(BotDialogEvent::OpenAgentSettings(this.machine.clone()));
+                        }))
                 })
                 .into_any_element();
         }

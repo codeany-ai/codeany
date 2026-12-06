@@ -2,7 +2,7 @@
 //! version, devices, built-in skills, and local capabilities.
 
 use anyhow::Result;
-use codeany_core::{device_cli::desktop_call, paths};
+use codeany_core::{agl_bridge, cli_install, device_cli::desktop_call, paths};
 use serde_json::{Value, json};
 
 pub fn is_command(arg: &str) -> bool {
@@ -38,15 +38,24 @@ pub fn collect(doctor: bool) -> Result<Value> {
     };
     let skills_dir = paths::home().join("skills").join(codeany_skills::SKILL_NAME);
     let skills_synced = skills_dir.join("SKILL.md").is_file();
+    let linked_skills = codeany_skills::linked_dirs(
+        &skills_dir,
+        &paths::user_home(),
+        &agl_bridge::user_skill_home_overrides(),
+    );
+    let cli_status = cli_install::status();
 
     let mut report = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "home": paths::home(),
         "service_running": running,
         "service": hello.as_ref().ok().cloned().unwrap_or(Value::Null),
+        "cli": cli_status,
         "skills": {
             "dir": skills_dir,
             "synced": skills_synced,
+            "linked": linked_skills,
+            "auto_disabled": cli_install::is_skills_auto_disabled(),
             "topics": codeany_skills::topics(),
         },
         "devices_state": device_state.unwrap_or(Value::Null),
@@ -84,14 +93,31 @@ fn print_human(report: &Value, doctor: bool) {
     } else {
         println!("  service: stopped (run `codeany serve` or open CodeAny)");
     }
+    let cli_in_path = report["cli"]["in_path"].as_bool().unwrap_or(false);
+    let cli_links = report["cli"]["installed"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
     println!(
-        "  skills:  {} ({})",
+        "  cli:     {} ({} link{})",
+        if cli_in_path { "on PATH" } else { "not on PATH (run `codeany cli install`)" },
+        cli_links,
+        if cli_links == 1 { "" } else { "s" }
+    );
+    let linked_count = report["skills"]["linked"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    println!(
+        "  skills:  {} ({}, {} agent dir{} linked)",
         if report["skills"]["synced"].as_bool().unwrap_or(false) {
             "synced"
         } else {
             "not synced yet (run `codeany skills sync`)"
         },
-        report["skills"]["dir"].as_str().unwrap_or("")
+        report["skills"]["dir"].as_str().unwrap_or(""),
+        linked_count,
+        if linked_count == 1 { "" } else { "s" }
     );
     if doctor {
         if let Some(agents) = report["ready_agents"].as_array() {

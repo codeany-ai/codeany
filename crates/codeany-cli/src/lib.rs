@@ -2,6 +2,7 @@
 
 pub mod agents_cli;
 pub mod browser_cli;
+pub mod cli_cmd;
 pub mod computer_cli;
 pub mod connector_cli;
 pub mod fs_cli;
@@ -67,6 +68,9 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     }
     if skills_cmd::is_command(first) {
         return Some(skills_cmd::run(args));
+    }
+    if cli_cmd::is_command(first) {
+        return Some(cli_cmd::run(args));
     }
     if first == "service" {
         return Some(codeany_core::service::run(args));

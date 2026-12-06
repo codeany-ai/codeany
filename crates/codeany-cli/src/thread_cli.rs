@@ -68,7 +68,8 @@ pub const USAGE: &str = "usage:
   codeany ssh [list|add|test|remove|share]         manage SSH servers
   codeany device [state|list|rename|revoke|unpair|measure]
   codeany devices | send | fetch | pair | invite | requests | accept
-  codeany skills [list|show|sync|link]             inspect or link built-in CodeAny skills
+  codeany skills [list|show|sync|link|unlink]      inspect or link built-in CodeAny skills
+  codeany cli [status|install|uninstall]           register or inspect global `codeany` on PATH
   codeany mcp [--domains ...]                      export CodeAny capabilities as MCP tools
   codeany serve | service | login | link | update  server lifecycle & account
 every command takes --device <name>: run it on that device instead of this one";

@@ -133,11 +133,20 @@ pub struct TerminalView {
     _events_task: Task<()>,
 }
 
-/// A command line for this device's shell (PowerShell on Windows, `sh`
-/// elsewhere) that starts `program` with `args`, and `env` set for it alone.
-pub(crate) fn shell_command(program: &str, args: &[&str], env: &[(String, String)]) -> String {
+/// A command line for `machine`'s shell (PowerShell on Windows, `sh` elsewhere)
+/// that starts `program` with `args`, and `env` set for it alone.
+pub(crate) fn shell_command_for(
+    machine: Option<&str>,
+    program: &str,
+    args: &[&str],
+    env: &[(String, String)],
+) -> String {
+    let is_windows = match machine {
+        None => cfg!(windows),
+        Some(_) => program.contains('\\') || program.as_bytes().get(1) == Some(&b':'),
+    };
     let quote = |s: &str| {
-        if cfg!(windows) {
+        if is_windows {
             format!("'{}'", s.replace('\'', "''"))
         } else {
             format!("'{}'", s.replace('\'', r"'\''"))
@@ -145,13 +154,13 @@ pub(crate) fn shell_command(program: &str, args: &[&str], env: &[(String, String
     };
     let mut line = String::new();
     for (name, value) in env {
-        if cfg!(windows) {
+        if is_windows {
             line.push_str(&format!("$env:{name}={}; ", quote(value)));
         } else {
             line.push_str(&format!("{name}={} ", quote(value)));
         }
     }
-    if cfg!(windows) {
+    if is_windows {
         line.push_str("& ");
     }
     line.push_str(&quote(program));
@@ -195,6 +204,52 @@ impl TerminalView {
         #[cfg(not(windows))]
         let shell = tty::Shell::new("/bin/sh".into(), vec!["-c".into(), command]);
         Self::local(Some(crate::paths::home()), Some(shell), Vec::new(), cx)
+    }
+
+    /// Run a one-shot install/update/uninstall command on `machine` (`None` = this device),
+    /// emitting [`TerminalExited`] with the command's exit status when it finishes.
+    pub(crate) fn installer_on(
+        machine: Option<String>,
+        command: String,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        let Some(machine) = machine else {
+            return Self::installer(command, cx);
+        };
+        if let Some((program, args, env)) = crate::ssh::shell_with_command(&machine, &command, false) {
+            return Self::local_with_machine(
+                Some(machine),
+                None,
+                Some(tty::Shell::new(program, args)),
+                env,
+                cx,
+            );
+        }
+        Ok(Self::remote_with_command(machine, None, None, None, Some((command, false)), cx))
+    }
+
+    /// Open an interactive shell on `machine`, optionally running `command` immediately
+    /// while keeping the shell open for follow-up commands.
+    pub(crate) fn remote_interactive(
+        machine: String,
+        command: Option<String>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        if let Some(cmd) = command.as_deref() {
+            if let Some((program, args, env)) = crate::ssh::shell_with_command(&machine, cmd, true) {
+                if let Ok(view) = Self::local_with_machine(
+                    Some(machine.clone()),
+                    None,
+                    Some(tty::Shell::new(program, args)),
+                    env,
+                    cx,
+                ) {
+                    return view;
+                }
+            }
+            return Self::remote_with_command(machine, None, None, None, Some((cmd.to_string(), true)), cx);
+        }
+        Self::remote(machine, None, None, None, cx)
     }
 
     fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, extra_env: Vec<(String, String)>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
@@ -265,6 +320,17 @@ impl TerminalView {
                 return view;
             }
         }
+        Self::remote_with_command(machine, cwd, bot, thread, None, cx)
+    }
+
+    fn remote_with_command(
+        machine: String,
+        cwd: Option<PathBuf>,
+        bot: Option<String>,
+        thread: Option<u64>,
+        command: Option<(String, bool)>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -272,6 +338,7 @@ impl TerminalView {
             cell_height: line_height(cx.theme().font_size),
         };
         let (tx, rx) = mpsc::unbounded();
+        let (exit_tx, exit_rx) = mpsc::unbounded();
         let listener = Listener(tx);
         let config = term::Config {
             scrolling_history: 10_000,
@@ -297,12 +364,14 @@ impl TerminalView {
             device,
             resolve_cwd,
             bot,
+            command,
             size,
             term.clone(),
             listener,
+            Some(exit_tx),
             from_view,
         ));
-        Self::build(term, Link::Remote(to_remote), view_machine, size, rx, cx)
+        Self::build_with_channels(term, Link::Remote(to_remote), view_machine, size, rx, None, Some(exit_rx), cx)
     }
 
     /// Attach to (or create) a persistent multiplexer session on this device
@@ -372,11 +441,39 @@ impl TerminalView {
         link: Link,
         machine: Option<String>,
         size: TermSize,
-        mut rx: mpsc::UnboundedReceiver<TermEvent>,
+        rx: mpsc::UnboundedReceiver<TermEvent>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
         cx: &mut App,
     ) -> Entity<Self> {
+        Self::build_with_channels(term, link, machine, size, rx, meta_rx, None, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_channels(
+        term: Arc<FairMutex<Term<Listener>>>,
+        link: Link,
+        machine: Option<String>,
+        size: TermSize,
+        mut rx: mpsc::UnboundedReceiver<TermEvent>,
+        meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
+        remote_exit_rx: Option<mpsc::UnboundedReceiver<Option<bool>>>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         cx.new(|cx| {
+            if let Some(mut remote_exit_rx) = remote_exit_rx {
+                cx.spawn(async move |this, cx| {
+                    if let Some(success) = remote_exit_rx.next().await {
+                        let _ = this.update(cx, |this: &mut Self, cx| {
+                            if !this.exited {
+                                this.exited = true;
+                                cx.emit(TerminalExited { success });
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
             if let Some(mut meta_rx) = meta_rx {
                 cx.spawn(async move |this, cx| {
                     while let Some(mut meta) = meta_rx.next().await {
@@ -1070,14 +1167,17 @@ impl Drop for TerminalView {
 /// Carry a shell on the device `connect` reaches to `term`: its output in,
 /// keys and sizes out, until either side ends.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn run_remote(
     connect: impl Future<Output = anyhow::Result<crate::remote::Ws>>,
     device: String,
     resolve_cwd: impl Future<Output = anyhow::Result<Option<PathBuf>>>,
     bot: Option<String>,
+    command: Option<(String, bool)>,
     size: TermSize,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
+    remote_exit: Option<mpsc::UnboundedSender<Option<bool>>>,
     mut from_view: tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
 ) {
     use crate::i18n::{t, tf};
@@ -1101,24 +1201,37 @@ async fn run_remote(
         }
         text.replace('\n', "\r\n").replace("\r\r\n", "\r\n")
     };
+    let emit_exit = |success: Option<bool>| {
+        if let Some(tx) = &remote_exit {
+            let _ = tx.unbounded_send(success);
+        } else {
+            listener.send_event(TermEvent::Exit);
+        }
+    };
 
+    let one_shot_cmd = command.as_ref().filter(|(_, keep_open)| !*keep_open).map(|(c, _)| c.clone());
     let opened = async {
         let cwd = resolve_cwd.await?;
         let ws = connect.await?;
         let (mut sink, mut stream) = ws.split();
-        let open = json!({ "open": { "cwd": cwd, "bot": bot, "cols": size.columns, "rows": size.lines } });
+        let mut open_obj = json!({ "cwd": cwd, "bot": bot, "cols": size.columns, "rows": size.lines });
+        if let Some(cmd) = &one_shot_cmd {
+            open_obj["command"] = json!(cmd);
+        }
+        let open = json!({ "open": open_obj });
         sink.send(Message::Text(open.to_string().into())).await?;
         anyhow::Ok((sink, stream.next().await, stream))
     };
-    let (mut sink, mut stream) = match tokio::time::timeout(std::time::Duration::from_secs(20), opened).await {
+    let (mut sink, mut stream, server_ran_command) = match tokio::time::timeout(std::time::Duration::from_secs(20), opened).await {
         Ok(Ok((sink, Some(Ok(Message::Text(reply))), stream))) => {
             let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
             if let Some(err) = reply["error"].as_str() {
                 print(&term, refused(err.to_string()).as_bytes());
-                listener.send_event(TermEvent::Exit);
+                emit_exit(Some(false));
                 return;
             }
-            (sink, stream)
+            let ran = reply["command"].as_bool().unwrap_or(false);
+            (sink, stream, ran)
         }
         other => {
             let err = match other {
@@ -1127,17 +1240,33 @@ async fn run_remote(
                 Ok(Ok(_)) => t("the connection closed").to_string(),
             };
             print(&term, refused(err).as_bytes());
-            listener.send_event(TermEvent::Exit);
+            emit_exit(Some(false));
             return;
         }
     };
 
+    if let Some((cmd, keep_open)) = command {
+        if keep_open {
+            let _ = sink.send(Message::Binary(format!("{cmd}\r").into_bytes().into())).await;
+        } else if !server_ran_command {
+            // Older remote `pty_host` ignored `open.command` and opened a login shell:
+            // run the command in that shell and exit with its status.
+            let _ = sink.send(Message::Binary(format!("{cmd}; exit $?\r").into_bytes().into())).await;
+        }
+    }
+
+    let mut exit_success: Option<bool> = None;
     loop {
         tokio::select! {
             message = stream.next() => match message {
                 Some(Ok(Message::Binary(bytes))) => print(&term, &bytes),
-                // `{"exit":true}`: the shell ended.
-                Some(Ok(Message::Text(_))) | Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                // `{"exit":true,"success":...}`: the shell or command ended.
+                Some(Ok(Message::Text(text))) => {
+                    let msg: Value = serde_json::from_str(&text).unwrap_or_default();
+                    exit_success = msg["success"].as_bool();
+                    break;
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
             message = from_view.recv() => {
@@ -1158,7 +1287,7 @@ async fn run_remote(
             }
         }
     }
-    listener.send_event(TermEvent::Exit);
+    emit_exit(exit_success);
 }
 
 /// Attach to a persistent multiplexer session on `codeany.pty`, replaying its
@@ -1814,9 +1943,11 @@ mod remote_tests {
             "mini".into(),
             std::future::ready(Ok(Some(cwd.clone()))),
             None,
+            None,
             size,
             term.clone(),
             listener,
+            None,
             from_view,
         ));
 
@@ -1849,9 +1980,11 @@ mod remote_tests {
             "mini".into(),
             std::future::ready(Ok(None)),
             None,
+            None,
             size,
             term.clone(),
             listener,
+            None,
             from_view,
         )
         .await;
@@ -1874,7 +2007,7 @@ mod shell_command_tests {
     use gpui_kit::{Keystroke, Modifiers};
 
     use super::{
-        format_pasted_paths, keystroke_to_bytes, shell_command, utf16_to_utf8_offset,
+        format_pasted_paths, keystroke_to_bytes, shell_command_for, utf16_to_utf8_offset,
         utf8_to_utf16_offset,
     };
 
@@ -1882,8 +2015,11 @@ mod shell_command_tests {
     #[test]
     fn quotes_the_program_and_sets_env() {
         let env = vec![("API_KEY".to_string(), "it's".to_string())];
-        assert_eq!(shell_command("/opt/my agent/codex", &["login"], &env), r"API_KEY='it'\''s' '/opt/my agent/codex' login");
-        assert_eq!(shell_command("/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
+        assert_eq!(
+            shell_command_for(None, "/opt/my agent/codex", &["login"], &env),
+            r"API_KEY='it'\''s' '/opt/my agent/codex' login"
+        );
+        assert_eq!(shell_command_for(None, "/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
     }
 
     #[test]
@@ -1942,5 +2078,24 @@ mod shell_command_tests {
             format_pasted_paths(&spaced),
             r"/Users/idoubi/Desktop/My\ Screen\ \(1\).png /tmp/a.jpg "
         );
+    }
+
+    #[test]
+    fn shell_command_for_quotes_posix_and_windows_remote_paths() {
+        let posix = shell_command_for(
+            Some("mini"),
+            "/usr/local/bin/kiro-cli",
+            &["login"],
+            &[("FOO".into(), "a'b".into())],
+        );
+        assert_eq!(posix, r#"FOO='a'\''b' '/usr/local/bin/kiro-cli' login"#);
+
+        let win = shell_command_for(
+            Some("winbox"),
+            r"C:\Users\u\AppData\Roaming\npm\codex.cmd",
+            &["login"],
+            &[("FOO".into(), "bar".into())],
+        );
+        assert_eq!(win, r"$env:FOO='bar'; & 'C:\Users\u\AppData\Roaming\npm\codex.cmd' login");
     }
 }

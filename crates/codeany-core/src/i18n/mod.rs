@@ -225,6 +225,18 @@ pub fn tf(text: &'static str, args: &[(&str, String)]) -> String {
     out
 }
 
+/// Whether `text` matches `key` in English or any shipped language's translation.
+pub fn matches_any_translation(text: &str, key: &'static str) -> bool {
+    let trimmed = text.trim();
+    if trimmed == key {
+        return true;
+    }
+    Language::ALL
+        .iter()
+        .filter(|l| **l != Language::En)
+        .any(|l| l.table().get(key).copied() == Some(trimmed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -306,16 +306,25 @@ impl SurfaceHost {
         if same == 0 { name.into() } else { format!("{name} {}", same + 1).into() }
     }
 
-    /// Run `command` on this device in a new terminal, named after the
-    /// program it starts.
-    pub fn run_in_terminal(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let title = surfaces::command_title(command).into();
-        let Some(ix) = self.open_another("terminal", Some(title), window, cx) else { return false };
-        if self.open[ix].surface.run_command(command, window, cx) {
-            return true;
-        }
-        self.close(ix, window, cx);
-        false
+    /// Open a terminal on `machine` (`None` = this device), optionally running
+    /// `command` immediately, independent of whichever device the active workspace shows.
+    pub fn run_in_terminal(
+        &mut self,
+        machine: Option<String>,
+        command: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let base_title = command
+            .map(surfaces::command_title)
+            .unwrap_or_else(|| t("Terminal").to_string());
+        let title: SharedString = match machine.as_deref() {
+            Some(m) => format!("{} · {}", crate::remote::name_of(m), base_title).into(),
+            None => base_title.into(),
+        };
+        let surface = cx.new(|cx| surfaces::TerminalSurface::for_command(machine, command, cx));
+        self.show_terminal_session(title, surface, window, cx);
+        true
     }
 
     pub(crate) fn show_terminal_session(
@@ -360,6 +369,38 @@ impl SurfaceHost {
             surfaces::PreviewSurface::new(machine, path, host, window, cx)
         }));
         self.open.push(OpenSurface { extension, surface, title: None, preview });
+        self.visible = true;
+        self.activate(self.open.len() - 1, window, cx);
+    }
+
+    /// Open `dir` in the right-hand Files surface (revealing it inside the
+    /// active workspace tree when possible, or rooting the tree at `dir`).
+    pub fn open_directory(
+        &mut self,
+        machine: Option<String>,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.extension_allowed("files") {
+            return;
+        }
+        if let Some(ix) = self.index_of("files") {
+            self.visible = true;
+            self.activate(ix, window, cx);
+            self.open[ix].surface.open_directory(machine, &dir, window, cx);
+            return;
+        }
+        let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "files").cloned() else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        let host = Host::new(move |request, window, cx| {
+            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+        });
+        let surface = extension.build(&self.ctx, host, window, cx);
+        surface.open_directory(machine, &dir, window, cx);
+        self.open.push(OpenSurface { extension, surface, title: None, preview: None });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
     }

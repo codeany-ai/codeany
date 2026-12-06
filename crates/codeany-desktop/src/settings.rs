@@ -178,6 +178,7 @@ impl Section {
 
 /// The agent settings being edited.
 struct AgentEditor {
+    device: Option<String>,
     id: String,
     source: Option<String>,
     new_protocol: Option<agl::agents::Protocol>,
@@ -192,6 +193,10 @@ struct AgentEditor {
     /// Whether that executable was chosen here, not found on the PATH.
     custom_command: bool,
     original_env: Vec<(String, String)>,
+    original_args: Vec<String>,
+    editable: bool,
+    builtin: bool,
+    loading: bool,
     icon: IconChoice,
     error: Option<String>,
     saving: bool,
@@ -252,6 +257,7 @@ enum AgentOperationKind {
 /// An install, update or uninstall command from agl, running in a terminal
 /// under the agent's row.
 struct AgentOperation {
+    device: Option<String>,
     agent: String,
     kind: AgentOperationKind,
     command: String,
@@ -537,7 +543,11 @@ impl Settings {
             }))
     }
 
-    pub(crate) fn show_agents(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_agents_for(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if self.agent_device != machine {
+            self.agent_device = machine;
+            self.reset_agent_state();
+        }
         self.select_section(Section::Agents, cx);
     }
 
@@ -545,13 +555,26 @@ impl Settings {
         self.select_section(Section::Workspaces, cx);
     }
 
-    pub(crate) fn show_cloud_agents(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_cloud_agents_for(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
         self.connany.tab = integrations_pane::IntegrationTab::CloudAgents;
+        if self.integration_device != machine {
+            self.integration_device = machine;
+            self.reset_integration_state();
+        }
         self.select_section(Section::Integrations, cx);
     }
 
     pub(crate) fn show_grok_bots(&mut self, cx: &mut Context<Self>) {
         self.connany.tab = integrations_pane::IntegrationTab::GrokBot;
+        self.select_section(Section::Integrations, cx);
+    }
+
+    pub(crate) fn show_grok_bots_for(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        self.connany.tab = integrations_pane::IntegrationTab::GrokBot;
+        if self.integration_device != machine {
+            self.integration_device = machine;
+            self.reset_integration_state();
+        }
         self.select_section(Section::Integrations, cx);
     }
 
@@ -561,6 +584,24 @@ impl Settings {
             self.automation.reset_for_device();
         }
         self.select_section(Section::Automation, cx);
+    }
+
+    fn reset_agent_state(&mut self) {
+        self.agent_editor = None;
+        self.agent_tests.clear();
+        self.agent_operation = None;
+        self.agent_updates = AgentUpdates::Unchecked;
+        self.agent_uninstall = None;
+    }
+
+    fn reset_integration_state(&mut self) {
+        let tab = self.connany.tab;
+        self.connany = integrations_pane::ConnanyState {
+            tab,
+            ..Default::default()
+        };
+        self.fastclaw.reset_for_device();
+        self.grok_bot.reset_for_device();
     }
 
     pub(crate) fn show_cloud_account(&mut self, cx: &mut Context<Self>) {
@@ -603,7 +644,13 @@ impl Settings {
     }
 
     pub(crate) fn reset_device_filters(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
-        self.agent_device = machine.clone();
+        if self.agent_editor.is_none()
+            && self.agent_operation.as_ref().is_none_or(|op| op.finished)
+            && self.agent_device != machine
+        {
+            self.agent_device = machine.clone();
+            self.reset_agent_state();
+        }
         if self.workspace_editor.is_none() {
             self.workspace_device = machine.clone();
         }
@@ -612,9 +659,7 @@ impl Settings {
         }
         if self.integration_device != machine {
             self.integration_device = machine.clone();
-            self.connany.overview = None;
-            self.fastclaw.reset_for_device();
-            self.grok_bot.reset_for_device();
+            self.reset_integration_state();
         }
         if self.automation_device != machine {
             self.automation_device = machine;
@@ -651,9 +696,15 @@ impl Settings {
                         }
                     }
                 }
-                // Only the devices online now, as for agents: a workspace
-                // added through another route to one shows under it.
-                DeviceFilter::Workspaces | DeviceFilter::Agents | DeviceFilter::Integrations | DeviceFilter::Automation => {}
+                DeviceFilter::Workspaces => {
+                    for w in panel.workspaces() {
+                        if let Some(id) = w.device {
+                            let name = panel.machine_name(&id, w.device_name.as_deref());
+                            add(id, name);
+                        }
+                    }
+                }
+                DeviceFilter::Agents | DeviceFilter::Integrations | DeviceFilter::Automation => {}
             }
             if let Some(id) = &selected
                 && !devices.iter().any(|(device, _)| device == id)
@@ -681,7 +732,16 @@ impl Settings {
                 .disabled(match filter {
                     DeviceFilter::Tasks => self.task_editor.is_some(),
                     DeviceFilter::Workspaces => self.workspace_editor.is_some(),
-                    DeviceFilter::Agents | DeviceFilter::Integrations | DeviceFilter::Automation => false,
+                    DeviceFilter::Agents => {
+                        self.agent_editor.is_some()
+                            || self.agent_operation.as_ref().is_some_and(|op| !op.finished)
+                    }
+                    DeviceFilter::Integrations => {
+                        self.fastclaw.saving
+                            || self.grok_bot.saving
+                            || self.connany.connecting.is_some()
+                    }
+                    DeviceFilter::Automation => self.automation.busy,
                 })
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, (choice, name)| {
@@ -705,7 +765,12 @@ impl Settings {
                                         this.workspace_delete = None;
                                         this.workspace_error = None;
                                     }
-                                    DeviceFilter::Agents => this.agent_device = choice.clone(),
+                                    DeviceFilter::Agents => {
+                                        if this.agent_device != choice {
+                                            this.agent_device = choice.clone();
+                                            this.reset_agent_state();
+                                        }
+                                    }
                                     DeviceFilter::Integrations => {
                                         if this.integration_device != choice {
                                             this.integration_device = choice.clone();
@@ -1412,18 +1477,30 @@ impl Settings {
     }
 
     fn open_agent_editor(&mut self, agent: &str, name: &str, detected: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        // The executable in use: the one chosen here, else the one found.
-        let custom = crate::agl_bridge::agent_command(agent);
-        let custom_command = custom.is_some();
-        let command = custom.or_else(|| detected.clone()).unwrap_or_default();
-        let env = crate::agl_bridge::agent_env(agent);
-        let env_text = env_text(&env);
-        let args = self
-            .agent_panel
-            .upgrade()
-            .map(|panel| panel.read(cx).agent_args(agent).join("\n"))
-            .unwrap_or_default();
+        let device = self.agent_device.clone();
         let placeholder = "/path/to/agent".to_string();
+        let (command, custom_command, env, args_vec, editable, builtin, loading) = if device.is_none() {
+            // The executable in use: the one chosen here, else the one found.
+            let custom = crate::agl_bridge::agent_command(agent);
+            let custom_command = custom.is_some();
+            let command = custom.or_else(|| detected.clone()).unwrap_or_default();
+            let env = crate::agl_bridge::agent_env(agent);
+            let args_vec = self
+                .agent_panel
+                .upgrade()
+                .map(|panel| panel.read(cx).agent_args(agent))
+                .unwrap_or_default();
+            let editable = crate::agl_bridge::agent_command_editable(agent);
+            let builtin = crate::agl_bridge::builtin_agent_ids().contains(agent);
+            (command, custom_command, env, args_vec, editable, builtin, false)
+        } else {
+            let command = detected.clone().unwrap_or_default();
+            let editable = crate::agl_bridge::agent_command_editable(agent);
+            let builtin = crate::agl_bridge::builtin_agent_ids().contains(agent);
+            (command, false, Vec::new(), Vec::new(), editable, builtin, true)
+        };
+        let env_text_str = env_text(&env);
+        let args_text = args_vec.join("\n");
         let path = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(placeholder);
             input.set_value(command.clone(), window, cx);
@@ -1431,12 +1508,12 @@ impl Settings {
         });
         let args_input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx).auto_grow(3, 8).placeholder("--flag\nvalue");
-            input.set_value(args.clone(), window, cx);
+            input.set_value(args_text, window, cx);
             input
         });
         let env_input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx).auto_grow(3, 8).placeholder("ANTHROPIC_BASE_URL=https://…\nMY_API_KEY");
-            input.set_value(env_text, window, cx);
+            input.set_value(env_text_str, window, cx);
             input
         });
         let name_input = cx.new(|cx| {
@@ -1445,6 +1522,7 @@ impl Settings {
             input
         });
         self.agent_editor = Some(AgentEditor {
+            device: device.clone(),
             id: agent.to_string(),
             source: None,
             new_protocol: None,
@@ -1456,21 +1534,92 @@ impl Settings {
             original_command: command,
             custom_command,
             original_env: env,
+            original_args: args_vec,
+            editable,
+            builtin,
+            loading,
+            icon: IconChoice::Keep,
+            error: None,
+            saving: false,
+            confirm_delete: false,
+        });
+        if loading {
+            let agent_id = agent.to_string();
+            let fetch_device = device.clone();
+            let detected_fallback = detected;
+            let load = crate::agl_bridge::agent_config_on(fetch_device.clone(), agent_id.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                let result = load.await;
+                this.update_in(cx, |this, window, cx| {
+                    let Some(editor) = &mut this.agent_editor else { return };
+                    if editor.id != agent_id || editor.device != fetch_device || editor.is_draft() {
+                        return;
+                    }
+                    editor.loading = false;
+                    match result {
+                        Ok(cfg) => {
+                            let cmd = cfg.command.or(detected_fallback).unwrap_or_default();
+                            editor.custom_command = cfg.custom_command;
+                            editor.original_command = cmd.clone();
+                            editor.original_env = cfg.env.clone();
+                            editor.original_args = cfg.args.clone();
+                            editor.editable = cfg.editable;
+                            editor.builtin = cfg.builtin;
+                            let args_str = cfg.args.join("\n");
+                            let env_str = env_text(&cfg.env);
+                            editor.path.update(cx, |input, cx| input.set_value(cmd, window, cx));
+                            editor.args.update(cx, |input, cx| input.set_value(args_str, window, cx));
+                            editor.env.update(cx, |input, cx| input.set_value(env_str, window, cx));
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            editor.error = Some(if msg.contains("unknown method") || msg.contains("unknown service") {
+                                t("Update CodeAny on that device to edit its agents.").to_string()
+                            } else {
+                                msg
+                            });
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = crate::ids::new(crate::ids::AGENT);
+        let device = self.agent_device.clone();
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/agent".to_string()));
+        let args = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8).placeholder("--flag\nvalue"));
+        let env = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8).placeholder("ANTHROPIC_BASE_URL=https://…\nMY_API_KEY"));
+        let name = cx.new(|cx| InputState::new(window, cx));
+        name.update(cx, |input, cx| input.focus(window, cx));
+        self.agent_editor = Some(AgentEditor {
+            device,
+            id,
+            source: None,
+            new_protocol: Some(agl::agents::Protocol::Acp),
+            name,
+            original_name: String::new(),
+            path,
+            args,
+            env,
+            original_command: String::new(),
+            custom_command: false,
+            original_env: Vec::new(),
+            original_args: Vec::new(),
+            editable: true,
+            builtin: false,
+            loading: false,
             icon: IconChoice::Keep,
             error: None,
             saving: false,
             confirm_delete: false,
         });
         cx.notify();
-    }
-
-    fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = crate::ids::new(crate::ids::AGENT);
-        self.open_agent_editor(&id, "", None, window, cx);
-        if let Some(editor) = &mut self.agent_editor {
-            editor.new_protocol = Some(agl::agents::Protocol::Acp);
-            editor.name.update(cx, |input, cx| input.focus(window, cx));
-        }
     }
 
     fn duplicate_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1528,6 +1677,10 @@ impl Settings {
     /// then detected again, so the list shows the executable in use.
     fn save_agent(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &mut self.agent_editor else { return };
+        if editor.loading || editor.saving {
+            return;
+        }
+        let device = editor.device.clone();
         let id = editor.id.clone();
         let source = editor.source.clone();
         let new_protocol = editor.new_protocol;
@@ -1570,9 +1723,12 @@ impl Settings {
             cx.notify();
             return;
         }
+        let created = source.is_some() || new_protocol.is_some();
         let command_changed = command != editor.original_command;
         let env_changed = env != editor.original_env;
-        if new_protocol.is_none() && source.is_none() && !command_changed && !env_changed && name == editor.original_name {
+        let args_changed = args != editor.original_args;
+        let launch_changed = created || command_changed || env_changed || name != editor.original_name;
+        if device.is_none() && !launch_changed {
             if let Some(panel) = self.agent_panel.upgrade() {
                 panel.update(cx, |panel, cx| panel.set_agent_args(&id, args, cx));
             }
@@ -1582,12 +1738,28 @@ impl Settings {
             cx.notify();
             return;
         }
+        if device.is_some() && !launch_changed && !args_changed {
+            self.agent_editor = None;
+            self.agent_tests.remove(&id);
+            cx.refresh_windows();
+            cx.notify();
+            return;
+        }
         editor.saving = true;
         editor.error = None;
         // An executable found on the PATH and left alone stays looked up.
-        let created = source.is_some() || new_protocol.is_some();
         let command = (created || command_changed || editor.custom_command).then_some(command);
-        let save = crate::agl_bridge::set_agent_launch(id.clone(), source, new_protocol, name, command, env);
+        let save = crate::agl_bridge::set_agent_launch_on(
+            device.clone(),
+            id.clone(),
+            source,
+            new_protocol,
+            name,
+            command,
+            env,
+            args.clone(),
+            launch_changed,
+        );
         cx.spawn(async move |this, cx| {
             let result = save.await;
             this.update(cx, |this, cx| {
@@ -1597,18 +1769,28 @@ impl Settings {
                         this.agent_tests.remove(&id);
                         if let Some(panel) = this.agent_panel.upgrade() {
                             panel.update(cx, |panel, cx| {
-                                panel.set_agent_args(&id, args, cx);
-                                if created {
-                                    panel.set_agent_enabled(&id, true, cx);
+                                if device.is_none() {
+                                    panel.set_agent_args(&id, args, cx);
                                 }
-                                panel.redetect_local_agents(cx);
+                                if created {
+                                    panel.set_agent_enabled_on(device.as_deref(), &id, true, cx);
+                                }
+                                match device.clone() {
+                                    None => panel.redetect_local_agents(cx),
+                                    Some(machine) => panel.load_device_agents(machine, true, cx),
+                                }
                             });
                         }
                     }
                     Err(err) => {
                         if let Some(editor) = &mut this.agent_editor {
                             editor.saving = false;
-                            editor.error = Some(format!("{err:#}"));
+                            let msg = format!("{err:#}");
+                            editor.error = Some(if msg.contains("unknown method") || msg.contains("unknown service") {
+                                t("Update CodeAny on that device to edit its agents.").to_string()
+                            } else {
+                                msg
+                            });
                         }
                     }
                 }
@@ -1623,13 +1805,14 @@ impl Settings {
 
     fn delete_agent(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &mut self.agent_editor else { return };
-        if editor.saving || !editor.confirm_delete || editor.is_draft() {
+        if editor.loading || editor.saving || !editor.confirm_delete || editor.is_draft() {
             return;
         }
+        let device = editor.device.clone();
         let id = editor.id.clone();
         editor.saving = true;
         editor.error = None;
-        let delete = crate::agl_bridge::delete_agent(id.clone());
+        let delete = crate::agl_bridge::delete_agent_on(device.clone(), id.clone());
         cx.spawn(async move |this, cx| {
             let result = delete.await;
             this.update(cx, |this, cx| {
@@ -1639,9 +1822,14 @@ impl Settings {
                         this.agent_tests.remove(&id);
                         if let Some(panel) = this.agent_panel.upgrade() {
                             panel.update(cx, |panel, cx| {
-                                panel.set_agent_args(&id, Vec::new(), cx);
-                                panel.set_agent_enabled(&id, false, cx);
-                                panel.redetect_local_agents(cx);
+                                if device.is_none() {
+                                    panel.set_agent_args(&id, Vec::new(), cx);
+                                }
+                                panel.set_agent_enabled_on(device.as_deref(), &id, false, cx);
+                                match device.clone() {
+                                    None => panel.redetect_local_agents(cx),
+                                    Some(machine) => panel.load_device_agents(machine, true, cx),
+                                }
                             });
                         }
                     }
@@ -1660,6 +1848,7 @@ impl Settings {
 
     /// Send the agent one short prompt, the way a thread would, and time it.
     fn test_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        let device = self.agent_device.clone();
         // The arguments being edited, saved or not; the executable must be
         // saved first (agl reads it from its own configuration).
         let args = match &self.agent_editor {
@@ -1671,13 +1860,17 @@ impl Settings {
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect(),
-            _ => self.agent_panel.upgrade().map(|p| p.read(cx).agent_args(&agent)).unwrap_or_default(),
+            _ if device.is_none() => self.agent_panel.upgrade().map(|p| p.read(cx).agent_args(&agent)).unwrap_or_default(),
+            _ => Vec::new(),
         };
         self.agent_tests.insert(agent.clone(), AgentTest::Running);
-        let test = crate::agl_bridge::test_agent(agent.clone(), args);
+        let test = crate::agl_bridge::test_agent_on(device.clone(), agent.clone(), args);
         cx.spawn(async move |this, cx| {
             let result = test.await;
             this.update(cx, |this, cx| {
+                if this.agent_device != device {
+                    return;
+                }
                 this.agent_tests.insert(
                     agent,
                     match result {
@@ -1694,15 +1887,18 @@ impl Settings {
     }
 
     /// Run agl's command for `agent` in a terminal under its row, then look
-    /// at this machine's agents again.
+    /// at the target machine's agents again.
     fn run_agent_operation(&mut self, agent: String, kind: AgentOperationKind, command: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent_operation.as_ref().is_some_and(|operation| !operation.finished) {
             return;
         }
-        let terminal = crate::terminal::TerminalView::installer(command.clone(), cx).map_err(|err| format!("{err:#}"));
+        let device = self.agent_device.clone();
+        let terminal = crate::terminal::TerminalView::installer_on(device.clone(), command.clone(), cx)
+            .map_err(|err| format!("{err:#}"));
         let exit = terminal.as_ref().ok().map(|terminal| {
             terminal.read(cx).focus_handle(cx).focus(window, cx);
             let agent = agent.clone();
+            let op_device = device.clone();
             cx.subscribe(terminal, move |this, _, exited: &crate::terminal::TerminalExited, cx| {
                 let succeeded = exited.success == Some(true);
                 if let Some(operation) = &mut this.agent_operation {
@@ -1712,16 +1908,24 @@ impl Settings {
                 // A new install is offered right away, as an added agent is.
                 if succeeded && kind == AgentOperationKind::Install {
                     if let Some(panel) = this.agent_panel.upgrade() {
-                        panel.update(cx, |panel, cx| panel.set_agent_enabled(&agent, true, cx));
+                        panel.update(cx, |panel, cx| panel.set_agent_enabled_on(op_device.as_deref(), &agent, true, cx));
                     }
                 }
                 cx.notify();
                 let agent = agent.clone();
+                let reload_device = op_device.clone();
                 cx.spawn(async move |this, cx| {
-                    crate::agl_bridge::reload_environment().await;
+                    crate::agl_bridge::reload_environment_on(reload_device.clone()).await;
                     this.update(cx, |this, cx| {
-                        this.agent_panel.update(cx, |panel, cx| panel.redetect_local_agents(cx)).ok();
-                        this.check_agent_updates(cx);
+                        this.agent_panel
+                            .update(cx, |panel, cx| match reload_device.clone() {
+                                None => panel.redetect_local_agents(cx),
+                                Some(machine) => panel.load_device_agents(machine, true, cx),
+                            })
+                            .ok();
+                        if this.agent_device == reload_device {
+                            this.check_agent_updates(cx);
+                        }
                     })
                     .ok();
                     if !succeeded {
@@ -1732,7 +1936,11 @@ impl Settings {
                     cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
                     this.update(cx, |this, cx| {
                         let same = this.agent_operation.as_ref().is_some_and(|operation| {
-                            operation.agent == agent && operation.kind == kind && operation.finished && !operation.failed
+                            operation.device == reload_device
+                                && operation.agent == agent
+                                && operation.kind == kind
+                                && operation.finished
+                                && !operation.failed
                         });
                         if same {
                             this.agent_operation = None;
@@ -1749,7 +1957,17 @@ impl Settings {
         if kind == AgentOperationKind::Uninstall && self.agent_editor.as_ref().is_some_and(|editor| editor.id == agent) {
             self.agent_editor = None;
         }
-        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, tab: None, finished, failed: finished, _exit: exit });
+        self.agent_operation = Some(AgentOperation {
+            device,
+            agent,
+            kind,
+            command,
+            terminal,
+            tab: None,
+            finished,
+            failed: finished,
+            _exit: exit,
+        });
         cx.notify();
     }
 
@@ -1759,11 +1977,15 @@ impl Settings {
         if matches!(self.agent_updates, AgentUpdates::Checking) {
             return;
         }
+        let device = self.agent_device.clone();
         let previous = std::mem::replace(&mut self.agent_updates, AgentUpdates::Checking);
-        let check = crate::agl_bridge::backend(None).check_updates();
+        let check = crate::agl_bridge::backend(device.as_deref()).check_updates();
         cx.spawn(async move |this, cx| {
             let result = check.await;
             this.update(cx, |this, cx| {
+                if this.agent_device != device {
+                    return;
+                }
                 this.agent_updates = match (result, previous) {
                     (Ok(updates), _) => AgentUpdates::Checked(updates),
                     // Offline: what the last check found still stands.
@@ -1803,124 +2025,38 @@ impl Settings {
         div().text_size(TEXT).text_color(cx.theme().muted_foreground).child(text)
     }
 
-    fn render_remote_agents(&self, machine: &str, cx: &mut Context<Self>) -> AnyElement {
-        let panel = self.agent_panel.clone();
-        let result = panel.upgrade().and_then(|panel| panel.read(cx).device_agents_result(machine));
-        if result.is_none() {
-            let machine = machine.to_owned();
-            let panel = panel.clone();
-            cx.defer(move |cx| {
-                panel.update(cx, |panel, cx| panel.load_device_agents(machine, false, cx)).ok();
-            });
+    fn agents_for_device(&self, device: Option<&str>, cx: &App) -> Option<Vec<agl::protocol::AgentInfo>> {
+        let panel = self.agent_panel.upgrade()?;
+        match device {
+            None => panel.read(cx).local_agents(),
+            Some(machine) => match panel.read(cx).device_agents_result(machine) {
+                Some(Ok(agents)) => Some(agents),
+                _ => None,
+            },
         }
-        let theme = cx.theme().clone();
-        let status = match &result {
-            Some(Ok(agents)) => tf("Detected {n} agents", &[("n", agents.iter().filter(|agent| agent.available).count().to_string())]),
-            Some(Err(err)) => crate::agent_panel::display_error(err).to_string(),
-            None => t("Detecting agents…").to_owned(),
-        };
-        let machine = machine.to_owned();
-        let retry_machine = machine.clone();
-        let mut section = div().child(self.device_heading("Agents", DeviceFilter::Agents, cx))
-            .child(self.agents_description(cx))
-            .child(div().flex().items_center().gap_2().py_3()
-                .child(div().flex_1().min_w_0().text_size(TEXT)
-                    .text_color(if matches!(result, Some(Err(_))) { theme.danger } else { theme.muted_foreground })
-                    .child(status))
-                .child(Button::new("remote-agents-retry").outline().app_icon(IconName::RefreshCw)
-                    .app_label(t("Detect again")).disabled(result.is_none())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        panel.update(cx, |panel, cx| panel.load_device_agents(retry_machine.clone(), true, cx)).ok();
-                        cx.notify();
-                    }))));
-        if let Some(Ok(mut agents)) = result
-            && !agents.is_empty()
-        {
-            agents.sort_by_key(|agent| {
-                let builtin = crate::agl_bridge::builtin_agent_ids().contains(&agent.id);
-                (builtin, builtin && !agent.available)
-            });
-            section = section.child(Self::card(
-                div().children(agents.into_iter().map(|agent| {
-                    let id = agent.id.clone();
-                    let enabled = self
-                        .agent_panel
-                        .upgrade()
-                        .is_some_and(|p| p.read(cx).agent_enabled_on(Some(&machine), &id));
-                    let detail = if agent.available {
-                        agent.version.unwrap_or_else(|| t("Version unknown").into())
-                    } else {
-                        t("Not installed").into()
-                    };
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(theme.border.opacity(0.6))
-                        .child(
-                            div()
-                                .when(!agent.available, |this| this.opacity(0.55))
-                                .child(agent_icon(&id, px(32.), cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(agent.name))
-                                .child(
-                                    div()
-                                        .text_size(TEXT)
-                                        .text_color(theme.muted_foreground)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(detail),
-                                ),
-                        )
-                        .child(
-                            Switch::new(SharedString::from(format!("enable-remote-agent-{machine}-{id}")))
-                                .checked(enabled)
-                                .disabled(!agent.available)
-                                .on_click(cx.listener({
-                                    let machine = machine.clone();
-                                    let id = id.clone();
-                                    move |this, on: &bool, _, cx| {
-                                        if let Some(panel) = this.agent_panel.upgrade() {
-                                            panel.update(cx, |panel, cx| {
-                                                panel.set_agent_enabled_on(Some(&machine), &id, *on, cx)
-                                            });
-                                        }
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                })),
-                cx,
-            ));
-        }
-        section.into_any_element()
     }
 
     fn render_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        if let Some(machine) = self.agent_device.clone() {
-            return self.render_remote_agents(&machine, cx);
-        }
-        let result = self.agent_panel.upgrade().and_then(|panel| panel.read(cx).local_agents_result());
+        let device = self.agent_device.clone();
+        let result = self.agent_panel.upgrade().and_then(|panel| match device.as_deref() {
+            None => panel.read(cx).local_agents_result(),
+            Some(machine) => panel.read(cx).device_agents_result(machine),
+        });
         if result.is_none() {
-            // Nothing has looked on this machine yet when the open thread
-            // runs on another device; asking twice looks once.
+            // Nothing has looked on this machine yet; asking twice looks once.
             let panel = self.agent_panel.clone();
+            let detect_device = device.clone();
             cx.defer(move |cx| {
-                panel.update(cx, |panel, cx| panel.redetect_local_agents(cx)).ok();
+                panel
+                    .update(cx, |panel, cx| match detect_device {
+                        None => panel.redetect_local_agents(cx),
+                        Some(machine) => panel.load_device_agents(machine, false, cx),
+                    })
+                    .ok();
             });
         }
-        if matches!(self.agent_updates, AgentUpdates::Unchecked) {
+        if matches!(self.agent_updates, AgentUpdates::Unchecked) && matches!(result, Some(Ok(_))) {
             cx.defer_in(window, |this, _, cx| this.check_agent_updates(cx));
         }
         let checking_updates = matches!(self.agent_updates, AgentUpdates::Checking);
@@ -1930,23 +2066,37 @@ impl Settings {
                 let count = agents.iter().filter(|agent| agent.available).count().to_string();
                 (tf("Detected {n} agents", &[("n", count)]), theme.muted_foreground)
             }
-            Some(Err(_)) => (t("Agents unavailable").to_string(), theme.danger),
+            Some(Err(err)) => {
+                let msg = if device.is_some() {
+                    crate::agent_panel::display_error(err).to_string()
+                } else {
+                    t("Agents unavailable").to_string()
+                };
+                (msg, theme.danger)
+            }
             None => (t("Detecting agents…").to_string(), theme.muted_foreground),
         };
+        let retry_device = device.clone();
         let toolbar = div()
             .py_3()
             .flex()
             .items_center()
             .gap_2()
-            .child(div().flex_1().text_size(TEXT).text_color(status_color).child(status))
+            .child(div().flex_1().min_w_0().text_size(TEXT).text_color(status_color).child(status))
             .child(
                 Button::new("agents-retry")
                     .outline()
                     .app_icon(IconName::RefreshCw)
                     .app_label(t("Detect again"))
                     .disabled(result.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.agent_panel.update(cx, |panel, cx| panel.retry_local_agents(cx)).ok();
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target = retry_device.clone();
+                        this.agent_panel
+                            .update(cx, |panel, cx| match target {
+                                None => panel.retry_local_agents(cx),
+                                Some(machine) => panel.load_device_agents(machine, true, cx),
+                            })
+                            .ok();
                         this.check_agent_updates(cx);
                         cx.notify();
                     })),
@@ -1956,7 +2106,11 @@ impl Settings {
                     .outline()
                     .app_icon(IconName::Plus)
                     .app_label(t("Add agent"))
-                    .disabled(self.agent_editor.as_ref().is_some_and(|editor| editor.saving || editor.is_draft()))
+                    .disabled(
+                        result.is_none()
+                            || matches!(result, Some(Err(_)))
+                            || self.agent_editor.as_ref().is_some_and(|editor| editor.saving || editor.is_draft()),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.add_agent(window, cx))),
             );
         let draft = self.agent_editor.as_ref()
@@ -1970,6 +2124,9 @@ impl Settings {
         let mut agents = match result {
             Some(Ok(agents)) => agents,
             Some(Err(err)) => {
+                if device.is_some() {
+                    return section.into_any_element();
+                }
                 return section
                     .child(
                         div()
@@ -1989,16 +2146,22 @@ impl Settings {
         for (ix, agent) in agents.into_iter().enumerate() {
             let id = agent.id.clone();
             let editing = self.agent_editor.as_ref().is_some_and(|e| !e.is_draft() && e.id == id);
-            let enabled = self.agent_panel.upgrade().is_some_and(|p| p.read(cx).agent_enabled(&id));
+            let enabled = self
+                .agent_panel
+                .upgrade()
+                .is_some_and(|p| p.read(cx).agent_enabled_on(device.as_deref(), &id));
             // The version says it runs; the executable is under Edit.
             let detail = match &agent.version {
                 _ if !agent.available => t("Not installed").to_string(),
                 Some(version) => version.clone(),
                 None => t("Version unknown").to_string(),
             };
-            let operation = self.agent_operation.as_ref().filter(|operation| operation.agent == id);
+            let operation = self
+                .agent_operation
+                .as_ref()
+                .filter(|operation| operation.device == device && operation.agent == id);
             let busy = self.agent_operation.as_ref().is_some_and(|operation| !operation.finished);
-            // agl describes only its built-in agents, for this platform.
+            // agl describes only its built-in agents, for the target platform.
             let install = agent.install.clone().unwrap_or_default();
             let update = match &self.agent_updates {
                 AgentUpdates::Checked(updates) if agent.available => updates.get(&id).filter(|update| update.available).cloned(),
@@ -2022,6 +2185,7 @@ impl Settings {
             };
             let guide = (!agent.available && action.is_none()).then(|| install.guide.clone()).flatten();
             let detected = agent.path.clone();
+            let switch_device = device.clone();
             let mut row = div()
                 .py_3()
                 .flex()
@@ -2080,14 +2244,19 @@ impl Settings {
                         .child(
                             // Only enabled agents are offered when starting or
                             // switching a thread.
-                            Switch::new(("enable-agent", ix))
+                            Switch::new(SharedString::from(format!(
+                                "enable-agent-{}-{id}",
+                                device.as_deref().unwrap_or("local")
+                            )))
                                 .checked(enabled)
                                 .disabled(!agent.available)
                                 .on_click(cx.listener({
                                     let id = id.clone();
                                     move |this, on: &bool, _, cx| {
                                         if let Some(panel) = this.agent_panel.upgrade() {
-                                            panel.update(cx, |panel, cx| panel.set_agent_enabled(&id, *on, cx));
+                                            panel.update(cx, |panel, cx| {
+                                                panel.set_agent_enabled_on(switch_device.as_deref(), &id, *on, cx);
+                                            });
                                         }
                                         cx.notify();
                                     }
@@ -2110,7 +2279,10 @@ impl Settings {
             }
             if let Some(operation) = operation.filter(|operation| operation.tab.as_ref().and_then(WeakEntity::upgrade).is_none()) {
                 let terminal = operation.terminal.as_ref().ok().cloned();
-                let agent_name = agent.name.clone();
+                let op_title = match operation.device.as_deref() {
+                    Some(m) => format!("{} · {}", remote::name_of(m), agent.name),
+                    None => agent.name.clone(),
+                };
                 let output = match &operation.terminal {
                     Ok(terminal) => div().h(px(216.)).child(terminal.clone()).into_any_element(),
                     Err(error) => div().text_size(TEXT).text_color(theme.danger).child(error.clone()).into_any_element(),
@@ -2151,7 +2323,7 @@ impl Settings {
                                                 let tab = cx.new(|_| crate::surfaces::TerminalSurface::from_session(terminal.clone()));
                                                 operation.tab = Some(tab.downgrade());
                                                 panel.update(cx, |_, cx| {
-                                                    cx.emit(crate::agent_panel::AgentPanelEvent::ShowAgentOperation(agent_name.clone().into(), tab));
+                                                    cx.emit(crate::agent_panel::AgentPanelEvent::ShowAgentOperation(op_title.clone().into(), tab));
                                                 });
                                                 cx.notify();
                                             })),
@@ -2179,28 +2351,24 @@ impl Settings {
     fn render_agent_editor(&self, agent: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(editor) = &self.agent_editor else { return div().into_any_element() };
-        let editable = crate::agl_bridge::agent_command_editable(agent);
-        let installed = self
-            .agent_panel
-            .upgrade()
-            .and_then(|p| p.read(cx).local_agents().map(|a| a.iter().any(|a| a.id == agent && a.available)))
-            .unwrap_or(false);
+        let device = editor.device.clone();
+        let editable = editor.editable;
+        let device_agents = self.agents_for_device(device.as_deref(), cx);
+        let installed = device_agents
+            .as_ref()
+            .is_some_and(|agents| agents.iter().any(|a| a.id == agent && a.available));
         // agl knows how this installation is removed.
-        let uninstall_command = self
-            .agent_panel
-            .upgrade()
-            .and_then(|p| p.read(cx).local_agents())
-            .and_then(|agents| agents.into_iter().find(|a| a.id == agent && a.available))
-            .and_then(|a| a.install.and_then(|install| install.uninstall_command));
+        let uninstall_command = device_agents
+            .as_ref()
+            .and_then(|agents| agents.iter().find(|a| a.id == agent && a.available))
+            .and_then(|a| a.install.as_ref().and_then(|install| install.uninstall_command.clone()));
         let busy = self.agent_operation.as_ref().is_some_and(|operation| !operation.finished);
         let confirm_uninstall = self.agent_uninstall.as_deref() == Some(agent);
         // Where the agent's CLI is, to open it in a terminal (e.g. to sign in).
-        let cli = self
-            .agent_panel
-            .upgrade()
-            .and_then(|p| p.read(cx).local_agents())
-            .and_then(|agents| agents.into_iter().find(|a| a.id == agent && a.available))
-            .and_then(|a| a.path);
+        let cli = device_agents
+            .as_ref()
+            .and_then(|agents| agents.iter().find(|a| a.id == agent && a.available))
+            .and_then(|a| a.path.clone());
         let test = self.agent_tests.get(agent).cloned();
         let testing = matches!(test, Some(AgentTest::Running));
         let test_error = match &test {
@@ -2209,8 +2377,17 @@ impl Settings {
         };
         let env_changed = parse_env(&editor.env.read(cx).value()).ok().as_ref() != Some(&editor.original_env);
         // The test runs what agl has saved.
-        let path_changed = editor.new_protocol.is_some() || editor.source.is_some() || editor.path.read(cx).value().trim() != editor.original_command.trim() || env_changed;
+        let path_changed = editor.loading
+            || editor.new_protocol.is_some()
+            || editor.source.is_some()
+            || editor.path.read(cx).value().trim() != editor.original_command.trim()
+            || env_changed;
         let test_line: AnyElement = match test {
+            _ if editor.loading => div()
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .child(t("Loading…"))
+                .into_any_element(),
             _ if editor.new_protocol.is_some() => div().into_any_element(),
             _ if editor.source.is_some() => div()
                 .text_size(TEXT)
@@ -2445,15 +2622,23 @@ impl Settings {
                             })),
                     )
                     .when_some(cli.filter(|_| !path_changed), |this, path| {
-                        // The CLI with the saved environment, in the terminal:
-                        // to sign in, or see what it says.
+                        // The CLI with the saved environment, in the terminal on
+                        // the target device: to sign in, or see what it says.
                         let env: Vec<(String, String)> = editor
                             .original_env
                             .iter()
                             .filter(|(_, value)| !value.is_empty())
-                            .map(|(name, value)| (name.clone(), agl::shellenv::expand(value)))
+                            .map(|(name, value)| {
+                                let v = if device.is_none() {
+                                    agl::shellenv::expand(value)
+                                } else {
+                                    value.clone()
+                                };
+                                (name.clone(), v)
+                            })
                             .collect();
-                        let command = crate::terminal::shell_command(&path, &[], &env);
+                        let command = crate::terminal::shell_command_for(device.as_deref(), &path, &[], &env);
+                        let term_device = device.clone();
                         this.child(
                             Button::new("agent-open-terminal")
                                 .outline()
@@ -2462,8 +2647,14 @@ impl Settings {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     window.close_dialog(cx);
                                     let command = command.clone();
+                                    let machine = term_device.clone();
                                     this.agent_panel
-                                        .update(cx, |_, cx| cx.emit(crate::agent_panel::AgentPanelEvent::RunInTerminal(command)))
+                                        .update(cx, |_, cx| {
+                                            cx.emit(crate::agent_panel::AgentPanelEvent::RunInTerminal {
+                                                machine,
+                                                command: Some(command),
+                                            })
+                                        })
                                         .ok();
                                 })),
                         )
@@ -2473,17 +2664,17 @@ impl Settings {
                             Button::new("agent-duplicate")
                                 .outline()
                                 .app_label(t("Duplicate agent"))
-                                .disabled(editor.saving)
+                                .disabled(editor.loading || editor.saving)
                                 .on_click(cx.listener(|this, _, window, cx| this.duplicate_agent(window, cx))),
                         )
                     })
-                    .when(!editor.is_draft() && !crate::agl_bridge::builtin_agent_ids().contains(agent), |this| {
+                    .when(!editor.is_draft() && !editor.builtin, |this| {
                         this.child(
                             Button::new("agent-delete")
                                 .danger()
                                 .outline()
                                 .app_label(t("Delete"))
-                                .disabled(editor.saving || editor.confirm_delete)
+                                .disabled(editor.loading || editor.saving || editor.confirm_delete)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(editor) = &mut this.agent_editor {
                                         editor.confirm_delete = true;
@@ -2498,7 +2689,7 @@ impl Settings {
                                 .danger()
                                 .outline()
                                 .app_label(t("Uninstall"))
-                                .disabled(editor.saving || busy || confirm_uninstall)
+                                .disabled(editor.loading || editor.saving || busy || confirm_uninstall)
                                 .on_click(cx.listener({
                                     let id = agent.to_string();
                                     move |this, _, _, cx| {
@@ -2522,8 +2713,14 @@ impl Settings {
                     .child(
                         Button::new("agent-save")
                             .primary()
-                            .app_label(if editor.saving { t("Saving…") } else { t("Save") })
-                            .disabled(editor.saving)
+                            .app_label(if editor.saving {
+                                t("Saving…")
+                            } else if editor.loading {
+                                t("Loading…")
+                            } else {
+                                t("Save")
+                            })
+                            .disabled(editor.loading || editor.saving)
                             .on_click(cx.listener(|this, _, _, cx| this.save_agent(cx))),
                     ),
             )

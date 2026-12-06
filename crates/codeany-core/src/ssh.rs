@@ -487,6 +487,27 @@ pub fn shell(
     Some(("ssh".into(), args, env))
 }
 
+/// Run `command` on SSH server `machine` inside an interactive PTY (`ssh -t`).
+/// When `keep_open` is true, drops into a login shell after the command exits;
+/// otherwise exits with the command's own exit code.
+pub fn shell_with_command(
+    machine: &str,
+    command: &str,
+    keep_open: bool,
+) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
+    let server = server_of(machine)?;
+    let (mut args, env) = options(&server, true);
+    args.push("-t".into());
+    args.push(server.destination());
+    let script = if keep_open {
+        format!(r#"{command}; exec "${{SHELL:-/bin/sh}}" -l"#)
+    } else {
+        command.to_string()
+    };
+    args.push(format!("sh -lc {}", shell_single_quote(&script)));
+    Some(("ssh".into(), args, env))
+}
+
 /// What `ssh` said, as something to show: what to do about the failures
 /// that are the user's to fix, else its last line.
 fn explain(server: &Server, stderr: &str) -> String {

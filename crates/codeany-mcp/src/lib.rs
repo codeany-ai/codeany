@@ -1224,14 +1224,14 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
                     if let Some(ws) = args["workspace"].as_str().filter(|s| !s.is_empty()) {
                         p["workspace"] = json!(ws);
                     }
-                    codeany_core::device_cli::call(device, "projects.add", p)?
+                    codeany_core::device_cli::call(device, "workspaces.add_project", p)?
                 }
                 "remove_project" => thread_cli::remove_project(
                     device,
                     std::path::Path::new(req_str("path")?),
                     args["workspace"].as_str().filter(|s| !s.is_empty()),
                 )?,
-                "git_project" => codeany_core::device_cli::call(device, "projects.git", json!({ "path": req_str("path")? }))?,
+                "git_project" => codeany_core::device_cli::call(device, "git.project", json!({ "path": req_str("path")? }))?,
                 other => return Err(anyhow!("unknown workspace action `{other}`")),
             };
             return Ok(ToolOutput::text(serde_json::to_string_pretty(&reply)?));

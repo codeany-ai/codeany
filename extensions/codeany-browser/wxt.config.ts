@@ -1,13 +1,16 @@
 // The build (WXT): one source tree, one output per browser under dist/.
 //
-// Two flavors, as before: the default is the development flavor (native host
-// `ai.codeany.browser.dev`, and on Chromium the dev `key`, so the extension id
-// stays the same on every machine); CODEANY_RELEASE=1 is the store flavor (host
-// `ai.codeany.browser`, no key — the store assigns the id).
+// Three flavors:
+// - default: development (`ai.codeany.browser.dev`, with `key` for fixed dev ID)
+// - CODEANY_RELEASE=1: direct-distribution release (`ai.codeany.browser`, keeps
+//   `key` so unpacked installs on any machine get the pre-allowed extension id)
+// - CODEANY_STORE=1: Chrome Web Store release (`ai.codeany.browser`, omits
+//   `key` — the store signs it and assigns the id).
 import { defineConfig } from 'wxt';
 import { manifestKey } from './scripts/dev-key.mjs';
 
-const release = process.env.CODEANY_RELEASE === '1';
+const store = process.env.CODEANY_STORE === '1';
+const release = store || process.env.CODEANY_RELEASE === '1';
 
 export default defineConfig({
   srcDir: 'src',
@@ -44,7 +47,7 @@ export default defineConfig({
               gecko: { id: release ? 'browser@codeany.ai' : 'browser-dev@codeany.ai', strict_min_version: '139.0' },
             },
           }
-        : { minimum_chrome_version: '116', ...(release ? {} : { key: manifestKey() }) }),
+        : { minimum_chrome_version: '116', ...(store ? {} : { key: manifestKey() }) }),
     };
   },
 });

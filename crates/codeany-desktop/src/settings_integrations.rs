@@ -110,6 +110,8 @@ pub(super) struct GrokBotState {
     pub(super) confirm_delete: Option<String>,
     pub(super) error: Option<String>,
     pub(super) status_note: Option<String>,
+    pub(super) prompt_copied_seq: u64,
+    pub(super) prompt_copied: bool,
     pub(super) name_input: Option<Entity<InputState>>,
     pub(super) desc_input: Option<Entity<InputState>>,
     pub(super) url_input: Option<Entity<InputState>>,
@@ -128,6 +130,7 @@ impl GrokBotState {
         self.confirm_delete = None;
         self.error = None;
         self.status_note = None;
+        self.prompt_copied = false;
         self.clear_inputs();
     }
 
@@ -417,8 +420,8 @@ impl Settings {
                 return;
             }
             this.update(cx, |this, cx| {
-                cx.open_url(&url);
                 if this.integration_device == target {
+                    cx.open_url(&url);
                     this.connany.status_note = Some(tf(
                         "Waiting for {name} authorization in your browser…",
                         &[("name", title.clone())],
@@ -505,8 +508,10 @@ impl Settings {
             .await;
             this.update(cx, |this, cx| match result {
                 Ok(val) => {
-                    if let Some(url) = val["add_url"].as_str().filter(|u| !u.is_empty()) {
-                        cx.open_url(url);
+                    if this.integration_device == target {
+                        if let Some(url) = val["add_url"].as_str().filter(|u| !u.is_empty()) {
+                            cx.open_url(url);
+                        }
                     }
                 }
                 Err(err) => {
@@ -651,6 +656,18 @@ impl Settings {
         if overview.is_none() && self.connany.loading {
             return root
                 .child(Self::tab_toolbar(t("Loading…").into(), None, cx))
+                .into_any_element();
+        }
+
+        if overview.is_none() && self.connany.error.is_some() {
+            let retry = Button::new("connectors-retry-load")
+                .outline()
+                .small()
+                .app_icon(IconName::RefreshCw)
+                .app_label(t("Retry"))
+                .on_click(cx.listener(|this, _, _, cx| this.load_connany_overview(cx)));
+            return root
+                .child(div().pt_3().flex().justify_start().child(retry))
                 .into_any_element();
         }
 
@@ -1673,11 +1690,16 @@ impl Settings {
             panel.import_fastclaw_bots(base_url, agents, target, cx)
         });
         self.fastclaw.importing = false;
-        if let Some(bots) = imported {
-            self.fastclaw.status_note = Some(match single_name {
-                Some(name) => tf("Imported {name}.", &[("name", name)]),
-                None => tf("Imported {n} cloud agents.", &[("n", bots.len().to_string())]),
-            });
+        match imported {
+            Ok(bots) => {
+                self.fastclaw.status_note = Some(match single_name {
+                    Some(name) => tf("Imported {name}.", &[("name", name)]),
+                    None => tf("Imported {n} cloud agents.", &[("n", bots.len().to_string())]),
+                });
+            }
+            Err(err) => {
+                self.fastclaw.error = Some(err);
+            }
         }
         cx.notify();
     }
@@ -1713,17 +1735,30 @@ impl Settings {
                 let imported = panel.update(cx, |panel, cx| {
                     panel.import_fastclaw_bots(base_url, vec![agent], target, cx)
                 });
-                let Some(bot) = imported.and_then(|mut list| list.pop()) else {
-                    return;
-                };
-                bot.id
+                match imported {
+                    Ok(mut list) => match list.pop() {
+                        Some(bot) => bot.id,
+                        None => return,
+                    },
+                    Err(err) => {
+                        self.fastclaw.error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         };
 
-        window.close_dialog(cx);
-        panel.update(cx, |panel, cx| {
-            panel.open_cloud_bot(&bot_id, window, cx);
+        let opened = panel.update(cx, |panel, cx| {
+            panel.open_cloud_bot(&bot_id, window, cx)
         });
+        match opened {
+            Ok(()) => window.close_dialog(cx),
+            Err(err) => {
+                self.fastclaw.error = Some(err);
+                cx.notify();
+            }
+        }
     }
 
     fn render_fastclaw_brand_tile(&self, tile_size: Pixels, icon_size: Pixels, cx: &App) -> AnyElement {
@@ -1774,6 +1809,18 @@ impl Settings {
         if overview.is_none() && self.fastclaw.loading {
             return root
                 .child(Self::tab_toolbar(t("Loading…").into(), None, cx))
+                .into_any_element();
+        }
+
+        if overview.is_none() && self.fastclaw.error.is_some() {
+            let retry = Button::new("fastclaw-retry-load")
+                .outline()
+                .small()
+                .app_icon(IconName::RefreshCw)
+                .app_label(t("Retry"))
+                .on_click(cx.listener(|this, _, _, cx| this.load_fastclaw_overview(cx)));
+            return root
+                .child(div().pt_3().flex().justify_start().child(retry))
                 .into_any_element();
         }
 
@@ -2493,6 +2540,7 @@ impl Settings {
         self.grok_bot.clear_inputs();
         self.grok_bot.error = None;
         self.grok_bot.confirm_delete = None;
+        self.grok_bot.prompt_copied = false;
 
         let (id, name_val, desc_val, url_val, auth_mode, secret_hint) = match existing {
             Some(entry) => (
@@ -2574,9 +2622,15 @@ impl Settings {
             InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
             _ => {}
         });
-        let sub_secret = cx.subscribe(&secret_input, |this, _, event: &InputEvent, cx| match event {
+        let sub_secret = cx.subscribe(&secret_input, |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
                 this.grok_bot.error = None;
+                let val = input.read(cx).value();
+                if val.trim().starts_with("whsec_")
+                    && this.grok_bot.auth_mode != GrokAuthMode::StandardWebhooks
+                {
+                    this.grok_bot.auth_mode = GrokAuthMode::StandardWebhooks;
+                }
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
@@ -2665,13 +2719,17 @@ impl Settings {
                         this.grok_bot.error = None;
                         if let Some(entry) = saved_entry {
                             let saved_name = entry.name.clone();
-                            if let Some(panel) = this.agent_panel.upgrade() {
+                            let sync_res = this.agent_panel.upgrade().map(|panel| {
                                 panel.update(cx, |panel, cx| {
-                                    let _ = panel.sync_grok_bot(entry, target.clone(), cx);
-                                });
+                                    panel.sync_grok_bot(entry, target.clone(), cx)
+                                })
+                            });
+                            if let Some(Err(err)) = sync_res {
+                                this.grok_bot.error = Some(err);
+                            } else {
+                                this.grok_bot.status_note =
+                                    Some(tf("Saved {name}.", &[("name", saved_name)]));
                             }
-                            this.grok_bot.status_note =
-                                Some(tf("Saved {name}.", &[("name", saved_name)]));
                         }
                     }
                     Err(err) => {
@@ -2777,19 +2835,51 @@ impl Settings {
         let bot_id = match existing_id {
             Some(id) => id,
             None => {
-                let Some(bot) = panel.update(cx, |panel, cx| {
+                let synced = panel.update(cx, |panel, cx| {
                     panel.sync_grok_bot(entry, target, cx)
-                }) else {
-                    return;
-                };
-                bot.id
+                });
+                match synced {
+                    Ok(bot) => bot.id,
+                    Err(err) => {
+                        self.grok_bot.error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         };
 
-        window.close_dialog(cx);
-        panel.update(cx, |panel, cx| {
-            panel.open_cloud_bot(&bot_id, window, cx);
+        let opened = panel.update(cx, |panel, cx| {
+            panel.open_cloud_bot(&bot_id, window, cx)
         });
+        match opened {
+            Ok(()) => window.close_dialog(cx),
+            Err(err) => {
+                self.grok_bot.error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn copy_grok_setup_prompt(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(crate::grok_bot::setup_prompt()));
+        let seq = self.grok_bot.prompt_copied_seq.wrapping_add(1);
+        self.grok_bot.prompt_copied_seq = seq;
+        self.grok_bot.prompt_copied = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2000))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.grok_bot.prompt_copied_seq == seq {
+                    this.grok_bot.prompt_copied = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn render_grok_brand_tile(&self, tile_size: Pixels, icon_size: Pixels, cx: &App) -> AnyElement {
@@ -2804,7 +2894,7 @@ impl Settings {
             .flex()
             .items_center()
             .justify_center()
-            .child(crate::agent_icons::agent_icon("grok", icon_size, cx))
+            .child(crate::agent_icons::agent_icon(crate::grok_bot::PROVIDER, icon_size, cx))
             .into_any_element()
     }
 
@@ -2823,6 +2913,18 @@ impl Settings {
         if overview.is_none() && self.grok_bot.loading {
             return root
                 .child(Self::tab_toolbar(t("Loading…").into(), None, cx))
+                .into_any_element();
+        }
+
+        if overview.is_none() && self.grok_bot.error.is_some() {
+            let retry = Button::new("grok-retry-load")
+                .outline()
+                .small()
+                .app_icon(IconName::RefreshCw)
+                .app_label(t("Retry"))
+                .on_click(cx.listener(|this, _, _, cx| this.load_grok_bot_overview(cx)));
+            return root
+                .child(div().pt_3().flex().justify_start().child(retry))
                 .into_any_element();
         }
 
@@ -2851,7 +2953,7 @@ impl Settings {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(self.render_grok_brand_tile(px(38.), px(20.), cx))
+                        .child(self.render_grok_brand_tile(px(38.), px(24.), cx))
                         .child(
                             div()
                                 .flex_1()
@@ -2916,7 +3018,7 @@ impl Settings {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(self.render_grok_brand_tile(px(38.), px(20.), cx))
+                    .child(self.render_grok_brand_tile(px(38.), px(24.), cx))
                     .child(
                         div()
                             .flex_1()
@@ -3093,6 +3195,7 @@ impl Settings {
     }
 
     fn render_grok_bot_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
         let is_edit = self
             .grok_bot
             .editing_id
@@ -3100,6 +3203,8 @@ impl Settings {
             .is_some_and(|id| !id.is_empty());
         let saving = self.grok_bot.saving;
         let auth_mode = self.grok_bot.auth_mode;
+        let prompt_copied = self.grok_bot.prompt_copied;
+        let setup_prompt = crate::grok_bot::setup_prompt();
         let has_name = self
             .grok_bot
             .name_input
@@ -3142,6 +3247,70 @@ impl Settings {
                 })
             });
 
+        let setup_guide = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.35))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(rems(0.88))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(t("Grok Bot Setup Prompt")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.82))
+                                    .text_color(theme.muted_foreground)
+                                    .child(t("Copy and send to your Grok Bot to create the webhook and enable automatic replies back to CodeAny.")),
+                            ),
+                    )
+                    .child(
+                        Button::new("copy-grok-setup-prompt")
+                            .small()
+                            .outline()
+                            .app_icon(if prompt_copied { IconName::Check } else { IconName::Copy })
+                            .app_label(if prompt_copied { t("Copied") } else { t("Copy prompt") })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_grok_setup_prompt(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.7))
+                    .bg(theme.background)
+                    .px_3()
+                    .py_2()
+                    .text_size(rems(0.82))
+                    .line_height(relative(1.5))
+                    .text_color(theme.muted_foreground)
+                    .child(gpui_kit::base::SelectableText::new(
+                        "grok-setup-prompt-text",
+                        setup_prompt,
+                    )),
+            );
+
         let form = div()
             .py_4()
             .flex()
@@ -3153,6 +3322,7 @@ impl Settings {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if is_edit { t("Edit Grok Bot") } else { t("Add Grok Bot") }),
             )
+            .child(setup_guide)
             .child(
                 div()
                     .grid()
