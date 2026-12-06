@@ -51,24 +51,31 @@ pub fn resolve_tool_name(action: &str) -> Result<&'static str> {
 pub async fn status() -> Value {
     let policy = automation::policy();
     let ext = browser_bridge::extension_info().await;
+    let host_registered = browser_bridge::native_host_registered();
     let chromium = browser_host::find_chromium().map(|p| p.to_string_lossy().into_owned());
     let headless_tabs = headless_state().lock().await.tabs.len();
-    let default_mode = if ext.is_some() {
+    let default_mode = if policy.browser_use_enabled && ext.is_some() {
         "user"
-    } else if chromium.is_some() {
+    } else if policy.headless_browser_enabled && chromium.is_some() {
         "headless"
+    } else if ext.is_some() {
+        "disabled"
     } else {
-        "unavailable"
+        "not_installed"
     };
     json!({
         "enabled": policy.browser_use_enabled,
+        "headless_enabled": policy.headless_browser_enabled,
         "default_mode": default_mode,
         "extension_connected": ext.is_some(),
         "extension": ext,
         "host_name": browser_bridge::host_name(),
+        "host_registered": host_registered,
         "headless_available": chromium.is_some(),
         "chromium_path": chromium,
         "headless_tabs": headless_tabs,
+        "is_server_mode": crate::is_server_mode(),
+        "platform": std::env::consts::OS,
         "auto_allow_sites": policy.browser_auto_allow_sites,
         "allowed_sites": policy.allowed_sites,
         "blocked_sites": policy.blocked_sites,
@@ -91,26 +98,59 @@ pub async fn call(
     include_images: bool,
 ) -> Result<Value> {
     let policy = automation::policy();
-    if !policy.browser_use_enabled {
-        bail!(
-            "browser_use_disabled: Browser Use is disabled in CodeAny automation policy. \
-             Enable it in Settings → Browser & Computer Use."
-        );
-    }
     let tool = resolve_tool_name(action)?;
     let session = if session.trim().is_empty() { "default" } else { session.trim() };
+    let ext_connected = browser_bridge::is_connected().await;
     let chosen_mode = match mode.trim() {
         "" | "auto" => {
             if tool == "browser_eval" {
+                if !policy.headless_browser_enabled {
+                    bail!(
+                        "headless_browser_disabled: `browser_eval` requires Headless Browser. \
+                         Enable it in Settings → Browser & Computer or run `codeany browser enable-headless`."
+                    );
+                }
                 "headless"
-            } else if browser_bridge::is_connected().await {
+            } else if ext_connected && policy.browser_use_enabled {
                 "user"
-            } else {
+            } else if policy.headless_browser_enabled {
                 "headless"
+            } else if !ext_connected {
+                bail!(
+                    "extension_not_connected: CodeAny Browser Extension is not installed or connected. \
+                     Install the extension in Chrome (Settings → Browser & Computer) or enable Headless Browser (`codeany browser enable-headless`)."
+                );
+            } else {
+                bail!(
+                    "browser_use_disabled: Browser Use is turned off. \
+                     Enable it in Settings → Browser & Computer or run `codeany browser enable`."
+                );
             }
         }
-        "user" => "user",
-        "headless" => "headless",
+        "user" => {
+            if !ext_connected {
+                bail!(
+                    "extension_not_connected: CodeAny Browser Extension is not connected. \
+                     Install the extension in Chrome and check Settings → Browser & Computer."
+                );
+            }
+            if !policy.browser_use_enabled {
+                bail!(
+                    "browser_use_disabled: Browser Use is turned off. \
+                     Enable it in Settings → Browser & Computer or run `codeany browser enable`."
+                );
+            }
+            "user"
+        }
+        "headless" => {
+            if !policy.headless_browser_enabled {
+                bail!(
+                    "headless_browser_disabled: Headless Browser is turned off on this device. \
+                     Enable it in Settings → Browser & Computer or run `codeany browser enable-headless`."
+                );
+            }
+            "headless"
+        }
         other => bail!("unknown browser mode `{other}` (expected: auto, user, headless)"),
     };
 

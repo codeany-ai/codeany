@@ -14,6 +14,7 @@ pub const USAGE: &str = "usage:
   codeany browser install-host [--extension-id <id>] [--device <name>] [--json]
   codeany browser allow-site <origin> | revoke-site <origin> [--device <name>] [--json]
   codeany browser enable | disable [--device <name>] [--json]
+  codeany browser enable-headless | disable-headless [--device <name>] [--json]
   codeany browser tabs [--mode auto|user|headless] [--device <name>] [--json]
   codeany browser open <url> [--mode auto|user|headless] [--screenshot] [--device <name>] [--json]
   codeany browser navigate <url> [--tab <id>] [--mode ...] [--screenshot] [--device <name>] [--json]
@@ -144,6 +145,8 @@ fn cli(args: &[String]) -> Result<()> {
         "install-host" => install_host(dev, extension_ids)?,
         "enable" => config(dev, json!({ "browser_use_enabled": true }))?,
         "disable" => config(dev, json!({ "browser_use_enabled": false }))?,
+        "enable-headless" => config(dev, json!({ "headless_browser_enabled": true }))?,
+        "disable-headless" => config(dev, json!({ "headless_browser_enabled": false }))?,
         "allow-site" => {
             let origin = pos.first().ok_or_else(|| anyhow!("site origin is required"))?;
             config(dev, json!({ "allow_site": origin }))?

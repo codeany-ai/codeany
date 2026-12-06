@@ -115,10 +115,15 @@ fn state() -> &'static Arc<Mutex<BridgeState>> {
     })
 }
 
-/// Start the local browser-extension bridge listener on `agl_bridge::runtime()`.
+/// Start the local browser-extension bridge listener on `agl_bridge::runtime()`
+/// and ensure the Native Messaging host manifest is registered for installed
+/// Chromium-family browsers.
 pub fn start() {
     if STARTED.set(()).is_err() {
         return;
+    }
+    if !crate::is_server_mode() {
+        let _ = install_manifests(&[]);
     }
     let st = state().clone();
     crate::agl_bridge::runtime().spawn(async move {
@@ -531,6 +536,15 @@ fn chromium_manifest_dirs() -> Vec<(&'static str, PathBuf)> {
     {
         vec![("codeany", crate::paths::home().join("native-messaging"))]
     }
+}
+
+/// Whether the Native Messaging host manifest is currently registered in at
+/// least one browser profile directory on this machine.
+pub fn native_host_registered() -> bool {
+    let name = host_name();
+    chromium_manifest_dirs()
+        .into_iter()
+        .any(|(_, dir)| dir.join(format!("{name}.json")).is_file())
 }
 
 /// Install Native Messaging Host manifests for Chromium-based browsers so the

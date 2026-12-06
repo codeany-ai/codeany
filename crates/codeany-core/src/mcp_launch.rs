@@ -27,7 +27,8 @@ pub fn session_extra_args(
     // (fixed in sync_codex_dir), so auto-inject CodeAny's browser/computer MCP
     // tools into Claude sessions (where native computer/browser tools aren't
     // bundled) while keeping CLI/skills available to all agents.
-    let with_browser = protocol == agl::agents::Protocol::Claude && policy.browser_use_enabled;
+    let with_browser = protocol == agl::agents::Protocol::Claude
+        && (policy.browser_use_enabled || policy.headless_browser_enabled);
     let with_computer = protocol == agl::agents::Protocol::Claude
         && crate::computer_use::supported()
         && policy.computer_use_enabled;

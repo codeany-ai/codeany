@@ -1,8 +1,10 @@
 //! Settings → Multi-device sync → Browser & Computer:
-//! Device-scoped controls for Browser Use (CodeAny Chrome Extension + Native
-//! Host + Headless Chromium fallback + per-site allowlist), macOS Computer Use
-//! (Accessibility / Screen Recording permissions + per-app allowlist), and
-//! built-in CodeAny Skills / MCP linking.
+//! Device-scoped controls for Browser Use (CodeAny Chrome Extension with guided
+//! installation + independent Headless Chromium fallback + per-site allowlist),
+//! macOS Computer Use (Accessibility / Screen Recording permissions + per-app
+//! allowlist), and built-in CodeAny Skills / MCP linking.
+
+use std::path::PathBuf;
 
 use super::*;
 use codeany_core::automation::Policy;
@@ -24,6 +26,24 @@ impl AutomationState {
     pub(super) fn reset_for_device(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Locate the built local unpacked extension directory (`extensions/codeany-browser/dist/chrome-mv3`)
+/// when running from a source/dev checkout.
+fn local_extension_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("extensions/codeany-browser/dist/chrome-mv3"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(6) {
+            candidates.push(ancestor.join("extensions/codeany-browser/dist/chrome-mv3"));
+        }
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/codeany-browser/dist/chrome-mv3"));
+    candidates.into_iter().find(|p| p.join("manifest.json").is_file()).map(|p| {
+        std::fs::canonicalize(&p).unwrap_or(p)
+    })
 }
 
 impl Settings {
@@ -289,22 +309,27 @@ impl Settings {
         let ext_connected = browser
             .as_ref()
             .is_some_and(|b| b["extension_connected"].as_bool().unwrap_or(false));
-        let ext_label = if ext_connected {
+        let host_registered = browser
+            .as_ref()
+            .is_some_and(|b| b["host_registered"].as_bool().unwrap_or(false));
+        let ext_hint = if ext_connected {
             let b = browser.as_ref().and_then(|v| v["extension"]["browser"].as_str()).unwrap_or("chrome");
             let ver = browser
                 .as_ref()
                 .and_then(|v| v["extension"]["extension_version"].as_str())
                 .unwrap_or("");
-            format!("Connected ({b} {ver})")
+            format!("{} ({b} {ver})", t("Extension connected"))
         } else {
-            "Not connected — load extensions/codeany-browser/dist/chrome-mv3 in Chrome and register host".into()
+            t("Install and connect the CodeAny Browser Extension first to enable operating your Chrome browser.").into()
         };
+
         let headless_ok = browser
             .as_ref()
             .is_some_and(|b| b["headless_available"].as_bool().unwrap_or(false));
-        let browser_hint = format!(
-            "Extension: {ext_label} · Headless Chromium fallback: {}",
-            if headless_ok { "ready" } else { "not detected" }
+        let headless_hint = format!(
+            "{} ({})",
+            t("Run a background headless Chromium without your cookies or browser extension — ideal for headless servers or fallback."),
+            if headless_ok { t("Chromium ready") } else { t("Chromium not detected") }
         );
 
         let comp_supported = computer
@@ -327,6 +352,8 @@ impl Settings {
             "Computer Use is currently available on macOS devices only.".into()
         };
 
+        let ext_dir = if !is_remote { local_extension_dir() } else { None };
+
         // ---- Browser Use card ----
         let mut browser_card = div()
             .flex()
@@ -338,47 +365,186 @@ impl Settings {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_size(TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .mb_2()
-                    .child(t("Browser Use")),
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Browser Use")),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded(theme.radius)
+                            .text_xs()
+                            .bg(if ext_connected {
+                                theme.primary.opacity(0.14)
+                            } else {
+                                theme.secondary.opacity(0.7)
+                            })
+                            .text_color(if ext_connected {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if ext_connected {
+                                t("Extension connected")
+                            } else {
+                                t("Extension not installed")
+                            }),
+                    ),
             )
             .child(Self::row(
-                "Enable Browser Use",
-                Some(browser_hint),
+                "Operate your browser (Chrome Extension)",
+                Some(ext_hint),
                 Switch::new("browser-use-enabled")
-                    .checked(policy.browser_use_enabled)
-                    .disabled(busy)
+                    .checked(ext_connected && policy.browser_use_enabled)
+                    .disabled(busy || !ext_connected)
                     .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                         this.patch_automation(json!({ "browser_use_enabled": *enabled }), None, cx);
                     }))
                     .into_any_element(),
                 cx,
-            ))
-            .child(Self::row(
-                "Auto-allow website origins",
-                Some(t("Skip per-site confirmation popups when agents use your Chrome browser.").into()),
-                Switch::new("browser-auto-allow")
-                    .checked(policy.browser_auto_allow_sites)
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, enabled: &bool, _, cx| {
-                        this.patch_automation(json!({ "browser_auto_allow_sites": *enabled }), None, cx);
-                    }))
-                    .into_any_element(),
-                cx,
-            ))
-            .child(Self::row(
-                "Chrome Extension Native Host",
-                Some(t("Register ai.codeany.browser with Chrome, Edge, Brave, and Arc on this device.").into()),
-                Button::new("install-browser-host")
-                    .outline()
-                    .small()
-                    .disabled(busy)
-                    .app_label(t("Register Native Host"))
-                    .on_click(cx.listener(|this, _, _, cx| this.install_browser_host(cx)))
-                    .into_any_element(),
-                cx,
             ));
+
+        if !ext_connected {
+            let mut guide_actions = div().flex().items_center().flex_wrap().gap_2().pt_2();
+            if let Some(dir) = ext_dir.clone() {
+                let open_dir = dir.clone();
+                let copy_dir = dir.to_string_lossy().into_owned();
+                guide_actions = guide_actions
+                    .child(
+                        Button::new("open-extension-folder")
+                            .outline()
+                            .small()
+                            .app_label(t("Open Extension Folder"))
+                            .on_click(move |_, _, cx| {
+                                cx.reveal_path(&open_dir);
+                            }),
+                    )
+                    .child(
+                        Button::new("copy-extension-path")
+                            .outline()
+                            .small()
+                            .app_label(t("Copy Extension Path"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_dir.clone()));
+                                this.automation.note = Some(format!(
+                                    "Copied extension folder path: {copy_dir}"
+                                ));
+                                cx.notify();
+                            })),
+                    );
+            }
+            guide_actions = guide_actions
+                .child(
+                    Button::new("install-browser-host")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .app_label(if host_registered {
+                            t("Re-register Native Host")
+                        } else {
+                            t("Register Native Host")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.install_browser_host(cx))),
+                )
+                .child(
+                    Button::new("check-extension-connection")
+                        .outline()
+                        .small()
+                        .disabled(self.automation.loading || busy)
+                        .app_label(t("Check Connection"))
+                        .on_click(cx.listener(|this, _, _, cx| this.load_automation(cx))),
+                );
+
+            let host_status = if host_registered {
+                t("Native Messaging host is registered automatically.")
+            } else {
+                t("Click “Register Native Host” so Chrome can talk to CodeAny.")
+            };
+
+            browser_card = browser_card.child(
+                div()
+                    .mt_3()
+                    .mb_2()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary.opacity(0.45))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t("Install CodeAny Browser Extension to enable")),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("1. Open chrome://extensions in Chrome, Edge, Brave, or Arc, enable Developer mode, and click “Load unpacked” on the extension folder.")),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("2. {host_status}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("3. Click “Check Connection” — once connected, the Browser Use toggle above will unlock.")),
+                    )
+                    .child(guide_actions),
+            );
+        } else {
+            browser_card = browser_card
+                .child(Self::row(
+                    "Auto-allow website origins",
+                    Some(t("Skip per-site confirmation popups when agents use your Chrome browser.").into()),
+                    Switch::new("browser-auto-allow")
+                        .checked(policy.browser_auto_allow_sites)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                            this.patch_automation(json!({ "browser_auto_allow_sites": *enabled }), None, cx);
+                        }))
+                        .into_any_element(),
+                    cx,
+                ))
+                .child(Self::row(
+                    "Chrome Extension Native Host",
+                    Some(t("Register ai.codeany.browser with Chrome, Edge, Brave, and Arc on this device.").into()),
+                    Button::new("install-browser-host")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .app_label(t("Re-register Native Host"))
+                        .on_click(cx.listener(|this, _, _, cx| this.install_browser_host(cx)))
+                        .into_any_element(),
+                    cx,
+                ));
+        }
+
+        // Independent Headless Chromium fallback toggle (especially useful on remote Linux servers).
+        browser_card = browser_card.child(Self::row(
+            "Headless Browser (Chromium)",
+            Some(headless_hint),
+            Switch::new("headless-browser-enabled")
+                .checked(policy.headless_browser_enabled)
+                .disabled(busy || !headless_ok)
+                .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                    this.patch_automation(json!({ "headless_browser_enabled": *enabled }), None, cx);
+                }))
+                .into_any_element(),
+            cx,
+        ));
 
         if !policy.allowed_sites.is_empty() {
             let mut sites_list = div().flex().flex_col().gap_2().pt_3().child(

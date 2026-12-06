@@ -15,16 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-fn default_true() -> bool {
-    true
+fn default_headless_browser() -> bool {
+    crate::is_server_mode() || cfg!(target_os = "linux")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
     #[serde(default)]
     pub computer_use_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub browser_use_enabled: bool,
+    #[serde(default = "default_headless_browser")]
+    pub headless_browser_enabled: bool,
     #[serde(default)]
     pub browser_auto_allow_sites: bool,
     #[serde(default)]
@@ -43,7 +45,8 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             computer_use_enabled: false,
-            browser_use_enabled: true,
+            browser_use_enabled: false,
+            headless_browser_enabled: default_headless_browser(),
             browser_auto_allow_sites: false,
             computer_auto_allow_apps: false,
             allowed_sites: Vec::new(),
@@ -94,6 +97,9 @@ pub fn update_policy(patch: &Value) -> Result<Policy> {
     }
     if let Some(v) = patch["browser_use_enabled"].as_bool() {
         p.browser_use_enabled = v;
+    }
+    if let Some(v) = patch["headless_browser_enabled"].as_bool() {
+        p.headless_browser_enabled = v;
     }
     if let Some(v) = patch["browser_auto_allow_sites"].as_bool() {
         p.browser_auto_allow_sites = v;
