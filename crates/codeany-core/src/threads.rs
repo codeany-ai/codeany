@@ -1477,6 +1477,9 @@ pub struct Store {
     /// Where the sidebar tabbar is placed, or whether sections stack in one list.
     #[serde(default)]
     pub sidebar_layout: SidebarLayout,
+    /// Whether the Usage button is shown in the sidebar toolbar.
+    #[serde(default = "default_true")]
+    pub sidebar_usage: bool,
     /// The interface language's tag, or `None` to follow the system.
     #[serde(default)]
     pub language: Option<String>,
@@ -1752,6 +1755,7 @@ impl Default for Store {
             tabs: Vec::new(),
             sidebar_tabs: SidebarTabs::default(),
             sidebar_layout: SidebarLayout::default(),
+            sidebar_usage: true,
             language: None,
             flat_project_threads: false,
             project_sort: ProjectSort::default(),
@@ -1860,6 +1864,7 @@ impl Store {
                 tab: db.setting("sidebar_tab").flatten(),
                 sidebar_tabs: db.setting::<SidebarTabs>("sidebar_tabs").unwrap_or_default().normalized(),
                 sidebar_layout: db.setting("sidebar_layout").unwrap_or_default(),
+                sidebar_usage: db.setting("sidebar_usage").unwrap_or(true),
                 theme: db.setting("theme").flatten(),
                 typography: db.setting("typography").unwrap_or_default(),
                 threads: db.load_threads(),
@@ -2048,6 +2053,7 @@ impl Store {
         db.set_setting("sidebar_tab", &self.tab);
         db.set_setting("sidebar_tabs", &self.sidebar_tabs);
         db.set_setting("sidebar_layout", &self.sidebar_layout);
+        db.set_setting("sidebar_usage", &self.sidebar_usage);
         db.set_setting("theme", &self.theme);
         db.set_setting("typography", &self.typography);
         db.set_setting("machine", &self.machine);

@@ -80,8 +80,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("No folders here", "此处没有文件夹"),
     ("Use this folder", "使用此文件夹"),
     // Devices, relay and sign-in.
-    ("this CodeAny is not signed in (Settings → Devices)", "此 CodeAny 尚未登录（设置 → 设备）"),
-    ("this device was signed out of the account; sign in again in Settings → Devices", "此设备已从账户中退出；请在“设置 → 设备”中重新登录"),
+    ("this CodeAny is not signed in (Settings → Cloud account)", "此 CodeAny 尚未登录（设置 → 云账户）"),
+    ("this device was signed out of the account; sign in again in Settings → Cloud account", "此设备已从账户中退出；请在「设置 → 云账户」中重新登录"),
     ("the machine is offline", "该机器已离线"),
     ("two devices share that name", "有两台设备使用了相同的名称"),
     ("the machine's CodeAny is not sharing its agents, or only accepts end-to-end encrypted devices", "该机器的 CodeAny 未共享其智能体，或只接受端到端加密的设备"),
@@ -199,8 +199,8 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("No folders here", "這裡沒有資料夾"),
     ("Use this folder", "使用此資料夾"),
     // Devices, relay and sign-in.
-    ("this CodeAny is not signed in (Settings → Devices)", "此 CodeAny 尚未登入（設定 → 裝置）"),
-    ("this device was signed out of the account; sign in again in Settings → Devices", "此裝置已從帳號登出；請在「設定 → 裝置」中重新登入"),
+    ("this CodeAny is not signed in (Settings → Cloud account)", "此 CodeAny 尚未登入（設定 → 雲端帳戶）"),
+    ("this device was signed out of the account; sign in again in Settings → Cloud account", "此裝置已從帳號登出；請在「設定 → 雲端帳戶」中重新登入"),
     ("the machine is offline", "該電腦已離線"),
     ("two devices share that name", "有兩台裝置使用相同的名稱"),
     ("the machine's CodeAny is not sharing its agents, or only accepts end-to-end encrypted devices", "該電腦的 CodeAny 未分享其代理程式，或只接受端對端加密的裝置"),
@@ -318,8 +318,8 @@ pub const JA: &[(&str, &str)] = &[
     ("No folders here", "フォルダがありません"),
     ("Use this folder", "このフォルダを使用"),
     // Devices, relay and sign-in.
-    ("this CodeAny is not signed in (Settings → Devices)", "この CodeAny はサインインしていません（設定 → デバイス）"),
-    ("this device was signed out of the account; sign in again in Settings → Devices", "このデバイスはアカウントからサインアウトされました。「設定 → デバイス」で再度サインインしてください"),
+    ("this CodeAny is not signed in (Settings → Cloud account)", "この CodeAny はサインインしていません（設定 → クラウドアカウント）"),
+    ("this device was signed out of the account; sign in again in Settings → Cloud account", "このデバイスはアカウントからサインアウトされました。「設定 → クラウドアカウント」で再度サインインしてください"),
     ("the machine is offline", "そのマシンはオフラインです"),
     ("two devices share that name", "2 台のデバイスが同じ名前を使用しています"),
     ("the machine's CodeAny is not sharing its agents, or only accepts end-to-end encrypted devices", "そのマシンの CodeAny はエージェントを共有していないか、エンドツーエンド暗号化されたデバイスのみを受け付けています"),
@@ -437,8 +437,8 @@ pub const KO: &[(&str, &str)] = &[
     ("No folders here", "폴더가 없습니다"),
     ("Use this folder", "이 폴더 사용"),
     // Devices, relay and sign-in.
-    ("this CodeAny is not signed in (Settings → Devices)", "이 CodeAny는 로그인되어 있지 않습니다 (설정 → 기기)"),
-    ("this device was signed out of the account; sign in again in Settings → Devices", "이 기기는 계정에서 로그아웃되었습니다. 설정 → 기기에서 다시 로그인하세요"),
+    ("this CodeAny is not signed in (Settings → Cloud account)", "이 CodeAny는 로그인되어 있지 않습니다 (설정 → 클라우드 계정)"),
+    ("this device was signed out of the account; sign in again in Settings → Cloud account", "이 기기는 계정에서 로그아웃되었습니다. 「설정 → 클라우드 계정」에서 다시 로그인하세요"),
     ("the machine is offline", "해당 컴퓨터가 오프라인입니다"),
     ("two devices share that name", "두 기기가 같은 이름을 사용하고 있습니다"),
     ("the machine's CodeAny is not sharing its agents, or only accepts end-to-end encrypted devices", "해당 컴퓨터의 CodeAny가 에이전트를 공유하지 않거나 종단 간 암호화된 기기만 허용합니다"),

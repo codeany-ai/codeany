@@ -33,6 +33,8 @@ impl TerminalWorkspace {
     pub fn render_header_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
         const RADIUS: Pixels = px(8.);
         const RULE_HEIGHT: Pixels = px(14.);
+        const TAB_MAX_WIDTH: Pixels = px(210.);
+        const TAB_MIN_WIDTH: Pixels = px(120.);
         let theme = cx.theme().clone();
 
         let Some(page) = self
@@ -52,17 +54,37 @@ impl TerminalWorkspace {
         let active = page.active_tab.min(page.tabs.len().saturating_sub(1));
         let count = page.tabs.len();
         let page_id = page.id.clone();
+        if count > 0 {
+            let key = (page_id.clone(), count, active);
+            if self.last_header_tab.as_ref() != Some(&key) {
+                self.last_header_tab = Some(key);
+                if active == 0 {
+                    self.tabs_scroll.set_offset(point(px(0.), px(0.)));
+                } else {
+                    self.tabs_scroll.scroll_to_item(active);
+                }
+            }
+        }
 
         let tabs_strip = div()
-            .id("terminal-tabs")
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap_1()
             .pl(layout::SPACE_2)
-            .children(page.tabs.iter().enumerate().map(|(ix, tab)| {
+            .child(
+                div()
+                    .id("terminal-tabs")
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tabs_scroll)
+                    .children(page.tabs.iter().enumerate().map(|(ix, tab)| {
                 let selected = ix == active;
                 let rule = ix + 1 < count && !selected && ix + 1 != active;
                 let tab_id = tab.id.clone();
@@ -97,9 +119,9 @@ impl TerminalWorkspace {
                     .id(("terminal-tab", ix))
                     .group("terminal-tab")
                     .relative()
-                    .w(px(210.))
+                    .w(TAB_MAX_WIDTH)
                     .flex_shrink(1.)
-                    .min_w(px(64.))
+                    .min_w(TAB_MIN_WIDTH)
                     .h(layout::CONTROL)
                     .pl_2p5()
                     .pr_1p5()
@@ -250,7 +272,8 @@ impl TerminalWorkspace {
                             }))
                         }
                     })
-            }))
+            })),
+            )
             .child(
                 div()
                     .h_full()

@@ -649,7 +649,7 @@ fn active_client() -> Result<Client> {
     let cfg = load_config();
     let cloud = crate::remote::cloud_auth();
     let Some(mode) = cfg.active_mode(cloud.as_ref()) else {
-        bail!("Connany is not connected. Sign in with codeany.ai or configure Connany in Settings -> Integrations.");
+        bail!("Connany is not connected. Sign in with codeany.ai in Settings → Cloud account.");
     };
     if !cfg.effective_enabled(cloud.as_ref()) {
         bail!("Connectors are disabled. Enable Connany in Settings -> Integrations.");

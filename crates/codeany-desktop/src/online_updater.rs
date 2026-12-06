@@ -156,7 +156,10 @@ async fn install(package: Package, cx: &mut AsyncApp) {
     .await;
     match installed {
         // The installer, or the relaunch, starts the new version.
-        Ok(()) => cx.update(|cx| cx.quit()),
+        Ok(()) => cx.update(|cx| {
+            crate::device_cli::stop_desktop_listener();
+            cx.quit();
+        }),
         Err(err) => set_activity(cx, Activity::Failed(format!("{err:#}"))),
     }
 }

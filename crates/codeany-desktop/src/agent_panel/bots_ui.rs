@@ -1694,7 +1694,9 @@ impl AgentPanel {
                     let is_cloud_err = err_cloud_provider.is_some();
                     let is_grok_err = err_cloud_provider.as_deref() == Some(crate::grok_bot::PROVIDER);
                     let bubble: AnyElement = if is_error {
-                        let show_switch = !is_group_chat || err_bot_id.is_some();
+                        let is_interrupted = super::is_interrupted_error(&segment);
+                        let show_cloud_settings = !is_interrupted && is_cloud_err;
+                        let show_switch = !is_interrupted && (!is_group_chat || err_bot_id.is_some());
                         let display_err = crate::i18n::translate(&segment);
                         div()
                             .max_w(relative(0.80))
@@ -1719,7 +1721,7 @@ impl AgentPanel {
                                         display_err,
                                     )),
                             )
-                            .when(is_cloud_err, |this| {
+                            .when(show_cloud_settings, |this| {
                                 let label = if is_grok_err {
                                     t("Configure Grok Bot")
                                 } else {

@@ -189,6 +189,9 @@ pub struct Shared {
     pub store: Store,
     pub sessions: HashMap<u64, Session>,
     pub running: HashSet<u64>,
+    /// Threads whose active turn was cleanly paused because an interactive
+    /// authorization/setup card popped up and needs user action first.
+    pub paused_for_card: HashSet<u64>,
     /// A member's started turn and the index of its first user message. Queued prompts
     /// and background work after a turn ends never point to an earlier transcript.
     pub member_turns: HashMap<u64, (String, usize)>,
@@ -268,6 +271,7 @@ impl Shared {
             store,
             sessions: HashMap::new(),
             running: HashSet::new(),
+            paused_for_card: HashSet::new(),
             member_turns: HashMap::new(),
             pending_prompts: HashMap::new(),
             unread: HashSet::new(),
@@ -1279,10 +1283,12 @@ impl Engine {
             // The command reaches CodeAny on a device, which a server has not.
             let names: Vec<String> = s.hosts.iter().filter(|h| !h.ssh).map(|h| h.name.clone()).collect();
             let devices = crate::device_cli::briefing(id, &names).unwrap_or_default();
-            let has_mcp = s
+            let protocol = s
                 .thread(id)
-                .and_then(|t| agl_bridge::agent_protocol(&t.agent))
-                .is_some_and(crate::mcp_launch::supports_auto_inject);
+                .and_then(|t| agl_bridge::agent_protocol(&t.agent));
+            let has_mcp = protocol.is_some_and(crate::mcp_launch::supports_auto_inject);
+            let is_claude = protocol == Some(agl::agents::Protocol::Claude);
+            let is_codex = protocol == Some(agl::agents::Protocol::Codex);
             let tasks = crate::briefing::tasks(id, has_mcp).unwrap_or_default();
             let from_name = s
                 .thread(id)
@@ -1295,8 +1301,9 @@ impl Engine {
                 .unwrap_or_else(|| "agent".to_string());
             let peers = crate::briefing::peers(id, &from_name, has_mcp).unwrap_or_default();
             let connectors = crate::briefing::connectors(has_mcp).unwrap_or_default();
+            let automation = crate::briefing::automation(id, is_claude, is_codex).unwrap_or_default();
             let skills = crate::briefing::skills(has_mcp);
-            devices + &tasks + &peers + &connectors + &skills
+            devices + &tasks + &peers + &connectors + &automation + &skills
         } else {
             String::new()
         };
@@ -1385,7 +1392,7 @@ impl Engine {
             let turn_id = pending.turn_id.clone();
             let message = pending.message.clone();
             pending.state = PromptState::Sending;
-            let session_key = format!("codeany:{chat_id}:{id}");
+            let session_key = crate::fastclaw::session_key(chat_id, id);
             (turn_id, message, session_key)
         };
 
@@ -1682,7 +1689,7 @@ impl Engine {
             let _ = this.update(cx, |this, cx| {
                 this.sm().cloud_cancels.remove(&id);
                 let (outcome, error) = match finished {
-                    Ok(Ok(reply)) => {
+                    Ok(Ok(crate::grok_bot::TurnOutcome::Replied(reply))) => {
                         if !reply.is_empty() {
                             this.apply_event(
                                 id,
@@ -1693,6 +1700,20 @@ impl Engine {
                                 cx,
                             );
                         }
+                        ("completed".to_string(), None)
+                    }
+                    Ok(Ok(crate::grok_bot::TurnOutcome::ForwardedNoReply)) => {
+                        this.apply_event(
+                            id,
+                            AgentEvent::TextDelta {
+                                text: crate::i18n::t(
+                                    "Message forwarded to Grok Bot, but no reply was received within 2 minutes. Please check Grok Bot.",
+                                )
+                                .to_string(),
+                                phase: None,
+                            },
+                            cx,
+                        );
                         ("completed".to_string(), None)
                     }
                     Ok(Err(_)) if was_cancelled => ("aborted".to_string(), None),
@@ -5055,13 +5076,40 @@ impl Engine {
         }
     }
 
-    fn apply_event(&mut self, id: u64, event: AgentEvent, cx: &mut Cx<Self>) {
+    fn apply_event(&mut self, id: u64, mut event: AgentEvent, cx: &mut Cx<Self>) {
         let mut s = self.sm();
+        if s.paused_for_card.contains(&id) {
+            match &mut event {
+                AgentEvent::TextDelta { .. }
+                | AgentEvent::Reasoning { .. }
+                | AgentEvent::ToolStart { .. }
+                | AgentEvent::ToolEnd { .. }
+                | AgentEvent::Plan { .. }
+                | AgentEvent::Error { .. }
+                | AgentEvent::PermissionRequest { .. }
+                | AgentEvent::Retrying { .. }
+                | AgentEvent::Heartbeat { .. } => {
+                    // Suppress any in-flight output after an interactive card paused the turn.
+                    return;
+                }
+                AgentEvent::TurnEnded { outcome, error, .. } => {
+                    s.paused_for_card.remove(&id);
+                    *outcome = "completed".to_string();
+                    *error = None;
+                }
+                _ => {}
+            }
+        }
         let mut sent = None;
         let mut foreign = None;
         let mut idle = false;
         let mut task_done = None;
         let mut finished_work = None;
+        let mut pause_turn = false;
+        let finished_tool = match &event {
+            AgentEvent::ToolEnd { call_id, ok, .. } => Some((call_id.clone(), *ok)),
+            _ => None,
+        };
         match &event {
             AgentEvent::Status { status } => {
                 // starting, running and waiting (on an approval) are all busy.
@@ -5071,6 +5119,7 @@ impl Engine {
                         s.unread.insert(id);
                     }
                     if status == "closed" {
+                        s.paused_for_card.remove(&id);
                         s.member_turns.remove(&id);
                         s.sessions.remove(&id);
                         s.foreign_prompts.remove(&id);
@@ -5090,6 +5139,7 @@ impl Engine {
                 }
             }
             AgentEvent::TurnStarted { turn_id } => {
+                s.paused_for_card.remove(&id);
                 s.running.insert(id);
                 sent = s.take_pending_prompt(id, turn_id);
                 if sent.is_none() {
@@ -5172,13 +5222,34 @@ impl Engine {
             thread.items.push(ChatItem::User(message));
         }
         thread.apply(event);
-        if sent_message || turn_ended {
+        if let Some((call_id, ok)) = finished_tool
+            && let Some(ChatItem::Tool {
+                title,
+                detail,
+                output: Some(output),
+                ..
+            }) = thread.items.iter().rev().find(|item| {
+                matches!(item, ChatItem::Tool { id: tid, .. } if *tid == call_id)
+            })
+            && crate::turn_cards::tool_requires_user_pause(title, detail.as_deref(), output, ok)
+        {
+            pause_turn = true;
+        }
+        let should_stop = pause_turn && s.running.contains(&id);
+        if should_stop {
+            s.paused_for_card.insert(id);
+            s.notes.remove(&id);
+            s.store.save();
+        } else if sent_message || turn_ended {
             s.store.save();
         }
         if turn_ended {
             s.notes.remove(&id);
         }
         drop(s);
+        if should_stop {
+            self.stop(id, cx);
+        }
         if let Some((turn_id, error)) = task_done {
             self.finish_task_run(&turn_id, error, cx);
         }
@@ -5750,7 +5821,10 @@ fn member_reply(transcript: &[ChatItem], member: u64, work: Range<usize>, bot: &
     let mut message = match (reply, error) {
         (Some(text), _) if !bots::is_pass(&text) => GroupMessage::bot(bot, text, false),
         (None, Some(error)) => GroupMessage::bot(bot, error, true),
-        (None, None) if private && items.iter().any(|i| matches!(i, ChatItem::Tool { .. } | ChatItem::Plan(_) | ChatItem::Approval { .. })) => {
+        (None, None)
+            if (private || crate::turn_cards::has_interactive_card(items))
+                && items.iter().any(|i| matches!(i, ChatItem::Tool { .. } | ChatItem::Plan(_) | ChatItem::Approval { .. })) =>
+        {
             GroupMessage::bot(bot, String::new(), false)
         }
         _ => return None,

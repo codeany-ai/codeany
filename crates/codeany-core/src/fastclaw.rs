@@ -169,6 +169,30 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Build a Docker-bind-mount-safe FastClaw session key.
+/// FastClaw maps `X-Fastclaw-Session-Key` directly to a workspace session directory
+/// mounted into Docker (`.../sessions/<key>:/workspace:rw`), so colons (`:`) break
+/// Docker's `-v` mount spec with `too many colons`.
+pub fn session_key(chat_id: u64, thread_id: u64) -> String {
+    format!("codeany-{chat_id}-{thread_id}")
+}
+
+/// Sanitize a FastClaw session key to ASCII `[A-Za-z0-9_-]` so it is safe in
+/// filesystem paths and Docker bind-mount specs.
+pub fn sanitize_session_key(raw: &str) -> String {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "codeany".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Mask a FastClaw API key for display (e.g. `fc_a1…9f2b`).
 pub fn mask_api_key(key: &str) -> String {
     let key = key.trim();
@@ -461,13 +485,14 @@ impl Client {
             body["images"] = json!(images);
         }
 
+        let session_key = sanitize_session_key(session_key);
         let request = self
             .stream_http
             .post(self.endpoint("/v1/chat/completions"))
             .bearer_auth(&self.api_key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .header("X-Fastclaw-Session-Key", session_key)
+            .header("X-Fastclaw-Session-Key", &session_key)
             .json(&body);
 
         let mut resp = tokio::select! {
@@ -875,6 +900,19 @@ mod tests {
     }
 
     #[test]
+    fn formats_and_sanitizes_session_keys_without_colons() {
+        assert_eq!(
+            session_key(2542371575724450, 2543750067181606),
+            "codeany-2542371575724450-2543750067181606"
+        );
+        assert!(!session_key(42, 99).contains(':'));
+        assert_eq!(sanitize_session_key("codeany:42:99"), "codeany-42-99");
+        assert_eq!(sanitize_session_key("codeany-42_99"), "codeany-42_99");
+        assert_eq!(sanitize_session_key("../a:b/c"), "a-b-c");
+        assert_eq!(sanitize_session_key(":::"), "codeany");
+    }
+
+    #[test]
     fn parses_fastclaw_sse_stream_events() {
         let mut outcome = StreamOutcome::default();
         let mut events = Vec::new();
@@ -953,7 +991,7 @@ mod tests {
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             assert!(req.starts_with("POST /v1/chat/completions "));
-            assert!(req.to_ascii_lowercase().contains("x-fastclaw-session-key: codeany:42:99"));
+            assert!(req.to_ascii_lowercase().contains("x-fastclaw-session-key: codeany-42-99"));
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi there\"}}]}\n\ndata: [DONE]\n\n";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
@@ -973,7 +1011,7 @@ mod tests {
         let _outcome = client
             .stream_chat(
                 "agt_1",
-                "codeany:42:99",
+                &session_key(42, 99),
                 "hello",
                 &[],
                 CancellationToken::new(),

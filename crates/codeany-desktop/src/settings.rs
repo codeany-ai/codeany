@@ -46,7 +46,6 @@ mod integrations_pane;
 mod automation_pane;
 
 pub(crate) use integrations_pane::render_connector_avatar;
-pub(crate) use automation_pane::local_extension_dir;
 
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;
@@ -131,13 +130,13 @@ impl Section {
         (
             Some("Multi-device sync"),
             &[
-                Section::Devices,
                 Section::CloudAccount,
+                Section::Devices,
                 Section::Workspaces,
                 Section::Agents,
                 Section::Tasks,
-                Section::Integrations,
                 Section::Automation,
+                Section::Integrations,
             ],
         ),
     ];
@@ -147,7 +146,7 @@ impl Section {
             Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Integrations => "Integrations",
-            Section::Automation => "Browser & Computer",
+            Section::Automation => "Automation",
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
             Section::Devices => "Devices",
@@ -813,6 +812,7 @@ impl Settings {
             });
         let sidebar_layout = panel.read(cx).sidebar_layout();
         let sidebar_tabs = panel.read(cx).sidebar_tabs();
+        let sidebar_usage = panel.read(cx).sidebar_usage();
         let enabled_count = sidebar_tabs.enabled_count();
         let theme = cx.theme().clone();
         let layout_card = |id: &'static str,
@@ -1081,7 +1081,24 @@ impl Settings {
                     "Show the Terminal workspace with pages, tabs, and split panes in the sidebar.",
                     crate::agent_panel::SidebarTab::Terminal,
                     sidebar_tabs.terminal,
-                )),
+                ))
+                .child({
+                    let weak = panel.downgrade();
+                    Self::row(
+                        "Usage",
+                        Some(t("Show the Usage button in the sidebar. You can always open it with ⇧⌘U.").into()),
+                        Switch::new("sidebar-show-usage")
+                            .checked(sidebar_usage)
+                            .on_click(cx.listener(move |_, enabled: &bool, _, cx| {
+                                let enabled = *enabled;
+                                weak.update(cx, |panel, cx| panel.set_sidebar_usage(enabled, cx))
+                                    .ok();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        cx,
+                    )
+                }),
             cx,
         );
         let startup = self.render_startup(window, cx);
@@ -3910,10 +3927,7 @@ impl Settings {
                 .into_any_element()
         };
         let account_text: Option<String> = match &status {
-            Some(status) => Some(tf(
-                "Signed in · {account}",
-                &[("account", status.account.clone().unwrap_or_else(|| status.server.clone()))],
-            )),
+            Some(_) => Some(t("This device").into()),
             None if !ACCOUNTS => None,
             None if pending_login => Some(t("Waiting for you to approve in the browser…").into()),
             None => Some(t("Not signed in").into()),

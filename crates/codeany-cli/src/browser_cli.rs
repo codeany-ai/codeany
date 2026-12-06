@@ -28,6 +28,7 @@ pub const USAGE: &str = "usage:
   codeany browser wait [--tab <id>] [--ms <n>] [--text <needle>] [--mode ...] [--device <name>] [--json]
   codeany browser screenshot [--tab <id>] [--mode ...] [--device <name>] [--json]
   codeany browser eval [--tab <id>] <js-expression> [--device <name>] [--json]
+  codeany browser steps --steps '<json-array>' [--tab <id>] [--mode ...] [--device <name>] [--json]
   codeany browser close [--tab <id>] [--mode ...] [--device <name>] [--json]
   codeany browser stop [--session <id>] [--device <name>] [--json]";
 
@@ -98,13 +99,23 @@ fn cli(args: &[String]) -> Result<()> {
     let mut value: Option<String> = None;
     let mut direction: Option<String> = None;
     let mut amount: Option<f64> = None;
+    let mut dx: Option<f64> = None;
+    let mut dy: Option<f64> = None;
     let mut offset: Option<u64> = None;
     let mut ms: Option<u64> = None;
+    let mut steps: Option<Value> = None;
     let mut screenshot = false;
     let mut clear = false;
     let mut submit = false;
     let mut extension_ids: Vec<String> = Vec::new();
     let mut pos = Vec::new();
+
+    let parse_ref = |raw: &str| -> Result<u64> {
+        raw.trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse()
+            .map_err(|_| anyhow!("--element expects an integer"))
+    };
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -115,7 +126,7 @@ fn cli(args: &[String]) -> Result<()> {
             "--session" => session = Some(val("--session")?),
             "--json" => want_json = true,
             "--tab" | "--tab-id" => tab_id = Some(val("--tab")?.parse().map_err(|_| anyhow!("--tab expects an integer"))?),
-            "--element" => element = Some(val("--element")?.parse().map_err(|_| anyhow!("--element expects an integer"))?),
+            "--element" | "--ref" | "--target" => element = Some(parse_ref(&val(arg)?)?),
             "--x" => x = Some(val("--x")?.parse().map_err(|_| anyhow!("--x expects a number"))?),
             "--y" => y = Some(val("--y")?.parse().map_err(|_| anyhow!("--y expects a number"))?),
             "--text" => text = Some(val("--text")?),
@@ -123,8 +134,11 @@ fn cli(args: &[String]) -> Result<()> {
             "--value" => value = Some(val("--value")?),
             "--direction" => direction = Some(val("--direction")?),
             "--amount" => amount = Some(val("--amount")?.parse().map_err(|_| anyhow!("--amount expects a number"))?),
+            "--dx" => dx = Some(val("--dx")?.parse().map_err(|_| anyhow!("--dx expects a number"))?),
+            "--dy" => dy = Some(val("--dy")?.parse().map_err(|_| anyhow!("--dy expects a number"))?),
             "--offset" => offset = Some(val("--offset")?.parse().map_err(|_| anyhow!("--offset expects an integer"))?),
             "--ms" => ms = Some(val("--ms")?.parse().map_err(|_| anyhow!("--ms expects an integer"))?),
+            "--steps" => steps = Some(serde_json::from_str(&val("--steps")?)?),
             "--screenshot" => screenshot = true,
             "--clear" => clear = true,
             "--submit" => submit = true,
@@ -133,7 +147,7 @@ fn cli(args: &[String]) -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            other if !other.starts_with('-') => pos.push(other.to_string()),
+            other if !other.starts_with('-') || other.parse::<f64>().is_ok() => pos.push(other.to_string()),
             other => bail!("unknown option {other}"),
         }
     }
@@ -185,11 +199,26 @@ fn cli(args: &[String]) -> Result<()> {
             if let Some(v) = amount {
                 a.insert("amount".into(), json!(v));
             }
+            if let Some(v) = dx {
+                a.insert("dx".into(), json!(v));
+            }
+            if let Some(v) = dy {
+                a.insert("dy".into(), json!(v));
+                if !a.contains_key("direction") {
+                    a.insert("direction".into(), json!(if v < 0.0 { "up" } else { "down" }));
+                }
+                if !a.contains_key("amount") {
+                    a.insert("amount".into(), json!(v.abs()));
+                }
+            }
             if let Some(v) = offset {
                 a.insert("offset".into(), json!(v));
             }
             if let Some(v) = ms {
                 a.insert("ms".into(), json!(v));
+            }
+            if let Some(v) = steps {
+                a.insert("steps".into(), v);
             }
             if screenshot {
                 a.insert("screenshot".into(), json!(true));
@@ -204,6 +233,53 @@ fn cli(args: &[String]) -> Result<()> {
                 "open" | "navigate" | "goto" => {
                     let url = pos.first().ok_or_else(|| anyhow!("url is required"))?;
                     a.insert("url".into(), json!(url));
+                }
+                "click" if !a.contains_key("element") && !a.contains_key("x") => {
+                    if let Some(first) = pos.first()
+                        && let Ok(n) = parse_ref(first)
+                    {
+                        a.insert("element".into(), json!(n));
+                    }
+                }
+                "type" if !a.contains_key("text") => {
+                    if let Some(first) = pos.first() {
+                        a.insert("text".into(), json!(first));
+                    }
+                }
+                "key" if !a.contains_key("key") => {
+                    if let Some(first) = pos.first() {
+                        a.insert("key".into(), json!(first));
+                    }
+                }
+                "scroll" if !a.contains_key("dy") && !a.contains_key("amount") => {
+                    if let Some(first) = pos.first()
+                        && let Ok(v) = first.parse::<f64>()
+                    {
+                        a.insert("dy".into(), json!(v));
+                        a.insert("direction".into(), json!(if v < 0.0 { "up" } else { "down" }));
+                        a.insert("amount".into(), json!(v.abs()));
+                    }
+                }
+                "snapshot" | "read" | "screenshot" | "shot" | "close" if !a.contains_key("tab_id") => {
+                    if let Some(first) = pos.first()
+                        && let Ok(id) = first.parse::<u64>()
+                    {
+                        a.insert("tab_id".into(), json!(id));
+                    }
+                }
+                "wait" if !a.contains_key("ms") && !a.contains_key("text") => {
+                    if let Some(first) = pos.first() {
+                        if let Ok(n) = first.parse::<u64>() {
+                            a.insert("ms".into(), json!(n));
+                        } else {
+                            a.insert("text".into(), json!(first));
+                        }
+                    }
+                }
+                "steps" if !a.contains_key("steps") => {
+                    if let Some(first) = pos.first() {
+                        a.insert("steps".into(), serde_json::from_str(first)?);
+                    }
                 }
                 "eval" => {
                     let expr = pos.join(" ");

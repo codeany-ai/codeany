@@ -1,42 +1,67 @@
 # Browser Use & Computer Use
 
-CodeAny provides unified browser automation (`browser`) and macOS desktop automation (`computer`) for every agent — via MCP (preferred, inline screenshots) or CLI (saves screenshots to disk and returns `screenshot_path`).
+CodeAny provides unified browser automation (`browser`) and macOS desktop automation (`computer`) for every agent — via MCP (inline screenshots when attached) or CLI (compact text tree + `screenshot_path` on disk).
+
+> **Tip for sandboxed shells**: `codeany` talks to the local CodeAny daemon over loopback TCP and reads `$CODEANY_HOME`. If your shell tool runs commands inside a sandbox by default, run `codeany` with sandbox bypass directly on the first attempt instead of failing and retrying.
+>
+> **Tip for speed**: Prefer `steps` to batch multiple actions (`open` → `wait` → `click` / `type` → `read` / `snapshot`) in a single call. Omit `--json` for compact, token-efficient UI trees.
 
 ## Browser Use (`codeany browser` / MCP `codeany_browser`)
 
-Two modes are supported:
-- **`user` (default when the CodeAny Chrome extension is connected)**: operates the user's real Chrome/Edge/Brave/Arc browser with their logged-in sessions, isolated inside the `CodeAny` tab group and gated by per-origin site approval.
-- **`headless` (automatic fallback on headless servers or when no extension is connected)**: operates CodeAny's built-in persistent Chromium instance via CDP (great for `localhost` testing and VPS automation).
+Two modes are supported (`--mode auto` is the default):
+- **`user` (default when the CodeAny Chrome extension is connected and enabled)**: operates the user's real Chrome/Edge/Brave/Arc browser with their logged-in sessions inside the `CodeAny` tab group.
+- **`headless` (when Headless Browser is enabled and no extension is active)**: operates CodeAny's built-in persistent headless Chromium via CDP.
+
+`--tab <id>` is optional on follow-up commands — CodeAny automatically targets the session's active/latest tab.
 
 ```sh
-codeany browser status [--device <name>] --json
-codeany browser tabs [--mode user|headless] [--device <name>] --json
-codeany browser open <url> [--mode user|headless] [--device <name>] --json
-codeany browser snapshot [tab_id] [--mode user|headless] [--screenshot] [--device <name>] --json
-codeany browser click <target> [--tab <id>] [--mode user|headless] --json
-codeany browser type <text> [--target <ref>] [--tab <id>] [--submit] [--mode user|headless] --json
-codeany browser key <key> [--tab <id>] [--mode user|headless] --json
-codeany browser scroll <delta_y> [--tab <id>] [--mode user|headless] --json
-codeany browser screenshot [tab_id] [--mode user|headless] --json
-codeany browser close <tab_id> [--mode user|headless] --json
-codeany browser stop [--device <name>] --json
+codeany browser status [--device <name>] [--json]
+codeany browser tabs [--mode auto|user|headless] [--device <name>]
+codeany browser open <url> [--mode auto|user|headless] [--screenshot] [--device <name>]
+codeany browser navigate <url> [--tab <id>] [--mode ...] [--screenshot] [--device <name>]
+codeany browser snapshot [--tab <id>] [--mode ...] [--screenshot] [--device <name>]
+codeany browser read [--tab <id>] [--offset <n>] [--mode ...] [--device <name>]
+codeany browser click (--element <n> | --x <px> --y <px>) [--tab <id>] [--mode ...] [--device <name>]
+codeany browser type --text "<text>" [--element <n>] [--clear] [--submit] [--tab <id>] [--mode ...] [--device <name>]
+codeany browser key --key <key> [--tab <id>] [--mode ...] [--device <name>]
+codeany browser scroll [--direction up|down] [--amount <px>] [--tab <id>] [--mode ...] [--device <name>]
+codeany browser select --element <n> --value "<val>" [--tab <id>] [--mode ...] [--device <name>]
+codeany browser wait [--ms <n>] [--text "<needle>"] [--tab <id>] [--mode ...] [--device <name>]
+codeany browser screenshot [--tab <id>] [--mode ...] [--device <name>]
+codeany browser eval "<js-expression>" [--tab <id>] [--device <name>]   # headless mode only
+codeany browser steps --steps '<json-array>' [--tab <id>] [--mode ...] [--device <name>]
+codeany browser close [--tab <id>] [--mode ...] [--device <name>]
+codeany browser stop [--device <name>]
+```
+
+Batch example (`steps` — 1 call instead of 3):
+```sh
+codeany browser steps --steps '[{"action":"open","url":"https://news.ycombinator.com"},{"action":"wait","ms":1000},{"action":"read"}]'
 ```
 
 ## Computer Use (`codeany computer` / MCP `codeany_computer`, macOS)
 
-Controls native macOS apps via Accessibility + Screen Recording, with built-in blocked-app protection (terminals, password managers, System Settings) and an on-screen Stop bar.
+Controls native macOS apps via Accessibility + Screen Recording, with built-in blocked-app protection (password managers, System Settings) and an on-screen Stop bar. Interactive commands (`click`, `type`, `key`, `scroll`, `drag`, `steps`) automatically bring the target app window to the foreground (pass `--no-foreground` to opt out).
 
 ```sh
-codeany computer permissions [--request] [--device <name>] --json
-codeany computer apps [--device <name>] --json
-codeany computer state [--app <bundle_id>] [--screenshot] [--device <name>] --json
-codeany computer open <app_name_or_bundle_id> [--device <name>] --json
-codeany computer click --app <bundle_id> (--ref <id> | --x <px> --y <px>) [--double] [--right] --json
-codeany computer type --app <bundle_id> "<text>" [--ref <id>] [--submit] --json
-codeany computer key --app <bundle_id> "<key_chord>" --json
-codeany computer scroll --app <bundle_id> --dy <px> [--x <px> --y <px>] --json
-codeany computer steps --app <bundle_id> --steps '<json_array>' --json
-codeany computer stop [--device <name>] --json
+codeany computer permissions [--request] [--device <name>] [--json]
+codeany computer apps [--device <name>]
+codeany computer open --app "<AppNameOrBundleId>" [--device <name>]
+codeany computer state --app "<AppNameOrBundleId>" [--window <id>] [--device <name>]
+codeany computer click --app "<AppName>" (--element <n> | --x <px> --y <px>) [--state <id>] [--double] [--right] [--device <name>]
+codeany computer type --app "<AppName>" --text "<text>" [--element <n>] [--state <id>] [--submit] [--device <name>]
+codeany computer key --app "<AppName>" --key "<combo>" [--state <id>] [--device <name>]
+codeany computer scroll --app "<AppName>" [--direction up|down|left|right] [--amount <n>] [--x <px> --y <px>] [--device <name>]
+codeany computer drag --app "<AppName>" --from-x <x1> --from-y <y1> --to-x <x2> --to-y <y2> [--device <name>]
+codeany computer set-value --app "<AppName>" --element <n> --value "<val>" [--state <id>] [--device <name>]
+codeany computer action --app "<AppName>" --element <n> --action "<ax_action>" [--state <id>] [--device <name>]
+codeany computer steps --app "<AppName>" --steps '<json-array>' [--state <id>] [--device <name>]
+codeany computer stop [--device <name>]
+```
+
+Batch example (`steps` — open a new tab and run a command in one call):
+```sh
+codeany computer steps --app "Termany" --steps '[{"action":"key","key":"cmd+t"},{"action":"type","text":"codex \"what day is today?\"","submit":true}]'
 ```
 
 ## Authorization & Safety

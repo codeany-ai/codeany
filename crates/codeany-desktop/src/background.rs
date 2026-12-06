@@ -24,6 +24,7 @@ pub fn set_enabled(on: bool) {
 /// Quit the desktop; the background preference controls the service.
 pub fn quit(cx: &mut App) {
     if enabled() {
+        crate::device_cli::stop_desktop_listener();
         crate::hub::quitting();
         cx.quit();
     } else {
@@ -32,6 +33,7 @@ pub fn quit(cx: &mut App) {
 }
 
 pub fn quit_completely(cx: &mut App) {
+    crate::device_cli::stop_desktop_listener();
     crate::hub::quitting();
     if let Err(err) = crate::device_cli::stop_core() {
         eprintln!("codeany: stopping the background service: {err:#}");

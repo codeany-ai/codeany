@@ -189,19 +189,31 @@ fn current_socket() -> Result<Socket> {
     Socket::read(&socket_file())
 }
 
-fn request_at(path: &Path, thread: Option<u64>, command: Command) -> Result<String> {
-    Socket::read(path)?.request(thread, command)
+fn request_window(thread: Option<u64>, command: Command) -> Result<String> {
+    Socket::read_window(&window_file())?.request_with_not_running(thread, command, window_not_running)
 }
 
 fn not_running() -> anyhow::Error {
     anyhow!("CodeAny is not running here; open the app, or run `codeany serve`")
 }
 
+fn window_not_running() -> anyhow::Error {
+    anyhow!("no CodeAny window is listening")
+}
+
 impl Socket {
     fn read(path: &Path) -> Result<Self> {
+        Self::read_with(path, not_running)
+    }
+
+    fn read_window(path: &Path) -> Result<Self> {
+        Self::read_with(path, window_not_running)
+    }
+
+    fn read_with(path: &Path, missing: fn() -> anyhow::Error) -> Result<Self> {
         std::fs::read(path).ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .ok_or_else(not_running)
+            .ok_or_else(missing)
     }
 
     pub fn desktop_call(&self, method: &str, params: Value) -> Result<Value> {
@@ -275,13 +287,22 @@ impl Socket {
     }
 
     fn request(&self, thread: Option<u64>, command: Command) -> Result<String> {
+        self.request_with_not_running(thread, command, not_running)
+    }
+
+    fn request_with_not_running(
+        &self,
+        thread: Option<u64>,
+        command: Command,
+        on_connect_err: fn() -> anyhow::Error,
+    ) -> Result<String> {
         let timeout = if matches!(command, Command::Shutdown | Command::Window | Command::CloseWindow) { Duration::from_secs(3) }
             else if matches!(&command, Command::Desktop { method, .. } if method == "hello" || method == "act" || method == "defer_restart") { Duration::from_secs(2) }
             else if matches!(&command, Command::Desktop { method, .. } if method == "snapshot") { Duration::from_secs(30) }
             else { TRANSFER_TIMEOUT + Duration::from_secs(30) };
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(3)))
-            .map_err(|_| not_running())?;
+            .map_err(|_| on_connect_err())?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let request = Request { token: self.token.clone(), thread, command };
@@ -438,19 +459,84 @@ pub fn stop_core() -> Result<()> {
 }
 
 pub fn reopen_window() -> Result<()> {
-    request_at(&window_file(), None, Command::Window).map(|_| ())
+    request_window(None, Command::Window).map(|_| ())
 }
 
 fn window_file() -> PathBuf {
     crate::paths::home().join("window.json")
 }
 
-pub fn window_lock() -> Result<std::fs::File> {
+pub enum WindowStartup {
+    /// This process now owns the desktop window lock.
+    Acquired(std::fs::File),
+    /// Another desktop instance was already running and has been asked to show its window.
+    Reopened,
+}
+
+const WINDOW_LOCK_WAIT: Duration = Duration::from_secs(12);
+const WINDOW_LOCK_POLL: Duration = Duration::from_millis(150);
+
+fn try_window_lock() -> Result<Option<std::fs::File>> {
     let home = crate::paths::home();
     std::fs::create_dir_all(&home)?;
-    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(home.join("window.lock"))?;
-    file.try_lock()?;
-    Ok(file)
+    let path = home.join("window.lock");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
+pub fn window_lock() -> Result<std::fs::File> {
+    try_window_lock()?
+        .ok_or_else(|| anyhow!("Another CodeAny window is already running"))
+}
+
+/// Acquire the desktop single-instance lock, or ask an already-running desktop
+/// instance to show its window.
+///
+/// Retries briefly when `window.lock` is held while `window.json` is not yet
+/// reachable — for example while a first launch is starting the background
+/// service (especially Windows Task Scheduler / PowerShell startup) or while a
+/// closing/updating instance is finishing teardown.
+pub fn acquire_or_reopen_window() -> Result<WindowStartup> {
+    acquire_or_reopen_with(WINDOW_LOCK_WAIT, WINDOW_LOCK_POLL, try_window_lock, reopen_window)
+}
+
+fn acquire_or_reopen_with<L, R>(
+    timeout: Duration,
+    poll: Duration,
+    mut try_lock: L,
+    mut reopen: R,
+) -> Result<WindowStartup>
+where
+    L: FnMut() -> Result<Option<std::fs::File>>,
+    R: FnMut() -> Result<()>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(lock) = try_lock()? {
+            return Ok(WindowStartup::Acquired(lock));
+        }
+        let err = match reopen() {
+            Ok(()) => return Ok(WindowStartup::Reopened),
+            Err(err) => err,
+        };
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "Another CodeAny instance is already starting or not responding ({err:#}).\n\nWait a moment and try again, or close the existing CodeAny process."
+            );
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 static YIELD: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -463,7 +549,7 @@ pub enum WindowAction { Show, Close }
 /// Stop the service from the CLI. A desktop still watching the service
 /// exits as well, so its reconnect loop cannot restart the stopped owner.
 pub fn stop_from_cli() -> Result<()> {
-    let _ = request_at(&window_file(), None, Command::CloseWindow);
+    let _ = request_window(None, Command::CloseWindow);
     stop_core()
 }
 
@@ -546,12 +632,48 @@ pub struct Ask {
 
 static ASKS: OnceLock<mpsc::UnboundedSender<Ask>> = OnceLock::new();
 
-/// Start the desktop window listener (`window.json`), returning receivers for
-/// interactive transfer authorization asks and window open/close commands.
+/// Start the desktop window listener (`window.json`) synchronously before the
+/// background service attach step so a second desktop launch during startup can
+/// immediately signal this instance instead of failing on `window.lock`.
 pub fn start_desktop_listener() -> Option<(mpsc::UnboundedReceiver<Ask>, mpsc::UnboundedReceiver<WindowAction>)> {
-    let asks = listen(true)?;
-    let (tx, windows) = mpsc::unbounded::<WindowAction>();
-    let _ = WINDOWS.set(tx);
+    let (ask_tx, asks) = mpsc::unbounded::<Ask>();
+    if ASKS.set(ask_tx).is_err() {
+        return None;
+    }
+    let (win_tx, windows) = mpsc::unbounded::<WindowAction>();
+    let _ = WINDOWS.set(win_tx);
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("codeany: the desktop window listener could not bind: {err:#}");
+            return Some((asks, windows));
+        }
+    };
+    if let Err(err) = listener.set_nonblocking(true) {
+        eprintln!("codeany: the desktop window listener could not configure socket: {err:#}");
+        return Some((asks, windows));
+    }
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            eprintln!("codeany: the desktop window listener has no local address: {err:#}");
+            return Some((asks, windows));
+        }
+    };
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let socket = Socket { port, token: token.clone() };
+    if let Err(err) = write_socket_file(&window_file(), &socket) {
+        eprintln!("codeany: could not publish window.json: {err:#}");
+        return Some((asks, windows));
+    }
+    *WINDOW_SOCKET.lock().unwrap() = Some(socket);
+    let handle = agl_bridge::runtime().spawn(async move {
+        match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => accept_loop(listener, token, true).await,
+            Err(err) => eprintln!("codeany: the desktop window listener is unavailable: {err:#}"),
+        }
+    });
+    *WINDOW_TASK.lock().unwrap() = Some(handle);
     Some((asks, windows))
 }
 
@@ -574,7 +696,7 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
                     // The desktop owns the prompt. Never block the engine
                     // thread while waiting for the user's decision.
                     tokio::task::spawn_blocking(move || {
-                        let result = request_at(&window_file(), ask.thread, Command::Authorize {
+                        let result = request_window(ask.thread, Command::Authorize {
                             device: ask.device, action: Box::new(ask.command),
                         }).map_err(|e| format!("a CodeAny window must approve this transfer: {e}"));
                         let _ = ask.reply.send(result);
@@ -589,6 +711,34 @@ pub fn start_headless(engine: crate::rt::Model<crate::hub::Engine>) {
 
 static HEADLESS_SOCKET: Mutex<Option<Socket>> = Mutex::new(None);
 static HEADLESS_TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+static WINDOW_SOCKET: Mutex<Option<Socket>> = Mutex::new(None);
+static WINDOW_TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+fn write_socket_file(path: &Path, socket: &Socket) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let bytes = serde_json::to_vec(socket)?;
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match agl::config::write_private(path, &bytes) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                #[cfg(windows)]
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_file(tmp);
+    Err(last_err.unwrap_or_else(|| anyhow!("write {}", path.display())))
+}
 
 fn remove_socket_if_matching(path: &Path, expected: &Socket) {
     if Socket::read(path).ok().as_ref() == Some(expected) {
@@ -604,6 +754,17 @@ pub fn stop_headless() {
     }
     if let Some(socket) = HEADLESS_SOCKET.lock().unwrap().take() {
         remove_socket_if_matching(&socket_file(), &socket);
+    }
+}
+
+/// Stop accepting local desktop window commands and remove `window.json` if it
+/// still points to this desktop process.
+pub fn stop_desktop_listener() {
+    if let Some(task) = WINDOW_TASK.lock().unwrap().take() {
+        task.abort();
+    }
+    if let Some(socket) = WINDOW_SOCKET.lock().unwrap().take() {
+        remove_socket_if_matching(&window_file(), &socket);
     }
 }
 
@@ -630,10 +791,15 @@ async fn serve(window: bool) -> Result<()> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let socket = Socket { port: listener.local_addr()?.port(), token: token.clone() };
     let path = if window { window_file() } else { socket_file() };
-    agl::config::write_private(&path, &serde_json::to_vec(&socket)?)?;
+    write_socket_file(&path, &socket)?;
     if !window {
         *HEADLESS_SOCKET.lock().unwrap() = Some(socket);
     }
+    accept_loop(listener, token, window).await;
+    Ok(())
+}
+
+async fn accept_loop(listener: tokio::net::TcpListener, token: String, window: bool) {
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -715,7 +881,7 @@ pub async fn request_automation_approval(kind: &str, target: &str, label: &str, 
         label: label.to_string(),
         tool: tool.to_string(),
     };
-    tokio::task::spawn_blocking(move || request_at(&window_file(), None, cmd))
+    tokio::task::spawn_blocking(move || request_window(None, cmd))
         .await
         .map_err(|e| anyhow!("approval task failed: {e}"))?
 }
@@ -951,9 +1117,122 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
-        Socket, is_codeany_serve_cmdline, pid_alive, remote_destination, remove_socket_if_matching,
+        Socket, WindowStartup, acquire_or_reopen_with, is_codeany_serve_cmdline, pid_alive,
+        remote_destination, remove_socket_if_matching, write_socket_file,
     };
+
+    fn temp_lock_file() -> (std::path::PathBuf, std::fs::File) {
+        let dir = std::env::temp_dir().join(format!("codeany-lock-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("window.lock"))
+            .unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn window_startup_retries_reopen_while_first_instance_starts() {
+        let mut lock_calls = 0usize;
+        let mut reopen_calls = 0usize;
+        let result = acquire_or_reopen_with(
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                lock_calls += 1;
+                Ok(None)
+            },
+            || {
+                reopen_calls += 1;
+                if reopen_calls < 3 {
+                    anyhow::bail!("no CodeAny window is listening");
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, WindowStartup::Reopened));
+        assert_eq!(lock_calls, 3);
+        assert_eq!(reopen_calls, 3);
+    }
+
+    #[test]
+    fn window_startup_acquires_lock_after_exiting_instance_releases_it() {
+        let (dir, file) = temp_lock_file();
+        let mut file = Some(file);
+        let mut attempts = 0usize;
+        let result = acquire_or_reopen_with(
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Ok(None)
+                } else {
+                    Ok(file.take())
+                }
+            },
+            || anyhow::bail!("no CodeAny window is listening"),
+        )
+        .unwrap();
+        assert!(matches!(result, WindowStartup::Acquired(_)));
+        assert_eq!(attempts, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_startup_fails_fast_on_lock_io_error() {
+        let mut reopen_calls = 0usize;
+        let err = acquire_or_reopen_with(
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            || anyhow::bail!("permission denied"),
+            || {
+                reopen_calls += 1;
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("permission denied"));
+        assert_eq!(reopen_calls, 0);
+    }
+
+    #[test]
+    fn window_startup_timeout_reports_desktop_specific_error() {
+        let err = acquire_or_reopen_with(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || Ok(None),
+            || anyhow::bail!("no CodeAny window is listening"),
+        )
+        .err()
+        .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Another CodeAny instance"));
+        assert!(msg.contains("no CodeAny window is listening"));
+        assert!(!msg.contains("codeany serve"));
+    }
+
+    #[test]
+    fn write_socket_file_overwrites_existing_entry() {
+        let dir = std::env::temp_dir().join(format!("codeany-sock-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("window.json");
+        let first = Socket { port: 11111, token: "first".into() };
+        let second = Socket { port: 22222, token: "second".into() };
+
+        write_socket_file(&path, &first).unwrap();
+        assert!(Socket::read_window(&path).unwrap() == first);
+
+        write_socket_file(&path, &second).unwrap();
+        assert!(Socket::read_window(&path).unwrap() == second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn serve_cmdline_verification_matches_only_codeany_serve() {

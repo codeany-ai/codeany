@@ -409,13 +409,18 @@ fn native_host_main() -> Result<()> {
     tcp_write.flush()?;
 
     // Thread 1: read NDJSON lines from CodeAny core -> write 4-byte LE frames to stdout.
-    let out_thread = std::thread::spawn(move || -> Result<()> {
+    // When CodeAny core restarts or closes the TCP bridge, exit immediately so
+    // Chrome observes `port.onDisconnect` and reconnects to the new bridge instead
+    // of leaving the main thread blocked forever on stdin.
+    let out_thread = std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(tcp_read);
         let mut stdout = std::io::stdout().lock();
         let mut line = String::new();
         loop {
             line.clear();
-            let n = reader.read_line(&mut line)?;
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -423,9 +428,11 @@ fn native_host_main() -> Result<()> {
             if payload.is_empty() {
                 continue;
             }
-            write_nm_frame(&mut stdout, payload.as_bytes())?;
+            if write_nm_frame(&mut stdout, payload.as_bytes()).is_err() {
+                break;
+            }
         }
-        Ok(())
+        std::process::exit(0);
     });
 
     // Main thread: read 4-byte LE frames from stdin -> write NDJSON lines to CodeAny core.

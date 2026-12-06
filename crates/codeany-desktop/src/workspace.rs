@@ -3,6 +3,7 @@
 use crate::style::AppButtonStyle as _;
 
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -197,6 +198,8 @@ pub struct Workspace {
     terminal_workspace: Entity<TerminalWorkspace>,
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
+    chat_tabs_scroll: ScrollHandle,
+    last_chat_tab: Cell<Option<(usize, usize)>>,
     git: RepoSnapshot,
     overview_open: bool,
     overview_model_picker: bool,
@@ -433,6 +436,8 @@ impl Workspace {
             terminal_workspace,
             tabs: Vec::new(),
             active_tab: None,
+            chat_tabs_scroll: ScrollHandle::new(),
+            last_chat_tab: Cell::new(None),
             git: RepoSnapshot::default(),
             overview_open: false,
             overview_model_picker: false,
@@ -2088,6 +2093,7 @@ impl Workspace {
         let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
         let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
         let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
+        let show_usage = panel.sidebar_usage();
         let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
         let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
         let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
@@ -2167,6 +2173,19 @@ impl Workspace {
             .when_some(update, |this, version| {
                 this.child(self.render_update_button(version, px(10.), cx))
             })
+            .when(show_usage, |this| {
+                this.child(
+                    chrome_button("open-usage")
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(10.))
+                        .text_color(theme.muted_foreground)
+                        .app_icon(IconName::ChartArea)
+                        .accessibility_label(t("Usage"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_usage(&OpenUsage, window, cx)))
+                        .app_tooltip(t("Usage (⇧⌘U)")),
+                )
+            })
             .child(
                 chrome_button("open-settings")
                     .w(px(34.))
@@ -2180,9 +2199,10 @@ impl Workspace {
             )
     }
 
-    /// Minimal footer for the tabbar-free unified List layout: just Settings (and update badge).
+    /// Minimal footer for the tabbar-free unified List layout: Settings, optional Usage, and update badge.
     fn render_sidebar_list_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let show_usage = self.agent_panel.read(cx).sidebar_usage();
         let update = cx
             .try_global::<crate::updater::AvailableUpdate>()
             .and_then(|update| update.0.clone())
@@ -2216,6 +2236,17 @@ impl Workspace {
                     .child(t("Settings"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
             )
+            .when(show_usage, |this| {
+                this.child(
+                    chrome_button("open-usage")
+                        .rounded(layout::RADIUS)
+                        .text_color(theme.muted_foreground)
+                        .app_icon(IconName::ChartArea)
+                        .accessibility_label(t("Usage"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_usage(&OpenUsage, window, cx)))
+                        .app_tooltip(t("Usage (⇧⌘U)")),
+                )
+            })
             .when_some(update, |this, version| {
                 this.child(self.render_update_button(version, layout::RADIUS, cx))
             })
@@ -2231,6 +2262,7 @@ impl Workspace {
         let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
         let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
         let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
+        let show_usage = panel.sidebar_usage();
         let visible_tab_count = usize::from(show_projects)
             + usize::from(show_chats)
             + usize::from(show_bots)
@@ -2328,15 +2360,17 @@ impl Workspace {
             .child(
                 pill()
                     .flex_none()
-                    .child(
-                        chrome_button("open-usage")
-                            .rounded(layout::CONTROL)
-                            .text_color(theme.muted_foreground)
-                            .app_icon(IconName::ChartArea)
-                            .accessibility_label(t("Usage"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_usage(&OpenUsage, window, cx)))
-                            .app_tooltip(t("Usage (⇧⌘U)")),
-                    )
+                    .when(show_usage, |this| {
+                        this.child(
+                            chrome_button("open-usage")
+                                .rounded(layout::CONTROL)
+                                .text_color(theme.muted_foreground)
+                                .app_icon(IconName::ChartArea)
+                                .accessibility_label(t("Usage"))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_usage(&OpenUsage, window, cx)))
+                                .app_tooltip(t("Usage (⇧⌘U)")),
+                        )
+                    })
                     .child(
                         chrome_button("open-settings")
                             .rounded(layout::CONTROL)
@@ -2386,9 +2420,22 @@ impl Workspace {
     fn render_chat_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         const RADIUS: Pixels = px(8.);
         const RULE_HEIGHT: Pixels = px(14.);
+        const TAB_MAX_WIDTH: Pixels = px(220.);
+        const TAB_MIN_WIDTH: Pixels = px(120.);
         let theme = cx.theme().clone();
         let (tabs, active) = self.agent_panel.read(cx).tab_items();
         let count = tabs.len();
+        if count > 0 {
+            let key = (count, active);
+            if self.last_chat_tab.get() != Some(key) {
+                self.last_chat_tab.set(Some(key));
+                if active == 0 {
+                    self.chat_tabs_scroll.set_offset(point(px(0.), px(0.)));
+                } else {
+                    self.chat_tabs_scroll.scroll_to_item(active);
+                }
+            }
+        }
         let closable = count > 1 || self.agent_panel.read(cx).has_open_thread();
         let icon_size = crate::style::size::icon_pixels(cx);
         // Paint only the curve so the strip or adjacent hover shows through.
@@ -2419,15 +2466,25 @@ impl Workspace {
                 )
         };
         div()
-            .id("chat-tabs")
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .flex()
             .items_end()
             // Leave a gap between the sidebar divider and the active tab's foot.
-            .pl(RADIUS + layout::SPACE_2)
-            .children(tabs.into_iter().enumerate().map(|(ix, tab)| {
+            .pl(layout::SPACE_2)
+            .child(
+                div()
+                    .id("chat-tabs")
+                    .min_w_0()
+                    .h_full()
+                    .px(RADIUS)
+                    .flex()
+                    .items_end()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.chat_tabs_scroll)
+                    .children(tabs.into_iter().enumerate().map(|(ix, tab)| {
                 let selected = ix == active;
                 // Rules split two inactive tabs; none touches the active one.
                 let rule = ix + 1 < count && !selected && ix + 1 != active;
@@ -2487,10 +2544,10 @@ impl Workspace {
                     .id(("chat-tab", ix))
                     .group("chat-tab")
                     .relative()
-                    // Full width until crowded, then all shrink alike.
-                    .w(px(220.))
+                    // Full width until crowded, shrink down to a readable minimum, then scroll horizontally.
+                    .w(TAB_MAX_WIDTH)
                     .flex_shrink(1.)
-                    .min_w(px(56.))
+                    .min_w(TAB_MIN_WIDTH)
                     .h_full()
                     .pl_3()
                     .pr_1p5()
@@ -2535,6 +2592,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .text_ellipsis()
                             .whitespace_nowrap()
                             .child(tab.title.clone())
                             .into_any_element(),
@@ -2624,7 +2682,8 @@ impl Workspace {
                             }))
                         }
                     })
-            }))
+            })),
+            )
             .child(
                 div().h_full().flex_none().flex().items_center().pl_1()
                     .child(
@@ -3546,7 +3605,9 @@ impl Workspace {
             .when(!self.show_sidebar && self.mode == Mode::Agent && !terminal_mode, |this| {
                 this.child(self.render_editor_button("header-editor", cx))
             })
-            .when(self.mode == Mode::Agent && !terminal_mode, |this| this.child(self.render_project_overview(cx)))
+            .when(self.mode == Mode::Agent && !terminal_mode, |this| {
+                this.child(div().flex_none().child(self.render_project_overview(cx)))
+            })
             .when(!self.surfaces.read(cx).is_visible(), |this| {
                 this.child(
                     chrome_button("toggle-surfaces")

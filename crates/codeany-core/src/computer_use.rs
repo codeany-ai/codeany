@@ -99,7 +99,7 @@ pub async fn call(
     if !policy.computer_use_enabled {
         bail!(
             "computer_use_disabled: Computer Use is off on this Mac. \
-             Turn it on in Settings → Browser & Computer Use or run `codeany computer enable`."
+             Turn it on in Settings → Automation or run `codeany computer enable`."
         );
     }
     let tool = resolve_tool_name(action)?;
@@ -107,6 +107,41 @@ pub async fn call(
 
     if !args.is_object() {
         args = json!({});
+    }
+
+    // Normalize common aliases and default `foreground: true` for interactive
+    // input tools so occluded target windows are brought forward automatically
+    // instead of failing with an interception error.
+    if let Some(obj) = args.as_object_mut() {
+        if !obj.contains_key("element")
+            && let Some(alias) = obj.remove("ref").or_else(|| obj.remove("target"))
+        {
+            obj.insert("element".into(), alias);
+        }
+        if matches!(
+            tool,
+            "computer_click"
+                | "computer_type"
+                | "computer_key"
+                | "computer_scroll"
+                | "computer_drag"
+                | "computer_steps"
+        ) && !obj.contains_key("foreground")
+        {
+            obj.insert("foreground".into(), json!(true));
+        }
+        if tool == "computer_steps"
+            && let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut)
+        {
+            for step in steps {
+                if let Some(step_obj) = step.as_object_mut()
+                    && !step_obj.contains_key("element")
+                    && let Some(alias) = step_obj.remove("ref").or_else(|| step_obj.remove("target"))
+                {
+                    step_obj.insert("element".into(), alias);
+                }
+            }
+        }
     }
 
     // For any app-targeting tool, resolve & enforce CodeAny's per-app approval gate.

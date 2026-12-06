@@ -5,7 +5,7 @@
 //!
 //! Wire protocol (one WebSocket connection = one Chromium tab):
 //! - Client → Host (JSON text):
-//!   - `{"op":"open","width":900,"height":640,"dpr":2.0,"url":"https://..."}` (first message)
+//!   - `{"op":"open","width":900,"height":640,"dpr":2.0,"supports_png":true,"url":"https://..."}` (first message)
 //!   - `{"op":"navigate","url":"..."}`
 //!   - `{"op":"back"}` | `{"op":"forward"}` | `{"op":"reload"}`
 //!   - `{"op":"resize","width":...,"height":...,"dpr":...}`
@@ -15,7 +15,7 @@
 //!   - `{"op":"text","text":"..."}`
 //!   - `{"op":"ports"}`
 //! - Host → Client:
-//!   - Binary frame: raw JPEG bytes of a `Page.screencastFrame`
+//!   - Binary frame: raw JPEG bytes of a `Page.screencastFrame`, or raw lossless PNG bytes of a sharp idle `Page.captureScreenshot` (when `supports_png` is set)
 //!   - JSON text:
 //!     - `{"event":"ready","url":"...","title":"...","ports":[...]}`
 //!     - `{"event":"navigated","url":"...","title":"...","can_back":bool,"can_forward":bool}`
@@ -64,6 +64,10 @@ const TUNNEL_FRAME_EOF: u8 = 3;
 const TUNNEL_FRAME_CLOSE: u8 = 4;
 const TUNNEL_CHUNK_SIZE: usize = 32 * 1024;
 const TUNNEL_PING_INTERVAL: Duration = Duration::from_secs(30);
+const SCREENCAST_JPEG_QUALITY: u32 = 90;
+const SCREENCAST_MAX_WIDTH: f64 = 3840.0;
+const SCREENCAST_MAX_HEIGHT: f64 = 2400.0;
+const IDLE_SHARP_PNG_DELAY: Duration = Duration::from_millis(220);
 
 static URL: Mutex<Option<String>> = Mutex::const_new(None);
 static CHROMIUM: Mutex<Option<ChromiumDaemon>> = Mutex::const_new(None);
@@ -148,6 +152,7 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
     let width = req["width"].as_u64().unwrap_or(960).clamp(240, 2560) as u32;
     let height = req["height"].as_u64().unwrap_or(720).clamp(200, 2000) as u32;
     let dpr = req["dpr"].as_f64().unwrap_or(1.0).clamp(1.0, 2.0);
+    let supports_png = req["supports_png"].as_bool().unwrap_or(false);
     let initial_url = req["url"]
         .as_str()
         .map(str::trim)
@@ -173,7 +178,7 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
         }
     };
 
-    let run_result = run_cdp_session(&mut ws, &cdp_url, width, height, dpr, initial_url, ports).await;
+    let run_result = run_cdp_session(&mut ws, &cdp_url, width, height, dpr, supports_png, initial_url, ports).await;
     if let Err(err) = run_result {
         let _ = send_json(&mut ws, json!({ "event": "error", "message": format!("{err:#}") })).await;
     }
@@ -204,6 +209,7 @@ async fn run_cdp_session(
     mut width: u32,
     mut height: u32,
     mut dpr: f64,
+    supports_png: bool,
     initial_url: Option<String>,
     ports: Vec<u16>,
 ) -> Result<()> {
@@ -214,6 +220,11 @@ async fn run_cdp_session(
 
     let mut next_id: u64 = 1;
     let mut pending_nav_action: HashMap<u64, i64> = HashMap::new(); // id -> delta (-1 back, +1 forward, 0 state sync)
+    let mut frame_generation: u64 = 0;
+    let mut pending_sharp_png: Option<(u64, u64)> = None; // (cdp_id, generation)
+    let mut sharp_armed = false;
+    let sharp_sleep = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(sharp_sleep);
 
     send_cdp(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await?;
     send_cdp(&mut cdp_tx, &mut next_id, "Runtime.enable", json!({})).await?;
@@ -240,6 +251,19 @@ async fn run_cdp_session(
 
     loop {
         tokio::select! {
+            _ = &mut sharp_sleep, if supports_png && sharp_armed && pending_sharp_png.is_none() => {
+                sharp_armed = false;
+                if let Ok(id) = send_cdp(
+                    &mut cdp_tx,
+                    &mut next_id,
+                    "Page.captureScreenshot",
+                    json!({ "format": "png", "fromSurface": true }),
+                )
+                .await
+                {
+                    pending_sharp_png = Some((id, frame_generation));
+                }
+            }
             client_msg = client_ws.next() => {
                 let Some(Ok(msg)) = client_msg else { break };
                 let Message::Text(text) = msg else { continue };
@@ -247,20 +271,24 @@ async fn run_cdp_session(
                 match cmd["op"].as_str().unwrap_or("") {
                     "navigate" => {
                         if let Some(url) = cmd["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            frame_generation = frame_generation.wrapping_add(1);
                             let _ = send_cdp(&mut cdp_tx, &mut next_id, "Page.navigate", json!({ "url": url })).await;
                         }
                     }
                     "back" => {
+                        frame_generation = frame_generation.wrapping_add(1);
                         if let Ok(id) = send_cdp(&mut cdp_tx, &mut next_id, "Page.getNavigationHistory", json!({})).await {
                             pending_nav_action.insert(id, -1);
                         }
                     }
                     "forward" => {
+                        frame_generation = frame_generation.wrapping_add(1);
                         if let Ok(id) = send_cdp(&mut cdp_tx, &mut next_id, "Page.getNavigationHistory", json!({})).await {
                             pending_nav_action.insert(id, 1);
                         }
                     }
                     "reload" => {
+                        frame_generation = frame_generation.wrapping_add(1);
                         let _ = send_cdp(&mut cdp_tx, &mut next_id, "Page.reload", json!({})).await;
                     }
                     "resize" => {
@@ -271,7 +299,12 @@ async fn run_cdp_session(
                             width = w;
                             height = h;
                             dpr = d;
+                            frame_generation = frame_generation.wrapping_add(1);
                             let _ = apply_viewport(&mut cdp_tx, &mut next_id, width, height, dpr).await;
+                            if supports_png {
+                                sharp_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_SHARP_PNG_DELAY);
+                                sharp_armed = true;
+                            }
                         }
                     }
                     "mouse" => {
@@ -350,8 +383,21 @@ async fn run_cdp_session(
                 let Message::Text(text) = msg else { continue };
                 let Ok(val) = serde_json::from_str::<Value>(&text) else { continue };
 
-                // Handle responses to our own CDP requests (like Page.getNavigationHistory).
+                // Handle responses to our own CDP requests (like Page.getNavigationHistory / Page.captureScreenshot).
                 if let Some(id) = val["id"].as_u64() {
+                    if let Some((req_id, gen_at_req)) = pending_sharp_png
+                        && req_id == id
+                    {
+                        pending_sharp_png = None;
+                        if gen_at_req == frame_generation
+                            && let Some(b64) = val["result"]["data"].as_str()
+                            && let Ok(png) = base64::engine::general_purpose::STANDARD.decode(b64)
+                            && client_ws.send(Message::Binary(png.into())).await.is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(delta) = pending_nav_action.remove(&id) {
                         let result = &val["result"];
                         let cur_idx = result["currentIndex"].as_i64().unwrap_or(0);
@@ -413,6 +459,11 @@ async fn run_cdp_session(
                         if let Some(b64) = params["data"].as_str()
                             && let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(b64)
                         {
+                            frame_generation = frame_generation.wrapping_add(1);
+                            if supports_png {
+                                sharp_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_SHARP_PNG_DELAY);
+                                sharp_armed = true;
+                            }
                             if client_ws.send(Message::Binary(jpeg.into())).await.is_err() {
                                 break;
                             }
@@ -432,6 +483,10 @@ async fn run_cdp_session(
                     "Page.navigatedWithinDocument" | "Page.loadEventFired" => {
                         if let Some(url) = val["params"]["url"].as_str() {
                             current_url = url.to_string();
+                        }
+                        if supports_png {
+                            sharp_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_SHARP_PNG_DELAY);
+                            sharp_armed = true;
                         }
                         if let Ok(id) = send_cdp(&mut cdp_tx, &mut next_id, "Page.getNavigationHistory", json!({})).await {
                             pending_nav_action.insert(id, 0);
@@ -464,18 +519,20 @@ async fn apply_viewport(
             "height": height,
             "deviceScaleFactor": dpr,
             "mobile": false,
+            "screenWidth": width,
+            "screenHeight": height,
         }),
     )
     .await?;
-    let max_w = ((width as f64) * dpr).round().min(2560.0) as u32;
-    let max_h = ((height as f64) * dpr).round().min(2000.0) as u32;
+    let max_w = ((width as f64) * dpr).round().min(SCREENCAST_MAX_WIDTH) as u32;
+    let max_h = ((height as f64) * dpr).round().min(SCREENCAST_MAX_HEIGHT) as u32;
     send_cdp(
         cdp_tx,
         next_id,
         "Page.startScreencast",
         json!({
             "format": "jpeg",
-            "quality": 75,
+            "quality": SCREENCAST_JPEG_QUALITY,
             "maxWidth": max_w,
             "maxHeight": max_h,
             "everyNthFrame": 1,
@@ -519,6 +576,7 @@ pub(crate) async fn ensure_chromium() -> Result<u16> {
         "--disable-gpu",
         "--hide-scrollbars",
         "--mute-audio",
+        "--force-device-scale-factor=2",
         "--window-size=1280,800",
     ])
     .arg(format!("--user-data-dir={}", profile.display()))
@@ -1237,10 +1295,78 @@ fn rewrite_loopback_url(target: &LoopbackTarget, local_port: u16, has_ipv6: bool
     url.into()
 }
 
+/// A resolved local port-forwarded URL for a remote loopback target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBrowserUrl {
+    pub local_url: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
 /// Whether `raw` points to a loopback address (e.g. `http://localhost:3000`)
 /// that requires port forwarding to open from another machine's local browser.
 pub fn is_loopback_url(raw: &str) -> bool {
     parse_loopback_target(raw).is_some()
+}
+
+/// Extract the canonical host string of a loopback URL (e.g. `"localhost"`, `"127.0.0.1"`).
+pub fn loopback_host(raw: &str) -> Option<String> {
+    let target = parse_loopback_target(raw)?;
+    Some(match target.host_kind {
+        LoopbackHostKind::Localhost | LoopbackHostKind::UnspecifiedOrV6 => "localhost".to_string(),
+        LoopbackHostKind::SubLocalhost | LoopbackHostKind::Ipv4Loopback => {
+            target.parsed.host_str().unwrap_or("localhost").to_string()
+        }
+    })
+}
+
+/// Rewrite a locally forwarded URL (e.g. `http://localhost:54321/path`) back
+/// to the remote display URL (`http://localhost:18051/path`) when it targets `local_port`.
+pub fn unrewrite_loopback_url(
+    local_url: &str,
+    local_port: u16,
+    remote_port: u16,
+    preferred_host: Option<&str>,
+) -> String {
+    let Some(target) = parse_loopback_target(local_url) else {
+        return local_url.to_string();
+    };
+    if target.remote_port != local_port {
+        return local_url.to_string();
+    }
+    let mut url = target.parsed;
+    if let Some(host) = preferred_host
+        && !matches!(target.host_kind, LoopbackHostKind::SubLocalhost)
+    {
+        let _ = url.set_host(Some(host));
+    }
+    let _ = url.set_port(Some(remote_port));
+    url.into()
+}
+
+/// Prefer binding the same local port as the remote dev server (when non-privileged and free
+/// on both IPv4 and IPv6) so OAuth callbacks, CORS origins, and absolute localhost links work
+/// seamlessly; otherwise fall back to an ephemeral local port.
+async fn bind_local_forward_listeners(preferred_port: u16) -> Result<(TcpListener, Option<TcpListener>, u16)> {
+    if preferred_port >= 1024
+        && let Ok(v4) = TcpListener::bind(("127.0.0.1", preferred_port)).await
+    {
+        match TcpListener::bind(("::1", preferred_port)).await {
+            Ok(v6) => return Ok((v4, Some(v6), preferred_port)),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                // Another local server already listens on `[::1]:preferred_port`.
+                // Drop v4 and use an ephemeral port so `localhost` never hits the wrong server.
+                drop(v4);
+            }
+            Err(_) => return Ok((v4, None, preferred_port)),
+        }
+    }
+    let v4 = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context("bind local port-forward listener")?;
+    let local_port = v4.local_addr()?.port();
+    let v6 = TcpListener::bind(("::1", local_port)).await.ok();
+    Ok((v4, v6, local_port))
 }
 
 fn spawn_forward_accept_loop(listener: TcpListener, client: Arc<TunnelClient>) {
@@ -1261,12 +1387,11 @@ fn spawn_forward_accept_loop(listener: TcpListener, client: Arc<TunnelClient>) {
     });
 }
 
-/// Return a URL openable in the local system browser for `raw` on `machine`.
-/// Public URLs are returned unchanged; loopback URLs (`localhost`, `127.0.0.1`,
-/// `[::1]`, `0.0.0.0`) are forwarded through a multiplexed local TCP tunnel.
-pub async fn resolve_local_browser_url(machine: &str, raw: &str) -> Result<String> {
+/// Forward a remote loopback URL to a local listening port, returning both the local URL
+/// and the `(remote_port, local_port)` mapping. Returns `Ok(None)` for non-loopback URLs.
+pub async fn resolve_local_browser_forward(machine: &str, raw: &str) -> Result<Option<LocalBrowserUrl>> {
     let Some(target) = parse_loopback_target(raw) else {
-        return Ok(raw.to_string());
+        return Ok(None);
     };
     let key = (machine.to_string(), target.remote_port);
     let existing = {
@@ -1275,17 +1400,17 @@ pub async fn resolve_local_browser_url(machine: &str, raw: &str) -> Result<Strin
     };
     if let Some(forward) = existing {
         forward.client.ensure_link().await?;
-        return Ok(rewrite_loopback_url(&target, forward.local_port, forward.has_ipv6));
+        return Ok(Some(LocalBrowserUrl {
+            local_url: rewrite_loopback_url(&target, forward.local_port, forward.has_ipv6),
+            remote_port: target.remote_port,
+            local_port: forward.local_port,
+        }));
     }
 
     let client = Arc::new(TunnelClient::new(machine.to_string(), target.remote_port));
     client.ensure_link().await?;
 
-    let v4 = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .context("bind local port-forward listener")?;
-    let local_port = v4.local_addr()?.port();
-    let v6 = TcpListener::bind(("::1", local_port)).await.ok();
+    let (v4, v6, local_port) = bind_local_forward_listeners(target.remote_port).await?;
     let has_ipv6 = v6.is_some();
 
     spawn_forward_accept_loop(v4, client.clone());
@@ -1301,15 +1426,29 @@ pub async fn resolve_local_browser_url(machine: &str, raw: &str) -> Result<Strin
     let mut guard = PORT_FORWARDS.lock().await;
     guard.get_or_insert_with(HashMap::new).insert(key, forward);
 
-    Ok(rewrite_loopback_url(&target, local_port, has_ipv6))
+    Ok(Some(LocalBrowserUrl {
+        local_url: rewrite_loopback_url(&target, local_port, has_ipv6),
+        remote_port: target.remote_port,
+        local_port,
+    }))
+}
+
+/// Return a URL openable in the local system browser for `raw` on `machine`.
+/// Public URLs are returned unchanged; loopback URLs (`localhost`, `127.0.0.1`,
+/// `[::1]`, `0.0.0.0`) are forwarded through a multiplexed local TCP tunnel.
+pub async fn resolve_local_browser_url(machine: &str, raw: &str) -> Result<String> {
+    match resolve_local_browser_forward(machine, raw).await? {
+        Some(fwd) => Ok(fwd.local_url),
+        None => Ok(raw.to_string()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        TUNNEL_FRAME_DATA, TUNNEL_FRAME_OPEN, decode_tunnel_frame, encode_tunnel_frame, is_loopback_url,
-        parse_devtools_port, parse_loopback_target, parse_ss_ports, pump_tcp_stream, rewrite_loopback_url, serve,
-        start_tunnel_link,
+        TUNNEL_FRAME_DATA, TUNNEL_FRAME_OPEN, bind_local_forward_listeners, decode_tunnel_frame, encode_tunnel_frame,
+        is_loopback_url, loopback_host, parse_devtools_port, parse_loopback_target, parse_ss_ports, pump_tcp_stream,
+        rewrite_loopback_url, serve, start_tunnel_link, unrewrite_loopback_url,
     };
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -1364,6 +1503,45 @@ mod tests {
 
         let t6 = parse_loopback_target("http://app.localhost:3000/").unwrap();
         assert_eq!(rewrite_loopback_url(&t6, 54321, true), "http://app.localhost:54321/");
+
+        assert_eq!(loopback_host("http://localhost:18051/").as_deref(), Some("localhost"));
+        assert_eq!(loopback_host("http://127.0.0.1:18051/").as_deref(), Some("127.0.0.1"));
+        assert_eq!(loopback_host("http://app.localhost:18051/").as_deref(), Some("app.localhost"));
+        assert_eq!(loopback_host("https://example.com/"), None);
+
+        assert_eq!(
+            unrewrite_loopback_url("http://127.0.0.1:54321/dashboard?tab=1", 54321, 18051, Some("localhost")),
+            "http://localhost:18051/dashboard?tab=1"
+        );
+        assert_eq!(
+            unrewrite_loopback_url("http://app.localhost:54321/x", 54321, 18051, Some("localhost")),
+            "http://app.localhost:18051/x"
+        );
+        assert_eq!(
+            unrewrite_loopback_url("http://localhost:9999/other", 54321, 18051, Some("localhost")),
+            "http://localhost:9999/other"
+        );
+        assert_eq!(
+            unrewrite_loopback_url("https://example.com/login", 54321, 18051, Some("localhost")),
+            "https://example.com/login"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_forward_prefers_same_port_and_falls_back_when_busy() {
+        // Reserve a free ephemeral port, then release it so we know a free port number.
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let preferred = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (v4, v6, bound_port) = bind_local_forward_listeners(preferred).await.unwrap();
+        assert_eq!(bound_port, preferred);
+
+        // While `preferred` is occupied, binding again must cleanly fall back to a different port.
+        let (v4_b, _v6_b, fallback_port) = bind_local_forward_listeners(preferred).await.unwrap();
+        assert_ne!(fallback_port, preferred);
+        assert!(fallback_port > 0);
+        drop((v4, v6, v4_b));
     }
 
     #[tokio::test]

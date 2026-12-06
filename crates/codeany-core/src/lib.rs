@@ -45,6 +45,7 @@ pub mod tasks;
 pub mod terminal_model;
 pub mod themes;
 pub mod threads;
+pub mod turn_cards;
 pub mod usage;
 
 static SERVER_MODE: AtomicBool = AtomicBool::new(false);

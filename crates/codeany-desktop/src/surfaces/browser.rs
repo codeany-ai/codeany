@@ -2,8 +2,13 @@
 //!
 //! - On this device (`ctx.machine == None`): a native WKWebView through `wry`.
 //! - On a remote device (`ctx.machine == Some(device)`, including paired Macs/PCs
-//!   and headless Linux VPS servers): a live interactive Chromium CDP screencast
-//!   streamed from that remote machine's [`crate::browser_host`].
+//!   and headless Linux VPS servers):
+//!   - Loopback URLs (`localhost`, `127.0.0.1`, etc.) automatically render in a
+//!     native local WKWebView over a multiplexed TCP port-forwarding tunnel for
+//!     100% native Retina clarity, with automatic fallback and a toolbar toggle
+//!     to the remote Chromium stream.
+//!   - All other URLs stream a HiDPI Chromium CDP screencast (with idle lossless
+//!     PNG settle frames) from that remote machine's [`crate::browser_host`].
 
 use crate::style::AppButtonStyle as _;
 
@@ -83,14 +88,32 @@ fn to_url(input: &str) -> String {
     format!("https://www.google.com/search?q={query}")
 }
 
-fn decode_jpeg_to_bgra(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn decode_frame_to_bgra(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let format = if bytes.starts_with(PNG_MAGIC) {
+        image::ImageFormat::Png
+    } else {
+        image::ImageFormat::Jpeg
+    };
+    let mut rgba = image::load_from_memory_with_format(bytes, format)
         .ok()?
         .into_rgba8();
     for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)])))
+}
+
+fn dpr_key(dpr: f64) -> u32 {
+    (dpr * 100.0).round() as u32
+}
+
+#[derive(Clone, Debug)]
+struct TunnelRoute {
+    remote_port: u16,
+    local_port: u16,
+    remote_host: String,
 }
 
 enum RemoteEvent {
@@ -119,9 +142,13 @@ pub struct BrowserSurface {
     address: Entity<InputState>,
     /// The address bar's placeholder as last set, to follow language changes.
     placeholder: &'static str,
-    // Local WKWebView state
+    // Local WKWebView state (also used for native-tunneled remote localhost pages)
     webview: Option<Entity<WebView>>,
     _url_updates: Option<Task<()>>,
+    tunnel_route: Option<TunnelRoute>,
+    tunnel_connecting: bool,
+    tunnel_generation: u64,
+    prefer_remote_stream: bool,
     // Remote Chromium CDP screencast state
     remote: Option<RemoteSession>,
     remote_connecting: bool,
@@ -130,7 +157,7 @@ pub struct BrowserSurface {
     remote_can_forward: bool,
     remote_has_page: bool,
     viewport_bounds: Bounds<Pixels>,
-    viewport_size_sent: (u32, u32),
+    viewport_sent: (u32, u32, u32),
     viewport_focus: FocusHandle,
     last_mouse_move: Instant,
     // Shared state
@@ -162,6 +189,10 @@ impl BrowserSurface {
             placeholder,
             webview: None,
             _url_updates: None,
+            tunnel_route: None,
+            tunnel_connecting: false,
+            tunnel_generation: 0,
+            prefer_remote_stream: false,
             remote: None,
             remote_connecting: false,
             remote_frame: None,
@@ -169,7 +200,7 @@ impl BrowserSurface {
             remote_can_forward: false,
             remote_has_page: false,
             viewport_bounds: Bounds::default(),
-            viewport_size_sent: (960, 720),
+            viewport_sent: (960, 720, 100),
             viewport_focus: cx.focus_handle(),
             last_mouse_move: Instant::now() - MOUSE_MOVE_THROTTLE,
             current_url: String::new(),
@@ -252,7 +283,7 @@ impl BrowserSurface {
         }
 
         let (width, height, dpr) = self.desired_viewport(window);
-        self.viewport_size_sent = (width, height);
+        self.viewport_sent = (width, height, dpr_key(dpr));
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded::<String>();
         let (evt_tx, mut evt_rx) = mpsc::unbounded::<RemoteEvent>();
 
@@ -272,6 +303,7 @@ impl BrowserSurface {
                 "width": width,
                 "height": height,
                 "dpr": dpr,
+                "supports_png": true,
                 "url": initial_for_task,
             })
             .to_string();
@@ -292,7 +324,7 @@ impl BrowserSurface {
                     match msg {
                         Ok(Message::Binary(bytes)) => {
                             let evt_tx = evt_tx.clone();
-                            let decoded = tokio::task::spawn_blocking(move || decode_jpeg_to_bgra(&bytes)).await;
+                            let decoded = tokio::task::spawn_blocking(move || decode_frame_to_bgra(&bytes)).await;
                             if let Ok(Some(frame)) = decoded {
                                 if evt_tx.unbounded_send(RemoteEvent::Frame(frame)).is_err() {
                                     break;
@@ -377,7 +409,11 @@ impl BrowserSurface {
                         RemoteEvent::Ready { url, ports } => {
                             this.remote_connecting = false;
                             this.dev_ports = ports;
-                            if !url.is_empty() && url != "about:blank" {
+                            if this.tunnel_route.is_none()
+                                && !this.tunnel_connecting
+                                && !url.is_empty()
+                                && url != "about:blank"
+                            {
                                 this.current_url = url.clone();
                                 this.remote_has_page = true;
                                 this.address
@@ -392,7 +428,11 @@ impl BrowserSurface {
                         } => {
                             this.remote_can_back = can_back;
                             this.remote_can_forward = can_forward;
-                            if !url.is_empty() && url != "about:blank" {
+                            if this.tunnel_route.is_none()
+                                && !this.tunnel_connecting
+                                && !url.is_empty()
+                                && url != "about:blank"
+                            {
                                 this.current_url = url.clone();
                                 this.remote_has_page = true;
                                 this.address
@@ -406,7 +446,9 @@ impl BrowserSurface {
                         }
                         RemoteEvent::Error(err) => {
                             this.remote_connecting = false;
-                            this.error = Some(err);
+                            if this.tunnel_route.is_none() && !this.tunnel_connecting {
+                                this.error = Some(err);
+                            }
                             cx.notify();
                         }
                         RemoteEvent::Closed => {
@@ -429,29 +471,29 @@ impl BrowserSurface {
         cx.notify();
     }
 
-    fn load(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.current_url = url.to_string();
-        self.address
-            .update(cx, |address, cx| address.set_value(url.to_string(), window, cx));
-        if self.machine.is_some() {
-            self.remote_has_page = true;
-            self.error = None;
-            if self.remote.is_some() {
-                self.send_remote(json!({ "op": "navigate", "url": url }));
-            } else {
-                self.connect_remote(Some(url.to_string()), window, cx);
-            }
-            cx.notify();
-            return;
-        }
+    fn hide_webview(&self, cx: &mut Context<Self>) {
         if let Some(webview) = &self.webview {
-            webview.update(cx, |webview, _| webview.load_url(url));
+            webview.update(cx, |webview, _| webview.hide());
+        }
+    }
+
+    fn open_in_webview(&mut self, local_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(webview) = &self.webview {
+            let show = self.active && !window.has_active_dialog(cx);
+            webview.update(cx, |webview, _| {
+                webview.load_url(local_url);
+                if show && !webview.visible() {
+                    webview.show();
+                }
+            });
+            self.error = None;
+            cx.notify();
             return;
         }
         // Keep the address bar in step with in-page navigation.
         let (tx, mut rx) = mpsc::unbounded::<String>();
         let builder = wry::WebViewBuilder::new()
-            .with_url(url)
+            .with_url(local_url)
             .with_on_page_load_handler(move |_, url| {
                 let _ = tx.unbounded_send(url);
             });
@@ -462,9 +504,22 @@ impl BrowserSurface {
                 self._url_updates = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(url) = rx.next().await {
                         let alive = this.update_in(cx, |this, window, cx| {
-                            this.current_url = url.clone();
+                            if this.machine.is_some() && this.tunnel_route.is_none() {
+                                return;
+                            }
+                            let display_url = if let Some(route) = &this.tunnel_route {
+                                crate::browser_host::unrewrite_loopback_url(
+                                    &url,
+                                    route.local_port,
+                                    route.remote_port,
+                                    Some(&route.remote_host),
+                                )
+                            } else {
+                                url
+                            };
+                            this.current_url = display_url.clone();
                             this.address
-                                .update(cx, |address, cx| address.set_value(url, window, cx));
+                                .update(cx, |address, cx| address.set_value(display_url, window, cx));
                         });
                         if alive.is_err() {
                             break;
@@ -477,8 +532,121 @@ impl BrowserSurface {
         cx.notify();
     }
 
-    fn navigate(&mut self, back: bool, cx: &mut Context<Self>) {
+    fn load_via_remote_stream(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tunnel_generation = self.tunnel_generation.wrapping_add(1);
+        self.tunnel_connecting = false;
+        self.tunnel_route = None;
+        self.hide_webview(cx);
+        self.remote_has_page = true;
+        self.error = None;
+        if self.remote.is_some() {
+            self.send_remote(json!({ "op": "navigate", "url": url }));
+        } else {
+            self.connect_remote(Some(url.to_string()), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_via_tunnel(
+        &mut self,
+        url: &str,
+        notify_on_error: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(machine) = self.machine.clone() else {
+            return;
+        };
+        self.tunnel_generation = self.tunnel_generation.wrapping_add(1);
+        let generation = self.tunnel_generation;
+        self.tunnel_connecting = true;
+        self.remote_has_page = true;
+        self.error = None;
+        cx.notify();
+
+        let url_owned = url.to_string();
+        let remote_host = crate::browser_host::loopback_host(url).unwrap_or_else(|| "localhost".to_string());
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let machine_for_task = machine.clone();
+        let url_for_task = url_owned.clone();
+        crate::agl_bridge::runtime().spawn(async move {
+            let res = crate::browser_host::resolve_local_browser_forward(&machine_for_task, &url_for_task).await;
+            let _ = tx.send(res);
+        });
+
+        let expected_machine = machine;
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.machine.as_deref() != Some(expected_machine.as_str())
+                    || this.tunnel_generation != generation
+                {
+                    return;
+                }
+                this.tunnel_connecting = false;
+                match res {
+                    Ok(Ok(Some(fwd))) => {
+                        this.tunnel_route = Some(TunnelRoute {
+                            remote_port: fwd.remote_port,
+                            local_port: fwd.local_port,
+                            remote_host,
+                        });
+                        this.open_in_webview(&fwd.local_url, window, cx);
+                    }
+                    Ok(Ok(None)) => {
+                        this.load_via_remote_stream(&url_owned, window, cx);
+                    }
+                    Ok(Err(err)) => {
+                        if notify_on_error {
+                            this.prefer_remote_stream = true;
+                            this.set_open_local_error(format!("{err:#}"), cx);
+                        }
+                        this.load_via_remote_stream(&url_owned, window, cx);
+                    }
+                    Err(_) => {
+                        if notify_on_error {
+                            this.prefer_remote_stream = true;
+                            this.set_open_local_error(t("Could not forward remote port").to_string(), cx);
+                        }
+                        this.load_via_remote_stream(&url_owned, window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_remote_render_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.machine.is_none() || !crate::browser_host::is_loopback_url(&self.current_url) {
+            return;
+        }
+        let url = self.current_url.clone();
+        if self.tunnel_route.is_some() || (!self.prefer_remote_stream && self.tunnel_connecting) {
+            self.prefer_remote_stream = true;
+            self.load_via_remote_stream(&url, window, cx);
+        } else {
+            self.prefer_remote_stream = false;
+            self.load_via_tunnel(&url, true, window, cx);
+        }
+    }
+
+    fn load(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.current_url = url.to_string();
+        self.address
+            .update(cx, |address, cx| address.set_value(url.to_string(), window, cx));
         if self.machine.is_some() {
+            if !self.prefer_remote_stream && crate::browser_host::is_loopback_url(url) {
+                self.load_via_tunnel(url, false, window, cx);
+            } else {
+                self.load_via_remote_stream(url, window, cx);
+            }
+            return;
+        }
+        self.open_in_webview(url, window, cx);
+    }
+
+    fn navigate(&mut self, back: bool, cx: &mut Context<Self>) {
+        if self.machine.is_some() && self.tunnel_route.is_none() {
             self.send_remote(json!({ "op": if back { "back" } else { "forward" } }));
             return;
         }
@@ -490,7 +658,18 @@ impl BrowserSurface {
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tunnel_route.is_some() {
+            if let Some(webview) = &self.webview {
+                let _ = webview.read(cx).raw().reload();
+            }
+            return;
+        }
         if self.machine.is_some() {
+            if !self.prefer_remote_stream && crate::browser_host::is_loopback_url(&self.current_url) {
+                let url = self.current_url.clone();
+                self.load_via_tunnel(&url, false, window, cx);
+                return;
+            }
             if self.remote.is_some() {
                 self.send_remote(json!({ "op": "reload" }));
             } else {
@@ -807,10 +986,11 @@ impl BrowserSurface {
                                 let w = (f32::from(bounds.size.width).round() as u32).clamp(240, 2560);
                                 let h = (f32::from(bounds.size.height).round() as u32).clamp(200, 2000);
                                 let dpr = f64::from(window.scale_factor()).clamp(1.0, 2.0);
+                                let target = (w, h, dpr_key(dpr));
                                 let _ = entity.update(cx, |this, _| {
                                     this.viewport_bounds = bounds;
-                                    if this.viewport_size_sent != (w, h) && w >= 240 && h >= 200 {
-                                        this.viewport_size_sent = (w, h);
+                                    if this.viewport_sent != target && w >= 240 && h >= 200 {
+                                        this.viewport_sent = target;
                                         this.send_remote(json!({
                                             "op": "resize",
                                             "width": w,
@@ -876,14 +1056,16 @@ impl SurfaceView for BrowserSurface {
         self.opening_local = false;
         self.open_local_error = None;
         self._open_local_error_task = None;
+        self.tunnel_route = None;
+        self.tunnel_connecting = false;
+        self.tunnel_generation = self.tunnel_generation.wrapping_add(1);
+        self.prefer_remote_stream = false;
         self.dev_ports.clear();
         self.current_url.clear();
         self.address
             .update(cx, |address, cx| address.set_value(String::new(), window, cx));
         if self.machine.is_some() {
-            if let Some(webview) = &self.webview {
-                webview.update(cx, |w, _| w.hide());
-            }
+            self.hide_webview(cx);
             self.webview = None;
             self._url_updates = None;
             self.connect_remote(None, window, cx);
@@ -897,7 +1079,8 @@ impl SurfaceView for BrowserSurface {
     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
         if let Some(webview) = &self.webview {
-            webview.update(cx, |webview, _| if active { webview.show() } else { webview.hide() });
+            let show = active && (self.machine.is_none() || self.tunnel_route.is_some());
+            webview.update(cx, |webview, _| if show { webview.show() } else { webview.hide() });
         }
     }
 
@@ -909,10 +1092,12 @@ impl SurfaceView for BrowserSurface {
 impl Render for BrowserSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let is_remote = self.machine.is_some();
+        let using_webview = !is_remote || self.tunnel_route.is_some();
         // The native view draws above everything; keep it out of a dialog's way.
         let covered = window.has_active_dialog(cx);
         if let Some(webview) = &self.webview {
-            let show = self.active && !covered && self.machine.is_none();
+            let show = self.active && !covered && using_webview;
             webview.update(cx, |webview, _| {
                 if show != webview.visible() {
                     if show { webview.show() } else { webview.hide() }
@@ -924,15 +1109,15 @@ impl Render for BrowserSurface {
             self.placeholder = placeholder;
             self.address.update(cx, |address, cx| address.set_placeholder(placeholder, window, cx));
         }
-        let is_remote = self.machine.is_some();
         let has_page = if is_remote {
-            self.remote_has_page
+            self.remote_has_page || self.tunnel_route.is_some() || self.tunnel_connecting
         } else {
             self.webview.is_some()
         };
-        let can_back = if is_remote { self.remote_can_back } else { has_page };
-        let can_forward = if is_remote { self.remote_can_forward } else { has_page };
+        let can_back = if using_webview { self.webview.is_some() } else { self.remote_can_back };
+        let can_forward = if using_webview { self.webview.is_some() } else { self.remote_can_forward };
         let open_local_url = (!self.current_url.is_empty()).then(|| self.current_url.clone());
+        let show_mode_toggle = is_remote && crate::browser_host::is_loopback_url(&self.current_url);
 
         div()
             .size_full()
@@ -982,6 +1167,23 @@ impl Render for BrowserSurface {
                             .text_size(TEXT)
                             .child(Input::new(&self.address).text_size(TEXT).appearance(false).small()),
                     )
+                    .when(show_mode_toggle, |this| {
+                        let in_native = self.tunnel_route.is_some();
+                        this.child(
+                            Button::new("browser-render-mode")
+                                .ghost()
+                                .xsmall()
+                                .disabled(self.tunnel_connecting)
+                                .text_color(if in_native { theme.foreground } else { theme.muted_foreground })
+                                .app_icon(if in_native { IconName::Monitor } else { IconName::Globe })
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_remote_render_mode(window, cx)))
+                                .app_tooltip(if in_native {
+                                    t("Switch to remote browser stream")
+                                } else {
+                                    t("Switch to native HD view")
+                                }),
+                        )
+                    })
                     .when_some(open_local_url.filter(|_| is_remote), |this, _| {
                         this.child(
                             Button::new("browser-open-local")
@@ -1014,14 +1216,16 @@ impl Render for BrowserSurface {
                     .flex_1()
                     .min_h_0()
                     .map(|this| {
-                        if is_remote {
-                            this.child(self.render_remote_viewport(cx))
-                        } else {
+                        if using_webview {
                             match (&self.webview, &self.error) {
                                 (_, Some(err)) => this.child(empty_state(err.clone(), cx)),
                                 (Some(webview), None) => this.child(webview.clone()),
                                 (None, None) => this.child(self.render_start(cx)),
                             }
+                        } else if self.tunnel_connecting {
+                            this.child(empty_state(t("Forwarding remote port…"), cx))
+                        } else {
+                            this.child(self.render_remote_viewport(cx))
                         }
                     }),
             )
@@ -1030,7 +1234,7 @@ impl Render for BrowserSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::to_url;
+    use super::{decode_frame_to_bgra, to_url};
 
     #[test]
     fn typed_addresses_become_urls() {
@@ -1039,5 +1243,21 @@ mod tests {
         assert_eq!(to_url("github.com/a"), "https://github.com/a");
         assert_eq!(to_url("https://x.dev"), "https://x.dev");
         assert_eq!(to_url("rust gpui"), "https://www.google.com/search?q=rust+gpui");
+    }
+
+    #[test]
+    fn decodes_both_jpeg_and_png_frames() {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([220, 40, 40, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_frame_to_bgra(&png_bytes).is_some());
+
+        let mut jpg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(img).to_rgb8())
+            .write_to(&mut std::io::Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(decode_frame_to_bgra(&jpg_bytes).is_some());
     }
 }

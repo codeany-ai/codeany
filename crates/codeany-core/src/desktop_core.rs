@@ -918,6 +918,7 @@ macro_rules! preference_fields {
             tab,
             sidebar_tabs,
             sidebar_layout,
+            sidebar_usage,
             theme,
             typography,
             machine,
@@ -936,8 +937,14 @@ macro_rules! preference_fields {
     };
 }
 fn preferences(s: &Store) -> Value {
-    macro_rules! get { ($($field:ident),*) => { json!({$(stringify!($field): &s.$field),*}) }; }
-    preference_fields!(get)
+    let mut map = serde_json::Map::new();
+    macro_rules! get {
+        ($($field:ident),*) => {
+            $(map.insert(stringify!($field).into(), json!(&s.$field));)*
+        };
+    }
+    preference_fields!(get);
+    Value::Object(map)
 }
 
 pub fn set_preferences(s: &mut Store, values: &Value) -> Result<()> {
@@ -1853,16 +1860,18 @@ mod tests {
     #[test]
     fn desktop_preferences_leave_transcripts_and_tasks_with_the_owner() {
         let mut store = Store::default();
+        assert!(store.sidebar_usage);
         let t = Thread::new(None, "codex".into(), "ask".into());
         store.threads.push(t);
         set_preferences(
             &mut store,
-            &json!({"theme":"daylight","sidebar_tabs":{"projects":false,"chats":false,"bots":false,"terminal":false},"sidebar_layout":"left","threads":[],"tasks":[]}),
+            &json!({"theme":"daylight","sidebar_tabs":{"projects":false,"chats":false,"bots":false,"terminal":false},"sidebar_layout":"left","sidebar_usage":false,"threads":[],"tasks":[]}),
         )
         .unwrap();
         assert_eq!(store.theme.as_deref(), Some("daylight"));
         assert!(store.sidebar_tabs.projects && !store.sidebar_tabs.chats && !store.sidebar_tabs.bots && !store.sidebar_tabs.terminal);
         assert_eq!(store.sidebar_layout, crate::threads::SidebarLayout::Left);
+        assert!(!store.sidebar_usage);
         assert_eq!(store.threads.len(), 1);
         let fields = preferences(&store);
         assert!(fields.get("threads").is_none());

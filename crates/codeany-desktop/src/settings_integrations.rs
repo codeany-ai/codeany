@@ -108,7 +108,6 @@ pub(super) struct GrokBotState {
     pub(super) editing_secret_hint: String,
     pub(super) auth_mode: GrokAuthMode,
     pub(super) confirm_delete: Option<String>,
-    pub(super) copied_instructions: bool,
     pub(super) error: Option<String>,
     pub(super) status_note: Option<String>,
     pub(super) name_input: Option<Entity<InputState>>,
@@ -127,7 +126,6 @@ impl GrokBotState {
         self.editing_secret_hint.clear();
         self.auth_mode = GrokAuthMode::Bearer;
         self.confirm_delete = None;
-        self.copied_instructions = false;
         self.error = None;
         self.status_note = None;
         self.clear_inputs();
@@ -656,42 +654,15 @@ impl Settings {
                 .into_any_element();
         }
 
-        // Not signed in: prompt to sign in with codeany.ai to enable Connectors.
+        // Not signed in: guide user to Cloud account to sign in once.
         if cfg.mode == "none" || !cfg.configured {
-            let pending_login =
-                !is_remote && matches!(self.device_state.as_ref().map(|s| &s.login), Some(remote::Login::Pending));
-
             let sign_in_control: AnyElement = if is_remote {
                 div().into_any_element()
-            } else if pending_login {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(t("Waiting for browser…")),
-                    )
-                    .child(
-                        Button::new("cancel-connectors-login")
-                            .ghost()
-                            .app_label(t("Cancel"))
-                            .on_click(cx.listener(|_this, _, _, cx| {
-                                cx.spawn(async move |this, cx| {
-                                    let _ = device_call::<serde_json::Value>("devices.cancel_login", json!({})).await;
-                                    this.update(cx, |_, cx| cx.notify()).ok();
-                                })
-                                .detach();
-                            })),
-                    )
-                    .into_any_element()
             } else {
-                Button::new("connectors-sign-in")
+                Button::new("connectors-go-cloud-account")
                     .primary()
-                    .app_label(t("Sign in with codeany.ai"))
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx)))
+                    .app_label(t("Go to Cloud account"))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_cloud_account(cx)))
                     .into_any_element()
             };
 
@@ -719,9 +690,9 @@ impl Settings {
                                 .text_size(TEXT)
                                 .text_color(theme.muted_foreground)
                                 .child(if is_remote {
-                                    t("Sign in with codeany.ai on that device to enable Connectors.")
+                                    t("Sign in to Cloud account on that device to enable Connectors.")
                                 } else {
-                                    t("Sign in with your codeany.ai account to connect third-party services and use them in chat.")
+                                    t("Sign in in Cloud account to connect third-party services and use them in chat.")
                                 }),
                         ),
                 )
@@ -741,10 +712,7 @@ impl Settings {
             (theme.danger, t("Not connected"))
         };
 
-        let subtitle = match cfg.account.as_deref().filter(|s| !s.is_empty()) {
-            Some(email) => format!("codeany.ai  ·  {email}"),
-            None => t("Connect third-party services for your agents to use in chat.").to_string(),
-        };
+        let subtitle = t("Connect third-party services for your agents to use in chat.");
 
         let header_controls = div()
             .flex()
@@ -2525,7 +2493,6 @@ impl Settings {
         self.grok_bot.clear_inputs();
         self.grok_bot.error = None;
         self.grok_bot.confirm_delete = None;
-        self.grok_bot.copied_instructions = false;
 
         let (id, name_val, desc_val, url_val, auth_mode, secret_hint) = match existing {
             Some(entry) => (
@@ -2841,56 +2808,6 @@ impl Settings {
             .into_any_element()
     }
 
-    fn render_grok_instructions_box(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let copied = self.grok_bot.copied_instructions;
-        div()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border.opacity(0.8))
-            .bg(theme.background)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(rems(0.85))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(t("Webhook routine instructions")),
-                    )
-                    .child(
-                        Button::new("copy-grok-instructions")
-                            .small()
-                            .outline()
-                            .app_icon(if copied { IconName::Check } else { IconName::Copy })
-                            .app_label(if copied { t("Copied") } else { t("Copy instructions") })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    crate::grok_bot::ROUTINE_INSTRUCTIONS_TEMPLATE.to_string(),
-                                ));
-                                this.grok_bot.copied_instructions = true;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(rems(0.82))
-                    .line_height(relative(1.45))
-                    .text_color(theme.muted_foreground)
-                    .child(crate::grok_bot::ROUTINE_INSTRUCTIONS_TEMPLATE),
-            )
-            .into_any_element()
-    }
-
     fn render_grok_bot_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let overview = self.grok_bot.overview.clone();
@@ -2909,49 +2826,15 @@ impl Settings {
                 .into_any_element();
         }
 
-        // Not signed in: match Connectors' sign-in card.
+        // Not signed in: guide user to Cloud account to sign in once.
         if !cfg.signed_in {
-            let pending_login = !is_remote
-                && matches!(
-                    self.device_state.as_ref().map(|s| &s.login),
-                    Some(remote::Login::Pending)
-                );
-
             let sign_in_control: AnyElement = if is_remote {
                 div().into_any_element()
-            } else if pending_login {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(t("Waiting for browser…")),
-                    )
-                    .child(
-                        Button::new("cancel-grok-login")
-                            .ghost()
-                            .app_label(t("Cancel"))
-                            .on_click(cx.listener(|_this, _, _, cx| {
-                                cx.spawn(async move |this, cx| {
-                                    let _ = device_call::<serde_json::Value>(
-                                        "devices.cancel_login",
-                                        json!({}),
-                                    )
-                                    .await;
-                                    this.update(cx, |_, cx| cx.notify()).ok();
-                                })
-                                .detach();
-                            })),
-                    )
-                    .into_any_element()
             } else {
-                Button::new("grok-sign-in")
+                Button::new("grok-go-cloud-account")
                     .primary()
-                    .app_label(t("Sign in with codeany.ai"))
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx)))
+                    .app_label(t("Go to Cloud account"))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_cloud_account(cx)))
                     .into_any_element()
             };
 
@@ -2987,9 +2870,9 @@ impl Settings {
                                         .text_size(TEXT)
                                         .text_color(theme.muted_foreground)
                                         .child(if is_remote {
-                                            t("Sign in with codeany.ai on that device to enable Grok Bot.")
+                                            t("Sign in to Cloud account on that device to enable Grok Bot.")
                                         } else {
-                                            t("Sign in with your codeany.ai account to relay replies from Grok Bot webhooks back into chat.")
+                                            t("Sign in in Cloud account to relay replies from Grok Bot webhooks back into chat.")
                                         }),
                                 ),
                         ),
@@ -2999,34 +2882,19 @@ impl Settings {
             return root.child(Self::card(card_row, cx)).into_any_element();
         }
 
-        // Signed in: status + switch + Add Bot button card.
+        // Signed in: status + switch header card.
         let (dot_color, status_label) = if !cfg.enabled {
             (theme.muted_foreground, t("Disabled"))
         } else {
             (theme.success, t("Enabled"))
         };
-        let subtitle = match cfg.account.as_deref().filter(|s| !s.is_empty()) {
-            Some(email) => format!("codeany.ai  ·  {email}"),
-            None => cfg.relay_url.clone(),
-        };
+        let subtitle = t("Chat with Grok Bot or Cursor Automations via webhook relay.");
         let is_editing = self.grok_bot.editing_id.is_some();
 
         let header_controls = div()
             .flex()
             .items_center()
             .gap_2()
-            .when(cfg.enabled && !is_editing, |row| {
-                row.child(
-                    Button::new("add-grok-bot")
-                        .small()
-                        .primary()
-                        .app_icon(IconName::Plus)
-                        .app_label(t("Add Bot"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_grok_bot_form(None, window, cx);
-                        })),
-                )
-            })
             .child(
                 Switch::new("grok-bot-enabled")
                     .checked(cfg.enabled)
@@ -3151,32 +3019,25 @@ impl Settings {
                 let empty = div()
                     .py_4()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .gap_3()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_size(TEXT)
-                                    .text_color(theme.muted_foreground)
-                                    .child(t("No Grok Bots added yet.")),
-                            )
-                            .child(
-                                Button::new("empty-add-grok-bot")
-                                    .small()
-                                    .primary()
-                                    .app_icon(IconName::Plus)
-                                    .app_label(t("Add Bot"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_grok_bot_form(None, window, cx);
-                                    })),
-                            ),
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("No Grok Bots added yet.")),
                     )
-                    .child(self.render_grok_instructions_box(cx));
+                    .child(
+                        Button::new("empty-add-grok-bot")
+                            .small()
+                            .primary()
+                            .app_icon(IconName::Plus)
+                            .app_label(t("Add Bot"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_grok_bot_form(None, window, cx);
+                            })),
+                    );
                 root = root.child(div().mt_4().child(Self::card(empty, cx)));
             }
             return root.into_any_element();
@@ -3203,20 +3064,30 @@ impl Settings {
                 div()
                     .mt_5()
                     .mb_2()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(t("Grok Bot")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("Grok Bot")),
+                    )
+                    .when(!is_editing, |row| {
+                        row.child(
+                            Button::new("add-grok-bot")
+                                .small()
+                                .primary()
+                                .app_icon(IconName::Plus)
+                                .app_label(t("Add Bot"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_grok_bot_form(None, window, cx);
+                                })),
+                        )
+                    }),
             )
-            .child(grid)
-            .child(
-                div()
-                    .mt_4()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(t(
-                        "Tip: Paste the callback instructions into your Grok Bot or Cursor Automation webhook routine. Replies are relayed securely through codeany.ai.",
-                    )),
-            );
+            .child(grid);
 
         root.into_any_element()
     }
@@ -3246,37 +3117,30 @@ impl Settings {
                 .as_ref()
                 .is_some_and(|i| !i.read(cx).value().trim().is_empty());
 
-        let auth_pill = |mode: GrokAuthMode, cx: &mut Context<Self>| {
-            let theme = cx.theme().clone();
-            let active = auth_mode == mode;
-            div()
-                .id(SharedString::from(format!("grok-auth-{}", mode.as_str())))
-                .h(px(30.))
-                .px_3()
-                .rounded_md()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(rems(0.86))
-                .cursor_pointer()
-                .when(active, |el| {
-                    el.bg(theme.foreground)
-                        .text_color(theme.background)
-                        .font_weight(FontWeight::MEDIUM)
+        let settings = cx.entity().downgrade();
+        let auth_selector = Button::new("grok-auth-mode")
+            .w_full()
+            .outline()
+            .app_label(t(auth_mode.label()))
+            .dropdown_caret(true)
+            .disabled(saving)
+            .dropdown_menu(move |menu, _, _| {
+                GrokAuthMode::ALL.into_iter().fold(menu, |menu, mode| {
+                    let settings = settings.clone();
+                    menu.item(
+                        style::menu_item(t(mode.label()))
+                            .checked(mode == auth_mode)
+                            .on_click(move |_, _, cx| {
+                                settings
+                                    .update(cx, |this, cx| {
+                                        this.grok_bot.auth_mode = mode;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            }),
+                    )
                 })
-                .when(!active, |el| {
-                    el.border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .text_color(theme.foreground)
-                        .hover(|s| s.bg(theme.secondary))
-                })
-                .child(t(mode.label()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.grok_bot.auth_mode = mode;
-                    cx.notify();
-                }))
-        };
+            });
 
         let form = div()
             .py_4()
@@ -3356,15 +3220,7 @@ impl Settings {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(t("Auth Method")),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(auth_pill(GrokAuthMode::Bearer, cx))
-                                    .child(auth_pill(GrokAuthMode::StandardWebhooks, cx)),
-                            ),
+                            .child(auth_selector),
                     )
                     .when_some(self.grok_bot.secret_input.clone(), |row, input| {
                         row.child(
@@ -3382,7 +3238,6 @@ impl Settings {
                         )
                     }),
             )
-            .child(self.render_grok_instructions_box(cx))
             .child(
                 div()
                     .pt_1()

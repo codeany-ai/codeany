@@ -4,14 +4,31 @@
 //! macOS Computer Use (Accessibility / Screen Recording permissions + per-app
 //! allowlist), and built-in CodeAny Skills / MCP linking.
 
-use std::path::PathBuf;
-
 use super::*;
 use codeany_core::automation::Policy;
 use serde_json::Value;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AutomationTab {
+    #[default]
+    Browser,
+    Computer,
+}
+
+impl AutomationTab {
+    const ALL: [AutomationTab; 2] = [AutomationTab::Browser, AutomationTab::Computer];
+
+    fn label(self) -> &'static str {
+        match self {
+            AutomationTab::Browser => "Browser Use",
+            AutomationTab::Computer => "Computer Use",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AutomationState {
+    pub(super) tab: AutomationTab,
     pub(super) policy: Policy,
     pub(super) browser_status: Option<Value>,
     pub(super) computer_perms: Option<Value>,
@@ -24,26 +41,9 @@ pub(super) struct AutomationState {
 
 impl AutomationState {
     pub(super) fn reset_for_device(&mut self) {
-        *self = Self::default();
+        let tab = self.tab;
+        *self = Self { tab, ..Default::default() };
     }
-}
-
-/// Locate the built local unpacked extension directory (`extensions/codeany-browser/dist/chrome-mv3`)
-/// when running from a source/dev checkout.
-pub(crate) fn local_extension_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("extensions/codeany-browser/dist/chrome-mv3"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().take(6) {
-            candidates.push(ancestor.join("extensions/codeany-browser/dist/chrome-mv3"));
-        }
-    }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/codeany-browser/dist/chrome-mv3"));
-    candidates.into_iter().find(|p| p.join("manifest.json").is_file()).map(|p| {
-        std::fs::canonicalize(&p).unwrap_or(p)
-    })
 }
 
 impl Settings {
@@ -146,47 +146,6 @@ impl Settings {
         cx.notify();
     }
 
-    fn install_browser_host(&mut self, cx: &mut Context<Self>) {
-        let target = self.automation_device.clone();
-        self.automation.busy = true;
-        self.automation.error = None;
-        self.automation.note = None;
-        cx.spawn(async move |this, cx| {
-            let target_bg = target.clone();
-            let res = crate::agl_bridge::runtime()
-                .spawn_blocking(move || {
-                    codeany_core::device_cli::call(
-                        target_bg.as_deref(),
-                        "browser.install_host",
-                        json!({ "extension_ids": [] }),
-                    )
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.automation_device != target {
-                    return;
-                }
-                this.automation.busy = false;
-                match res {
-                    Ok(Ok(val)) => {
-                        let count = val["installed"].as_array().map(|a| a.len()).unwrap_or(0);
-                        let host = val["host_name"].as_str().unwrap_or("ai.codeany.browser");
-                        this.automation.note = Some(format!(
-                            "Registered Native Messaging host `{host}` for {count} browser profile(s)."
-                        ));
-                        this.load_automation(cx);
-                    }
-                    Ok(Err(err)) => this.automation.error = Some(format!("{err:#}")),
-                    Err(err) => this.automation.error = Some(err.to_string()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn check_computer_permissions(&mut self, request: bool, cx: &mut Context<Self>) {
         let target = self.automation_device.clone();
         self.automation.busy = true;
@@ -232,40 +191,45 @@ impl Settings {
         cx.notify();
     }
 
-    fn link_builtin_skills(&mut self, cx: &mut Context<Self>) {
-        self.automation.busy = true;
-        self.automation.error = None;
-        self.automation.note = None;
-        cx.spawn(async move |this, cx| {
-            let res = crate::agl_bridge::runtime()
-                .spawn_blocking(|| {
-                    let source = codeany_core::paths::skills_dir().join(codeany_skills::SKILL_NAME);
-                    codeany_skills::sync_to(&source)?;
-                    let user_home = codeany_core::paths::user_home();
-                    let linked =
-                        codeany_skills::link_to(&source, &user_home, codeany_skills::LinkTarget::Agents)?;
-                    let first = linked
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| user_home.join(".agents").join("skills").join(codeany_skills::SKILL_NAME));
-                    Ok::<_, anyhow::Error>(first)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.automation.busy = false;
-                match res {
-                    Ok(Ok(path)) => {
-                        this.automation.note = Some(format!("Linked built-in CodeAny skill at {}", path.display()));
-                    }
-                    Ok(Err(err)) => this.automation.error = Some(format!("{err:#}")),
-                    Err(err) => this.automation.error = Some(err.to_string()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
+    fn render_automation_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .flex()
+            .items_end()
+            .gap_5()
+            .border_b_1()
+            .border_color(theme.border)
+            .children(AutomationTab::ALL.into_iter().map(|tab| {
+                let selected = self.automation.tab == tab;
+                div()
+                    .id(tab.label())
+                    .pb_2()
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(if selected {
+                        theme.primary
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .text_size(TEXT)
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .cursor_pointer()
+                    .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
+                    .child(t(tab.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.automation.tab = tab;
+                        cx.notify();
+                    }))
+            }))
     }
 
     pub(super) fn render_automation(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -278,46 +242,34 @@ impl Settings {
         let browser = self.automation.browser_status.clone();
         let computer = self.automation.computer_perms.clone();
         let busy = self.automation.busy;
+        let active_tab = self.automation.tab;
 
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .mb_3()
-            .child(
-                div()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(if self.automation.loading && !self.automation.loaded {
-                        t("Loading…")
-                    } else {
-                        t("Configure browser automation, desktop control, and built-in skills on the selected device.")
-                    }),
-            )
-            .child(
-                Button::new("refresh-automation")
-                    .outline()
-                    .small()
-                    .disabled(self.automation.loading || busy)
-                    .app_label(t("Refresh"))
-                    .on_click(cx.listener(|this, _, _, cx| this.load_automation(cx))),
-            );
+        let refresh_btn = Button::new("refresh-automation")
+            .outline()
+            .small()
+            .disabled(self.automation.loading || busy)
+            .app_label(t("Refresh"))
+            .on_click(cx.listener(|this, _, _, cx| this.load_automation(cx)));
 
         if self.automation.loading && !self.automation.loaded {
             return div()
                 .flex()
                 .flex_col()
-                .child(self.device_heading("Browser & Computer", DeviceFilter::Automation, cx))
-                .child(toolbar)
+                .child(self.device_heading("Automation", DeviceFilter::Automation, cx))
+                .child(self.render_automation_tabs(cx))
+                .child(Self::tab_toolbar(t("Loading…").into(), Some(refresh_btn), cx))
                 .into_any_element();
         }
+
+        let tab_desc = match active_tab {
+            AutomationTab::Browser => t("Configure browser automation on the selected device."),
+            AutomationTab::Computer => t("Configure desktop app control on the selected device."),
+        };
+        let toolbar = Self::tab_toolbar(tab_desc.into(), Some(refresh_btn), cx);
 
         let ext_connected = browser
             .as_ref()
             .is_some_and(|b| b["extension_connected"].as_bool().unwrap_or(false));
-        let host_registered = browser
-            .as_ref()
-            .is_some_and(|b| b["host_registered"].as_bool().unwrap_or(false));
         let ext_hint = if ext_connected {
             let b = browser.as_ref().and_then(|v| v["extension"]["browser"].as_str()).unwrap_or("chrome");
             let ver = browser
@@ -326,7 +278,7 @@ impl Settings {
                 .unwrap_or("");
             format!("{} ({b} {ver})", t("Extension connected"))
         } else {
-            t("Install and connect the CodeAny Browser Extension first to enable operating your Chrome browser.").into()
+            t("Install the CodeAny Browser Extension first to enable.").into()
         };
 
         let headless_ok = browser
@@ -334,7 +286,7 @@ impl Settings {
             .is_some_and(|b| b["headless_available"].as_bool().unwrap_or(false));
         let headless_hint = format!(
             "{} ({})",
-            t("Run a background headless Chromium without your cookies or browser extension — ideal for headless servers or fallback."),
+            t("Run a background headless Chromium without the browser extension."),
             if headless_ok { t("Chromium ready") } else { t("Chromium not detected") }
         );
 
@@ -366,8 +318,6 @@ impl Settings {
         } else {
             t("Computer Use is currently available on macOS devices only.").to_string()
         };
-
-        let ext_dir = if !is_remote { local_extension_dir() } else { None };
 
         // ---- Browser Use card ----
         let mut browser_card = div()
@@ -426,125 +376,19 @@ impl Settings {
                 cx,
             ));
 
-        if !ext_connected {
-            let mut guide_actions = div().flex().items_center().flex_wrap().gap_2().pt_2();
-            if let Some(dir) = ext_dir.clone() {
-                let open_dir = dir.clone();
-                let copy_dir = dir.to_string_lossy().into_owned();
-                guide_actions = guide_actions
-                    .child(
-                        Button::new("open-extension-folder")
-                            .outline()
-                            .small()
-                            .app_label(t("Open Extension Folder"))
-                            .on_click(move |_, _, cx| {
-                                cx.reveal_path(&open_dir);
-                            }),
-                    )
-                    .child(
-                        Button::new("copy-extension-path")
-                            .outline()
-                            .small()
-                            .app_label(t("Copy Extension Path"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_dir.clone()));
-                                this.automation.note = Some(format!(
-                                    "Copied extension folder path: {copy_dir}"
-                                ));
-                                cx.notify();
-                            })),
-                    );
-            }
-            guide_actions = guide_actions
-                .child(
-                    Button::new("install-browser-host")
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .app_label(if host_registered {
-                            t("Re-register Native Host")
-                        } else {
-                            t("Register Native Host")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.install_browser_host(cx))),
-                )
-                .child(
-                    Button::new("check-extension-connection")
-                        .outline()
-                        .small()
-                        .disabled(self.automation.loading || busy)
-                        .app_label(t("Check Connection"))
-                        .on_click(cx.listener(|this, _, _, cx| this.load_automation(cx))),
-                );
-
-            let host_status = if host_registered {
-                t("Native Messaging host is registered automatically.")
-            } else {
-                t("Click “Register Native Host” so Chrome can talk to CodeAny.")
-            };
-
-            browser_card = browser_card.child(
-                div()
-                    .mt_3()
-                    .mb_2()
-                    .p_3()
-                    .rounded(theme.radius)
-                    .bg(theme.secondary.opacity(0.45))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(t("Install CodeAny Browser Extension to enable")),
-                    )
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(t("1. Open chrome://extensions in Chrome, Edge, Brave, or Arc, enable Developer mode, and click “Load unpacked” on the extension folder.")),
-                    )
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(format!("2. {host_status}")),
-                    )
-                    .child(
-                        div()
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(t("3. Click “Check Connection” — once connected, the Browser Use toggle above will unlock.")),
-                    )
-                    .child(guide_actions),
-            );
-        } else {
-            browser_card = browser_card
-                .child(Self::row(
-                    "Auto-allow website origins",
-                    Some(t("Skip per-site confirmation popups when agents use your Chrome browser.").into()),
-                    Switch::new("browser-auto-allow")
-                        .checked(policy.browser_auto_allow_sites)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
-                            this.patch_automation(json!({ "browser_auto_allow_sites": *enabled }), None, cx);
-                        }))
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(Self::row(
-                    "Chrome Extension Native Host",
-                    Some(t("Register ai.codeany.browser with Chrome, Edge, Brave, and Arc on this device.").into()),
-                    Button::new("install-browser-host")
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .app_label(t("Re-register Native Host"))
-                        .on_click(cx.listener(|this, _, _, cx| this.install_browser_host(cx)))
-                        .into_any_element(),
-                    cx,
-                ));
+        if ext_connected {
+            browser_card = browser_card.child(Self::row(
+                "Auto-allow website origins",
+                Some(t("Skip per-site confirmation popups when agents use your Chrome browser.").into()),
+                Switch::new("browser-auto-allow")
+                    .checked(policy.browser_auto_allow_sites)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                        this.patch_automation(json!({ "browser_auto_allow_sites": *enabled }), None, cx);
+                    }))
+                    .into_any_element(),
+                cx,
+            ));
         }
 
         // Independent Headless Chromium fallback toggle (especially useful on remote Linux servers).
@@ -832,62 +676,16 @@ impl Settings {
             computer_card = computer_card.child(apps_list);
         }
 
-        // ---- Skills & MCP card ----
-        let skills_dir = codeany_core::paths::skills_dir()
-            .join(codeany_skills::SKILL_NAME)
-            .display()
-            .to_string();
-        let skills_card = div()
-            .flex()
-            .flex_col()
-            .p(CARD_PADDING)
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_size(TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .mb_2()
-                    .child(t("Built-in CodeAny Skills & MCP")),
-            )
-            .when(!is_remote, |card| {
-                card.child(Self::row(
-                    "Bundled Skills",
-                    Some(format!(
-                        "Auto-synced to {skills_dir}. Link to ~/.agents/skills/codeany for external agents."
-                    )),
-                    Button::new("link-codeany-skills")
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .app_label(t("Link Skills"))
-                        .on_click(cx.listener(|this, _, _, cx| this.link_builtin_skills(cx)))
-                        .into_any_element(),
-                    cx,
-                ))
-            })
-            .when(is_remote, |card| {
-                card.child(
-                    div()
-                        .py_2()
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(t("Built-in skills are automatically synced into `~/.codeany/skills/codeany/` on this device when CodeAny starts.")),
-                )
-            })
-            .child(
-                div()
-                    .pt_2()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(t("Run `codeany mcp` to expose all CodeAny CLI, FS, Browser, and Computer Use tools over MCP.")),
-            );
+        let tab_body = match active_tab {
+            AutomationTab::Browser => browser_card,
+            AutomationTab::Computer => computer_card,
+        };
 
         div()
             .flex()
             .flex_col()
-            .child(self.device_heading("Browser & Computer", DeviceFilter::Automation, cx))
+            .child(self.device_heading("Automation", DeviceFilter::Automation, cx))
+            .child(self.render_automation_tabs(cx))
             .child(toolbar)
             .when_some(self.automation.note.clone(), |d, note| {
                 d.child(
@@ -915,9 +713,7 @@ impl Settings {
                         .child(err),
                 )
             })
-            .child(browser_card)
-            .child(computer_card)
-            .child(skills_card)
+            .child(tab_body)
             .into_any_element()
     }
 }

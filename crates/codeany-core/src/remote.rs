@@ -202,7 +202,7 @@ pub fn client() -> Result<NexClient, String> {
     let account = state
         .account
         .as_ref()
-        .ok_or_else(|| t("this CodeAny is not signed in (Settings → Devices)").to_string())?;
+        .ok_or_else(|| t("this CodeAny is not signed in (Settings → Cloud account)").to_string())?;
     let key = (
         account.server.as_str(),
         account.credential.device_id.as_str(),
@@ -228,7 +228,7 @@ pub fn client() -> Result<NexClient, String> {
 pub fn describe_error(err: &anyhow::Error) -> String {
     if let Some(api) = err.downcast_ref::<nex::ApiError>() {
         return match api.status {
-            401 => t("this device was signed out of the account; sign in again in Settings → Devices").into(),
+            401 => t("this device was signed out of the account; sign in again in Settings → Cloud account").into(),
             404 => t("the machine is offline").into(),
             409 => t("two devices share that name").into(),
             _ => format!("{api}"),

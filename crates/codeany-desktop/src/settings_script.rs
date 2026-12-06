@@ -40,14 +40,14 @@ impl Settings {
             let hint = if pending {
                 t("Waiting for you to approve in the browser…")
             } else {
-                t("Sign in to connect a server through your codeany.ai account.")
+                t("Sign in in Cloud account to connect a server through your account.")
             };
             return Self::tab_toolbar(
                 hint.into(),
-                Button::new("script-sign-in")
+                Button::new("script-go-cloud-account")
                     .primary()
-                    .app_label(if pending { t("Open the browser again") } else { t("Sign in with codeany.ai") })
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx))),
+                    .app_label(t("Go to Cloud account"))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_cloud_account(cx))),
                 cx,
             )
             .into_any_element();

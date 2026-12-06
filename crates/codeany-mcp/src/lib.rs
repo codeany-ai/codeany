@@ -799,12 +799,12 @@ fn browser_tools() -> Vec<Value> {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "tabs", "open", "navigate", "snapshot", "read", "click", "type", "key", "scroll", "select", "wait", "screenshot", "eval", "close", "stop", "install_host", "allow_site", "revoke_site"],
-                    "description": "Browser operation to perform."
+                    "enum": ["status", "tabs", "open", "navigate", "snapshot", "read", "click", "type", "key", "scroll", "select", "wait", "screenshot", "eval", "steps", "close", "stop", "install_host", "allow_site", "revoke_site"],
+                    "description": "Browser operation to perform. Use 'steps' to batch multiple actions (e.g. open + wait + click/type + read) in a single call."
                 },
                 "device": device,
                 "mode": { "type": "string", "enum": ["auto", "user", "headless"], "description": "Default 'auto' (user extension if connected, else headless Chromium)." },
-                "tab_id": { "type": "integer", "description": "Target tab id from tabs/open." },
+                "tab_id": { "type": "integer", "description": "Target tab id from tabs/open (optional; defaults to the active/latest tab in the session)." },
                 "url": { "type": "string", "description": "URL for open/navigate, or origin for allow_site/revoke_site." },
                 "element": { "type": "integer", "description": "Numbered element [n] from snapshot for click/type/select." },
                 "x": { "type": "number", "description": "Pixel X coordinate for click." },
@@ -817,6 +817,7 @@ fn browser_tools() -> Vec<Value> {
                 "offset": { "type": "integer", "description": "Character offset for read." },
                 "ms": { "type": "integer", "description": "Wait duration in milliseconds." },
                 "expression": { "type": "string", "description": "JavaScript expression for eval (headless mode)." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Sequence of browser actions for 'steps', e.g. [{\"action\":\"open\",\"url\":\"https://...\"},{\"action\":\"wait\",\"ms\":1500},{\"action\":\"read\"}]." },
                 "screenshot": { "type": "boolean", "description": "Attach an inline screenshot alongside the snapshot." },
                 "clear": { "type": "boolean", "description": "Clear input field before typing." },
                 "submit": { "type": "boolean", "description": "Press Enter after typing." },

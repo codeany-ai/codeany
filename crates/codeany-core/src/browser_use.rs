@@ -40,9 +40,10 @@ pub fn resolve_tool_name(action: &str) -> Result<&'static str> {
         "wait" | "browser_wait" => Ok("browser_wait"),
         "screenshot" | "shot" | "browser_screenshot" => Ok("browser_screenshot"),
         "eval" | "browser_eval" => Ok("browser_eval"),
+        "steps" | "browser_steps" => Ok("browser_steps"),
         "close" | "browser_close" => Ok("browser_close"),
         other => bail!(
-            "unknown browser action `{other}` (expected: tabs, open, navigate, snapshot, read, click, type, key, scroll, select, wait, screenshot, eval, close)"
+            "unknown browser action `{other}` (expected: tabs, open, navigate, snapshot, read, click, type, key, scroll, select, wait, screenshot, eval, steps, close)"
         ),
     }
 }
@@ -86,7 +87,31 @@ pub async fn stop(session: &str) -> Value {
     let session = if session.trim().is_empty() { "default" } else { session.trim() };
     browser_bridge::stop_session(session).await;
     automation::clear_session(session);
+    user_last_tab().lock().unwrap().remove(session);
     json!({ "ok": true, "session": session })
+}
+
+static USER_LAST_TAB: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn user_last_tab() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    USER_LAST_TAB.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn normalize_browser_args(args: &mut Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("element")
+        && let Some(alias) = obj.remove("ref").or_else(|| obj.remove("target"))
+    {
+        if let Some(s) = alias.as_str()
+            && let Ok(n) = s.trim().trim_matches(|c| c == '[' || c == ']').parse::<u64>()
+        {
+            obj.insert("element".into(), json!(n));
+        } else {
+            obj.insert("element".into(), alias);
+        }
+    }
 }
 
 /// Execute one browser action in `auto`, `user`, or `headless` mode.
@@ -107,7 +132,7 @@ pub async fn call(
                 if !policy.headless_browser_enabled {
                     bail!(
                         "headless_browser_disabled: `browser_eval` requires Headless Browser. \
-                         Enable it in Settings → Browser & Computer or run `codeany browser enable-headless`."
+                         Enable it in Settings → Automation or run `codeany browser enable-headless`."
                     );
                 }
                 "headless"
@@ -118,12 +143,12 @@ pub async fn call(
             } else if !ext_connected {
                 bail!(
                     "extension_not_connected: CodeAny Browser Extension is not installed or connected. \
-                     Install the extension in Chrome (Settings → Browser & Computer) or enable Headless Browser (`codeany browser enable-headless`)."
+                     Install the extension in Chrome (Settings → Automation) or enable Headless Browser (`codeany browser enable-headless`)."
                 );
             } else {
                 bail!(
                     "browser_use_disabled: Browser Use is turned off. \
-                     Enable it in Settings → Browser & Computer or run `codeany browser enable`."
+                     Enable it in Settings → Automation or run `codeany browser enable`."
                 );
             }
         }
@@ -131,13 +156,13 @@ pub async fn call(
             if !ext_connected {
                 bail!(
                     "extension_not_connected: CodeAny Browser Extension is not connected. \
-                     Install the extension in Chrome and check Settings → Browser & Computer."
+                     Install the extension in Chrome and check Settings → Automation."
                 );
             }
             if !policy.browser_use_enabled {
                 bail!(
                     "browser_use_disabled: Browser Use is turned off. \
-                     Enable it in Settings → Browser & Computer or run `codeany browser enable`."
+                     Enable it in Settings → Automation or run `codeany browser enable`."
                 );
             }
             "user"
@@ -146,7 +171,7 @@ pub async fn call(
             if !policy.headless_browser_enabled {
                 bail!(
                     "headless_browser_disabled: Headless Browser is turned off on this device. \
-                     Enable it in Settings → Browser & Computer or run `codeany browser enable-headless`."
+                     Enable it in Settings → Automation or run `codeany browser enable-headless`."
                 );
             }
             "headless"
@@ -154,9 +179,16 @@ pub async fn call(
         other => bail!("unknown browser mode `{other}` (expected: auto, user, headless)"),
     };
 
-    let mut result = match chosen_mode {
-        "user" => call_user_extension(tool, args, session).await?,
-        _ => call_headless(tool, args).await?,
+    let mut args = if args.is_object() { args } else { json!({}) };
+    normalize_browser_args(&mut args);
+
+    let mut result = if tool == "browser_steps" {
+        call_steps(args, chosen_mode, session).await?
+    } else {
+        match chosen_mode {
+            "user" => call_user_extension(tool, args, session).await?,
+            _ => call_headless(tool, args).await?,
+        }
     };
     if let Some(obj) = result.as_object_mut() {
         obj.entry("mode".to_string()).or_insert_with(|| json!(chosen_mode));
@@ -165,10 +197,104 @@ pub async fn call(
     Ok(result)
 }
 
-async fn call_user_extension(tool: &str, args: Value, session: &str) -> Result<Value> {
+async fn call_steps(args: Value, chosen_mode: &str, session: &str) -> Result<Value> {
+    let steps = args["steps"]
+        .as_array()
+        .ok_or_else(|| anyhow!("`steps` must be a JSON array of browser actions"))?;
+    if steps.is_empty() {
+        bail!("`steps` array must not be empty");
+    }
+    if steps.len() > 20 {
+        bail!("`steps` supports at most 20 actions per call");
+    }
+    let mut current_tab = args["tab_id"].as_u64();
+    let mut completed = Vec::with_capacity(steps.len());
+    let mut last_result = json!({ "ok": true });
+
+    for (idx, step) in steps.iter().enumerate() {
+        let Some(mut step_obj) = step.as_object().cloned() else {
+            bail!("step #{idx} must be a JSON object with an `action` field");
+        };
+        let step_action = step_obj
+            .remove("action")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .ok_or_else(|| anyhow!("step #{idx} is missing `action`"))?;
+        let step_tool = resolve_tool_name(&step_action)?;
+        if step_tool == "browser_steps" {
+            bail!("nested `steps` actions are not supported");
+        }
+        if step_tool != "browser_tabs"
+            && step_tool != "browser_open"
+            && !step_obj.contains_key("tab_id")
+            && let Some(tid) = current_tab
+        {
+            step_obj.insert("tab_id".into(), json!(tid));
+        }
+        let mut step_args = Value::Object(step_obj);
+        normalize_browser_args(&mut step_args);
+
+        let res = match chosen_mode {
+            "user" => call_user_extension(step_tool, step_args, session).await?,
+            _ => call_headless(step_tool, step_args).await?,
+        };
+        if let Some(tid) = res["tab_id"].as_u64() {
+            current_tab = Some(tid);
+        }
+        if step_tool == "browser_close" {
+            current_tab = None;
+        }
+        let summary = res["done"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| step_action.clone());
+        completed.push(summary);
+        last_result = res;
+    }
+
+    if let Some(obj) = last_result.as_object_mut() {
+        obj.insert("steps_done".into(), json!(completed));
+    }
+    Ok(last_result)
+}
+
+async fn resolve_user_tab_id(session: &str) -> Result<u64> {
+    if let Some(tid) = user_last_tab().lock().unwrap().get(session).copied() {
+        return Ok(tid);
+    }
+    let allowed = automation::allowed_sites_for(session);
+    let tabs_reply = browser_bridge::call_extension("browser_tabs", json!({}), session, &allowed)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    let tabs = tabs_reply["tabs"].as_array();
+    let chosen = tabs.and_then(|list| {
+        list.iter()
+            .find(|t| t["active"].as_bool() == Some(true))
+            .or_else(|| list.last())
+            .and_then(|t| t["tab_id"].as_u64())
+    });
+    chosen.ok_or_else(|| {
+        anyhow!("no_tab: no tab is open in the CodeAny tab group (call browser open <url> first)")
+    })
+}
+
+async fn call_user_extension(tool: &str, mut args: Value, session: &str) -> Result<Value> {
     if tool == "browser_eval" {
         bail!("browser_eval is only available in headless mode (pass mode: \"headless\")");
     }
+    // Auto-default `tab_id` when omitted so agents don't fail on every follow-up action.
+    let auto_filled_tab = if tool != "browser_tabs"
+        && tool != "browser_open"
+        && args["tab_id"].as_u64().is_none()
+    {
+        let tid = resolve_user_tab_id(session).await?;
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("tab_id".into(), json!(tid));
+        }
+        true
+    } else {
+        false
+    };
+
     // If policy has auto-allow enabled and a URL is provided, pre-allow its origin in this session.
     if automation::policy().browser_auto_allow_sites
         && let Some(url) = args["url"].as_str()
@@ -179,8 +305,19 @@ async fn call_user_extension(tool: &str, args: Value, session: &str) -> Result<V
     }
 
     let allowed = automation::allowed_sites_for(session);
-    match browser_bridge::call_extension(tool, args.clone(), session, &allowed).await {
+    let reply = match browser_bridge::call_extension(tool, args.clone(), session, &allowed).await {
         Ok(val) => Ok(val),
+        Err(err) if err.code == "no_tab" && auto_filled_tab => {
+            // Remembered tab was closed; refresh from live tab list once.
+            user_last_tab().lock().unwrap().remove(session);
+            let tid = resolve_user_tab_id(session).await?;
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("tab_id".into(), json!(tid));
+            }
+            browser_bridge::call_extension(tool, args.clone(), session, &allowed)
+                .await
+                .map_err(|e| anyhow!("{e}"))
+        }
         Err(err) if err.code == "site_approval_required" => {
             let origin = err
                 .origin
@@ -199,7 +336,19 @@ async fn call_user_extension(tool: &str, args: Value, session: &str) -> Result<V
                 .map_err(|e| anyhow!("{e}"))
         }
         Err(err) => Err(anyhow!("{err}")),
+    }?;
+
+    if tool == "browser_close" {
+        if let Some(closed) = reply["closed"].as_u64() {
+            let mut map = user_last_tab().lock().unwrap();
+            if map.get(session).copied() == Some(closed) {
+                map.remove(session);
+            }
+        }
+    } else if let Some(tid) = reply["tab_id"].as_u64() {
+        user_last_tab().lock().unwrap().insert(session.to_string(), tid);
     }
+    Ok(reply)
 }
 
 // ---- Headless Chromium CDP Engine ------------------------------------------

@@ -27,6 +27,10 @@ use gpui_kit::*;
 
 use std::{cell::{Ref, RefCell, RefMut}, rc::Rc};
 
+use codeany_core::turn_cards::{
+    AutomationSetupCard, ConnectorCardData, ConnectorCardStatus, extract_automation_setup_cards,
+    extract_connector_cards,
+};
 use crate::hub::{Hub, HubEvent, PromptState, Shared};
 
 use crate::{
@@ -58,6 +62,12 @@ use crate::style::{
 
 /// Threads listed per project before "Show more".
 const THREADS_PER_PROJECT: usize = 8;
+
+/// Whether an error string represents a user-initiated interruption rather than
+/// a model/agent failure.
+pub(crate) fn is_interrupted_error(text: &str) -> bool {
+    text.trim() == "Interrupted"
+}
 
 /// An error line for display. The errors CodeAny writes itself are stored in
 /// English and shown in the current language; agents' own errors pass through.
@@ -372,25 +382,6 @@ pub struct AgentPanel {
     /// Bumped whenever a connector card's status or icon updates so virtualized rows re-measure.
     connector_card_rev: u64,
     _subscriptions: Vec<Subscription>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ConnectorCardData {
-    session_id: String,
-    connector: String,
-    title: String,
-    avatar_url: String,
-    connect_url: String,
-    tool_status: Option<ConnectorCardStatus>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ConnectorCardStatus {
-    Waiting,
-    Connected { account: Option<String>, add_url: Option<String> },
-    Cancelled,
-    Expired,
-    Failed(String),
 }
 
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
@@ -1379,6 +1370,30 @@ impl AgentPanel {
 
     fn retry_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
         self.hub.update(cx, |hub, cx| hub.retry_pending_prompt(id, turn_id, cx));
+    }
+
+    fn resume_thread_after_card(&mut self, thread_id: u64, prompt: String, cx: &mut Context<Self>) {
+        let target_id = self
+            .s()
+            .thread(thread_id)
+            .and_then(|t| t.member_of)
+            .unwrap_or(thread_id);
+        if self.s().running.contains(&thread_id) || self.s().running.contains(&target_id) {
+            return;
+        }
+        let message = UserMessage {
+            text: prompt,
+            ..Default::default()
+        };
+        let group = self.s().thread(target_id).is_some_and(|t| t.group.is_some());
+        if group {
+            let _ = self.send_to_group(target_id, message, cx);
+        } else {
+            let _ = self.hub.update(cx, |hub, cx| hub.enqueue(target_id, message, cx));
+        }
+        self.follow = true;
+        self.chat_list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -2797,6 +2812,9 @@ impl AgentPanel {
     /// Where a thread stands, for its dot in the sidebar.
     fn thread_status(&self, thread: &Thread) -> ThreadStatus {
         let running = self.s().running.contains(&thread.id);
+        if self.s().paused_for_card.contains(&thread.id) {
+            return ThreadStatus::NeedsYou;
+        }
         // Only what happened since the last turn ended counts.
         let last_turn = thread
             .items
@@ -3367,6 +3385,20 @@ impl AgentPanel {
 
     pub(crate) fn sidebar_layout(&self) -> crate::threads::SidebarLayout {
         self.s().store.sidebar_layout
+    }
+
+    pub(crate) fn sidebar_usage(&self) -> bool {
+        self.s().store.sidebar_usage
+    }
+
+    pub(crate) fn set_sidebar_usage(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.s().store.sidebar_usage == enabled {
+            return;
+        }
+        self.sm().store.sidebar_usage = enabled;
+        self.s().store.save();
+        cx.refresh_windows();
+        cx.notify();
     }
 
     pub(crate) fn set_sidebar_layout(
@@ -4330,6 +4362,8 @@ impl AgentPanel {
         let s = self.s();
         let thread = s.thread(id)?;
         let running = s.running.contains(&id);
+        let paused = s.paused_for_card.contains(&id);
+        let show_live_status = running && !paused;
         let turns = split_turns(&thread.items);
         let last = turns.len().saturating_sub(1);
         let mut sigs: Vec<u64> = turns
@@ -4337,9 +4371,11 @@ impl AgentPanel {
             .enumerate()
             .map(|(n, turn)| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                let live = n == last && running && turn.end.is_none();
+                let is_latest = n == last;
+                let live = is_latest && show_live_status && turn.end.is_none();
                 let probe_rev = if thread.machine.is_some() { self.remote_probe_rev } else { 0 };
-                (n, turn.user, live, turn.end, turn.ms, probe_rev, self.connector_card_rev).hash(&mut h);
+                (n, turn.user, live, is_latest, running, paused, turn.end, turn.ms, probe_rev, self.connector_card_rev)
+                    .hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
                     (ix, std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
@@ -4355,7 +4391,7 @@ impl AgentPanel {
                 h.finish()
             })
             .collect();
-        if running {
+        if show_live_status {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let status = s
                 .notes
@@ -4382,8 +4418,9 @@ impl AgentPanel {
             .flex_col();
         let Some(thread) = self.active_thread() else { return row.into_any_element() };
         let running = self.s().running.contains(&thread.id);
+        let show_live_status = running && !self.s().paused_for_card.contains(&thread.id);
         let Some(turn) = self.chat_turns.get(n) else {
-            if running && n == self.chat_turns.len() {
+            if show_live_status && n == self.chat_turns.len() {
                 let status = self
                     .s()
                     .notes
@@ -4418,8 +4455,9 @@ impl AgentPanel {
             );
             first = false;
         }
-        let live = n + 1 == self.chat_turns.len() && running && turn.end.is_none();
-        row = self.render_turn_body(row, &thread, turn, live, first, cx);
+        let is_latest = n + 1 == self.chat_turns.len();
+        let live = is_latest && show_live_status && turn.end.is_none();
+        row = self.render_turn_body(row, &thread, turn, live, is_latest, first, cx);
         if let Some(end) = turn.end {
             row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, end, cx));
         }
@@ -4436,9 +4474,18 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let start = range.start;
+        let is_latest = range.end >= member.items.len();
         let work = Turn::member_work(&member.items, range)?;
         let key = SharedString::from(format!("member-work-{}-{start}", member.id));
-        let body = self.render_turn_body(div().w_full().min_w_0().flex().flex_col(), member, &work, live, true, cx);
+        let body = self.render_turn_body(
+            div().w_full().min_w_0().flex().flex_col(),
+            member,
+            &work,
+            live,
+            is_latest,
+            true,
+            cx,
+        );
         Some(div().id(key).min_w_0().child(body).into_any_element())
     }
 
@@ -4448,6 +4495,7 @@ impl AgentPanel {
         thread: &Thread,
         turn: &Turn,
         live: bool,
+        is_latest: bool,
         first: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -4576,16 +4624,34 @@ impl AgentPanel {
                 )),
             );
         }
+        let can_resume = is_latest && !live && !self.s().running.contains(&thread.id);
         let connector_cards = extract_connector_cards(&thread.items, &turn.work);
         for (card_ix, card) in connector_cards.iter().enumerate() {
             if !card.avatar_url.is_empty() {
                 self.ensure_connector_icon(&card.connector, &card.avatar_url, cx);
             }
-            row = row.child(self.render_connector_card(card_key, card_ix, card, machine.clone(), cx));
+            row = row.child(self.render_connector_card(
+                thread.id,
+                card_key,
+                card_ix,
+                card,
+                machine.clone(),
+                is_latest,
+                can_resume,
+                cx,
+            ));
         }
         let automation_cards = extract_automation_setup_cards(&thread.items, &turn.work);
         for (card_ix, card) in automation_cards.iter().enumerate() {
-            row = row.child(self.render_automation_setup_card(card_key, card_ix, card, machine.clone(), cx));
+            row = row.child(self.render_automation_setup_card(
+                thread.id,
+                card_key,
+                card_ix,
+                card,
+                machine.clone(),
+                can_resume,
+                cx,
+            ));
         }
         row
     }
@@ -4615,13 +4681,16 @@ impl AgentPanel {
 
     fn start_chat_connector_card(
         &mut self,
+        thread_id: u64,
         card: ConnectorCardData,
         machine: Option<String>,
+        is_latest: bool,
         cx: &mut Context<Self>,
     ) {
         cx.open_url(&card.connect_url);
         let session_id = card.session_id.clone();
         let connector = card.connector.clone();
+        let title = card.title.clone();
         self.connector_card_states
             .insert(session_id.clone(), ConnectorCardStatus::Waiting);
         self.connector_card_rev = self.connector_card_rev.wrapping_add(1);
@@ -4665,10 +4734,30 @@ impl AgentPanel {
                             this.connector_card_states.get(&session_id),
                             Some(ConnectorCardStatus::Cancelled)
                         );
+                        let resume_prompt = match &status {
+                            ConnectorCardStatus::Connected { account, add_url }
+                                if is_latest && add_url.is_none() =>
+                            {
+                                Some(match account.as_deref().filter(|a| !a.is_empty()) {
+                                    Some(acc) => tf(
+                                        "I've connected {name} ({account}). Please continue.",
+                                        &[("name", title.clone()), ("account", acc.to_string())],
+                                    ),
+                                    None => tf(
+                                        "I've connected {name}. Please continue.",
+                                        &[("name", title.clone())],
+                                    ),
+                                })
+                            }
+                            _ => None,
+                        };
                         if !cancelled || matches!(status, ConnectorCardStatus::Connected { .. }) {
                             this.connector_card_states.insert(session_id.clone(), status);
                             this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
                             cx.notify();
+                        }
+                        if let Some(prompt) = resume_prompt {
+                            this.resume_thread_after_card(thread_id, prompt, cx);
                         }
                     })
                     .ok();
@@ -4679,12 +4768,16 @@ impl AgentPanel {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_connector_card(
         &self,
+        thread_id: u64,
         turn_key: usize,
         card_ix: usize,
         card: &ConnectorCardData,
         machine: Option<String>,
+        is_latest: bool,
+        can_resume: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -4715,8 +4808,10 @@ impl AgentPanel {
                         .app_label(t("Connect"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_chat_connector_card(
+                                thread_id,
                                 card_for_connect.clone(),
                                 machine_for_connect.clone(),
+                                is_latest,
                                 cx,
                             );
                         })),
@@ -4729,6 +4824,9 @@ impl AgentPanel {
                             this.connector_card_states
                                 .insert(sid_cancel.clone(), ConnectorCardStatus::Cancelled);
                             this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
+                            if is_latest && this.s().running.contains(&thread_id) {
+                                this.hub.update(cx, |hub, cx| hub.stop(thread_id, cx));
+                            }
                             cx.notify();
                         })),
                 )
@@ -4745,8 +4843,10 @@ impl AgentPanel {
                         .app_label(t("Connect"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_chat_connector_card(
+                                thread_id,
                                 card_for_connect.clone(),
                                 machine_for_connect.clone(),
+                                is_latest,
                                 cx,
                             );
                         })),
@@ -4765,35 +4865,57 @@ impl AgentPanel {
                             this.connector_card_states
                                 .insert(sid_cancel.clone(), ConnectorCardStatus::Cancelled);
                             this.connector_card_rev = this.connector_card_rev.wrapping_add(1);
+                            if is_latest && this.s().running.contains(&thread_id) {
+                                this.hub.update(cx, |hub, cx| hub.stop(thread_id, cx));
+                            }
                             cx.notify();
                         })),
                 )
                 .into_any_element(),
-            Some(ConnectorCardStatus::Connected { account, add_url }) => div()
-                .pt_1()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Icon::new(IconName::CircleCheck).size(ICON).text_color(theme.success))
-                .child(div().text_size(TEXT).text_color(theme.success).child(match account {
-                    Some(acc) if !acc.is_empty() => tf(
-                        "Connected ({account})",
-                        &[("account", acc)],
-                    ),
-                    _ => tf("{name} connected.", &[("name", card.title.clone())]),
-                }))
-                .when_some(add_url, |row, url| {
-                    row.child(
-                        Button::new(("chat-connect-access", key))
-                            .small()
-                            .outline()
-                            .app_icon(IconName::ExternalLink)
-                            .app_label(t("Grant access"))
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    )
-                })
-                .into_any_element(),
+            Some(ConnectorCardStatus::Connected { account, add_url }) => {
+                let has_add_url = add_url.is_some();
+                let title_for_continue = card.title.clone();
+                div()
+                    .pt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::CircleCheck).size(ICON).text_color(theme.success))
+                    .child(div().text_size(TEXT).text_color(theme.success).child(match account {
+                        Some(acc) if !acc.is_empty() => tf(
+                            "Connected ({account})",
+                            &[("account", acc)],
+                        ),
+                        _ => tf("{name} connected.", &[("name", card.title.clone())]),
+                    }))
+                    .when_some(add_url, |row, url| {
+                        row.child(
+                            Button::new(("chat-connect-access", key))
+                                .small()
+                                .outline()
+                                .app_icon(IconName::ExternalLink)
+                                .app_label(t("Grant access"))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    })
+                    .when(has_add_url && can_resume, |row| {
+                        row.child(
+                            Button::new(("chat-connect-continue", key))
+                                .small()
+                                .primary()
+                                .app_label(t("Continue"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let prompt = tf(
+                                        "I've granted access for {name}. Please continue.",
+                                        &[("name", title_for_continue.clone())],
+                                    );
+                                    this.resume_thread_after_card(thread_id, prompt, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
             Some(ConnectorCardStatus::Cancelled) => div()
                 .pt_1()
                 .text_size(TEXT)
@@ -4820,8 +4942,10 @@ impl AgentPanel {
                         .app_label(t("Retry"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_chat_connector_card(
+                                thread_id,
                                 card_for_connect.clone(),
                                 machine_for_connect.clone(),
+                                is_latest,
                                 cx,
                             );
                         })),
@@ -4876,12 +5000,15 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_automation_setup_card(
         &self,
+        thread_id: u64,
         turn_key: usize,
         card_ix: usize,
         card: &AutomationSetupCard,
         machine: Option<String>,
+        can_resume: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -4901,7 +5028,7 @@ impl AgentPanel {
                     missing.push(t("Screen Recording").to_string());
                 }
                 let body = tf(
-                    "Grant {permissions} in Settings → Browser & Computer so CodeAny can inspect and control desktop apps.",
+                    "Grant {permissions} in Settings → Automation so CodeAny can inspect and control desktop apps.",
                     &[("permissions", missing.join(" / "))],
                 );
                 let btns = div()
@@ -4913,13 +5040,27 @@ impl AgentPanel {
                     .child(
                         Button::new(("chat-auto-settings", key))
                             .primary()
-                            .app_label(t("Open Browser & Computer Settings"))
+                            .app_label(t("Open Automation Settings"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(AgentPanelEvent::OpenAutomationSettings(
                                     machine_for_settings.clone(),
                                 ));
                             })),
-                    );
+                    )
+                    .when(can_resume, |row| {
+                        row.child(
+                            Button::new(("chat-auto-perm-continue", key))
+                                .outline()
+                                .app_label(t("Continue"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_thread_after_card(
+                                        thread_id,
+                                        t("I've granted the required permissions. Please continue.").to_string(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    });
                 (
                     IconName::Monitor,
                     t("macOS Permissions Required").to_string(),
@@ -4937,17 +5078,31 @@ impl AgentPanel {
                     .child(
                         Button::new(("chat-auto-cu-settings", key))
                             .primary()
-                            .app_label(t("Open Browser & Computer Settings"))
+                            .app_label(t("Open Automation Settings"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(AgentPanelEvent::OpenAutomationSettings(
                                     machine_for_settings.clone(),
                                 ));
                             })),
-                    );
+                    )
+                    .when(can_resume, |row| {
+                        row.child(
+                            Button::new(("chat-auto-cu-continue", key))
+                                .outline()
+                                .app_label(t("Continue"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_thread_after_card(
+                                        thread_id,
+                                        t("I've enabled Computer Use. Please continue.").to_string(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    });
                 (
                     IconName::Monitor,
                     t("Computer Use is Off").to_string(),
-                    t("Turn on Computer Use and grant macOS permissions in Settings → Browser & Computer so agents can operate apps on this Mac.")
+                    t("Turn on Computer Use and grant macOS permissions in Settings → Automation so agents can operate apps on this Mac.")
                         .to_string(),
                     btns.into_any_element(),
                 )
@@ -4962,21 +5117,33 @@ impl AgentPanel {
                             .app_label(t("Enable Browser Use"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 let dev = machine_enable.clone();
-                                crate::agl_bridge::runtime().spawn_blocking(move || {
-                                    let _ = codeany_core::device_cli::call(
-                                        dev.as_deref(),
-                                        "automation.config",
-                                        serde_json::json!({ "browser_use_enabled": true }),
-                                    );
-                                });
-                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
-                                    machine_enable.clone(),
-                                ));
+                                cx.spawn(async move |this, cx| {
+                                    let res = crate::agl_bridge::runtime()
+                                        .spawn_blocking(move || {
+                                            codeany_core::device_cli::call(
+                                                dev.as_deref(),
+                                                "automation.config",
+                                                serde_json::json!({ "browser_use_enabled": true }),
+                                            )
+                                        })
+                                        .await;
+                                    if matches!(res, Ok(Ok(_))) && can_resume {
+                                        this.update(cx, |this, cx| {
+                                            this.resume_thread_after_card(
+                                                thread_id,
+                                                t("I've enabled Browser Use. Please continue.").to_string(),
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    }
+                                })
+                                .detach();
                             })),
                     );
                 }
                 let settings_btn = Button::new(("chat-auto-browser-settings", key))
-                    .app_label(t("Open Browser & Computer Settings"))
+                    .app_label(t("Open Automation Settings"))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(AgentPanelEvent::OpenAutomationSettings(
                             machine_for_settings.clone(),
@@ -4987,28 +5154,29 @@ impl AgentPanel {
                 } else {
                     settings_btn.primary()
                 });
-                if !*extension_connected
-                    && machine.is_none()
-                    && let Some(ext_dir) = crate::settings::local_extension_dir()
-                {
+                if !*extension_connected && can_resume {
                     btns = btns.child(
-                        Button::new(("chat-auto-open-ext-dir", key))
+                        Button::new(("chat-auto-browser-continue", key))
                             .outline()
-                            .app_label(t("Open Extension Folder"))
-                            .on_click(move |_, _, cx| {
-                                cx.reveal_path(&ext_dir);
-                            }),
+                            .app_label(t("Continue"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_thread_after_card(
+                                    thread_id,
+                                    t("I've configured Browser Use. Please continue.").to_string(),
+                                    cx,
+                                );
+                            })),
                     );
                 }
                 let (title, body) = if *extension_connected {
                     (
                         t("Browser Use is Off").to_string(),
-                        t("The CodeAny Browser Extension is connected. Turn on Browser Use in Settings → Browser & Computer to let agents operate Chrome.").to_string(),
+                        t("The CodeAny Browser Extension is connected. Turn on Browser Use in Settings → Automation to let agents operate Chrome.").to_string(),
                     )
                 } else {
                     (
                         t("Browser Extension Setup Required").to_string(),
-                        t("Install and connect the CodeAny Browser Extension (or enable Headless Browser) in Settings → Browser & Computer.").to_string(),
+                        t("Install and connect the CodeAny Browser Extension (or enable Headless Browser) in Settings → Automation.").to_string(),
                     )
                 };
                 (
@@ -6224,23 +6392,25 @@ impl AgentPanel {
                         // Long errors wrap inside the box rather than run past it.
                         .child(div().flex_1().min_w_0().overflow_hidden().child(display_error(text))),
                 )
-                .child(
-                    div()
-                        .pl(px(24.))
-                        .flex()
-                        .items_center()
-                        .child(
-                            Button::new(("err-switch-model", ix))
-                                .outline()
-                                .small()
-                                .text_color(theme.foreground)
-                                .app_icon(IconName::ArrowLeftRight)
-                                .app_label(t("Switch agent and model"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.request_model_picker(window, cx);
-                                })),
-                        ),
-                )
+                .when(!is_interrupted_error(text), |this| {
+                    this.child(
+                        div()
+                            .pl(px(24.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                Button::new(("err-switch-model", ix))
+                                    .outline()
+                                    .small()
+                                    .text_color(theme.foreground)
+                                    .app_icon(IconName::ArrowLeftRight)
+                                    .app_label(t("Switch agent and model"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.request_model_picker(window, cx);
+                                    })),
+                            ),
+                    )
+                })
                 .into_any_element(),
         }
     }
@@ -9917,212 +10087,9 @@ fn attachment_name(path: &std::path::Path) -> String {
     format!("{head}…{tail}")
 }
 
-fn parse_embedded_json(raw: &str) -> Option<serde_json::Value> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && val.is_object()
-    {
-        return Some(val);
-    }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    serde_json::from_str::<serde_json::Value>(&trimmed[start..=end])
-        .ok()
-        .filter(|v| v.is_object())
-}
-
-/// Extract interactive Connany connect cards from a turn's tool outputs
-/// (supports both `connect_connector` MCP tool and `codeany connectors connect` CLI).
-fn extract_connector_cards(items: &[ChatItem], work: &[usize]) -> Vec<ConnectorCardData> {
-    let mut cards: Vec<ConnectorCardData> = Vec::new();
-    for &ix in work {
-        let Some(ChatItem::Tool { output: Some(output), .. }) = items.get(ix) else {
-            continue;
-        };
-        let Some(val) = parse_embedded_json(output) else {
-            continue;
-        };
-        // Connect session result: has session_id + connector + connect_url.
-        if let (Some(sid), Some(connector), Some(url)) = (
-            val["session_id"].as_str().filter(|s| !s.is_empty()),
-            val["connector"].as_str().filter(|s| !s.is_empty()),
-            val["connect_url"]
-                .as_str()
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
-        ) {
-            let title = val["title"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| crate::connany::pretty_connector_title(connector));
-            let avatar_url = val["avatar_url"].as_str().unwrap_or("").to_string();
-            if let Some(existing) = cards.iter_mut().find(|c| c.session_id == sid) {
-                existing.connect_url = url.to_string();
-                if !avatar_url.is_empty() {
-                    existing.avatar_url = avatar_url;
-                }
-            } else {
-                cards.push(ConnectorCardData {
-                    session_id: sid.to_string(),
-                    connector: connector.to_string(),
-                    title,
-                    avatar_url,
-                    connect_url: url.to_string(),
-                    tool_status: None,
-                });
-            }
-            continue;
-        }
-        // Wait result: updates the latest card for that connector.
-        if let (Some(status), Some(connector)) = (
-            val["status"].as_str(),
-            val["connector"].as_str().filter(|s| !s.is_empty()),
-        ) {
-            let parsed = match status {
-                "connected" => Some(ConnectorCardStatus::Connected {
-                    account: val["connection"]["account"].as_str().map(str::to_string),
-                    add_url: val["add_url"].as_str().filter(|u| !u.is_empty()).map(str::to_string),
-                }),
-                "expired" => Some(ConnectorCardStatus::Expired),
-                "failed" => Some(ConnectorCardStatus::Failed(
-                    val["error_code"].as_str().unwrap_or("authorization failed").to_string(),
-                )),
-                _ => None,
-            };
-            if let Some(parsed) = parsed
-                && let Some(card) = cards.iter_mut().rev().find(|c| c.connector == connector)
-            {
-                card.tool_status = Some(parsed);
-            }
-        }
-    }
-    cards
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum AutomationSetupCard {
-    MacOsPermissions {
-        missing_accessibility: bool,
-        missing_screen_recording: bool,
-    },
-    ComputerUseDisabled,
-    BrowserSetupRequired {
-        extension_connected: bool,
-    },
-}
-
-/// Extract one or more JSON objects embedded inside a tool's text output (handles
-/// both single pretty-printed JSON and multiple JSON objects from chained shell commands).
-fn extract_embedded_jsons(raw: &str) -> Vec<serde_json::Value> {
-    if let Some(one) = parse_embedded_json(raw) {
-        return vec![one];
-    }
-    let mut out = Vec::new();
-    let mut rest = raw;
-    while let Some(pos) = rest.find('{') {
-        let slice = &rest[pos..];
-        let mut de = serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-        if let Some(Ok(val)) = de.next() {
-            let consumed = de.byte_offset().max(1);
-            if val.is_object() {
-                out.push(val);
-            }
-            rest = &slice[consumed..];
-        } else {
-            rest = &slice[1..];
-        }
-    }
-    out
-}
-
-fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<AutomationSetupCard> {
-    let mut missing_ax = false;
-    let mut missing_sr = false;
-    let mut cu_disabled = false;
-    let mut browser_setup = false;
-    let mut browser_ext_connected = false;
-    let mut browser_user_succeeded = false;
-
-    for &ix in work {
-        let Some(ChatItem::Tool { output: Some(output), status, .. }) = items.get(ix) else {
-            continue;
-        };
-        if output.contains("permission_missing: accessibility") {
-            missing_ax = true;
-        }
-        if output.contains("permission_missing: screen_recording") {
-            missing_sr = true;
-        }
-        if output.contains("computer_use_disabled") {
-            cu_disabled = true;
-        }
-        if output.contains("extension_not_connected") {
-            browser_setup = true;
-            browser_ext_connected = false;
-        }
-        if output.contains("browser_use_disabled") {
-            browser_setup = true;
-        }
-        if output.contains("headless_browser_disabled") {
-            browser_setup = true;
-        }
-        for val in extract_embedded_jsons(output) {
-            // `codeany computer permissions --json` / `codeany_computer { action: "permissions" }`
-            if val.get("accessibility").is_some() && val.get("screen_recording").is_some() {
-                if val["supported"].as_bool().unwrap_or(true) {
-                    if val["accessibility"].as_bool() == Some(false) {
-                        missing_ax = true;
-                    }
-                    if val["screen_recording"].as_bool() == Some(false) {
-                        missing_sr = true;
-                    }
-                    if val["enabled"].as_bool() == Some(false) && !missing_ax && !missing_sr {
-                        cu_disabled = true;
-                    }
-                }
-            }
-            // `codeany browser status --json` / `codeany_browser { action: "status" }`
-            if let Some(ext_conn) = val["extension_connected"].as_bool() {
-                let is_server = val["is_server_mode"].as_bool().unwrap_or(false);
-                let enabled = val["enabled"].as_bool().unwrap_or(false);
-                if (!ext_conn && !is_server) || !enabled {
-                    browser_setup = true;
-                    browser_ext_connected = ext_conn;
-                }
-            }
-            // Suppress browser setup card if a user-mode browser action actually succeeded in this turn.
-            if *status == ToolStatus::Done && val["mode"].as_str() == Some("user") {
-                browser_user_succeeded = true;
-            }
-        }
-    }
-
-    let mut cards = Vec::new();
-    if missing_ax || missing_sr {
-        cards.push(AutomationSetupCard::MacOsPermissions {
-            missing_accessibility: missing_ax,
-            missing_screen_recording: missing_sr,
-        });
-    } else if cu_disabled {
-        cards.push(AutomationSetupCard::ComputerUseDisabled);
-    }
-    if browser_setup && !browser_user_succeeded {
-        cards.push(AutomationSetupCard::BrowserSetupRequired {
-            extension_connected: browser_ext_connected,
-        });
-    }
-    cards
-}
-
 #[cfg(test)]
 mod connector_card_tests {
-    use super::{
+    use codeany_core::turn_cards::{
         AutomationSetupCard, ConnectorCardStatus, extract_automation_setup_cards,
         extract_connector_cards,
     };
@@ -10227,9 +10194,9 @@ mod connector_card_tests {
             ]
         );
 
-        // Browser status with extension_connected=false even when headless fallback is active
-        // should still surface the Browser Extension Setup card on desktop machines.
-        let headless_fallback = vec![ChatItem::Tool {
+        // When Headless Browser is enabled and Chromium is available, browser status
+        // must NOT show the Browser Setup card.
+        let headless_ready = vec![ChatItem::Tool {
             id: "t3".into(),
             title: "Browser".into(),
             detail: Some("status".into()),
@@ -10237,6 +10204,7 @@ mod connector_card_tests {
             output: Some(
                 serde_json::json!({
                     "enabled": false,
+                    "headless_enabled": true,
                     "extension_connected": false,
                     "default_mode": "headless",
                     "headless_available": true,
@@ -10248,11 +10216,43 @@ mod connector_card_tests {
             code: None,
             images: Vec::new(),
         }];
+        assert!(extract_automation_setup_cards(&headless_ready, &[0]).is_empty());
+
+        // When neither Extension Browser Use nor Headless Browser is enabled,
+        // browser status surfaces the Browser Setup card.
+        let both_disabled = vec![ChatItem::Tool {
+            id: "t4".into(),
+            title: "Browser".into(),
+            detail: Some("status".into()),
+            path: None,
+            output: Some(
+                serde_json::json!({
+                    "enabled": false,
+                    "headless_enabled": false,
+                    "extension_connected": false,
+                    "default_mode": "not_installed",
+                    "headless_available": true,
+                    "is_server_mode": false
+                })
+                .to_string(),
+            ),
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        }];
         assert_eq!(
-            extract_automation_setup_cards(&headless_fallback, &[0]),
+            extract_automation_setup_cards(&both_disabled, &[0]),
             vec![AutomationSetupCard::BrowserSetupRequired {
                 extension_connected: false,
             }]
         );
+    }
+
+    #[test]
+    fn interrupted_errors_are_detected() {
+        assert!(super::is_interrupted_error("Interrupted"));
+        assert!(super::is_interrupted_error("  Interrupted\n"));
+        assert!(!super::is_interrupted_error("The turn failed"));
+        assert!(!super::is_interrupted_error("rate limit exceeded"));
     }
 }

@@ -98,10 +98,21 @@ fn cli(args: &[String]) -> Result<()> {
     let mut state_id: Option<String> = None;
     let mut direction: Option<String> = None;
     let mut amount: Option<f64> = None;
+    let mut dx: Option<f64> = None;
+    let mut dy: Option<f64> = None;
     let mut steps: Option<Value> = None;
-    let mut foreground = false;
+    let mut foreground: Option<bool> = None;
     let mut submit = false;
+    let mut double_click = false;
+    let mut right_click = false;
     let mut pos = Vec::new();
+
+    let parse_ref = |raw: &str| -> Result<u64> {
+        raw.trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse()
+            .map_err(|_| anyhow!("--element expects an integer"))
+    };
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -116,7 +127,7 @@ fn cli(args: &[String]) -> Result<()> {
                 let raw = val("--window")?;
                 window = Some(raw.parse::<u64>().map(|n| json!(n)).unwrap_or_else(|_| json!(raw)));
             }
-            "--element" => element = Some(val("--element")?.parse().map_err(|_| anyhow!("--element expects an integer"))?),
+            "--element" | "--ref" | "--target" => element = Some(parse_ref(&val(arg)?)?),
             "--x" => x = Some(val("--x")?.parse().map_err(|_| anyhow!("--x expects a number"))?),
             "--y" => y = Some(val("--y")?.parse().map_err(|_| anyhow!("--y expects a number"))?),
             "--from-x" => from_x = Some(val("--from-x")?.parse().map_err(|_| anyhow!("--from-x expects a number"))?),
@@ -130,14 +141,20 @@ fn cli(args: &[String]) -> Result<()> {
             "--state" => state_id = Some(val("--state")?),
             "--direction" => direction = Some(val("--direction")?),
             "--amount" => amount = Some(val("--amount")?.parse().map_err(|_| anyhow!("--amount expects a number"))?),
+            "--dx" => dx = Some(val("--dx")?.parse().map_err(|_| anyhow!("--dx expects a number"))?),
+            "--dy" => dy = Some(val("--dy")?.parse().map_err(|_| anyhow!("--dy expects a number"))?),
             "--steps" => steps = Some(serde_json::from_str(&val("--steps")?)?),
-            "--foreground" => foreground = true,
+            "--foreground" => foreground = Some(true),
+            "--no-foreground" => foreground = Some(false),
             "--submit" => submit = true,
+            "--double" => double_click = true,
+            "--right" => right_click = true,
+            "--screenshot" => {}
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
             }
-            other if !other.starts_with('-') => pos.push(other.to_string()),
+            other if !other.starts_with('-') || other.parse::<f64>().is_ok() => pos.push(other.to_string()),
             other => bail!("unknown option {other}"),
         }
     }
@@ -161,8 +178,13 @@ fn cli(args: &[String]) -> Result<()> {
         "apps" | "list-apps" => call_action(dev, "apps", json!({}), sess, false)?,
         other => {
             let mut a = serde_json::Map::new();
-            if let Some(app_name) = app.or_else(|| pos.first().cloned()) {
+            let app_from_flag = app.is_some();
+            let mut pos_idx = 0usize;
+            if let Some(app_name) = app {
                 a.insert("app".into(), json!(app_name));
+            } else if let Some(first) = pos.first() {
+                a.insert("app".into(), json!(first));
+                pos_idx = 1;
             }
             if let Some(w) = window {
                 a.insert("window".into(), w);
@@ -209,14 +231,62 @@ fn cli(args: &[String]) -> Result<()> {
             if let Some(v) = amount {
                 a.insert("amount".into(), json!(v));
             }
+            if let Some(v) = dx {
+                if !a.contains_key("direction") && v != 0.0 {
+                    a.insert("direction".into(), json!(if v < 0.0 { "left" } else { "right" }));
+                    a.insert("amount".into(), json!(v.abs()));
+                }
+            }
+            if let Some(v) = dy {
+                if !a.contains_key("direction") {
+                    a.insert("direction".into(), json!(if v < 0.0 { "up" } else { "down" }));
+                }
+                if !a.contains_key("amount") {
+                    a.insert("amount".into(), json!(v.abs()));
+                }
+            }
             if let Some(v) = steps {
                 a.insert("steps".into(), v);
             }
-            if foreground {
-                a.insert("foreground".into(), json!(true));
+            if let Some(fg) = foreground {
+                a.insert("foreground".into(), json!(fg));
             }
             if submit {
                 a.insert("submit".into(), json!(true));
+            }
+            if double_click {
+                a.insert("clicks".into(), json!(2));
+            }
+            if right_click {
+                a.insert("button".into(), json!("right"));
+            }
+            if app_from_flag || pos.len() > pos_idx {
+                let extra = pos.get(pos_idx);
+                match other {
+                    "type" if !a.contains_key("text") => {
+                        if let Some(v) = extra {
+                            a.insert("text".into(), json!(v));
+                        }
+                    }
+                    "key" if !a.contains_key("key") => {
+                        if let Some(v) = extra {
+                            a.insert("key".into(), json!(v));
+                        }
+                    }
+                    "click" if !a.contains_key("element") && !a.contains_key("x") => {
+                        if let Some(v) = extra
+                            && let Ok(n) = parse_ref(v)
+                        {
+                            a.insert("element".into(), json!(n));
+                        }
+                    }
+                    "steps" if !a.contains_key("steps") => {
+                        if let Some(v) = extra {
+                            a.insert("steps".into(), serde_json::from_str(v)?);
+                        }
+                    }
+                    _ => {}
+                }
             }
             call_action(dev, other, Value::Object(a), sess, false)?
         }

@@ -249,10 +249,19 @@ pub mod device_cli {
 
     static ALWAYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
-    /// Listen for desktop commands (`window.json`); `open_window` shows a window
-    /// when CodeAny is started again.
-    pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
-        let Some((mut asks, mut windows)) = start_desktop_listener() else { return };
+    pub type Listener = (
+        futures::channel::mpsc::UnboundedReceiver<Ask>,
+        futures::channel::mpsc::UnboundedReceiver<WindowAction>,
+    );
+
+    /// Attach the desktop window listener (`window.json`) to the GPUI app;
+    /// `open_window` shows a window when CodeAny is started again.
+    pub fn attach(
+        cx: &mut App,
+        listener: Option<Listener>,
+        open_window: impl Fn(&mut App) + 'static,
+    ) {
+        let Some((mut asks, mut windows)) = listener else { return };
         cx.spawn(async move |cx| {
             while let Some(ask) = asks.next().await {
                 cx.update(|cx| authorize(ask, cx));
@@ -264,6 +273,7 @@ pub mod device_cli {
                 cx.update(|cx| match action {
                     WindowAction::Show => open_window(cx),
                     WindowAction::Close => {
+                        stop_desktop_listener();
                         crate::hub::quitting();
                         cx.quit();
                     }
@@ -577,15 +587,15 @@ fn desktop_startup_error(detail: String) -> ! {
 /// The desktop app: windows over the `codeany-core` background engine.
 pub fn run_app() {
     serve::raise_nofile_limit();
-    let window_lock = match device_cli::window_lock() {
-        Ok(lock) => lock,
-        Err(err) => {
-            if let Err(show) = device_cli::reopen_window() {
-                desktop_startup_error(format!("{err} ({show:#})"));
-            }
-            return;
-        }
+    let window_lock = match device_cli::acquire_or_reopen_window() {
+        Ok(device_cli::WindowStartup::Acquired(lock)) => lock,
+        Ok(device_cli::WindowStartup::Reopened) => return,
+        Err(err) => desktop_startup_error(format!("{err:#}")),
     };
+    // Publish `window.json` as soon as we own `window.lock`, before attaching
+    // to the background service (which can take several seconds on Windows), so
+    // a second launch immediately wakes this instance instead of racing the lock.
+    let mut desktop_listener = device_cli::start_desktop_listener();
     let attach_and_snapshot = || -> anyhow::Result<desktop_core::Snapshot> {
         desktop_core::attach()?;
         let value = device_cli::desktop_call("snapshot", serde_json::json!({"deltas":true}))?;
@@ -598,10 +608,22 @@ pub fn run_app() {
     }) {
         Ok(snapshot) => snapshot,
         Err(err) => {
+            device_cli::stop_desktop_listener();
             drop(window_lock);
             desktop_startup_error(format!("Could not open CodeAny.\n\n{err:#}"))
         }
     };
+    // If `codeany service stop` asked the window to close while attaching, exit
+    // cleanly without flashing a window.
+    if let Some((_, windows)) = desktop_listener.as_mut() {
+        while let Ok(action) = windows.try_recv() {
+            if matches!(action, device_cli::WindowAction::Close) {
+                device_cli::stop_desktop_listener();
+                drop(window_lock);
+                return;
+            }
+        }
+    }
     let initial_root = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -632,11 +654,12 @@ pub fn run_app() {
         model_picker::init(cx);
         keymap::init(cx);
 
-        device_cli::start(cx, background::show);
+        device_cli::attach(cx, desktop_listener, background::show);
 
         cx.on_action(|_: &Quit, cx| background::quit(cx));
         cx.on_action(|_: &QuitCompletely, cx| background::quit_completely(cx));
         cx.on_app_quit(|_| {
+            device_cli::stop_desktop_listener();
             hub::quitting();
             async {}
         })
@@ -675,4 +698,6 @@ pub fn run_app() {
         #[cfg(target_os = "macos")]
         macos_install::prompt_if_needed(cx);
     });
+    device_cli::stop_desktop_listener();
+    drop(window_lock);
 }

@@ -25,9 +25,10 @@ use url::{Host, Url};
 
 pub const PROVIDER: &str = "grok_bot";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-const WAIT_HTTP_TIMEOUT: Duration = Duration::from_secs(40);
+const WAIT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_WAIT_POLL_SECS: u64 = 20;
-const MAX_TURN_WAIT_SECS: u64 = 10 * 60;
+const MAX_TURN_WAIT_SECS: u64 = 2 * 60;
+const MAX_CONSECUTIVE_WAIT_ERRORS: usize = 6;
 
 /// Authentication scheme used when POSTing to the user's webhook endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,8 @@ pub enum AuthMode {
 }
 
 impl AuthMode {
+    pub const ALL: [AuthMode; 2] = [AuthMode::Bearer, AuthMode::StandardWebhooks];
+
     pub fn as_str(self) -> &'static str {
         match self {
             AuthMode::Bearer => "bearer",
@@ -224,15 +227,34 @@ pub struct WaitResponse {
     pub next_event: usize,
 }
 
-/// Prompt template the user pastes into their Grok Bot / Cursor Webhook
-/// routine instructions so the cloud bot sends replies back to CodeAny.
-pub const ROUTINE_INSTRUCTIONS_TEMPLATE: &str = "\
-When a webhook POST arrives from CodeAny, read `message` (and optional `history` for context), `callback_url`, and `callback_token` from the JSON payload.\n\
-Handle the user's request, then send your final answer back with ONE HTTP POST request to `callback_url` using headers:\n\
-  Authorization: Bearer <callback_token>\n\
+/// Outcome of a completed outbound webhook turn after delivery succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// The remote bot sent a reply back via the relay callback.
+    Replied(String),
+    /// The webhook POST succeeded (HTTP 2xx), so Grok Bot received the message,
+    /// but no callback reply arrived within `MAX_TURN_WAIT_SECS`.
+    ForwardedNoReply,
+}
+
+/// Build concrete callback instructions injected into every outbound webhook
+/// turn so the remote Grok Bot / Cursor Automation replies to CodeAny's relay
+/// automatically without requiring the user to manually copy/paste a prompt.
+pub fn build_callback_instructions(ticket: &TurnTicket) -> String {
+    format!(
+        "[CodeAny Webhook Reply]\n\
+This authenticated message was sent from CodeAny Desktop (use the `history` field for prior conversation context if provided).\n\
+Reply directly to the user by sending ONE HTTP POST request to the callback URL below:\n\
+- URL: {callback_url}\n\
+- Headers:\n\
+  Authorization: Bearer {callback_token}\n\
   Content-Type: application/json\n\
-and JSON body:\n\
-  {\"reply\": \"<your final answer in markdown>\"}";
+- JSON body:\n\
+  {{\"reply\": \"<your final answer in markdown>\"}}",
+        callback_url = ticket.callback_url,
+        callback_token = ticket.callback_token,
+    )
+}
 
 /// Mask a webhook secret/key for safe display (e.g. `whsec_…ab12` or `crsr_…7f1c`).
 pub fn mask_secret(key: &str) -> String {
@@ -446,7 +468,7 @@ pub fn remove_bot_entry(id: &str) -> Result<Overview> {
 /// Resolve the active entry, secret, and `codeany.ai` cloud auth for running a turn.
 pub fn resolve_turn_runtime(entry_id: &str) -> Result<(BotEntry, String, crate::remote::CloudAuth)> {
     let cloud = crate::remote::cloud_auth().ok_or_else(|| {
-        anyhow!("Sign in with codeany.ai in Settings → Integrations → Grok Bot to chat with Grok Bot.")
+        anyhow!("Sign in with codeany.ai in Settings → Cloud account to chat with Grok Bot.")
     })?;
     let cfg = load_config();
     if !cfg.effective_enabled(Some(&cloud)) {
@@ -534,6 +556,22 @@ pub fn sign_standard_webhook(
 
 // ---- Relay & Webhook HTTP Client -------------------------------------------
 
+enum WaitError {
+    /// Long-poll request timed out (client or gateway) while the remote bot is still working.
+    PollTimeout,
+    /// Transient network / 5xx error that should be retried with backoff.
+    Transient(anyhow::Error),
+    /// Non-retryable error (cancelled, auth failure, missing turn, malformed JSON).
+    Fatal(anyhow::Error),
+}
+
+async fn cancellable_sleep(duration: Duration, cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(duration) => true,
+    }
+}
+
 #[derive(Clone)]
 pub struct RelayClient {
     origin: String,
@@ -587,7 +625,7 @@ impl RelayClient {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .json(&json!({
                 "bot_id": bot_id,
-                "timeout_secs": MAX_TURN_WAIT_SECS + 120,
+                "timeout_secs": MAX_TURN_WAIT_SECS + 60,
             }))
             .send()
             .await
@@ -600,13 +638,13 @@ impl RelayClient {
         serde_json::from_str(&body).context("invalid turn ticket returned by codeany.ai relay")
     }
 
-    pub async fn wait_turn(
+    async fn wait_turn_once(
         &self,
         request_id: &str,
         since_event: usize,
         timeout_secs: u64,
         cancel: &CancellationToken,
-    ) -> Result<WaitResponse> {
+    ) -> std::result::Result<WaitResponse, WaitError> {
         let url = format!(
             "{}/api/webhook-bots/v1/turns/{}/wait?timeout={}&since_event={}",
             self.origin, request_id, timeout_secs, since_event
@@ -615,18 +653,61 @@ impl RelayClient {
             .apply_auth(self.wait_http.get(&url))
             .header(reqwest::header::ACCEPT, "application/json");
         let resp = tokio::select! {
-            _ = cancel.cancelled() => bail!("Interrupted"),
-            res = req.send() => res.with_context(|| format!("lost connection to codeany.ai relay at {}", self.origin))?,
+            _ = cancel.cancelled() => return Err(WaitError::Fatal(anyhow!("Interrupted"))),
+            res = req.send() => match res {
+                Ok(resp) => resp,
+                Err(err) if err.is_timeout() => return Err(WaitError::PollTimeout),
+                Err(err) => {
+                    let wrapped = anyhow!(err)
+                        .context(format!("lost connection to codeany.ai relay at {}", self.origin));
+                    return Err(WaitError::Transient(wrapped));
+                }
+            },
         };
         let status = resp.status();
         let body = tokio::select! {
-            _ = cancel.cancelled() => bail!("Interrupted"),
-            res = resp.text() => res.unwrap_or_default(),
+            _ = cancel.cancelled() => return Err(WaitError::Fatal(anyhow!("Interrupted"))),
+            res = resp.text() => match res {
+                Ok(text) => text,
+                Err(err) if err.is_timeout() => return Err(WaitError::PollTimeout),
+                Err(err) => {
+                    let wrapped = anyhow!(err)
+                        .context(format!("lost connection to codeany.ai relay at {}", self.origin));
+                    return Err(WaitError::Transient(wrapped));
+                }
+            },
         };
         if !status.is_success() {
-            return Err(parse_relay_error(status.as_u16(), &body));
+            let code = status.as_u16();
+            if matches!(code, 408 | 504 | 524) {
+                return Err(WaitError::PollTimeout);
+            }
+            let err = parse_relay_error(code, &body);
+            if matches!(code, 429 | 500 | 502 | 503 | 520..=523) {
+                return Err(WaitError::Transient(err));
+            }
+            return Err(WaitError::Fatal(err));
         }
-        serde_json::from_str(&body).context("invalid wait response from codeany.ai relay")
+        serde_json::from_str(&body)
+            .context("invalid wait response from codeany.ai relay")
+            .map_err(WaitError::Fatal)
+    }
+
+    pub async fn wait_turn(
+        &self,
+        request_id: &str,
+        since_event: usize,
+        timeout_secs: u64,
+        cancel: &CancellationToken,
+    ) -> Result<WaitResponse> {
+        match self
+            .wait_turn_once(request_id, since_event, timeout_secs, cancel)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(WaitError::PollTimeout) => bail!("Timed out waiting for codeany.ai relay poll."),
+            Err(WaitError::Transient(err) | WaitError::Fatal(err)) => Err(err),
+        }
     }
 
     pub async fn cancel_turn(&self, request_id: &str) {
@@ -645,16 +726,19 @@ impl RelayClient {
         ticket: &TurnTicket,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let callback_instructions = build_callback_instructions(ticket);
+        let prompt_with_callback = format!("{message}\n\n{callback_instructions}");
         let payload = json!({
             "event": "codeany.message",
             "request_id": ticket.request_id,
             "session_id": session_id,
             "bot_name": entry.name,
-            "message": message,
+            "message": prompt_with_callback,
+            "user_message": message,
             "history": history,
             "callback_url": ticket.callback_url,
             "callback_token": ticket.callback_token,
-            "reply_instructions": "Send your final reply by POSTing JSON {\"reply\": \"<your answer>\"} to callback_url with header Authorization: Bearer <callback_token>.",
+            "reply_instructions": callback_instructions,
         });
         let raw_body = serde_json::to_vec(&payload)?;
 
@@ -700,7 +784,7 @@ impl RelayClient {
     }
 
     /// Run a complete bidirectional webhook turn:
-    /// create relay turn -> POST webhook -> long-poll until reply/error/cancel/timeout.
+    /// create relay turn -> POST webhook -> long-poll up to 2 minutes for reply.
     pub async fn run_turn<F>(
         &self,
         entry: &BotEntry,
@@ -710,7 +794,7 @@ impl RelayClient {
         history: &[HistoryItem],
         cancel: CancellationToken,
         mut on_progress: F,
-    ) -> Result<String>
+    ) -> Result<TurnOutcome>
     where
         F: FnMut(String) + Send,
     {
@@ -722,9 +806,11 @@ impl RelayClient {
             self.cancel_turn(&ticket.request_id).await;
             return Err(err);
         }
+        on_progress(crate::i18n::t("Message forwarded to Grok Bot. Waiting for reply…").to_string());
 
         let started = std::time::Instant::now();
         let mut since_event = 0usize;
+        let mut consecutive_transient = 0usize;
 
         while started.elapsed().as_secs() < MAX_TURN_WAIT_SECS {
             if cancel.is_cancelled() {
@@ -733,12 +819,37 @@ impl RelayClient {
             }
             let remaining = MAX_TURN_WAIT_SECS.saturating_sub(started.elapsed().as_secs());
             let poll_secs = remaining.clamp(1, DEFAULT_WAIT_POLL_SECS);
+            let poll_started = std::time::Instant::now();
             let waited = match self
-                .wait_turn(&ticket.request_id, since_event, poll_secs, &cancel)
+                .wait_turn_once(&ticket.request_id, since_event, poll_secs, &cancel)
                 .await
             {
-                Ok(w) => w,
-                Err(err) => {
+                Ok(w) => {
+                    consecutive_transient = 0;
+                    w
+                }
+                Err(WaitError::PollTimeout) => {
+                    // Long-poll timed out on client or gateway while remote bot is still working.
+                    // Continue polling seamlessly until reply, cancel, or overall turn timeout.
+                    if !cancellable_sleep(Duration::from_millis(500), &cancel).await {
+                        self.cancel_turn(&ticket.request_id).await;
+                        bail!("Interrupted");
+                    }
+                    continue;
+                }
+                Err(WaitError::Transient(err)) => {
+                    consecutive_transient += 1;
+                    if consecutive_transient >= MAX_CONSECUTIVE_WAIT_ERRORS {
+                        return Err(err);
+                    }
+                    let backoff = Duration::from_secs((1u64 << (consecutive_transient - 1)).min(8));
+                    if !cancellable_sleep(backoff, &cancel).await {
+                        self.cancel_turn(&ticket.request_id).await;
+                        bail!("Interrupted");
+                    }
+                    continue;
+                }
+                Err(WaitError::Fatal(err)) => {
                     if cancel.is_cancelled() {
                         self.cancel_turn(&ticket.request_id).await;
                     }
@@ -754,7 +865,7 @@ impl RelayClient {
             match waited.status.as_str() {
                 "replied" => {
                     let reply = waited.reply.unwrap_or_default();
-                    return Ok(reply);
+                    return Ok(TurnOutcome::Replied(reply));
                 }
                 "error" => {
                     let msg = waited
@@ -763,14 +874,21 @@ impl RelayClient {
                     bail!("{msg}");
                 }
                 "expired" => {
-                    bail!("Timed out waiting for Grok Bot reply.");
+                    return Ok(TurnOutcome::ForwardedNoReply);
                 }
-                _ => {}
+                _ => {
+                    if poll_started.elapsed() < Duration::from_secs(1)
+                        && !cancellable_sleep(Duration::from_secs(1), &cancel).await
+                    {
+                        self.cancel_turn(&ticket.request_id).await;
+                        bail!("Interrupted");
+                    }
+                }
             }
         }
 
         self.cancel_turn(&ticket.request_id).await;
-        bail!("Timed out waiting for Grok Bot reply.")
+        Ok(TurnOutcome::ForwardedNoReply)
     }
 }
 
@@ -951,8 +1069,17 @@ mod tests {
             assert!(lower.contains("webhook-id: msg_"));
             assert!(lower.contains("webhook-timestamp: "));
             assert!(lower.contains("webhook-signature: v1,"));
-            assert!(req.contains("cbk_secret_token_xyz"));
-            assert!(req.contains("Hello Grok"));
+            let body_json: Value = serde_json::from_str(
+                req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default(),
+            )
+            .unwrap();
+            assert_eq!(body_json["user_message"], "Hello Grok");
+            let injected = body_json["message"].as_str().unwrap();
+            assert!(injected.starts_with("Hello Grok\n\n[CodeAny Webhook Reply]"));
+            assert!(injected.contains(&callback_url));
+            assert!(injected.contains("Bearer cbk_secret_token_xyz"));
+            assert_eq!(body_json["callback_url"], callback_url);
+            assert_eq!(body_json["callback_token"], "cbk_secret_token_xyz");
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .await
                 .unwrap();
@@ -1016,8 +1143,216 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(reply, "Hello back from Grok Bot!");
-        assert_eq!(progress_seen, vec!["Thinking in Grok...".to_string()]);
+        assert_eq!(reply, TurnOutcome::Replied("Hello back from Grok Bot!".to_string()));
+        assert_eq!(
+            progress_seen,
+            vec![
+                crate::i18n::t("Message forwarded to Grok Bot. Waiting for reply…").to_string(),
+                "Thinking in Grok...".to_string(),
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_turn_retries_wait_after_client_timeout_and_gateway_504() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let callback_url = format!("{origin}/api/webhook-bots/v1/callback/wbt_retry");
+
+        let server = tokio::spawn(async move {
+            // 1. create_turn
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let ticket_body = serde_json::json!({
+                "request_id": "wbt_retry",
+                "callback_url": callback_url,
+                "callback_token": "cbk_retry",
+                "expires_at": "2026-12-06T01:00:00Z",
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                ticket_body.len(),
+                ticket_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // 2. post_webhook
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            drop(sock);
+
+            // 3. First wait -> stall past client wait_http timeout (150ms)
+            let (mut stalled_sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stalled_sock.read(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(stalled_sock);
+
+            // 4. Second wait -> 504 Gateway Timeout
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(sock);
+
+            // 5. Third wait -> replied!
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let wait_body = serde_json::json!({
+                "request_id": "wbt_retry",
+                "status": "replied",
+                "reply": "Recovered after timeout!",
+                "error": null,
+                "events": [],
+                "next_event": 0,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                wait_body.len(),
+                wait_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let relay = RelayClient {
+            origin: origin.clone(),
+            device_token: "tok_test".into(),
+            device_id: "dev_test".into(),
+            account_id: "acc_test".into(),
+            account_email: None,
+            http: reqwest::Client::new(),
+            wait_http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(150))
+                .build()
+                .unwrap(),
+        };
+        let entry = BotEntry {
+            id: "gb_retry".into(),
+            name: "Retry Bot".into(),
+            description: String::new(),
+            webhook_url: format!("{origin}/mock-webhook"),
+            auth_mode: AuthMode::Bearer,
+            created_at: 0,
+        };
+        let reply = relay
+            .run_turn(
+                &entry,
+                "crsr_test",
+                "codeany:1:3",
+                "hi",
+                &[],
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, TurnOutcome::Replied("Recovered after timeout!".to_string()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_turn_returns_forwarded_no_reply_when_expired() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let callback_url = format!("{origin}/api/webhook-bots/v1/callback/wbt_exp");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let ticket_body = serde_json::json!({
+                "request_id": "wbt_exp",
+                "callback_url": callback_url,
+                "callback_token": "cbk_exp",
+                "expires_at": "2026-12-06T01:00:00Z",
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                ticket_body.len(),
+                ticket_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            drop(sock);
+
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let wait_body = serde_json::json!({
+                "request_id": "wbt_exp",
+                "status": "expired",
+                "reply": null,
+                "error": null,
+                "events": [],
+                "next_event": 0,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                wait_body.len(),
+                wait_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let relay = RelayClient {
+            origin: origin.clone(),
+            device_token: "tok_test".into(),
+            device_id: "dev_test".into(),
+            account_id: "acc_test".into(),
+            account_email: None,
+            http: reqwest::Client::new(),
+            wait_http: reqwest::Client::new(),
+        };
+        let entry = BotEntry {
+            id: "gb_exp".into(),
+            name: "Silent Bot".into(),
+            description: String::new(),
+            webhook_url: format!("{origin}/mock-webhook"),
+            auth_mode: AuthMode::Bearer,
+            created_at: 0,
+        };
+        let outcome = relay
+            .run_turn(
+                &entry,
+                "crsr_test",
+                "codeany:1:4",
+                "hi",
+                &[],
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, TurnOutcome::ForwardedNoReply);
         server.await.unwrap();
     }
 }
