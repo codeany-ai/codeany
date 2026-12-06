@@ -3098,7 +3098,7 @@ impl Workspace {
             .read(cx)
             .active_bot_access()
             .unwrap_or_else(|| bot.access.clone());
-        let access_icon = Self::access_icon(&access_value);
+        let access_icon = crate::style::access_icon(&access_value);
         let access_workspace = workspace.clone();
         let access_row = custom_row(
             "overview-bot-access",
@@ -3174,37 +3174,50 @@ impl Workspace {
         let icon = |name| Icon::new(name).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element();
         let (access_icon, access_label) = group.shared_access.as_deref().map_or(
             (IconName::Shield, t("Permissions by member")),
-            |access| (Self::access_icon(access), crate::threads::access_name(access)),
+            |access| (crate::style::access_icon(access), crate::threads::access_name(access)),
         );
+        let access_workspace = workspace.clone();
+        let access_row = Self::bot_overview_row(
+            "overview-group-access",
+            icon(access_icon),
+            Self::bot_overview_label(access_label.into()),
+            group.can_edit_access.then_some(IconName::ChevronRight),
+            cx,
+        )
+        .when(group.can_edit_access, |row| {
+            row.cursor_pointer()
+                .hover(|this| this.bg(theme.list_hover))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = access_workspace.update(cx, |this, cx| {
+                        this.overview_model_picker = false;
+                        this.overview_access_picker = true;
+                        cx.notify();
+                    });
+                })
+        });
         let can_open_folder = self.remote.as_ref().map_or(self.work_dir.is_some(), |(_, folder)| folder.is_some());
 
         Self::bot_overview_panel()
             .child(Self::overview_workspace_row(workspace.clone(), ws.as_deref(), cx))
             .child(group_row)
             .child(Self::bot_overview_row("overview-group-members", icon(IconName::Users), members.into_any_element(), None, cx))
-            .child(Self::bot_overview_row("overview-group-access", icon(access_icon), Self::bot_overview_label(access_label.into()), None, cx))
+            .child(access_row)
             .child(Self::bot_overview_folder_row(group.folder.as_deref(), can_open_folder, workspace.clone(), cx))
             .children(self.overview_tasks(workspace, cx))
             .into_any_element()
     }
 
-    fn access_icon(access: &str) -> IconName {
-        match access {
-            "edit" => IconName::FilePen,
-            "ask" => IconName::ShieldQuestionMark,
-            "read_only" => IconName::Lock,
-            _ => IconName::LockOpen,
-        }
-    }
-
     fn bot_access_picker_content(&self, workspace: WeakEntity<Self>, cx: &App) -> AnyElement {
         let theme = cx.theme().clone();
-        let current = self
-            .agent_panel
-            .read(cx)
-            .active_bot_access()
-            .or_else(|| self.agent_panel.read(cx).active_bot().map(|b| b.access))
-            .unwrap_or_else(|| "full".into());
+        let panel = self.agent_panel.read(cx);
+        let current: Option<String> = if let Some(access) = panel.active_bot_access() {
+            Some(access)
+        } else if let Some(group) = panel.active_group_overview() {
+            group.shared_access
+        } else {
+            panel.active_bot().map(|b| b.access)
+        };
         let back_workspace = workspace.clone();
         let header = div()
             .id("overview-access-back")
@@ -3235,7 +3248,7 @@ impl Workspace {
             .text_size(TEXT)
             .child(header)
             .children(crate::threads::ACCESS_LEVELS.into_iter().map(|(id, name)| {
-                let selected = current == id;
+                let selected = current.as_deref() == Some(id);
                 let ws = workspace.clone();
                 div()
                     .id(SharedString::from(format!("overview-access-{id}")))
@@ -3247,7 +3260,7 @@ impl Workspace {
                     .gap(layout::SPACE_2)
                     .cursor_pointer()
                     .hover(|this| this.bg(theme.list_hover))
-                    .child(Icon::new(Self::access_icon(id)).size(ICON).flex_none().text_color(theme.muted_foreground))
+                    .child(Icon::new(crate::style::access_icon(id)).size(ICON).flex_none().text_color(theme.muted_foreground))
                     .child(div().flex_1().child(t(name)))
                     .when(selected, |this| {
                         this.child(Icon::new(IconName::Check).size(ICON).flex_none().text_color(theme.primary))

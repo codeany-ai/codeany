@@ -405,11 +405,60 @@ impl Shared {
         true
     }
 
+    /// A group member thread follows its bot's agent, model, effort and access.
+    /// When the bot is edited while the member is busy, the member picks up the
+    /// new settings on its next turn once idle.
+    fn changed_group_member(&self, id: u64) -> Option<&Bot> {
+        let member = self.thread(id)?;
+        let group = self.thread(member.member_of?).filter(|chat| chat.is_group_chat())?;
+        let bot_id = member.bot.as_deref()?;
+        if !group.group.as_ref().is_some_and(|g| g.bots.iter().any(|b| b == bot_id)) {
+            return None;
+        }
+        let bot = self.store.bot(bot_id)?;
+        (member.agent != bot.agent
+            || member.model != bot.model
+            || member.effort != bot.effort
+            || member.access != bot.access)
+            .then_some(bot)
+    }
+
+    fn sync_group_member(&mut self, id: u64) -> bool {
+        let Some(bot) = self.changed_group_member(id).cloned() else { return false };
+        let member = self.thread_mut(id).expect("the group member was found");
+        set_bot_model(member, &bot.agent, &bot.model);
+        member.effort = bot.effort;
+        member.access = bot.access;
+        true
+    }
+
+    /// Apply a bot's saved agent/model/effort/access to an idle non-private
+    /// member thread and drop any cached session so the next turn reconfigures
+    /// it. Returns the old session to close if the agent itself changed.
+    fn apply_bot_settings_to_member(&mut self, id: u64, bot: &Bot) -> Option<Session> {
+        let thread = self.thread_mut(id)?;
+        let agent_changed = thread.agent != bot.agent;
+        let settings_changed = agent_changed
+            || thread.model != bot.model
+            || thread.effort != bot.effort
+            || thread.access != bot.access;
+        set_bot_model(thread, &bot.agent, &bot.model);
+        thread.effort.clone_from(&bot.effort);
+        thread.access.clone_from(&bot.access);
+        if settings_changed {
+            let session = self.sessions.remove(&id);
+            if agent_changed { session } else { None }
+        } else {
+            None
+        }
+    }
+
     pub fn can_steer(&self, id: u64) -> bool {
         self.running.contains(&id)
             // A scheduled prompt requesting a fresh session waits until the current turn is idle.
             && self.pending_prompts.get(&id).and_then(VecDeque::front).is_none_or(|p| !p.message.fresh)
             && self.changed_private_chat(id).is_none()
+            && self.changed_group_member(id).is_none()
             && (self.remote_steer.contains(&id)
                 || self.live_agl_session(id).is_some_and(|s| s.features.iter().any(|f| f == "steer")))
     }
@@ -1264,7 +1313,7 @@ impl Engine {
             }
             return;
         }
-        let changed_settings = !running && s.sync_private_topic(id);
+        let changed_settings = !running && (s.sync_private_topic(id) || s.sync_group_member(id));
         let context = match s.thread(id) {
             Some(thread) if !fresh && !running => thread.handoff_context().unwrap_or_default(),
             Some(_) => String::new(),
@@ -3275,10 +3324,9 @@ impl Engine {
                 // and reconfigure its existing named session when necessary.
                 continue;
             }
-            let Some(thread) = s.thread_mut(id) else { continue };
-            set_bot_model(thread, &bot.agent, &bot.model);
-            thread.effort = bot.effort.clone();
-            thread.access = bot.access.clone();
+            if let Some(session) = s.apply_bot_settings_to_member(id, &bot) {
+                agl_bridge::backend(session.machine.as_deref()).close(session.id);
+            }
         }
         // Its groups name it.
         let bots = s.store.bots.clone();
@@ -6079,6 +6127,51 @@ mod bot_tests {
         chat.model = Some("private".into());
         update_private_chat_defaults(&mut chat, Some(&old), &new);
         assert_eq!((chat.agent.as_str(), chat.model.as_deref(), chat.effort, chat.access), ("codex", Some("private"), None, new.access));
+    }
+
+    #[test]
+    fn group_member_access_change_invalidates_session_and_syncs_after_busy_turn() {
+        use super::{Bot, Session, Shared, Store, Task, bot_chat_thread, bot_thread};
+
+        let mut bot = Bot::new("Ada".into(), "A".into(), "codex".into(), "ask".into());
+        let mut group = bot_chat_thread(&bot);
+        group.bot = None;
+        let mut member = bot_thread(&bot, "A group topic".into());
+        member.member_of = Some(group.id);
+        let member_id = member.id;
+
+        let mut s = Shared::new(Store::default());
+        s.store.bots.push(bot.clone());
+        s.store.threads.extend([group, member]);
+        s.sessions.insert(
+            member_id,
+            Session {
+                id: "sess-1".into(),
+                agent: "codex".into(),
+                machine: None,
+                features: vec!["steer".into()],
+                _events: Task::ready(()),
+            },
+        );
+
+        // Idle update drops the cached session so the next turn reconfigures access,
+        // without closing the session when the agent itself did not change.
+        bot.access = "full".into();
+        let to_close = s.apply_bot_settings_to_member(member_id, &bot);
+        assert!(to_close.is_none());
+        assert!(s.sessions.get(&member_id).is_none());
+        assert_eq!(s.thread(member_id).unwrap().access, "full");
+
+        // Mid-turn update on the bot blocks steering until the member is idle,
+        // then sync_group_member brings the member thread in line.
+        s.store.bots[0].access = "read_only".into();
+        s.running.insert(member_id);
+        s.remote_steer.insert(member_id);
+        assert!(!s.can_steer(member_id), "a queued group message must wait for the bot's new access level");
+        s.running.remove(&member_id);
+        assert!(s.sync_group_member(member_id));
+        assert!(!s.sync_group_member(member_id));
+        assert_eq!(s.thread(member_id).unwrap().access, "read_only");
     }
 
     #[test]

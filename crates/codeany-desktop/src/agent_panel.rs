@@ -139,6 +139,7 @@ pub(crate) struct GroupOverview {
     pub member_names: Vec<String>,
     pub member_count: usize,
     pub shared_access: Option<String>,
+    pub can_edit_access: bool,
     pub folder: Option<PathBuf>,
     pub editable: bool,
 }
@@ -2072,14 +2073,23 @@ impl AgentPanel {
             .filter_map(|id| state.store.bot(id).map(|bot| bot.name.clone()))
             .take(2)
             .collect();
-        let mut member_access = chat.bots.iter().map(|id| {
-            chat.members.get(id)
-                .and_then(|id| state.thread(*id))
-                .map(|member| member.access.as_str())
-                .or_else(|| state.store.bot(id).map(|bot| bot.access.as_str()))
+        let mut editable_access = chat.bots.iter().filter_map(|id| {
+            let bot = state.store.bot(id)?;
+            if bot.is_cloud() {
+                return None;
+            }
+            Some(
+                chat.members
+                    .get(id)
+                    .and_then(|tid| state.thread(*tid))
+                    .map(|member| member.access.as_str())
+                    .unwrap_or(bot.access.as_str()),
+            )
         });
-        let shared_access = member_access.next().flatten()
-            .filter(|&access| member_access.all(|other| other == Some(access)))
+        let first_access = editable_access.next();
+        let can_edit_access = first_access.is_some();
+        let shared_access = first_access
+            .filter(|&access| editable_access.all(|other| other == access))
             .map(str::to_owned);
         Some(GroupOverview {
             thread: thread.id,
@@ -2087,6 +2097,7 @@ impl AgentPanel {
             member_names,
             member_count: chat.bots.len(),
             shared_access,
+            can_edit_access,
             folder: chat.folder.clone(),
             editable: profile.is_some(),
         })
@@ -2203,11 +2214,80 @@ impl AgentPanel {
         thread.is_bot_chat().then(|| thread.access.clone())
     }
 
+    fn picked_bot_access(&self, bot: &crate::bots::Bot) -> String {
+        let s = self.s();
+        s.store
+            .threads
+            .iter()
+            .find(|t| t.machine == bot.device && t.is_bot_chat() && t.bot.as_deref() == Some(bot.id.as_str()))
+            .filter(|t| !t.access.is_empty())
+            .map(|t| t.access.clone())
+            .unwrap_or_else(|| {
+                if bot.access.is_empty() {
+                    "full".to_string()
+                } else {
+                    bot.access.clone()
+                }
+            })
+    }
+
+    fn update_bot_access(&mut self, bot_id: &str, access: &str, cx: &mut Context<Self>) {
+        let Some(bot) = self.s().store.bot(bot_id).filter(|b| !b.is_cloud()).cloned() else {
+            return;
+        };
+        let profile = crate::desktop_core::BotProfile {
+            name: bot.name,
+            avatar: bot.avatar,
+            description: bot.description,
+            instructions: None,
+            agent: None,
+            model: None,
+            effort: None,
+            access: Some(access.to_string()),
+        };
+        self.hub.update(cx, |hub, cx| {
+            let _ = hub.edit_bot_profile(&bot.id, profile, cx);
+        });
+    }
+
     pub(crate) fn set_access(&mut self, access: &str, cx: &mut Context<Self>) {
+        if self.active.is_none()
+            && let Some(bot) = self.active_picked_bot()
+        {
+            if !bot.is_cloud() {
+                self.update_bot_access(&bot.id, access, cx);
+                cx.notify();
+            }
+            return;
+        }
         if self.active_bot().is_some_and(|b| b.is_cloud()) {
             return;
         }
         let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
+        let group_chat = self.active_thread().is_some_and(|thread| thread.is_group_chat());
+        if group_chat {
+            let bot_ids: Vec<String> = self
+                .active_thread()
+                .and_then(|thread| thread.group.as_ref().map(|g| g.bots.clone()))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| self.s().store.bot(id).is_some_and(|b| !b.is_cloud()))
+                .collect();
+            if bot_ids.is_empty() {
+                return;
+            }
+            if let Some(id) = self.active
+                && let Some(mut thread) = self.thread_mut(id)
+            {
+                thread.access = access.to_string();
+            }
+            for bot_id in bot_ids {
+                self.update_bot_access(&bot_id, access, cx);
+            }
+            self.s().store.save();
+            cx.notify();
+            return;
+        }
         if !private_chat {
             self.access = access.to_string();
             self.sm().store.access = access.to_string();
@@ -2219,26 +2299,8 @@ impl AgentPanel {
             }
         }
         if private_chat {
-            let bot_update = self.active_thread().and_then(|thread| {
-                let bot = self.s().store.bot(thread.bot.as_deref()?)?.clone();
-                Some((
-                    bot.id,
-                    crate::desktop_core::BotProfile {
-                        name: bot.name,
-                        avatar: bot.avatar,
-                        description: bot.description,
-                        instructions: None,
-                        agent: None,
-                        model: None,
-                        effort: None,
-                        access: Some(access.to_string()),
-                    },
-                ))
-            });
-            if let Some((bot_id, profile)) = bot_update {
-                self.hub.update(cx, |hub, cx| {
-                    let _ = hub.edit_bot_profile(&bot_id, profile, cx);
-                });
+            if let Some(bot_id) = self.active_thread().and_then(|thread| thread.bot.clone()) {
+                self.update_bot_access(&bot_id, access, cx);
             }
         }
         self.s().store.save();
@@ -6973,31 +7035,55 @@ impl AgentPanel {
         let branch = has_project.then(|| self.render_branch_picker(cx)).flatten();
         let bar_empty = offline_device.is_none() && project_picker.is_none();
 
-        let access = thread.map_or(&self.access, |t| &t.access).clone();
-        let access_picker = Button::new("access-picker")
-            .ghost()
-            .small().h(layout::CONTROL)
-            .app_icon(match access.as_str() {
-                    "edit" => IconName::FilePen,
-                    "ask" => IconName::ShieldQuestionMark,
-                    "read_only" => IconName::Lock,
-                    _ => IconName::LockOpen,
-            })
-            .child(div().text_size(TEXT).child(access_name(&access)))
-            .text_size(TEXT)
-            .text_color(theme.muted_foreground)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (id, name) in ACCESS_LEVELS {
-                    let entity = entity.clone();
-                    menu = menu.item(crate::style::menu_item(t(name)).checked(access == id).on_click(
-                        move |_, _, cx| {
-                            entity.update(cx, |this, cx| this.set_access(id, cx)).ok();
-                        },
-                    ));
-                }
-                menu
-            });
+        let access_choice: Option<Option<String>> = if is_bot_composer {
+            if let Some(bot) = self.active_bot() {
+                (!bot.is_cloud()).then(|| Some(self.active_bot_access().unwrap_or(bot.access)))
+            } else if let Some(overview) = self.active_group_overview() {
+                overview.can_edit_access.then_some(overview.shared_access)
+            } else {
+                None
+            }
+        } else if let Some(bot) = &picked_bot {
+            (!bot.is_cloud()).then(|| Some(self.picked_bot_access(bot)))
+        } else {
+            Some(Some(thread.map_or(&self.access, |t| &t.access).clone()))
+        };
+        let build_access_picker = |choice: Option<String>, pill: bool| {
+            let entity = entity.clone();
+            let icon = choice
+                .as_deref()
+                .map(crate::style::access_icon)
+                .unwrap_or(IconName::Shield);
+            let label = choice
+                .as_deref()
+                .map(access_name)
+                .unwrap_or_else(|| t("Permissions"));
+            let button = Button::new("access-picker")
+                .ghost()
+                .small()
+                .h(if pill { px(32.) } else { layout::CONTROL })
+                .when(pill, |this| this.rounded_full().flex_none())
+                .app_icon(icon)
+                .child(div().text_size(TEXT).child(label))
+                .text_size(TEXT)
+                .text_color(theme.muted_foreground)
+                .dropdown_caret(true);
+            button
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (id, name) in ACCESS_LEVELS {
+                        let entity = entity.clone();
+                        menu = menu.item(
+                            crate::style::menu_item_with_icon(t(name), crate::style::access_icon(id))
+                                .checked(choice.as_deref() == Some(id))
+                                .on_click(move |_, _, cx| {
+                                    entity.update(cx, |this, cx| this.set_access(id, cx)).ok();
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
+        };
 
         let action_size = if is_bot_composer { px(32.) } else { layout::CONTROL };
         let action = div()
@@ -7101,8 +7187,18 @@ impl AgentPanel {
         let attachments_view = (!self.attachments.is_empty()).then(|| self.render_composer_attachments(&theme, cx));
         let input_box = if is_bot_composer {
             let expanded = self.update_bot_composer_expanded(&composer, cx);
-            self.render_bot_composer_box(expanded, attachments_view, action, will_queue && can_send, &theme, cx)
+            let bot_access_picker = access_choice.map(|choice| build_access_picker(choice, !expanded));
+            self.render_bot_composer_box(
+                expanded,
+                attachments_view,
+                bot_access_picker,
+                action,
+                will_queue && can_send,
+                &theme,
+                cx,
+            )
         } else {
+            let access_picker = access_choice.map(|choice| build_access_picker(choice, false));
             self.with_composer_file_drop(
                 div()
                     .id("composer")
@@ -7172,7 +7268,7 @@ impl AgentPanel {
                                     )
                                 })
                         })
-                        .when(show_agent_controls, |this| this.child(access_picker))
+                        .when_some(access_picker, |this, picker| this.child(picker))
                         .child(div().flex_1())
                         .when(will_queue && can_send, |this| {
                             this.child(
@@ -7435,6 +7531,7 @@ impl AgentPanel {
         &self,
         expanded: bool,
         attachments: Option<AnyElement>,
+        access_picker: Option<AnyElement>,
         action: impl IntoElement,
         show_queue_hint: bool,
         theme: &gpui_kit::component::Theme,
@@ -7527,6 +7624,7 @@ impl AgentPanel {
                         )
                         .child(textarea),
                 )
+                .when_some(access_picker, |this, picker| this.child(picker))
                 .when(show_queue_hint, |this| {
                     this.child(
                         div()
@@ -7567,6 +7665,7 @@ impl AgentPanel {
                     .items_center()
                     .gap(layout::SPACE_2)
                     .child(add_button)
+                    .when_some(access_picker, |this, picker| this.child(picker))
                     .child(div().flex_1())
                     .when(show_queue_hint, |this| {
                         this.child(
