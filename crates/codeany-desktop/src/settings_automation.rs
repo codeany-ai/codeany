@@ -1,4 +1,4 @@
-//! Settings → Multi-device sync → Integrations → Browser & Computer:
+//! Settings → Multi-device sync → Browser & Computer:
 //! Device-scoped controls for Browser Use (CodeAny Chrome Extension + Native
 //! Host + Headless Chromium fallback + per-site allowlist), macOS Computer Use
 //! (Accessibility / Screen Recording permissions + per-app allowlist), and
@@ -31,7 +31,7 @@ impl Settings {
         if self.automation.loading {
             return;
         }
-        let target = self.integration_device.clone();
+        let target = self.automation_device.clone();
         self.automation.loading = true;
         self.automation.error = None;
         cx.spawn(async move |this, cx| {
@@ -51,7 +51,7 @@ impl Settings {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.integration_device != target {
+                if this.automation_device != target {
                     return;
                 }
                 this.automation.loading = false;
@@ -92,7 +92,7 @@ impl Settings {
     }
 
     fn patch_automation(&mut self, patch: Value, note: Option<String>, cx: &mut Context<Self>) {
-        let target = self.integration_device.clone();
+        let target = self.automation_device.clone();
         self.automation.busy = true;
         self.automation.error = None;
         self.automation.note = None;
@@ -104,7 +104,7 @@ impl Settings {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.integration_device != target {
+                if this.automation_device != target {
                     return;
                 }
                 this.automation.busy = false;
@@ -127,7 +127,7 @@ impl Settings {
     }
 
     fn install_browser_host(&mut self, cx: &mut Context<Self>) {
-        let target = self.integration_device.clone();
+        let target = self.automation_device.clone();
         self.automation.busy = true;
         self.automation.error = None;
         self.automation.note = None;
@@ -143,7 +143,7 @@ impl Settings {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.integration_device != target {
+                if this.automation_device != target {
                     return;
                 }
                 this.automation.busy = false;
@@ -168,7 +168,7 @@ impl Settings {
     }
 
     fn request_computer_permissions(&mut self, cx: &mut Context<Self>) {
-        let target = self.integration_device.clone();
+        let target = self.automation_device.clone();
         self.automation.busy = true;
         self.automation.error = None;
         self.automation.note = None;
@@ -184,7 +184,7 @@ impl Settings {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.integration_device != target {
+                if this.automation_device != target {
                     return;
                 }
                 this.automation.busy = false;
@@ -242,9 +242,12 @@ impl Settings {
         cx.notify();
     }
 
-    pub(super) fn render_automation_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_automation(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.automation.loaded && !self.automation.loading && self.automation.error.is_none() {
+            self.load_automation(cx);
+        }
         let theme = cx.theme().clone();
-        let is_remote = self.integration_device.is_some();
+        let is_remote = self.automation_device.is_some();
         let policy = self.automation.policy.clone();
         let browser = self.automation.browser_status.clone();
         let computer = self.automation.computer_perms.clone();
@@ -275,7 +278,12 @@ impl Settings {
             );
 
         if self.automation.loading && !self.automation.loaded {
-            return div().flex().flex_col().child(toolbar).into_any_element();
+            return div()
+                .flex()
+                .flex_col()
+                .child(self.device_heading("Browser & Computer", DeviceFilter::Automation, cx))
+                .child(toolbar)
+                .into_any_element();
         }
 
         let ext_connected = browser
@@ -558,6 +566,7 @@ impl Settings {
         div()
             .flex()
             .flex_col()
+            .child(self.device_heading("Browser & Computer", DeviceFilter::Automation, cx))
             .child(toolbar)
             .when_some(self.automation.note.clone(), |d, note| {
                 d.child(

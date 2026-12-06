@@ -69,6 +69,7 @@ enum Section {
     General,
     Appearance,
     Integrations,
+    Automation,
     Agents,
     Tasks,
     Devices,
@@ -109,6 +110,7 @@ enum DeviceFilter {
     Tasks,
     Workspaces,
     Integrations,
+    Automation,
 }
 
 impl Section {
@@ -132,6 +134,7 @@ impl Section {
                 Section::Agents,
                 Section::Tasks,
                 Section::Integrations,
+                Section::Automation,
             ],
         ),
     ];
@@ -141,6 +144,7 @@ impl Section {
             Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Integrations => "Integrations",
+            Section::Automation => "Browser & Computer",
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
             Section::Devices => "Devices",
@@ -156,6 +160,7 @@ impl Section {
             Section::General => IconName::Settings,
             Section::Appearance => IconName::Palette,
             Section::Integrations => IconName::Wrench,
+            Section::Automation => IconName::Globe,
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
             Section::Devices => IconName::Monitor,
@@ -314,6 +319,8 @@ pub struct Settings {
     workspace_device: Option<String>,
     /// The device whose integrations show; None is this one.
     integration_device: Option<String>,
+    /// The device whose Browser & Computer settings show; None is this one.
+    automation_device: Option<String>,
     /// The tab Settings → Devices shows.
     device_tab: DeviceTab,
     /// The workspace being made or changed.
@@ -420,6 +427,7 @@ impl Settings {
             task_device: None,
             workspace_device: None,
             integration_device: None,
+            automation_device: None,
             device_tab: DeviceTab::Account,
             workspace_editor: None,
             workspace_delete: None,
@@ -546,13 +554,15 @@ impl Settings {
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
-        if matches!(section, Section::Devices | Section::General | Section::Integrations) {
+        if matches!(section, Section::Devices | Section::General | Section::Integrations | Section::Automation) {
             self.watch_devices(cx);
         }
         if section == Section::Integrations {
             self.load_connany_overview(cx);
             self.load_fastclaw_overview(cx);
             self.load_grok_bot_overview(cx);
+        }
+        if section == Section::Automation {
             self.load_automation(cx);
         }
         if section == Section::Products && !self.products_loaded {
@@ -582,10 +592,13 @@ impl Settings {
             self.task_device = machine.clone();
         }
         if self.integration_device != machine {
-            self.integration_device = machine;
+            self.integration_device = machine.clone();
             self.connany.overview = None;
             self.fastclaw.reset_for_device();
             self.grok_bot.reset_for_device();
+        }
+        if self.automation_device != machine {
+            self.automation_device = machine;
             self.automation.reset_for_device();
         }
         cx.notify();
@@ -597,6 +610,7 @@ impl Settings {
             DeviceFilter::Tasks => self.task_device.clone(),
             DeviceFilter::Workspaces => self.workspace_device.clone(),
             DeviceFilter::Integrations => self.integration_device.clone(),
+            DeviceFilter::Automation => self.automation_device.clone(),
         };
         // This device goes by its name, tagged as this one in the menu.
         let mut choices = vec![(None, remote::this_name())];
@@ -620,7 +634,7 @@ impl Settings {
                 }
                 // Only the devices online now, as for agents: a workspace
                 // added through another route to one shows under it.
-                DeviceFilter::Workspaces | DeviceFilter::Agents | DeviceFilter::Integrations => {}
+                DeviceFilter::Workspaces | DeviceFilter::Agents | DeviceFilter::Integrations | DeviceFilter::Automation => {}
             }
             if let Some(id) = &selected
                 && !devices.iter().any(|(device, _)| device == id)
@@ -642,12 +656,13 @@ impl Settings {
                     DeviceFilter::Tasks => "task-device-filter",
                     DeviceFilter::Workspaces => "workspace-device-filter",
                     DeviceFilter::Integrations => "integration-device-filter",
+                    DeviceFilter::Automation => "automation-device-filter",
                 })
                 .outline().app_icon(IconName::Monitor).app_label(label).dropdown_caret(true)
                 .disabled(match filter {
                     DeviceFilter::Tasks => self.task_editor.is_some(),
                     DeviceFilter::Workspaces => self.workspace_editor.is_some(),
-                    DeviceFilter::Agents | DeviceFilter::Integrations => false,
+                    DeviceFilter::Agents | DeviceFilter::Integrations | DeviceFilter::Automation => false,
                 })
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, (choice, name)| {
@@ -676,6 +691,13 @@ impl Settings {
                                         if this.integration_device != choice {
                                             this.integration_device = choice.clone();
                                             this.on_integration_device_changed(cx);
+                                        }
+                                    }
+                                    DeviceFilter::Automation => {
+                                        if this.automation_device != choice {
+                                            this.automation_device = choice.clone();
+                                            this.automation.reset_for_device();
+                                            this.load_automation(cx);
                                         }
                                     }
                                 }
@@ -2986,6 +3008,7 @@ impl Render for Settings {
             Section::General => self.render_general(window, cx),
             Section::Appearance => self.render_appearance(window, cx),
             Section::Integrations => self.render_integrations(window, cx),
+            Section::Automation => self.render_automation(window, cx),
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
             Section::Devices => self.render_devices(window, cx),
