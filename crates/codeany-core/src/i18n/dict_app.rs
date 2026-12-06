@@ -207,6 +207,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Turn on Computer Use in Settings → Browser & Computer so agents can operate apps on this Mac.", "请在 设置 → 浏览器与电脑控制 中开启电脑控制，之后智能体即可操作这台 Mac 上的应用。"),
     ("Open Settings", "打开设置"),
     ("Browser Extension Setup Required", "需要配置「浏览器操作」"),
+    ("Browser Use is Off", "尚未开启「浏览器操作」"),
+    ("The CodeAny Browser Extension is connected. Turn on Browser Use in Settings → Browser & Computer to let agents operate Chrome.", "CodeAny 浏览器扩展已连接。在 设置 → 浏览器与电脑控制 中开启浏览器操作即可让智能体控制 Chrome。"),
     ("Install and connect the CodeAny Browser Extension (or enable Headless Browser) in Settings → Browser & Computer.", "请在 设置 → 浏览器与电脑控制 中安装并连接 CodeAny 浏览器扩展（或开启无头浏览器）。"),
     ("Open Browser & Computer Settings", "打开「浏览器与电脑控制」设置"),
     ("Auto-allow website origins", "自动允许网站来源"),

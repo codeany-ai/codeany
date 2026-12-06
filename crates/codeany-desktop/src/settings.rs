@@ -46,6 +46,7 @@ mod integrations_pane;
 mod automation_pane;
 
 pub(crate) use integrations_pane::render_connector_avatar;
+pub(crate) use automation_pane::local_extension_dir;
 
 /// The dialog's size; the content scrolls inside.
 pub const WIDTH: f32 = 1040.;

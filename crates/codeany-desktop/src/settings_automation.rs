@@ -30,7 +30,7 @@ impl AutomationState {
 
 /// Locate the built local unpacked extension directory (`extensions/codeany-browser/dist/chrome-mv3`)
 /// when running from a source/dev checkout.
-fn local_extension_dir() -> Option<PathBuf> {
+pub(crate) fn local_extension_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("extensions/codeany-browser/dist/chrome-mv3"));

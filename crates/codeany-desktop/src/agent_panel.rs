@@ -4992,28 +4992,69 @@ impl AgentPanel {
                     btns.into_any_element(),
                 )
             }
-            AutomationSetupCard::BrowserSetupRequired => {
-                let btns = div()
-                    .pt_1()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new(("chat-auto-browser-settings", key))
+            AutomationSetupCard::BrowserSetupRequired { extension_connected } => {
+                let mut btns = div().pt_1().flex().flex_wrap().items_center().gap_2();
+                if *extension_connected {
+                    let machine_enable = machine.clone();
+                    btns = btns.child(
+                        Button::new(("chat-auto-enable-browser", key))
                             .primary()
-                            .app_label(t("Open Browser & Computer Settings"))
+                            .app_label(t("Enable Browser Use"))
                             .on_click(cx.listener(move |_, _, _, cx| {
+                                let dev = machine_enable.clone();
+                                crate::agl_bridge::runtime().spawn_blocking(move || {
+                                    let _ = codeany_core::device_cli::call(
+                                        dev.as_deref(),
+                                        "automation.config",
+                                        serde_json::json!({ "browser_use_enabled": true }),
+                                    );
+                                });
                                 cx.emit(AgentPanelEvent::OpenAutomationSettings(
-                                    machine_for_settings.clone(),
+                                    machine_enable.clone(),
                                 ));
                             })),
                     );
+                }
+                let settings_btn = Button::new(("chat-auto-browser-settings", key))
+                    .app_label(t("Open Browser & Computer Settings"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                            machine_for_settings.clone(),
+                        ));
+                    }));
+                btns = btns.child(if *extension_connected {
+                    settings_btn.outline()
+                } else {
+                    settings_btn.primary()
+                });
+                if !*extension_connected
+                    && machine.is_none()
+                    && let Some(ext_dir) = crate::settings::local_extension_dir()
+                {
+                    btns = btns.child(
+                        Button::new(("chat-auto-open-ext-dir", key))
+                            .outline()
+                            .app_label(t("Open Extension Folder"))
+                            .on_click(move |_, _, cx| {
+                                cx.reveal_path(&ext_dir);
+                            }),
+                    );
+                }
+                let (title, body) = if *extension_connected {
+                    (
+                        t("Browser Use is Off").to_string(),
+                        t("The CodeAny Browser Extension is connected. Turn on Browser Use in Settings → Browser & Computer to let agents operate Chrome.").to_string(),
+                    )
+                } else {
+                    (
+                        t("Browser Extension Setup Required").to_string(),
+                        t("Install and connect the CodeAny Browser Extension (or enable Headless Browser) in Settings → Browser & Computer.").to_string(),
+                    )
+                };
                 (
                     IconName::Globe,
-                    t("Browser Extension Setup Required").to_string(),
-                    t("Install and connect the CodeAny Browser Extension (or enable Headless Browser) in Settings → Browser & Computer.")
-                        .to_string(),
+                    title,
+                    body,
                     btns.into_any_element(),
                 )
             }
@@ -10011,7 +10052,33 @@ enum AutomationSetupCard {
         missing_screen_recording: bool,
     },
     ComputerUseDisabled,
-    BrowserSetupRequired,
+    BrowserSetupRequired {
+        extension_connected: bool,
+    },
+}
+
+/// Extract one or more JSON objects embedded inside a tool's text output (handles
+/// both single pretty-printed JSON and multiple JSON objects from chained shell commands).
+fn extract_embedded_jsons(raw: &str) -> Vec<serde_json::Value> {
+    if let Some(one) = parse_embedded_json(raw) {
+        return vec![one];
+    }
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(pos) = rest.find('{') {
+        let slice = &rest[pos..];
+        let mut de = serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
+        if let Some(Ok(val)) = de.next() {
+            let consumed = de.byte_offset().max(1);
+            if val.is_object() {
+                out.push(val);
+            }
+            rest = &slice[consumed..];
+        } else {
+            rest = &slice[1..];
+        }
+    }
+    out
 }
 
 fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<AutomationSetupCard> {
@@ -10019,9 +10086,11 @@ fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<Aut
     let mut missing_sr = false;
     let mut cu_disabled = false;
     let mut browser_setup = false;
+    let mut browser_ext_connected = false;
+    let mut browser_user_succeeded = false;
 
     for &ix in work {
-        let Some(ChatItem::Tool { output: Some(output), .. }) = items.get(ix) else {
+        let Some(ChatItem::Tool { output: Some(output), status, .. }) = items.get(ix) else {
             continue;
         };
         if output.contains("permission_missing: accessibility") {
@@ -10033,13 +10102,17 @@ fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<Aut
         if output.contains("computer_use_disabled") {
             cu_disabled = true;
         }
-        if output.contains("extension_not_connected")
-            || output.contains("browser_use_disabled")
-            || output.contains("headless_browser_disabled")
-        {
+        if output.contains("extension_not_connected") {
+            browser_setup = true;
+            browser_ext_connected = false;
+        }
+        if output.contains("browser_use_disabled") {
             browser_setup = true;
         }
-        if let Some(val) = parse_embedded_json(output) {
+        if output.contains("headless_browser_disabled") {
+            browser_setup = true;
+        }
+        for val in extract_embedded_jsons(output) {
             // `codeany computer permissions --json` / `codeany_computer { action: "permissions" }`
             if val.get("accessibility").is_some() && val.get("screen_recording").is_some() {
                 if val["supported"].as_bool().unwrap_or(true) {
@@ -10054,11 +10127,18 @@ fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<Aut
                     }
                 }
             }
-            // `codeany browser status --json` when neither extension nor headless is active
-            if val.get("extension_connected").is_some()
-                && val["default_mode"].as_str() == Some("not_installed")
-            {
-                browser_setup = true;
+            // `codeany browser status --json` / `codeany_browser { action: "status" }`
+            if let Some(ext_conn) = val["extension_connected"].as_bool() {
+                let is_server = val["is_server_mode"].as_bool().unwrap_or(false);
+                let enabled = val["enabled"].as_bool().unwrap_or(false);
+                if (!ext_conn && !is_server) || !enabled {
+                    browser_setup = true;
+                    browser_ext_connected = ext_conn;
+                }
+            }
+            // Suppress browser setup card if a user-mode browser action actually succeeded in this turn.
+            if *status == ToolStatus::Done && val["mode"].as_str() == Some("user") {
+                browser_user_succeeded = true;
             }
         }
     }
@@ -10072,8 +10152,10 @@ fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<Aut
     } else if cu_disabled {
         cards.push(AutomationSetupCard::ComputerUseDisabled);
     }
-    if browser_setup {
-        cards.push(AutomationSetupCard::BrowserSetupRequired);
+    if browser_setup && !browser_user_succeeded {
+        cards.push(AutomationSetupCard::BrowserSetupRequired {
+            extension_connected: browser_ext_connected,
+        });
     }
     cards
 }
@@ -10179,8 +10261,38 @@ mod connector_card_tests {
                     missing_accessibility: true,
                     missing_screen_recording: true,
                 },
-                AutomationSetupCard::BrowserSetupRequired,
+                AutomationSetupCard::BrowserSetupRequired {
+                    extension_connected: false,
+                },
             ]
+        );
+
+        // Browser status with extension_connected=false even when headless fallback is active
+        // should still surface the Browser Extension Setup card on desktop machines.
+        let headless_fallback = vec![ChatItem::Tool {
+            id: "t3".into(),
+            title: "Browser".into(),
+            detail: Some("status".into()),
+            path: None,
+            output: Some(
+                serde_json::json!({
+                    "enabled": false,
+                    "extension_connected": false,
+                    "default_mode": "headless",
+                    "headless_available": true,
+                    "is_server_mode": false
+                })
+                .to_string(),
+            ),
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        }];
+        assert_eq!(
+            extract_automation_setup_cards(&headless_fallback, &[0]),
+            vec![AutomationSetupCard::BrowserSetupRequired {
+                extension_connected: false,
+            }]
         );
     }
 }
