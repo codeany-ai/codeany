@@ -10166,7 +10166,7 @@ mod connector_card_tests {
                 detail: Some("open".into()),
                 path: None,
                 output: Some("extension_not_connected: CodeAny Browser Extension is not connected".into()),
-                status: ToolStatus::Error,
+                status: ToolStatus::Failed,
                 code: None,
                 images: Vec::new(),
             },
