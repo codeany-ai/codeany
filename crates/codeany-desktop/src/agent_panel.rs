@@ -4901,46 +4901,25 @@ impl AgentPanel {
                     missing.push(t("Screen Recording").to_string());
                 }
                 let body = tf(
-                    "Grant {permissions} in macOS System Settings so CodeAny can inspect and control desktop apps.",
+                    "Grant {permissions} in Settings → Browser & Computer so CodeAny can inspect and control desktop apps.",
                     &[("permissions", missing.join(" / "))],
                 );
-                let mut btns = div().pt_1().flex().flex_wrap().items_center().gap_2();
-                if *missing_accessibility {
-                    btns = btns.child(
-                        Button::new(("chat-auto-ax", key))
+                let btns = div()
+                    .pt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(("chat-auto-settings", key))
                             .primary()
-                            .app_label(t("Open Accessibility Settings"))
-                            .on_click(|_, _, cx| {
-                                cx.open_url(
-                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                                );
-                            }),
+                            .app_label(t("Open Browser & Computer Settings"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                    machine_for_settings.clone(),
+                                ));
+                            })),
                     );
-                }
-                if *missing_screen_recording {
-                    let btn = Button::new(("chat-auto-sr", key))
-                        .app_label(t("Open Screen Recording Settings"))
-                        .on_click(|_, _, cx| {
-                            cx.open_url(
-                                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                            );
-                        });
-                    btns = btns.child(if *missing_accessibility {
-                        btn.outline()
-                    } else {
-                        btn.primary()
-                    });
-                }
-                btns = btns.child(
-                    Button::new(("chat-auto-settings", key))
-                        .ghost()
-                        .app_label(t("Browser & Computer Settings"))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(AgentPanelEvent::OpenAutomationSettings(
-                                machine_for_settings.clone(),
-                            ));
-                        })),
-                );
                 (
                     IconName::Monitor,
                     t("macOS Permissions Required").to_string(),
@@ -4949,7 +4928,6 @@ impl AgentPanel {
                 )
             }
             AutomationSetupCard::ComputerUseDisabled => {
-                let machine_enable = machine.clone();
                 let btns = div()
                     .pt_1()
                     .flex()
@@ -4957,27 +4935,9 @@ impl AgentPanel {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new(("chat-auto-enable-cu", key))
-                            .primary()
-                            .app_label(t("Enable Computer Use"))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let dev = machine_enable.clone();
-                                crate::agl_bridge::runtime().spawn_blocking(move || {
-                                    let _ = codeany_core::device_cli::call(
-                                        dev.as_deref(),
-                                        "automation.config",
-                                        serde_json::json!({ "computer_use_enabled": true }),
-                                    );
-                                });
-                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
-                                    machine_enable.clone(),
-                                ));
-                            })),
-                    )
-                    .child(
                         Button::new(("chat-auto-cu-settings", key))
-                            .outline()
-                            .app_label(t("Open Settings"))
+                            .primary()
+                            .app_label(t("Open Browser & Computer Settings"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(AgentPanelEvent::OpenAutomationSettings(
                                     machine_for_settings.clone(),
@@ -4987,7 +4947,7 @@ impl AgentPanel {
                 (
                     IconName::Monitor,
                     t("Computer Use is Off").to_string(),
-                    t("Turn on Computer Use in Settings → Browser & Computer so agents can operate apps on this Mac.")
+                    t("Turn on Computer Use and grant macOS permissions in Settings → Browser & Computer so agents can operate apps on this Mac.")
                         .to_string(),
                     btns.into_any_element(),
                 )

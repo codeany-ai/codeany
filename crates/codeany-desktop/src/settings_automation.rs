@@ -187,7 +187,7 @@ impl Settings {
         cx.notify();
     }
 
-    fn request_computer_permissions(&mut self, cx: &mut Context<Self>) {
+    fn check_computer_permissions(&mut self, request: bool, cx: &mut Context<Self>) {
         let target = self.automation_device.clone();
         self.automation.busy = true;
         self.automation.error = None;
@@ -199,7 +199,7 @@ impl Settings {
                     codeany_core::device_cli::call(
                         target_bg.as_deref(),
                         "computer.permissions",
-                        json!({ "request": true }),
+                        json!({ "request": request }),
                     )
                 })
                 .await;
@@ -210,10 +210,16 @@ impl Settings {
                 this.automation.busy = false;
                 match res {
                     Ok(Ok(val)) => {
+                        let ax = val["accessibility"].as_bool().unwrap_or(false);
+                        let sr = val["screen_recording"].as_bool().unwrap_or(false);
                         this.automation.computer_perms = Some(val);
-                        this.automation.note = Some(
-                            "Checked macOS Accessibility & Screen Recording permissions. Grant them in System Settings if prompted.".into(),
-                        );
+                        this.automation.note = Some(if ax && sr {
+                            t("All required macOS permissions are granted.").to_string()
+                        } else if request {
+                            t("Opened macOS permission check. Grant the missing permission(s) in System Settings, then click Check Permissions.").to_string()
+                        } else {
+                            t("Permission status refreshed.").to_string()
+                        });
                     }
                     Ok(Err(err)) => this.automation.error = Some(format!("{err:#}")),
                     Err(err) => this.automation.error = Some(err.to_string()),
@@ -343,13 +349,13 @@ impl Settings {
             .as_ref()
             .is_some_and(|c| c["screen_recording"].as_bool().unwrap_or(false));
         let comp_hint = if comp_supported {
-            format!(
-                "Accessibility: {} · Screen Recording: {}",
-                if ax_ok { "granted" } else { "not granted" },
-                if sr_ok { "granted" } else { "not granted" }
-            )
+            if ax_ok && sr_ok {
+                t("Ready — Accessibility and Screen Recording permissions are granted.").to_string()
+            } else {
+                t("Requires macOS Accessibility and Screen Recording permissions below.").to_string()
+            }
         } else {
-            "Computer Use is currently available on macOS devices only.".into()
+            t("Computer Use is currently available on macOS devices only.").to_string()
         };
 
         let ext_dir = if !is_remote { local_extension_dir() } else { None };
@@ -585,6 +591,7 @@ impl Settings {
         }
 
         // ---- Computer Use card ----
+        let perms_ready = ax_ok && sr_ok;
         let mut computer_card = div()
             .flex()
             .flex_col()
@@ -595,10 +602,40 @@ impl Settings {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_size(TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .mb_2()
-                    .child(t("Computer Use (macOS)")),
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Computer Use (macOS)")),
+                    )
+                    .when(comp_supported, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(theme.radius)
+                                .text_xs()
+                                .bg(if perms_ready {
+                                    theme.primary.opacity(0.14)
+                                } else {
+                                    theme.secondary.opacity(0.7)
+                                })
+                                .text_color(if perms_ready {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(if perms_ready {
+                                    t("Permissions ready")
+                                } else {
+                                    t("Permissions required")
+                                }),
+                        )
+                    }),
             )
             .child(Self::row(
                 "Enable Computer Use",
@@ -625,46 +662,124 @@ impl Settings {
                 cx,
             ))
             .when(comp_supported, |card| {
-                card.child(Self::row(
-                    "macOS Permissions",
-                    Some(t("Open macOS System Settings directly to grant Accessibility and Screen Recording for CodeAny.").into()),
+                let perm_row = |id_prefix: &'static str,
+                                label: &'static str,
+                                desc: &'static str,
+                                granted: bool,
+                                settings_url: &'static str,
+                                cx: &mut Context<Self>| {
+                    let status_badge: AnyElement = if granted {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded(theme.radius)
+                            .bg(theme.primary.opacity(0.14))
+                            .text_xs()
+                            .text_color(theme.primary)
+                            .child(Icon::new(IconName::Check).size(px(12.)).text_color(theme.primary))
+                            .child(t("Granted"))
+                            .into_any_element()
+                    } else {
+                        let mut controls = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(theme.radius)
+                                    .bg(theme.secondary.opacity(0.75))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t("Not granted")),
+                            );
+                        if !is_remote {
+                            controls = controls.child(
+                                Button::new(id_prefix)
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .app_label(t("Open System Settings"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.open_url(settings_url);
+                                        this.check_computer_permissions(true, cx);
+                                    })),
+                            );
+                        }
+                        controls.into_any_element()
+                    };
+
                     div()
+                        .py_2()
+                        .px_3()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary.opacity(0.35))
                         .flex()
                         .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(t(label)))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(t(desc))),
+                        )
+                        .child(status_badge)
+                };
+
+                card.child(
+                    div()
+                        .pt_3()
+                        .flex()
+                        .flex_col()
                         .gap_2()
                         .child(
-                            Button::new("open-macos-ax")
-                                .outline()
-                                .small()
-                                .app_label(t("Accessibility"))
-                                .on_click(|_, _, cx| {
-                                    cx.open_url(
-                                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                                    );
-                                }),
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(TEXT)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(t("macOS Permissions")),
+                                )
+                                .child(
+                                    Button::new("check-computer-perms")
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .app_label(t("Check Permissions"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_computer_permissions(false, cx);
+                                        })),
+                                ),
                         )
-                        .child(
-                            Button::new("open-macos-sr")
-                                .outline()
-                                .small()
-                                .app_label(t("Screen Recording"))
-                                .on_click(|_, _, cx| {
-                                    cx.open_url(
-                                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                                    );
-                                }),
-                        )
-                        .child(
-                            Button::new("request-computer-perms")
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .app_label(t("Grant Permissions"))
-                                .on_click(cx.listener(|this, _, _, cx| this.request_computer_permissions(cx))),
-                        )
-                        .into_any_element(),
-                    cx,
-                ))
+                        .child(perm_row(
+                            "open-macos-ax",
+                            "Accessibility",
+                            "Required to inspect UI elements and click or type in desktop apps.",
+                            ax_ok,
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                            cx,
+                        ))
+                        .child(perm_row(
+                            "open-macos-sr",
+                            "Screen Recording",
+                            "Required to capture window screenshots for visual understanding.",
+                            sr_ok,
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                            cx,
+                        )),
+                )
             });
 
         if !policy.allowed_apps.is_empty() {
