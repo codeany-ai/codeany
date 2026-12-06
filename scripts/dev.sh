@@ -15,7 +15,7 @@ PROJECT=${1:-$PWD}
 case $PROJECT in "~"*) PROJECT="$HOME${PROJECT#"~"}" ;; esac
 APP_BIN=target/codeany.app/Contents/MacOS/codeany
 STAMP=target/.dev-stamp
-WATCH="src assets build.rs packaging/macos packaging/ssh Cargo.toml Cargo.lock"
+WATCH="src crates skills assets build.rs packaging/macos packaging/ssh Cargo.toml Cargo.lock"
 APP_PID=
 
 stop_app() {
