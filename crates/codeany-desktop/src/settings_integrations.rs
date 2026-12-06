@@ -24,13 +24,15 @@ pub(super) enum IntegrationTab {
     Connectors,
     CloudAgents,
     GrokBot,
+    Automation,
 }
 
 impl IntegrationTab {
-    const ALL: [IntegrationTab; 3] = [
+    const ALL: [IntegrationTab; 4] = [
         IntegrationTab::Connectors,
         IntegrationTab::CloudAgents,
         IntegrationTab::GrokBot,
+        IntegrationTab::Automation,
     ];
 
     fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl IntegrationTab {
             IntegrationTab::Connectors => "Connectors",
             IntegrationTab::CloudAgents => "Cloud Agent",
             IntegrationTab::GrokBot => "Grok Bot",
+            IntegrationTab::Automation => "Browser & Computer",
         }
     }
 }
@@ -258,9 +261,11 @@ impl Settings {
         self.connany = ConnanyState { tab, ..Default::default() };
         self.fastclaw.reset_for_device();
         self.grok_bot.reset_for_device();
+        self.automation.reset_for_device();
         self.load_connany_overview(cx);
         self.load_fastclaw_overview(cx);
         self.load_grok_bot_overview(cx);
+        self.load_automation(cx);
     }
 
     pub(super) fn load_connany_overview(&mut self, cx: &mut Context<Self>) {
@@ -597,6 +602,11 @@ impl Settings {
                             && !this.grok_bot.loading
                         {
                             this.load_grok_bot_overview(cx);
+                        } else if tab == IntegrationTab::Automation
+                            && !this.automation.loaded
+                            && !this.automation.loading
+                        {
+                            this.load_automation(cx);
                         }
                         cx.notify();
                     }))
@@ -620,12 +630,18 @@ impl Settings {
                     self.load_grok_bot_overview(cx);
                 }
             }
+            IntegrationTab::Automation => {
+                if !self.automation.loaded && !self.automation.loading && self.automation.error.is_none() {
+                    self.load_automation(cx);
+                }
+            }
         }
 
         let tab_body = match self.connany.tab {
             IntegrationTab::Connectors => self.render_connectors_tab(window, cx),
             IntegrationTab::CloudAgents => self.render_cloud_agents_tab(window, cx),
             IntegrationTab::GrokBot => self.render_grok_bot_tab(window, cx),
+            IntegrationTab::Automation => self.render_automation_tab(window, cx),
         };
 
         div()
