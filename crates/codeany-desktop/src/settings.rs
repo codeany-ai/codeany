@@ -73,6 +73,7 @@ enum Section {
     Agents,
     Tasks,
     Devices,
+    CloudAccount,
     Workspaces,
     Shortcuts,
     About,
@@ -130,6 +131,7 @@ impl Section {
             Some("Multi-device sync"),
             &[
                 Section::Devices,
+                Section::CloudAccount,
                 Section::Workspaces,
                 Section::Agents,
                 Section::Tasks,
@@ -148,6 +150,7 @@ impl Section {
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
             Section::Devices => "Devices",
+            Section::CloudAccount => "Cloud account",
             Section::Workspaces => "Workspaces",
             Section::Shortcuts => "Shortcuts",
             Section::About => "About",
@@ -164,6 +167,7 @@ impl Section {
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
             Section::Devices => IconName::Monitor,
+            Section::CloudAccount => IconName::User,
             Section::Workspaces => IconName::Layers,
             Section::Shortcuts => IconName::Keyboard,
             Section::About => IconName::Info,
@@ -551,10 +555,25 @@ impl Settings {
         self.select_section(Section::Integrations, cx);
     }
 
+    pub(crate) fn show_automation(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if self.automation_device != machine {
+            self.automation_device = machine;
+            self.automation.reset_for_device();
+        }
+        self.select_section(Section::Automation, cx);
+    }
+
+    pub(crate) fn show_cloud_account(&mut self, cx: &mut Context<Self>) {
+        self.select_section(Section::CloudAccount, cx);
+    }
+
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
-        if matches!(section, Section::Devices | Section::General | Section::Integrations | Section::Automation) {
+        if matches!(
+            section,
+            Section::Devices | Section::CloudAccount | Section::General | Section::Integrations | Section::Automation
+        ) {
             self.watch_devices(cx);
         }
         if section == Section::Integrations {
@@ -3012,6 +3031,7 @@ impl Render for Settings {
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
             Section::Devices => self.render_devices(window, cx),
+            Section::CloudAccount => self.render_cloud_account(cx),
             Section::Workspaces => self.render_workspaces(window, cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),
@@ -3080,7 +3100,10 @@ impl Settings {
             loop {
                 let state = device_call::<desktop_devices::State>("devices.state", json!({})).await;
                 let Ok(showing) = this.update(cx, |this, cx| {
-                    let showing = matches!(this.section, Section::General | Section::Devices | Section::Integrations);
+                    let showing = matches!(
+                        this.section,
+                        Section::General | Section::Devices | Section::CloudAccount | Section::Integrations
+                    );
                     if !showing {
                         this._devices_poll = None;
                         return false;
@@ -3481,6 +3504,204 @@ impl Settings {
 
     // ---- Rendering
 
+    fn render_cloud_account(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self._devices_poll.is_none() {
+            self.watch_devices(cx);
+        }
+        let theme = cx.theme().clone();
+        let busy = self.busy;
+
+        let mut page = div()
+            .child(Self::heading("Cloud account", cx))
+            .child(
+                div()
+                    .mt_1()
+                    .mb_4()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t("Sign in once with your codeany.ai account for multi-device sync, Connectors, and Grok Bot.")),
+            );
+
+        let error = self.device_error.clone().or_else(|| match self.device_state.as_ref().map(|s| &s.login) {
+            Some(remote::Login::Failed(err)) => Some(err.clone()),
+            _ => None,
+        });
+        if let Some(error) = error {
+            page = page.child(Self::error_banner(error, cx));
+        }
+
+        let Some(state) = self.device_state.clone() else {
+            return page
+                .child(Self::card(
+                    div().py_3().text_size(TEXT).text_color(theme.muted_foreground).child(t("Loading…")),
+                    cx,
+                ))
+                .into_any_element();
+        };
+
+        let status = state.account.clone();
+        let pending_login = state.login == remote::Login::Pending;
+        let online = status.as_ref().is_some_and(|s| s.host == remote::HostStatus::On);
+
+        let (title, subtitle): (String, String) = match &status {
+            Some(status) => (
+                status.account.clone().unwrap_or_else(|| status.server.clone()),
+                tf("Signed in · {server}", &[("server", status.server.clone())]),
+            ),
+            None if pending_login => (
+                "codeany.ai".to_string(),
+                t("Waiting for you to approve in the browser…").to_string(),
+            ),
+            None => (
+                "codeany.ai".to_string(),
+                t("Not signed in").to_string(),
+            ),
+        };
+
+        let actions: AnyElement = match (&status, &self.confirm) {
+            (Some(_), Some(Confirm::SignOut)) => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(t("Sign out? Multi-device sync, Connectors, and Grok Bot will stop working until you sign in again.")),
+                )
+                .child(
+                    Button::new("cloud-cancel-sign-out")
+                        .ghost()
+                        .app_label(t("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("cloud-confirm-sign-out")
+                        .primary()
+                        .app_label(t("Sign out"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.device_action(device_call("devices.sign_out", json!({})), cx)
+                        })),
+                )
+                .into_any_element(),
+            (Some(_), _) => Button::new("cloud-sign-out")
+                .outline()
+                .app_label(t("Sign out"))
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm = Some(Confirm::SignOut);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            (None, _) if !ACCOUNTS => div().into_any_element(),
+            (None, _) => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(pending_login, |this| {
+                    this.child(
+                        Button::new("cloud-cancel-sign-in")
+                            .ghost()
+                            .app_label(t("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.device_action(device_call("devices.cancel_login", json!({})), cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("cloud-sign-in")
+                        .primary()
+                        .app_label(if pending_login { t("Open the browser again") } else { t("Sign in with codeany.ai") })
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx))),
+                )
+                .into_any_element(),
+        };
+
+        let account_row = div()
+            .py_3p5()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(Self::status_dot(if status.is_some() && online {
+                theme.success
+            } else if status.is_some() {
+                theme.primary
+            } else {
+                theme.muted_foreground.opacity(0.4)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(TEXT).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                    .child(div().text_size(TEXT).text_color(theme.muted_foreground).truncate().child(subtitle)),
+            )
+            .child(actions);
+
+        page = page.child(Self::card(account_row, cx));
+
+        if let Some(remote::Status { host: remote::HostStatus::Failed(err), .. }) = &status {
+            page = page.child(Self::error_banner(
+                tf("Not reachable through the account: {err}", &[("err", err.to_string())]),
+                cx,
+            ));
+        }
+
+        let services = div()
+            .child(Self::row(
+                "Devices",
+                Some(t("Sync devices and connect servers via script.").to_string()),
+                Button::new("cloud-open-devices")
+                    .small()
+                    .outline()
+                    .app_label(t("Open"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_section(Section::Devices, cx);
+                    }))
+                    .into_any_element(),
+                cx,
+            ))
+            .child(Self::row(
+                "Connectors",
+                Some(t("Connect third-party services for your agents to use in chat.").to_string()),
+                Button::new("cloud-open-connectors")
+                    .small()
+                    .outline()
+                    .app_label(t("Open"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.connany.tab = integrations_pane::IntegrationTab::Connectors;
+                        this.select_section(Section::Integrations, cx);
+                    }))
+                    .into_any_element(),
+                cx,
+            ))
+            .child(Self::row(
+                "Grok Bot",
+                Some(t("Chat with Grok Bot or Cursor Automations via webhook relay.").to_string()),
+                Button::new("cloud-open-grok")
+                    .small()
+                    .outline()
+                    .app_label(t("Open"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_grok_bots(cx);
+                    }))
+                    .into_any_element(),
+                cx,
+            ));
+
+        page.child(Self::subheading("Connected services", cx))
+            .child(Self::card(services, cx))
+            .into_any_element()
+    }
+
     fn render_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self._devices_poll.is_none() {
             self.watch_devices(cx);
@@ -3650,7 +3871,6 @@ impl Settings {
 
     fn render_account_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let busy = self.busy;
         let measuring = self.measuring;
         let Some(state) = &self.device_state else {
             return Self::tab_toolbar(t("Loading…").into(), None, cx).into_any_element();
@@ -3697,68 +3917,13 @@ impl Settings {
             None if pending_login => Some(t("Waiting for you to approve in the browser…").into()),
             None => Some(t("Not signed in").into()),
         };
-        let actions: AnyElement = match (&status, &self.confirm) {
-            (Some(_), Some(Confirm::SignOut)) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(t("Sign out? Devices in the account can no longer reach this one.")),
-                )
-                .child(
-                    Button::new("cancel-sign-out")
-                        .ghost()
-                        .app_label(t("Cancel"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("confirm-sign-out")
-                        .primary()
-                        .app_label(t("Sign out"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.device_action(device_call("devices.sign_out", json!({})), cx)
-                        })),
-                )
-                .into_any_element(),
-            (Some(_), _) => Button::new("sign-out")
+        let actions: AnyElement = match &status {
+            Some(_) => div().into_any_element(),
+            None if !ACCOUNTS => div().into_any_element(),
+            None => Button::new("devices-go-cloud-account")
                 .outline()
-                .app_label(t("Sign out"))
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.confirm = Some(Confirm::SignOut);
-                    cx.notify();
-                }))
-                .into_any_element(),
-            // Without accounts there is nothing to sign in to.
-            (None, _) if !ACCOUNTS => div().into_any_element(),
-            (None, _) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when(pending_login, |this| {
-                    this.child(
-                        Button::new("cancel-sign-in")
-                            .ghost()
-                            .app_label(t("Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.device_action(device_call("devices.cancel_login", json!({})), cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("sign-in")
-                        .primary()
-                        .app_label(if pending_login { t("Open the browser again") } else { t("Sign in with codeany.ai") })
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx))),
-                )
+                .app_label(t("Go to Cloud account"))
+                .on_click(cx.listener(|this, _, _, cx| this.show_cloud_account(cx)))
                 .into_any_element(),
         };
         card = card.child(

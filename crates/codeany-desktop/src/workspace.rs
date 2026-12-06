@@ -1260,6 +1260,15 @@ impl Workspace {
                 self.settings.update(cx, |settings, cx| settings.show_grok_bots(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
+            AgentPanelEvent::OpenAutomationSettings(machine) => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                let machine = machine.clone();
+                self.settings
+                    .update(cx, |settings, cx| settings.show_automation(machine, cx));
+                self.open_settings(&OpenSettings, window, cx);
+            }
             AgentPanelEvent::OpenWorkspaceSettings => {
                 self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
                 self.open_settings(&OpenSettings, window, cx);

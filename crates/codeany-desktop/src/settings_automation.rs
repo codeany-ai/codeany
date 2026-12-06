@@ -627,13 +627,41 @@ impl Settings {
             .when(comp_supported, |card| {
                 card.child(Self::row(
                     "macOS Permissions",
-                    Some(t("Prompt macOS Accessibility and Screen Recording permissions for CodeAny.").into()),
-                    Button::new("request-computer-perms")
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .app_label(t("Grant Permissions"))
-                        .on_click(cx.listener(|this, _, _, cx| this.request_computer_permissions(cx)))
+                    Some(t("Open macOS System Settings directly to grant Accessibility and Screen Recording for CodeAny.").into()),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("open-macos-ax")
+                                .outline()
+                                .small()
+                                .app_label(t("Accessibility"))
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(
+                                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("open-macos-sr")
+                                .outline()
+                                .small()
+                                .app_label(t("Screen Recording"))
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(
+                                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("request-computer-perms")
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .app_label(t("Grant Permissions"))
+                                .on_click(cx.listener(|this, _, _, cx| this.request_computer_permissions(cx))),
+                        )
                         .into_any_element(),
                     cx,
                 ))

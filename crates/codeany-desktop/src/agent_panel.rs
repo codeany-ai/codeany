@@ -219,6 +219,8 @@ pub enum AgentPanelEvent {
     OpenCloudAgentSettings,
     /// Open Settings → Integrations → Grok Bot.
     OpenGrokBotSettings,
+    /// Open Settings → Browser & Computer (for the given device, or this device).
+    OpenAutomationSettings(Option<String>),
     /// Open Settings → Workspaces.
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.
@@ -4581,6 +4583,10 @@ impl AgentPanel {
             }
             row = row.child(self.render_connector_card(card_key, card_ix, card, machine.clone(), cx));
         }
+        let automation_cards = extract_automation_setup_cards(&thread.items, &turn.work);
+        for (card_ix, card) in automation_cards.iter().enumerate() {
+            row = row.child(self.render_automation_setup_card(card_key, card_ix, card, machine.clone(), cx));
+        }
         row
     }
 
@@ -4864,6 +4870,196 @@ impl AgentPanel {
                                 "The agent needs your {name} account to continue. Your account belongs only to you and is only used in your conversations.",
                                 &[("name", card.title.clone())],
                             )),
+                    )
+                    .child(actions),
+            )
+            .into_any_element()
+    }
+
+    fn render_automation_setup_card(
+        &self,
+        turn_key: usize,
+        card_ix: usize,
+        card: &AutomationSetupCard,
+        machine: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let key = turn_key * 64 + card_ix;
+        let machine_for_settings = machine.clone();
+
+        let (icon, title, body, actions): (IconName, String, String, AnyElement) = match card {
+            AutomationSetupCard::MacOsPermissions {
+                missing_accessibility,
+                missing_screen_recording,
+            } => {
+                let mut missing = Vec::new();
+                if *missing_accessibility {
+                    missing.push(t("Accessibility").to_string());
+                }
+                if *missing_screen_recording {
+                    missing.push(t("Screen Recording").to_string());
+                }
+                let body = tf(
+                    "Grant {permissions} in macOS System Settings so CodeAny can inspect and control desktop apps.",
+                    &[("permissions", missing.join(" / "))],
+                );
+                let mut btns = div().pt_1().flex().flex_wrap().items_center().gap_2();
+                if *missing_accessibility {
+                    btns = btns.child(
+                        Button::new(("chat-auto-ax", key))
+                            .primary()
+                            .app_label(t("Open Accessibility Settings"))
+                            .on_click(|_, _, cx| {
+                                cx.open_url(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                                );
+                            }),
+                    );
+                }
+                if *missing_screen_recording {
+                    let btn = Button::new(("chat-auto-sr", key))
+                        .app_label(t("Open Screen Recording Settings"))
+                        .on_click(|_, _, cx| {
+                            cx.open_url(
+                                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                            );
+                        });
+                    btns = btns.child(if *missing_accessibility {
+                        btn.outline()
+                    } else {
+                        btn.primary()
+                    });
+                }
+                btns = btns.child(
+                    Button::new(("chat-auto-settings", key))
+                        .ghost()
+                        .app_label(t("Browser & Computer Settings"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                machine_for_settings.clone(),
+                            ));
+                        })),
+                );
+                (
+                    IconName::Monitor,
+                    t("macOS Permissions Required").to_string(),
+                    body,
+                    btns.into_any_element(),
+                )
+            }
+            AutomationSetupCard::ComputerUseDisabled => {
+                let machine_enable = machine.clone();
+                let btns = div()
+                    .pt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(("chat-auto-enable-cu", key))
+                            .primary()
+                            .app_label(t("Enable Computer Use"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let dev = machine_enable.clone();
+                                crate::agl_bridge::runtime().spawn_blocking(move || {
+                                    let _ = codeany_core::device_cli::call(
+                                        dev.as_deref(),
+                                        "automation.config",
+                                        serde_json::json!({ "computer_use_enabled": true }),
+                                    );
+                                });
+                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                    machine_enable.clone(),
+                                ));
+                            })),
+                    )
+                    .child(
+                        Button::new(("chat-auto-cu-settings", key))
+                            .outline()
+                            .app_label(t("Open Settings"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                    machine_for_settings.clone(),
+                                ));
+                            })),
+                    );
+                (
+                    IconName::Monitor,
+                    t("Computer Use is Off").to_string(),
+                    t("Turn on Computer Use in Settings → Browser & Computer so agents can operate apps on this Mac.")
+                        .to_string(),
+                    btns.into_any_element(),
+                )
+            }
+            AutomationSetupCard::BrowserSetupRequired => {
+                let btns = div()
+                    .pt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(("chat-auto-browser-settings", key))
+                            .primary()
+                            .app_label(t("Open Browser & Computer Settings"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                    machine_for_settings.clone(),
+                                ));
+                            })),
+                    );
+                (
+                    IconName::Globe,
+                    t("Browser Extension Setup Required").to_string(),
+                    t("Install and connect the CodeAny Browser Extension (or enable Headless Browser) in Settings → Browser & Computer.")
+                        .to_string(),
+                    btns.into_any_element(),
+                )
+            }
+        };
+
+        div()
+            .mt(layout::SPACE_3)
+            .max_w(px(500.))
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .p_4()
+            .flex()
+            .items_start()
+            .gap_3p5()
+            .child(
+                div()
+                    .size(px(40.))
+                    .rounded_lg()
+                    .bg(theme.secondary.opacity(0.6))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).size(px(20.)).text_color(theme.foreground)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .line_height(relative(1.5))
+                            .child(body),
                     )
                     .child(actions),
             )
@@ -9808,9 +10004,86 @@ fn extract_connector_cards(items: &[ChatItem], work: &[usize]) -> Vec<ConnectorC
     cards
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutomationSetupCard {
+    MacOsPermissions {
+        missing_accessibility: bool,
+        missing_screen_recording: bool,
+    },
+    ComputerUseDisabled,
+    BrowserSetupRequired,
+}
+
+fn extract_automation_setup_cards(items: &[ChatItem], work: &[usize]) -> Vec<AutomationSetupCard> {
+    let mut missing_ax = false;
+    let mut missing_sr = false;
+    let mut cu_disabled = false;
+    let mut browser_setup = false;
+
+    for &ix in work {
+        let Some(ChatItem::Tool { output: Some(output), .. }) = items.get(ix) else {
+            continue;
+        };
+        if output.contains("permission_missing: accessibility") {
+            missing_ax = true;
+        }
+        if output.contains("permission_missing: screen_recording") {
+            missing_sr = true;
+        }
+        if output.contains("computer_use_disabled") {
+            cu_disabled = true;
+        }
+        if output.contains("extension_not_connected")
+            || output.contains("browser_use_disabled")
+            || output.contains("headless_browser_disabled")
+        {
+            browser_setup = true;
+        }
+        if let Some(val) = parse_embedded_json(output) {
+            // `codeany computer permissions --json` / `codeany_computer { action: "permissions" }`
+            if val.get("accessibility").is_some() && val.get("screen_recording").is_some() {
+                if val["supported"].as_bool().unwrap_or(true) {
+                    if val["accessibility"].as_bool() == Some(false) {
+                        missing_ax = true;
+                    }
+                    if val["screen_recording"].as_bool() == Some(false) {
+                        missing_sr = true;
+                    }
+                    if val["enabled"].as_bool() == Some(false) && !missing_ax && !missing_sr {
+                        cu_disabled = true;
+                    }
+                }
+            }
+            // `codeany browser status --json` when neither extension nor headless is active
+            if val.get("extension_connected").is_some()
+                && val["default_mode"].as_str() == Some("not_installed")
+            {
+                browser_setup = true;
+            }
+        }
+    }
+
+    let mut cards = Vec::new();
+    if missing_ax || missing_sr {
+        cards.push(AutomationSetupCard::MacOsPermissions {
+            missing_accessibility: missing_ax,
+            missing_screen_recording: missing_sr,
+        });
+    } else if cu_disabled {
+        cards.push(AutomationSetupCard::ComputerUseDisabled);
+    }
+    if browser_setup {
+        cards.push(AutomationSetupCard::BrowserSetupRequired);
+    }
+    cards
+}
+
 #[cfg(test)]
 mod connector_card_tests {
-    use super::{ConnectorCardStatus, extract_connector_cards};
+    use super::{
+        AutomationSetupCard, ConnectorCardStatus, extract_automation_setup_cards,
+        extract_connector_cards,
+    };
     use crate::threads::{ChatItem, ToolStatus};
 
     #[test]
@@ -9863,6 +10136,51 @@ mod connector_card_tests {
                 account: Some("alice@gmail.com".into()),
                 add_url: None,
             })
+        );
+    }
+
+    #[test]
+    fn extracts_automation_permission_and_setup_cards() {
+        let items = vec![
+            ChatItem::Tool {
+                id: "t1".into(),
+                title: "Computer".into(),
+                detail: Some("permissions".into()),
+                path: None,
+                output: Some(
+                    serde_json::json!({
+                        "supported": true,
+                        "enabled": true,
+                        "accessibility": false,
+                        "screen_recording": false
+                    })
+                    .to_string(),
+                ),
+                status: ToolStatus::Done,
+                code: None,
+                images: Vec::new(),
+            },
+            ChatItem::Tool {
+                id: "t2".into(),
+                title: "Browser".into(),
+                detail: Some("open".into()),
+                path: None,
+                output: Some("extension_not_connected: CodeAny Browser Extension is not connected".into()),
+                status: ToolStatus::Error,
+                code: None,
+                images: Vec::new(),
+            },
+        ];
+        let cards = extract_automation_setup_cards(&items, &[0, 1]);
+        assert_eq!(
+            cards,
+            vec![
+                AutomationSetupCard::MacOsPermissions {
+                    missing_accessibility: true,
+                    missing_screen_recording: true,
+                },
+                AutomationSetupCard::BrowserSetupRequired,
+            ]
         );
     }
 }
