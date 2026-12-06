@@ -1,38 +1,28 @@
-[package]
-name = "codeany"
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/codeany-skills",
+    "crates/codeany-core",
+    "crates/codeany-mcp",
+    "crates/codeany-cli",
+    "crates/codeany-desktop",
+]
+
+[workspace.package]
 version = "0.1.36"
 edition = "2024"
-description = "A local-first coding agent"
 license = "MIT"
 repository = "https://github.com/thinkany-ai/codeany"
 
-# `cargo deb --no-build` after `cargo build --release` (see the Linux CI job).
-[package.metadata.deb]
-name = "codeany"
-maintainer = "ThinkAny, LLC"
-copyright = "ThinkAny, LLC"
-section = "devel"
-priority = "optional"
-extended-description = "CodeAny: a lightweight coding-agent app with an editor."
-depends = "$auto, libwebkit2gtk-4.1-0, libxkbcommon-x11-0, libvulkan1"
-assets = [
-    ["target/release/codeany", "usr/bin/", "755"],
-    ["packaging/linux/codeany.desktop", "usr/share/applications/", "644"],
-    ["assets/codeany.png", "usr/share/pixmaps/codeany.png", "644"],
-]
+[workspace.dependencies]
+codeany-skills = { path = "crates/codeany-skills" }
+codeany-core = { path = "crates/codeany-core" }
+codeany-mcp = { path = "crates/codeany-mcp" }
+codeany-cli = { path = "crates/codeany-cli" }
+codeany-desktop = { path = "crates/codeany-desktop" }
 
-[features]
-default = ["app", "bot-groups"]
-# The app's windows. Without it (`--no-default-features`), the binary is
-# CodeAny for a server: `codeany serve`, the thread commands and `codeany mcp`.
-app = ["dep:gpui-kit", "dep:gpui-webview", "dep:wry"]
-# Opt in locally while the Open Artifact setup is under development.
-artifacts = ["app"]
-# Multi-bot chats are available in opt-in desktop builds.
-bot-groups = ["app"]
-
-[dependencies]
-gpui-kit = { version = "0.8.1", optional = true, features = [
+gpui-kit = { version = "0.8.1", features = [
     "tree-sitter-rust",
     "tree-sitter-go",
     "tree-sitter-python",
@@ -50,6 +40,8 @@ gpui-kit = { version = "0.8.1", optional = true, features = [
     "tree-sitter-java",
     "tree-sitter-diff",
 ] }
+gpui-webview = "0.8.0"
+wry = { package = "lb-wry", version = "0.53.3" }
 alacritty_terminal = "0.26"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -59,8 +51,6 @@ regex = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "ico", "webp"] }
 resvg = { version = "0.46", default-features = false }
 smallvec = "1"
-gpui-webview = { version = "0.8.0", optional = true }
-wry = { package = "lb-wry", version = "0.53.3", optional = true }
 rusqlite = { version = "0.40", features = ["bundled"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -84,19 +74,52 @@ qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 croner = "5"
 chrono-tz = "0.10"
 iana-time-zone = "0.1"
-
-[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSURL"] }
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Globalization", "Win32_System_Threading", "Win32_System_Console"] }
 
-[build-dependencies]
-sha2 = "0.10"
+[package]
+name = "codeany"
+version.workspace = true
+edition.workspace = true
+description = "A local-first coding agent"
+license.workspace = true
+repository.workspace = true
+
+# `cargo deb --no-build` after `cargo build --release` (see the Linux CI job).
+[package.metadata.deb]
+name = "codeany"
+maintainer = "ThinkAny, LLC"
+copyright = "ThinkAny, LLC"
+section = "devel"
+priority = "optional"
+extended-description = "CodeAny: a lightweight coding-agent app with an editor."
+depends = "$auto, libwebkit2gtk-4.1-0, libxkbcommon-x11-0, libvulkan1"
+assets = [
+    ["target/release/codeany", "usr/bin/", "755"],
+    ["packaging/linux/codeany.desktop", "usr/share/applications/", "644"],
+    ["assets/codeany.png", "usr/share/pixmaps/codeany.png", "644"],
+]
+
+[features]
+default = ["app", "bot-groups"]
+# The app's windows. Without it (`--no-default-features`), the binary is
+# CodeAny for a server: `codeany serve`, the full CLI, built-in skills and `codeany mcp`.
+app = ["dep:codeany-desktop"]
+# Opt in locally while the Open Artifact setup is under development.
+artifacts = ["app", "codeany-desktop/artifacts"]
+# Multi-bot chats are available in opt-in desktop builds.
+bot-groups = ["app", "codeany-core/bot-groups", "codeany-desktop/bot-groups"]
+
+[dependencies]
+codeany-core.workspace = true
+codeany-cli.workspace = true
+codeany-mcp.workspace = true
+codeany-desktop = { workspace = true, optional = true }
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [profile.dev]
 opt-level = 1
-
-[profile.dev.package."*"]
-opt-level = 2
