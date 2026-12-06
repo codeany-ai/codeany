@@ -316,6 +316,41 @@ impl AgentPanel {
         self.s().store.bot(id).is_some_and(Bot::is_cloud)
     }
 
+    /// Bots backed by Grok Bot on `device` (`None` = this device).
+    pub(crate) fn imported_grok_bots(&self, device: Option<&str>) -> Vec<Bot> {
+        self.s()
+            .store
+            .bots
+            .iter()
+            .filter(|b| b.device.as_deref() == device && b.is_grok_bot())
+            .cloned()
+            .collect()
+    }
+
+    /// Sync (create or update) the read-only Bot for a Grok Bot entry on `device`.
+    pub(crate) fn sync_grok_bot(
+        &mut self,
+        entry: crate::grok_bot::PublicBotEntry,
+        device: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<Bot> {
+        let workspace = self.workspace.clone().filter(|ws_id| {
+            self.s()
+                .store
+                .workspaces
+                .iter()
+                .any(|w| &w.id == ws_id && w.device == device)
+        });
+        self.hub
+            .update(cx, |hub, cx| hub.sync_grok_bot(entry, workspace, device, cx))
+    }
+
+    /// Remove the read-only Bot for a Grok Bot entry on `device`.
+    pub(crate) fn delete_grok_bot(&mut self, entry_id: String, device: Option<String>, cx: &mut Context<Self>) {
+        self.hub
+            .update(cx, |hub, cx| hub.delete_grok_bot(entry_id, device, cx));
+    }
+
     fn confirm_delete_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.s().store.bot(&id).map(|b| b.name.clone()) else { return };
         let answer = window.prompt(
@@ -1648,10 +1683,16 @@ impl AgentPanel {
                     let panel_for_menu = panel.clone();
 
                     let err_bot_id = bot_id_for_err.clone();
-                    let is_cloud_err = err_bot_id
+                    let err_cloud_provider = err_bot_id
                         .as_deref()
-                        .is_some_and(|id| self.is_cloud_bot(id))
-                        || (!is_group_chat && self.active_bot().is_some_and(|b| b.is_cloud()));
+                        .and_then(|id| self.s().store.bot(id).and_then(|b| b.cloud_provider().map(str::to_string)))
+                        .or_else(|| {
+                            (!is_group_chat)
+                                .then(|| self.active_bot().and_then(|b| b.cloud_provider().map(str::to_string)))
+                                .flatten()
+                        });
+                    let is_cloud_err = err_cloud_provider.is_some();
+                    let is_grok_err = err_cloud_provider.as_deref() == Some(crate::grok_bot::PROVIDER);
                     let bubble: AnyElement = if is_error {
                         let show_switch = !is_group_chat || err_bot_id.is_some();
                         let display_err = crate::i18n::translate(&segment);
@@ -1679,15 +1720,24 @@ impl AgentPanel {
                                     )),
                             )
                             .when(is_cloud_err, |this| {
+                                let label = if is_grok_err {
+                                    t("Configure Grok Bot")
+                                } else {
+                                    t("Configure Cloud Agent")
+                                };
                                 this.child(
                                     Button::new(("bot-err-cloud-settings", ix * 64 + seg_ix))
                                         .outline()
                                         .small()
                                         .text_color(theme.foreground)
                                         .app_icon(IconName::Settings)
-                                        .app_label(t("Configure Cloud Agent"))
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(super::AgentPanelEvent::OpenCloudAgentSettings);
+                                        .app_label(label)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if is_grok_err {
+                                                cx.emit(super::AgentPanelEvent::OpenGrokBotSettings);
+                                            } else {
+                                                cx.emit(super::AgentPanelEvent::OpenCloudAgentSettings);
+                                            }
                                         })),
                                 )
                             })

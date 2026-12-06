@@ -731,6 +731,8 @@ async fn handle(thread: Option<u64>, command: Command) -> Result<String> {
                 crate::connany::serve_desktop(method, params.clone()).await?
             } else if method.starts_with("fastclaw.") {
                 crate::fastclaw::serve_desktop(method, params.clone()).await?
+            } else if method.starts_with("grok_bot.") {
+                crate::grok_bot::serve_desktop(method, params.clone()).await?
             } else if method == "backend.open" {
                 crate::agl_bridge::desktop_request(method, params.clone()).await?
             } else {

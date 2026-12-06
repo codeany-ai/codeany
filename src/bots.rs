@@ -122,6 +122,18 @@ impl Bot {
             .is_some_and(|c| c.provider == crate::fastclaw::PROVIDER)
     }
 
+    /// True when this bot is backed by Grok Bot (Webhook relay).
+    pub fn is_grok_bot(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|c| c.provider == crate::grok_bot::PROVIDER)
+    }
+
+    /// Cloud provider slug, if backed by a cloud runtime.
+    pub fn cloud_provider(&self) -> Option<&str> {
+        self.cloud.as_ref().map(|c| c.provider.as_str())
+    }
+
     /// The remote cloud agent identifier, if backed by a cloud provider.
     pub fn cloud_agent_id(&self) -> Option<&str> {
         self.cloud.as_ref().map(|c| c.agent_id.as_str())
@@ -131,6 +143,11 @@ impl Bot {
     pub fn handle(&self) -> String {
         format!("@{}", self.name)
     }
+}
+
+/// Whether `agent` names a remote cloud bot provider (no local CLI required).
+pub fn is_cloud_provider(agent: &str) -> bool {
+    matches!(agent, crate::fastclaw::PROVIDER | crate::grok_bot::PROVIDER)
 }
 
 /// The opening greeting a bot sends in a new private chat.

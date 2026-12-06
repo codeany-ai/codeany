@@ -13,21 +13,31 @@ use crate::connany::{ConnectionInfo, ConnectorInfo, Overview, PublicConfig};
 use crate::fastclaw::{
     Overview as FastClawOverview, PublicConfig as FastClawPublicConfig, RemoteAgent as FastClawAgent,
 };
+use crate::grok_bot::{
+    AuthMode as GrokAuthMode, Overview as GrokBotOverview, PublicBotEntry as GrokBotEntry,
+    PublicConfig as GrokBotPublicConfig,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum IntegrationTab {
     #[default]
     Connectors,
     CloudAgents,
+    GrokBot,
 }
 
 impl IntegrationTab {
-    const ALL: [IntegrationTab; 2] = [IntegrationTab::Connectors, IntegrationTab::CloudAgents];
+    const ALL: [IntegrationTab; 3] = [
+        IntegrationTab::Connectors,
+        IntegrationTab::CloudAgents,
+        IntegrationTab::GrokBot,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             IntegrationTab::Connectors => "Connectors",
             IntegrationTab::CloudAgents => "Cloud Agent",
+            IntegrationTab::GrokBot => "Grok Bot",
         }
     }
 }
@@ -84,6 +94,50 @@ impl CloudAgentState {
         self.status_note = None;
         self.base_url_input = None;
         self.api_key_input = None;
+        self._input_subs.clear();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GrokBotState {
+    pub(super) overview: Option<GrokBotOverview>,
+    pub(super) loading: bool,
+    pub(super) saving: bool,
+    /// `Some("")` = adding a new bot, `Some(id)` = editing bot `id`, `None` = form hidden.
+    pub(super) editing_id: Option<String>,
+    pub(super) editing_secret_hint: String,
+    pub(super) auth_mode: GrokAuthMode,
+    pub(super) confirm_delete: Option<String>,
+    pub(super) copied_instructions: bool,
+    pub(super) error: Option<String>,
+    pub(super) status_note: Option<String>,
+    pub(super) name_input: Option<Entity<InputState>>,
+    pub(super) desc_input: Option<Entity<InputState>>,
+    pub(super) url_input: Option<Entity<InputState>>,
+    pub(super) secret_input: Option<Entity<InputState>>,
+    pub(super) _input_subs: Vec<Subscription>,
+}
+
+impl GrokBotState {
+    pub(super) fn reset_for_device(&mut self) {
+        self.overview = None;
+        self.loading = false;
+        self.saving = false;
+        self.editing_id = None;
+        self.editing_secret_hint.clear();
+        self.auth_mode = GrokAuthMode::Bearer;
+        self.confirm_delete = None;
+        self.copied_instructions = false;
+        self.error = None;
+        self.status_note = None;
+        self.clear_inputs();
+    }
+
+    pub(super) fn clear_inputs(&mut self) {
+        self.name_input = None;
+        self.desc_input = None;
+        self.url_input = None;
+        self.secret_input = None;
         self._input_subs.clear();
     }
 }
@@ -203,8 +257,10 @@ impl Settings {
         let tab = self.connany.tab;
         self.connany = ConnanyState { tab, ..Default::default() };
         self.fastclaw.reset_for_device();
+        self.grok_bot.reset_for_device();
         self.load_connany_overview(cx);
         self.load_fastclaw_overview(cx);
+        self.load_grok_bot_overview(cx);
     }
 
     pub(super) fn load_connany_overview(&mut self, cx: &mut Context<Self>) {
@@ -536,6 +592,11 @@ impl Settings {
                             && !this.fastclaw.loading
                         {
                             this.load_fastclaw_overview(cx);
+                        } else if tab == IntegrationTab::GrokBot
+                            && this.grok_bot.overview.is_none()
+                            && !this.grok_bot.loading
+                        {
+                            this.load_grok_bot_overview(cx);
                         }
                         cx.notify();
                     }))
@@ -554,11 +615,17 @@ impl Settings {
                     self.load_fastclaw_overview(cx);
                 }
             }
+            IntegrationTab::GrokBot => {
+                if self.grok_bot.overview.is_none() && !self.grok_bot.loading && self.grok_bot.error.is_none() {
+                    self.load_grok_bot_overview(cx);
+                }
+            }
         }
 
         let tab_body = match self.connany.tab {
             IntegrationTab::Connectors => self.render_connectors_tab(window, cx),
             IntegrationTab::CloudAgents => self.render_cloud_agents_tab(window, cx),
+            IntegrationTab::GrokBot => self.render_grok_bot_tab(window, cx),
         };
 
         div()
@@ -2415,6 +2482,1149 @@ impl Settings {
                     ),
             )
             .child(div().flex_none().child(action_btn))
+            .into_any_element()
+    }
+
+    // ---- Grok Bot (Webhook relay via codeany.ai) ----------------------------
+
+    pub(super) fn load_grok_bot_overview(&mut self, cx: &mut Context<Self>) {
+        let target = self.integration_device.clone();
+        self.grok_bot.loading = true;
+        self.grok_bot.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result =
+                device_call::<GrokBotOverview>("grok_bot.overview", with_device(json!({}), &target)).await;
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                this.grok_bot.loading = false;
+                match result {
+                    Ok(overview) => {
+                        this.grok_bot.overview = Some(overview);
+                        this.grok_bot.error = None;
+                    }
+                    Err(err) => {
+                        this.grok_bot.error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_grok_bot_form(
+        &mut self,
+        existing: Option<&GrokBotEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.grok_bot.clear_inputs();
+        self.grok_bot.error = None;
+        self.grok_bot.confirm_delete = None;
+        self.grok_bot.copied_instructions = false;
+
+        let (id, name_val, desc_val, url_val, auth_mode, secret_hint) = match existing {
+            Some(entry) => (
+                entry.id.clone(),
+                entry.name.clone(),
+                entry.description.clone(),
+                entry.webhook_url.clone(),
+                entry.auth_mode,
+                if entry.has_secret {
+                    entry.secret_hint.clone()
+                } else {
+                    String::new()
+                },
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                GrokAuthMode::Bearer,
+                String::new(),
+            ),
+        };
+
+        self.grok_bot.editing_id = Some(id);
+        self.grok_bot.auth_mode = auth_mode;
+        self.grok_bot.editing_secret_hint = secret_hint.clone();
+
+        let secret_placeholder = if !secret_hint.is_empty() {
+            tf("Leave blank to keep saved key ({hint})", &[("hint", secret_hint)])
+        } else if auth_mode == GrokAuthMode::StandardWebhooks {
+            "whsec_…".to_string()
+        } else {
+            "crsr_…".to_string()
+        };
+
+        let name_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Grok Assistant");
+            input.set_value(name_val, window, cx);
+            input
+        });
+        let desc_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(t("Description (optional)"));
+            input.set_value(desc_val, window, cx);
+            input
+        });
+        let url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("https://…");
+            input.set_value(url_val, window, cx);
+            input
+        });
+        let secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(secret_placeholder)
+                .masked(true)
+        });
+
+        let sub_name = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.grok_bot.error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
+            _ => {}
+        });
+        let sub_desc = cx.subscribe(&desc_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.grok_bot.error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
+            _ => {}
+        });
+        let sub_url = cx.subscribe(&url_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.grok_bot.error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
+            _ => {}
+        });
+        let sub_secret = cx.subscribe(&secret_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                this.grok_bot.error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
+            _ => {}
+        });
+
+        self.grok_bot.name_input = Some(name_input);
+        self.grok_bot.desc_input = Some(desc_input);
+        self.grok_bot.url_input = Some(url_input);
+        self.grok_bot.secret_input = Some(secret_input);
+        self.grok_bot._input_subs = vec![sub_name, sub_desc, sub_url, sub_secret];
+        cx.notify();
+    }
+
+    fn save_grok_bot_form(&mut self, cx: &mut Context<Self>) {
+        if self.grok_bot.saving {
+            return;
+        }
+        let id = self.grok_bot.editing_id.clone().unwrap_or_default();
+        let name = self
+            .grok_bot
+            .name_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let description = self
+            .grok_bot
+            .desc_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let webhook_url = self
+            .grok_bot
+            .url_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let secret = self
+            .grok_bot
+            .secret_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let auth_mode = self.grok_bot.auth_mode;
+        let target = self.integration_device.clone();
+
+        self.grok_bot.saving = true;
+        self.grok_bot.error = None;
+        self.grok_bot.status_note = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<serde_json::Value>(
+                "grok_bot.save",
+                with_device(
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "description": description,
+                        "webhook_url": webhook_url,
+                        "auth_mode": auth_mode,
+                        "secret": secret,
+                    }),
+                    &target,
+                ),
+            )
+            .await;
+
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                this.grok_bot.saving = false;
+                match result {
+                    Ok(val) => {
+                        let saved_entry =
+                            serde_json::from_value::<GrokBotEntry>(val["bot"].clone()).ok();
+                        let overview =
+                            serde_json::from_value::<GrokBotOverview>(val["overview"].clone()).ok();
+                        if let Some(ov) = overview {
+                            this.grok_bot.overview = Some(ov);
+                        }
+                        this.grok_bot.editing_id = None;
+                        this.grok_bot.editing_secret_hint.clear();
+                        this.grok_bot.clear_inputs();
+                        this.grok_bot.error = None;
+                        if let Some(entry) = saved_entry {
+                            let saved_name = entry.name.clone();
+                            if let Some(panel) = this.agent_panel.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    let _ = panel.sync_grok_bot(entry, target.clone(), cx);
+                                });
+                            }
+                            this.grok_bot.status_note =
+                                Some(tf("Saved {name}.", &[("name", saved_name)]));
+                        }
+                    }
+                    Err(err) => {
+                        this.grok_bot.error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_grok_bot_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let target = self.integration_device.clone();
+        self.grok_bot.error = None;
+        self.grok_bot.status_note = None;
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<GrokBotPublicConfig>(
+                "grok_bot.set_enabled",
+                with_device(json!({ "enabled": enabled }), &target),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                match result {
+                    Ok(cfg) => {
+                        if let Some(overview) = &mut this.grok_bot.overview {
+                            overview.config = cfg;
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.grok_bot.error = Some(format!("{err:#}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete_grok_bot_entry(&mut self, entry_id: String, name: String, cx: &mut Context<Self>) {
+        let target = self.integration_device.clone();
+        self.grok_bot.confirm_delete = None;
+        self.grok_bot.error = None;
+        self.grok_bot.status_note = None;
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<GrokBotOverview>(
+                "grok_bot.remove",
+                with_device(json!({ "id": entry_id }), &target),
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                if this.integration_device != target {
+                    return;
+                }
+                match result {
+                    Ok(overview) => {
+                        this.grok_bot.overview = Some(overview);
+                        if this.grok_bot.editing_id.as_deref() == Some(entry_id.as_str()) {
+                            this.grok_bot.editing_id = None;
+                            this.grok_bot.clear_inputs();
+                        }
+                        if let Some(panel) = this.agent_panel.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.delete_grok_bot(entry_id.clone(), target.clone(), cx);
+                            });
+                        }
+                        this.grok_bot.status_note = Some(tf("Removed {name}.", &[("name", name)]));
+                    }
+                    Err(err) => {
+                        this.grok_bot.error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_grok_bot_chat(
+        &mut self,
+        entry: GrokBotEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.agent_panel.upgrade() else {
+            return;
+        };
+        let target = self.integration_device.clone();
+        let existing_id = panel
+            .read(cx)
+            .imported_grok_bots(target.as_deref())
+            .into_iter()
+            .find(|b| b.cloud_agent_id() == Some(entry.id.as_str()))
+            .map(|b| b.id);
+
+        let bot_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let Some(bot) = panel.update(cx, |panel, cx| {
+                    panel.sync_grok_bot(entry, target, cx)
+                }) else {
+                    return;
+                };
+                bot.id
+            }
+        };
+
+        window.close_dialog(cx);
+        panel.update(cx, |panel, cx| {
+            panel.open_cloud_bot(&bot_id, window, cx);
+        });
+    }
+
+    fn render_grok_brand_tile(&self, tile_size: Pixels, icon_size: Pixels, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        div()
+            .size(tile_size)
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(crate::agent_icons::agent_icon("grok", icon_size, cx))
+            .into_any_element()
+    }
+
+    fn render_grok_instructions_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let copied = self.grok_bot.copied_instructions;
+        div()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border.opacity(0.8))
+            .bg(theme.background)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(rems(0.85))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(t("Webhook routine instructions")),
+                    )
+                    .child(
+                        Button::new("copy-grok-instructions")
+                            .small()
+                            .outline()
+                            .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                            .app_label(if copied { t("Copied") } else { t("Copy instructions") })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    crate::grok_bot::ROUTINE_INSTRUCTIONS_TEMPLATE.to_string(),
+                                ));
+                                this.grok_bot.copied_instructions = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(rems(0.82))
+                    .line_height(relative(1.45))
+                    .text_color(theme.muted_foreground)
+                    .child(crate::grok_bot::ROUTINE_INSTRUCTIONS_TEMPLATE),
+            )
+            .into_any_element()
+    }
+
+    fn render_grok_bot_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let overview = self.grok_bot.overview.clone();
+        let cfg = overview.as_ref().map(|o| o.config.clone()).unwrap_or_default();
+        let is_remote = self.integration_device.is_some();
+
+        let mut root = div().flex().flex_col();
+
+        if let Some(error) = self.grok_bot.error.clone() {
+            root = root.child(Self::error_banner(crate::i18n::translate(&error), cx));
+        }
+
+        if overview.is_none() && self.grok_bot.loading {
+            return root
+                .child(Self::tab_toolbar(t("Loading…").into(), None, cx))
+                .into_any_element();
+        }
+
+        // Not signed in: match Connectors' sign-in card.
+        if !cfg.signed_in {
+            let pending_login = !is_remote
+                && matches!(
+                    self.device_state.as_ref().map(|s| &s.login),
+                    Some(remote::Login::Pending)
+                );
+
+            let sign_in_control: AnyElement = if is_remote {
+                div().into_any_element()
+            } else if pending_login {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("Waiting for browser…")),
+                    )
+                    .child(
+                        Button::new("cancel-grok-login")
+                            .ghost()
+                            .app_label(t("Cancel"))
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                cx.spawn(async move |this, cx| {
+                                    let _ = device_call::<serde_json::Value>(
+                                        "devices.cancel_login",
+                                        json!({}),
+                                    )
+                                    .await;
+                                    this.update(cx, |_, cx| cx.notify()).ok();
+                                })
+                                .detach();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                Button::new("grok-sign-in")
+                    .primary()
+                    .app_label(t("Sign in with codeany.ai"))
+                    .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx)))
+                    .into_any_element()
+            };
+
+            let card_row = div()
+                .py_3p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(self.render_grok_brand_tile(px(38.), px(20.), cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(TEXT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(t("Sign in to enable Grok Bot")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(TEXT)
+                                        .text_color(theme.muted_foreground)
+                                        .child(if is_remote {
+                                            t("Sign in with codeany.ai on that device to enable Grok Bot.")
+                                        } else {
+                                            t("Sign in with your codeany.ai account to relay replies from Grok Bot webhooks back into chat.")
+                                        }),
+                                ),
+                        ),
+                )
+                .child(sign_in_control);
+
+            return root.child(Self::card(card_row, cx)).into_any_element();
+        }
+
+        // Signed in: status + switch + Add Bot button card.
+        let (dot_color, status_label) = if !cfg.enabled {
+            (theme.muted_foreground, t("Disabled"))
+        } else {
+            (theme.success, t("Enabled"))
+        };
+        let subtitle = match cfg.account.as_deref().filter(|s| !s.is_empty()) {
+            Some(email) => format!("codeany.ai  ·  {email}"),
+            None => cfg.relay_url.clone(),
+        };
+        let is_editing = self.grok_bot.editing_id.is_some();
+
+        let header_controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(cfg.enabled && !is_editing, |row| {
+                row.child(
+                    Button::new("add-grok-bot")
+                        .small()
+                        .primary()
+                        .app_icon(IconName::Plus)
+                        .app_label(t("Add Bot"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_grok_bot_form(None, window, cx);
+                        })),
+                )
+            })
+            .child(
+                Switch::new("grok-bot-enabled")
+                    .checked(cfg.enabled)
+                    .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                        this.toggle_grok_bot_enabled(*enabled, cx);
+                    })),
+            );
+
+        let header_row = div()
+            .py_3p5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(self.render_grok_brand_tile(px(38.), px(20.), cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(TEXT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(t("Grok Bot")),
+                                    )
+                                    .child(Self::status_dot(dot_color))
+                                    .child(
+                                        div()
+                                            .text_size(TEXT)
+                                            .text_color(theme.muted_foreground)
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(TEXT)
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(header_controls);
+
+        root = root.child(Self::card(header_row, cx));
+
+        if let Some(note) = self.grok_bot.status_note.clone() {
+            root = root.child(
+                div()
+                    .mt_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .bg(theme.secondary.opacity(0.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::Check).size(px(14.)).flex_none().text_color(theme.success))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(TEXT)
+                                    .text_color(theme.foreground)
+                                    .child(note),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-grok-note")
+                            .flex_none()
+                            .p(px(2.))
+                            .rounded_sm()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground).bg(theme.secondary))
+                            .child(Icon::new(IconName::X).size(px(13.)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.grok_bot.status_note = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if !cfg.enabled {
+            return root.into_any_element();
+        }
+
+        if is_editing {
+            root = root.child(div().mt_4().child(self.render_grok_bot_form(cx)));
+        }
+
+        let bots = overview.as_ref().map(|o| o.bots.as_slice()).unwrap_or(&[]);
+        if bots.is_empty() {
+            if !is_editing {
+                let empty = div()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(TEXT)
+                                    .text_color(theme.muted_foreground)
+                                    .child(t("No Grok Bots added yet.")),
+                            )
+                            .child(
+                                Button::new("empty-add-grok-bot")
+                                    .small()
+                                    .primary()
+                                    .app_icon(IconName::Plus)
+                                    .app_label(t("Add Bot"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_grok_bot_form(None, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(self.render_grok_instructions_box(cx));
+                root = root.child(div().mt_4().child(Self::card(empty, cx)));
+            }
+            return root.into_any_element();
+        }
+
+        let imported_bots = self
+            .agent_panel
+            .upgrade()
+            .map(|p| p.read(cx).imported_grok_bots(self.integration_device.as_deref()))
+            .unwrap_or_default();
+        let imported_by_entry: HashMap<&str, &crate::bots::Bot> = imported_bots
+            .iter()
+            .filter_map(|b| b.cloud_agent_id().map(|id| (id, b)))
+            .collect();
+
+        let mut grid = div().grid().grid_cols(2).gap_3();
+        for (ix, entry) in bots.iter().enumerate() {
+            let synced = imported_by_entry.get(entry.id.as_str()).copied();
+            grid = grid.child(self.render_grok_bot_card(ix, entry, synced, cx));
+        }
+
+        root = root
+            .child(
+                div()
+                    .mt_5()
+                    .mb_2()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t("Grok Bot")),
+            )
+            .child(grid)
+            .child(
+                div()
+                    .mt_4()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t(
+                        "Tip: Paste the callback instructions into your Grok Bot or Cursor Automation webhook routine. Replies are relayed securely through codeany.ai.",
+                    )),
+            );
+
+        root.into_any_element()
+    }
+
+    fn render_grok_bot_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_edit = self
+            .grok_bot
+            .editing_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        let saving = self.grok_bot.saving;
+        let auth_mode = self.grok_bot.auth_mode;
+        let has_name = self
+            .grok_bot
+            .name_input
+            .as_ref()
+            .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+        let has_url = self
+            .grok_bot
+            .url_input
+            .as_ref()
+            .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+        let has_secret = !self.grok_bot.editing_secret_hint.is_empty()
+            || self
+                .grok_bot
+                .secret_input
+                .as_ref()
+                .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+
+        let auth_pill = |mode: GrokAuthMode, cx: &mut Context<Self>| {
+            let theme = cx.theme().clone();
+            let active = auth_mode == mode;
+            div()
+                .id(SharedString::from(format!("grok-auth-{}", mode.as_str())))
+                .h(px(30.))
+                .px_3()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(rems(0.86))
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(theme.foreground)
+                        .text_color(theme.background)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |el| {
+                    el.border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .text_color(theme.foreground)
+                        .hover(|s| s.bg(theme.secondary))
+                })
+                .child(t(mode.label()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.grok_bot.auth_mode = mode;
+                    cx.notify();
+                }))
+        };
+
+        let form = div()
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if is_edit { t("Edit Grok Bot") } else { t("Add Grok Bot") }),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(2)
+                    .gap_3()
+                    .when_some(self.grok_bot.name_input.clone(), |row, input| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(rems(0.88))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(t("Bot Name")),
+                                )
+                                .child(Input::new(&input).cleanable(true)),
+                        )
+                    })
+                    .when_some(self.grok_bot.desc_input.clone(), |row, input| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(rems(0.88))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(t("Description (optional)")),
+                                )
+                                .child(Input::new(&input).cleanable(true)),
+                        )
+                    }),
+            )
+            .when_some(self.grok_bot.url_input.clone(), |col, input| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(rems(0.88))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(t("Webhook POST URL")),
+                        )
+                        .child(Input::new(&input).cleanable(true)),
+                )
+            })
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(2)
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(rems(0.88))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(t("Auth Method")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(auth_pill(GrokAuthMode::Bearer, cx))
+                                    .child(auth_pill(GrokAuthMode::StandardWebhooks, cx)),
+                            ),
+                    )
+                    .when_some(self.grok_bot.secret_input.clone(), |row, input| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(rems(0.88))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(t("Secret / Key")),
+                                )
+                                .child(Input::new(&input).mask_toggle()),
+                        )
+                    }),
+            )
+            .child(self.render_grok_instructions_box(cx))
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-grok-bot-form")
+                            .small()
+                            .ghost()
+                            .app_label(t("Cancel"))
+                            .disabled(saving)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.grok_bot.editing_id = None;
+                                this.grok_bot.editing_secret_hint.clear();
+                                this.grok_bot.clear_inputs();
+                                this.grok_bot.error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-grok-bot-form")
+                            .small()
+                            .primary()
+                            .app_label(t("Save"))
+                            .disabled(saving || !has_name || !has_url || !has_secret)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_grok_bot_form(cx);
+                            })),
+                    ),
+            );
+
+        Self::card(form, cx).into_any_element()
+    }
+
+    fn render_grok_bot_card(
+        &self,
+        ix: usize,
+        entry: &GrokBotEntry,
+        synced: Option<&crate::bots::Bot>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let confirming = self.grok_bot.confirm_delete.as_deref() == Some(entry.id.as_str());
+        let avatar_code = synced.map(|b| b.avatar.clone()).unwrap_or_else(|| {
+            let hash = entry
+                .id
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            let (shape, color) = crate::bot_avatars::pick_default(hash);
+            crate::bot_avatars::encode(shape.id, color.id)
+        });
+        let avatar_id = synced.map(|b| b.id.as_str()).unwrap_or(entry.id.as_str());
+        let cleaned_desc = entry
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let subtitle = if !cleaned_desc.is_empty() {
+            cleaned_desc
+        } else {
+            url::Url::parse(&entry.webhook_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| entry.webhook_url.clone())
+        };
+
+        let entry_for_card = entry.clone();
+        let entry_for_chat = entry.clone();
+        let entry_for_edit = entry.clone();
+        let id_for_ask = entry.id.clone();
+        let id_for_del = entry.id.clone();
+        let name_for_del = entry.name.clone();
+
+        div()
+            .id(("grok-bot-card", ix))
+            .min_w_0()
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.35))
+            .hover(|s| s.border_color(theme.primary.opacity(0.55)).bg(theme.secondary.opacity(0.55)))
+            .cursor_pointer()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_grok_bot_chat(entry_for_card.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_none().child(crate::bots::avatar(&avatar_code, avatar_id, px(38.), cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(TEXT)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(entry.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded_sm()
+                                                    .bg(theme.background)
+                                                    .border_1()
+                                                    .border_color(theme.border.opacity(0.6))
+                                                    .text_size(rems(0.74))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(entry.auth_mode.short_label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(rems(0.88))
+                                            .text_color(theme.muted_foreground)
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(("chat-grok-bot", ix))
+                                    .small()
+                                    .outline()
+                                    .app_icon(IconName::MessageCircle)
+                                    .app_label(t("Chat"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_grok_bot_chat(entry_for_chat.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("edit-grok-bot", ix))
+                                    .small()
+                                    .ghost()
+                                    .app_icon(IconName::Pencil)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.start_grok_bot_form(Some(&entry_for_edit), window, cx);
+                                    }))
+                                    .app_tooltip(t("Edit")),
+                            )
+                            .child(
+                                Button::new(("ask-delete-grok-bot", ix))
+                                    .small()
+                                    .ghost()
+                                    .app_icon(IconName::Trash)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.grok_bot.confirm_delete = Some(id_for_ask.clone());
+                                        cx.notify();
+                                    }))
+                                    .app_tooltip(t("Delete")),
+                            ),
+                    ),
+            )
+            .when(confirming, |card| {
+                card.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(rems(0.85))
+                                .text_color(theme.muted_foreground)
+                                .child(t("Delete this Grok Bot?")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new(("cancel-del-grok-bot", ix))
+                                        .small()
+                                        .ghost()
+                                        .app_label(t("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.grok_bot.confirm_delete = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("confirm-del-grok-bot", ix))
+                                        .small()
+                                        .primary()
+                                        .app_label(t("Delete"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_grok_bot_entry(
+                                                id_for_del.clone(),
+                                                name_for_del.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }

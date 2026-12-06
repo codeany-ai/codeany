@@ -349,6 +349,7 @@ pub struct Settings {
     products_loaded: bool,
     connany: integrations_pane::ConnanyState,
     fastclaw: integrations_pane::CloudAgentState,
+    grok_bot: integrations_pane::GrokBotState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -442,6 +443,7 @@ impl Settings {
             products_loaded: false,
             connany: integrations_pane::ConnanyState::default(),
             fastclaw: integrations_pane::CloudAgentState::default(),
+            grok_bot: integrations_pane::GrokBotState::default(),
         }
     }
 
@@ -532,6 +534,11 @@ impl Settings {
         self.select_section(Section::Integrations, cx);
     }
 
+    pub(crate) fn show_grok_bots(&mut self, cx: &mut Context<Self>) {
+        self.connany.tab = integrations_pane::IntegrationTab::GrokBot;
+        self.select_section(Section::Integrations, cx);
+    }
+
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
@@ -541,6 +548,7 @@ impl Settings {
         if section == Section::Integrations {
             self.load_connany_overview(cx);
             self.load_fastclaw_overview(cx);
+            self.load_grok_bot_overview(cx);
         }
         if section == Section::Products && !self.products_loaded {
             self.products_loaded = true;
@@ -572,6 +580,7 @@ impl Settings {
             self.integration_device = machine;
             self.connany.overview = None;
             self.fastclaw.reset_for_device();
+            self.grok_bot.reset_for_device();
         }
         cx.notify();
     }
@@ -3172,8 +3181,10 @@ impl Settings {
         self.load_devices(cx);
         if self.section == Section::Integrations {
             self.load_connany_overview(cx);
+            self.load_grok_bot_overview(cx);
         } else {
             self.connany.overview = None;
+            self.grok_bot.overview = None;
         }
         if let Some(panel) = self.agent_panel.upgrade() {
             panel.update(cx, |panel, cx| panel.refresh_hosts(cx));

@@ -492,6 +492,8 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         crate::connany::serve_sync(&method, params).await
     } else if method.starts_with("fastclaw.") {
         crate::fastclaw::serve_sync(&method, params).await
+    } else if method.starts_with("grok_bot.") {
+        crate::grok_bot::serve_sync(&method, params).await
     } else if method == "core.update" {
         Ok(serde_json::to_value(crate::server_updater::trigger_update().await?)?)
     } else if method == "usage.snapshot" {

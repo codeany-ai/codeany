@@ -31,6 +31,7 @@ mod file_tree;
 mod git;
 #[cfg(feature = "app")]
 mod git_panel;
+mod grok_bot;
 mod hub;
 #[cfg(feature = "app")]
 mod hub_view;

@@ -54,6 +54,7 @@ pub fn agent_name(id: &str) -> String {
         "kimi" => "Kimi Code".into(),
         "grok" => "Grok Build".into(),
         "fastclaw" => "FastClaw".into(),
+        "grok_bot" => "Grok Bot".into(),
         other => other.into(),
     }
 }

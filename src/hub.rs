@@ -1243,20 +1243,24 @@ impl Engine {
         if fresh && s.has_running_task(id) {
             return;
         }
-        // Cloud-backed bots (e.g. FastClaw) run turns directly against their remote API.
-        let fastclaw_bot = s
+        // Cloud-backed bots (FastClaw / Grok Bot) run turns directly against their remote API.
+        let cloud_bot = s
             .thread(id)
             .filter(|t| t.machine.is_none())
             .and_then(|t| t.bot.as_deref())
             .and_then(|bid| s.store.bot(bid))
-            .filter(|b| b.device.is_none() && b.is_fastclaw())
+            .filter(|b| b.device.is_none() && (b.is_fastclaw() || b.is_grok_bot()))
             .cloned();
-        if let Some(bot) = fastclaw_bot {
+        if let Some(bot) = cloud_bot {
             if running {
                 return;
             }
             drop(s);
-            self.dispatch_fastclaw_prompt(id, bot, cx);
+            if bot.is_fastclaw() {
+                self.dispatch_fastclaw_prompt(id, bot, cx);
+            } else {
+                self.dispatch_grok_bot_prompt(id, bot, cx);
+            }
             return;
         }
         let changed_settings = !running && s.sync_private_topic(id);
@@ -1580,6 +1584,144 @@ impl Engine {
         cx.notify();
     }
 
+    /// Run a queued prompt on a Grok Bot (Webhook Bot) via the `codeany.ai`
+    /// callback relay and the bot's configured webhook URL.
+    fn dispatch_grok_bot_prompt(&mut self, id: u64, bot: Bot, cx: &mut Cx<Self>) {
+        let Some(entry_id) = bot.cloud_agent_id().map(str::to_string) else {
+            return;
+        };
+        let (turn_id, message, session_id, history) = {
+            let mut s = self.sm();
+            let Some(chat_id) = s.thread(id).map(|t| t.member_of.unwrap_or(t.id)) else {
+                return;
+            };
+            // Gather up to 10 recent messages from the parent chat for context
+            // (excluding the very last user message which is sent as `message`).
+            let history: Vec<crate::grok_bot::HistoryItem> = s
+                .thread(chat_id)
+                .and_then(|t| t.group.as_ref())
+                .map(|g| {
+                    let msgs = &g.messages;
+                    let end = msgs.len().saturating_sub(1);
+                    let start = end.saturating_sub(10);
+                    msgs[start..end]
+                        .iter()
+                        .filter(|m| !m.error && !m.text.trim().is_empty())
+                        .map(|m| crate::grok_bot::HistoryItem {
+                            role: if m.from.is_some() {
+                                "assistant".to_string()
+                            } else {
+                                "user".to_string()
+                            },
+                            content: m.text.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Some(pending) = s.pending_prompts.get_mut(&id).and_then(VecDeque::front_mut) else {
+                return;
+            };
+            if !matches!(pending.state, PromptState::Waiting) {
+                return;
+            }
+            let turn_id = pending.turn_id.clone();
+            let message = pending.message.clone();
+            pending.state = PromptState::Sending;
+            let session_id = format!("codeany:{chat_id}:{id}");
+            (turn_id, message, session_id, history)
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        {
+            let mut s = self.sm();
+            s.cloud_cancels.insert(id, cancel.clone());
+            s.notes.insert(id, crate::i18n::t("Waiting for Grok Bot reply…").to_string());
+        }
+        let started_at = std::time::Instant::now();
+
+        self.apply_event(id, AgentEvent::Status { status: "running".into() }, cx);
+        self.apply_event(id, AgentEvent::TurnStarted { turn_id: turn_id.clone() }, cx);
+
+        cx.spawn(async move |this, cx| {
+            let prompt_text = message.text.clone();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+            let cancel_for_req = cancel.clone();
+
+            let handle = agl_bridge::runtime().spawn(async move {
+                let (entry, secret, cloud) = crate::grok_bot::resolve_turn_runtime(&entry_id)?;
+                let relay = crate::grok_bot::RelayClient::from_cloud_auth(&cloud)?;
+                relay
+                    .run_turn(
+                        &entry,
+                        &secret,
+                        &session_id,
+                        &prompt_text,
+                        &history,
+                        cancel_for_req,
+                        |progress| {
+                            let _ = tx.unbounded_send(progress);
+                        },
+                    )
+                    .await
+            });
+
+            while let Some(progress) = rx.next().await {
+                let ok = this.update(cx, |this, cx| {
+                    this.sm().notes.insert(id, progress);
+                    cx.emit(HubEvent::ThreadChanged(id));
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    cancel.cancel();
+                    return;
+                }
+            }
+
+            let finished = handle.await;
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let was_cancelled = cancel.is_cancelled();
+
+            let _ = this.update(cx, |this, cx| {
+                this.sm().cloud_cancels.remove(&id);
+                let (outcome, error) = match finished {
+                    Ok(Ok(reply)) => {
+                        if !reply.is_empty() {
+                            this.apply_event(
+                                id,
+                                AgentEvent::TextDelta {
+                                    text: reply,
+                                    phase: None,
+                                },
+                                cx,
+                            );
+                        }
+                        ("completed".to_string(), None)
+                    }
+                    Ok(Err(_)) if was_cancelled => ("aborted".to_string(), None),
+                    Ok(Err(err)) => ("failed".to_string(), Some(format!("{err:#}"))),
+                    Err(_) if was_cancelled => ("aborted".to_string(), None),
+                    Err(err) => ("failed".to_string(), Some(format!("Grok Bot task error: {err}"))),
+                };
+
+                this.apply_event(
+                    id,
+                    AgentEvent::TurnEnded {
+                        turn_id,
+                        outcome,
+                        error,
+                        usage: None,
+                        timing: Some(serde_json::json!({ "total_ms": elapsed_ms })),
+                        text: None,
+                    },
+                    cx,
+                );
+                this.apply_event(id, AgentEvent::Status { status: "idle".into() }, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     // ---- Another device's threads -------------------------------------------
 
     /// Queue `message` on thread `id`, which `machine` keeps: it is sent
@@ -1829,6 +1971,19 @@ impl Engine {
                 serde_json::from_value(params["workspace"].clone()).unwrap_or(None);
             let bots = self.import_fastclaw_agents(&base_url, &agents, workspace, cx);
             return Ok(serde_json::json!({ "bots": bots }));
+        }
+        if method == "bots.sync_grok_bot" {
+            let entry: crate::grok_bot::PublicBotEntry =
+                serde_json::from_value(params["entry"].clone()).map_err(|e| e.to_string())?;
+            let workspace: Option<String> =
+                serde_json::from_value(params["workspace"].clone()).unwrap_or(None);
+            let bot = self.sync_grok_bot(&entry, workspace, cx);
+            return Ok(serde_json::json!({ "bot": bot }));
+        }
+        if method == "bots.delete_grok_bot" {
+            let entry_id = params["entry_id"].as_str().ok_or("entry_id is required")?;
+            let deleted_id = self.delete_grok_bot_by_entry(entry_id, cx);
+            return Ok(serde_json::json!({ "deleted_id": deleted_id }));
         }
         if method == "bots.delete" {
             let id = params["id"].as_str().ok_or("id is required")?;
@@ -2967,6 +3122,94 @@ impl Engine {
             imported.push(saved);
         }
         imported
+    }
+
+    /// Create or update the local read-only Bot corresponding to a Grok Bot entry.
+    pub fn sync_grok_bot(
+        &mut self,
+        entry: &crate::grok_bot::PublicBotEntry,
+        requested_workspace: Option<String>,
+        cx: &mut Cx<Self>,
+    ) -> Bot {
+        let workspace = {
+            let s = self.s();
+            requested_workspace.filter(|id| {
+                s.store
+                    .workspaces
+                    .iter()
+                    .any(|w| w.device.is_none() && &w.id == id)
+            })
+        };
+        let existing = self
+            .s()
+            .store
+            .bots
+            .iter()
+            .find(|b| {
+                b.device.is_none()
+                    && b.cloud.as_ref().is_some_and(|c| {
+                        c.provider == crate::grok_bot::PROVIDER && c.agent_id == entry.id
+                    })
+            })
+            .cloned();
+        let cloud = bots::CloudAgent {
+            provider: crate::grok_bot::PROVIDER.to_string(),
+            agent_id: entry.id.clone(),
+            base_url: entry.webhook_url.clone(),
+        };
+        let model = Some(entry.auth_mode.short_label().to_string());
+        let bot = match existing {
+            Some(mut bot) => {
+                bot.name = entry.name.clone();
+                bot.description = entry.description.clone();
+                bot.agent = crate::grok_bot::PROVIDER.to_string();
+                bot.model = model;
+                bot.effort = None;
+                bot.cloud = Some(cloud);
+                bot
+            }
+            None => {
+                let hash = entry
+                    .id
+                    .bytes()
+                    .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+                let (shape, color) = crate::bot_avatars::pick_default(hash);
+                let avatar = crate::bot_avatars::encode(shape.id, color.id);
+                Bot {
+                    description: entry.description.clone(),
+                    model,
+                    workspace,
+                    cloud: Some(cloud),
+                    ..Bot::new(
+                        entry.name.clone(),
+                        avatar,
+                        crate::grok_bot::PROVIDER.to_string(),
+                        "full".to_string(),
+                    )
+                }
+            }
+        };
+        let saved = bot.clone();
+        self.save_bot(bot, cx);
+        self.sync_bot_chat_model(&saved, cx);
+        saved
+    }
+
+    /// Delete the local read-only Bot backed by Grok Bot entry `entry_id`, if any.
+    pub fn delete_grok_bot_by_entry(&mut self, entry_id: &str, cx: &mut Cx<Self>) -> Option<String> {
+        let bot_id = self
+            .s()
+            .store
+            .bots
+            .iter()
+            .find(|b| {
+                b.device.is_none()
+                    && b.is_grok_bot()
+                    && b.cloud_agent_id() == Some(entry_id)
+            })
+            .map(|b| b.id.clone())?;
+        self.delete_bot(&bot_id, cx);
+        Some(bot_id)
     }
 
     /// Add a bot, or replace the one with its id. Its chats follow: the

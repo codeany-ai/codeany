@@ -277,6 +277,15 @@ pub enum Action {
         workspace: Option<String>,
         device: Option<String>,
     },
+    SyncGrokBot {
+        entry: crate::grok_bot::PublicBotEntry,
+        workspace: Option<String>,
+        device: Option<String>,
+    },
+    DeleteGrokBot {
+        entry_id: String,
+        device: Option<String>,
+    },
     EditBotProfile {
         id: String,
         profile: BotProfile,
@@ -350,7 +359,8 @@ fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<Str
                 .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
                 .and_then(|w| w.device.clone())
                 .filter(mirrored),
-            Action::ImportCloudBots { device, workspace, .. } => device
+            Action::ImportCloudBots { device, workspace, .. }
+            | Action::SyncGrokBot { device, workspace, .. } => device
                 .clone()
                 .or_else(|| {
                     workspace
@@ -359,6 +369,7 @@ fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<Str
                         .and_then(|w| w.device.clone())
                 })
                 .filter(mirrored),
+            Action::DeleteGrokBot { device, .. } => device.clone().filter(mirrored),
             Action::EditBotProfile { id, .. } | Action::DeleteBot(id) | Action::BotChat(id) => {
                 s.store.bot(id).and_then(|b| b.device.clone()).filter(mirrored)
             }
@@ -483,6 +494,34 @@ async fn act_remote_bot(engine: rt::Model<Engine>, machine: String, action: Acti
             });
             json!(mirrored_bots)
         }
+        Action::SyncGrokBot { entry, workspace, .. } => {
+            let reply = crate::live::ask(
+                machine.clone(),
+                "bots.sync_grok_bot",
+                json!({ "entry": entry, "workspace": workspace }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            let bot: Bot = serde_json::from_value(reply["bot"].clone())
+                .context("remote device returned invalid Grok Bot")?;
+            let mut tagged = bot.clone();
+            tagged.device = Some(machine.clone());
+            engine.update(|e, cx| e.apply_remote_bot(machine.clone(), bot, cx));
+            json!(tagged)
+        }
+        Action::DeleteGrokBot { entry_id, .. } => {
+            let reply = crate::live::ask(
+                machine.clone(),
+                "bots.delete_grok_bot",
+                json!({ "entry_id": entry_id }),
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
+            if let Some(deleted_id) = reply["deleted_id"].as_str() {
+                engine.update(|e, cx| e.apply_remote_bot_deleted(&machine, deleted_id, cx));
+            }
+            Value::Null
+        }
         Action::SaveGroup { mut group, workspace } => {
             check_profile_id(&group.id)?;
             group.device = None;
@@ -588,6 +627,13 @@ fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result<Value> {
         Action::ImportCloudBots { base_url, agents, workspace, .. } => {
             let bots = e.import_fastclaw_agents(&base_url, &agents, workspace, cx);
             result = json!(bots);
+        }
+        Action::SyncGrokBot { entry, workspace, .. } => {
+            let bot = e.sync_grok_bot(&entry, workspace, cx);
+            result = json!(bot);
+        }
+        Action::DeleteGrokBot { entry_id, .. } => {
+            let _ = e.delete_grok_bot_by_entry(&entry_id, cx);
         }
         Action::EditBotProfile { id, profile } => {
             check_profile_id(&id)?;

@@ -405,6 +405,32 @@ impl Hub {
             });
         Self::report(result, cx)
     }
+
+    pub fn sync_grok_bot(
+        &mut self,
+        entry: crate::grok_bot::PublicBotEntry,
+        workspace: Option<String>,
+        device: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::bots::Bot> {
+        let result = self
+            .request(Action::SyncGrokBot { entry, workspace, device })
+            .and_then(|value| {
+                let bot: crate::bots::Bot =
+                    serde_json::from_value(value).context("CodeAny returned invalid Grok Bot")?;
+                if self.shared.borrow().store.bot(&bot.id).is_none() {
+                    let params = json!({"instance":self.instance,"since":self.revision,"deltas":true});
+                    let snapshot = crate::device_cli::desktop_call("snapshot", params)?;
+                    self.apply(serde_json::from_value(snapshot)?, cx);
+                }
+                Ok(bot)
+            });
+        Self::report(result, cx)
+    }
+
+    pub fn delete_grok_bot(&mut self, entry_id: String, device: Option<String>, cx: &mut Context<Self>) {
+        self.ask(Action::DeleteGrokBot { entry_id, device }, cx);
+    }
     pub fn save_group(
         &mut self,
         group: Group,

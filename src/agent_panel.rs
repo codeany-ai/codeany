@@ -170,7 +170,7 @@ fn private_chat_selection(
     enabled: &[String],
     preferred: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    if thread.agent == crate::fastclaw::PROVIDER {
+    if crate::bots::is_cloud_provider(&thread.agent) {
         return (Some(thread.agent.clone()), thread.model.clone(), None);
     }
     let agents = detected.unwrap_or_default();
@@ -181,7 +181,7 @@ fn private_chat_selection(
 }
 
 fn needs_private_agent_choice(thread: &Thread, offered: Option<&str>) -> bool {
-    if thread.agent == crate::fastclaw::PROVIDER {
+    if crate::bots::is_cloud_provider(&thread.agent) {
         return false;
     }
     thread.is_bot_chat() && !thread.agent.is_empty() && offered != Some(thread.agent.as_str())
@@ -217,6 +217,8 @@ pub enum AgentPanelEvent {
     OpenAgentSettings,
     /// Open Settings → Integrations → Cloud Agent.
     OpenCloudAgentSettings,
+    /// Open Settings → Integrations → Grok Bot.
+    OpenGrokBotSettings,
     /// Open Settings → Workspaces.
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.
@@ -2091,12 +2093,21 @@ impl AgentPanel {
             .as_ref()
             .is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty() || self.s().running.contains(&t.id));
         if let Some(bot) = self.active_bot().filter(|b| b.is_cloud()) {
-            let label = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
-                Some(model) => format!("FastClaw · {model}"),
-                None => crate::i18n::t("FastClaw Cloud Agent").to_string(),
+            let (agent, label) = if bot.is_grok_bot() {
+                let label = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Some(auth) => format!("Grok Bot · {auth}"),
+                    None => "Grok Bot".to_string(),
+                };
+                (crate::grok_bot::PROVIDER.to_string(), label)
+            } else {
+                let label = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Some(model) => format!("FastClaw · {model}"),
+                    None => crate::i18n::t("FastClaw Cloud Agent").to_string(),
+                };
+                (crate::fastclaw::PROVIDER.to_string(), label)
             };
             return BotModelState::Ready {
-                agent: crate::fastclaw::PROVIDER.to_string(),
+                agent,
                 label,
                 effort: None,
                 running,

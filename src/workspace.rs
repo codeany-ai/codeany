@@ -1253,6 +1253,13 @@ impl Workspace {
                 self.settings.update(cx, |settings, cx| settings.show_cloud_agents(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
+            AgentPanelEvent::OpenGrokBotSettings => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                self.settings.update(cx, |settings, cx| settings.show_grok_bots(cx));
+                self.open_settings(&OpenSettings, window, cx);
+            }
             AgentPanelEvent::OpenWorkspaceSettings => {
                 self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
                 self.open_settings(&OpenSettings, window, cx);
@@ -2821,15 +2828,23 @@ impl Workspace {
         let ellipsis = Self::bot_overview_label;
 
         if let Some(cloud) = bot.cloud.as_ref() {
+            let is_grok = cloud.provider == crate::grok_bot::PROVIDER;
             let bot_row = custom_row(
                 "overview-bot",
                 crate::bots::avatar(&bot.avatar, &bot.id, px(18.), cx).into_any_element(),
                 ellipsis(bot.name.clone()),
                 None,
             );
-            let runtime_label = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
-                Some(model) => format!("FastClaw · {model}"),
-                None => t("FastClaw Cloud Agent").to_string(),
+            let runtime_label = if is_grok {
+                match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Some(auth) => format!("Grok Bot · {auth}"),
+                    None => "Grok Bot".to_string(),
+                }
+            } else {
+                match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Some(model) => format!("FastClaw · {model}"),
+                    None => t("FastClaw Cloud Agent").to_string(),
+                }
             };
             let runtime_row = custom_row(
                 "overview-bot-model",
@@ -2841,6 +2856,11 @@ impl Workspace {
                 ellipsis(runtime_label),
                 None,
             );
+            let readonly_label = if is_grok {
+                t("Managed via Webhook · Read-only")
+            } else {
+                t("Managed on FastClaw · Read-only")
+            };
             let readonly_row = custom_row(
                 "overview-bot-readonly",
                 Icon::new(IconName::Lock)
@@ -2853,7 +2873,7 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_color(theme.muted_foreground)
-                    .child(t("Managed on FastClaw · Read-only"))
+                    .child(readonly_label)
                     .into_any_element(),
                 None,
             );
