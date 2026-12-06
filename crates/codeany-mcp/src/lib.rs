@@ -186,7 +186,15 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
     match method {
         "initialize" => {
             let tz = codeany_core::tasks::local_timezone();
-            let (name, instructions) = if opts.tasks_only && opts.with_peers {
+            let automation_only = opts.domains.as_ref().is_some_and(|d| {
+                !d.is_empty() && d.iter().all(|item| matches!(item.as_str(), "browser" | "computer"))
+            });
+            let (name, instructions) = if automation_only {
+                (
+                    "codeany-automation",
+                    "CodeAny built-in Browser Use and macOS Computer Use tools. Go straight to the action without status/permissions checks, prefer `action: \"steps\"` to batch sequential interactions in one call, and set `screenshot: false` when the accessibility tree already contains all needed information.".to_string(),
+                )
+            } else if opts.tasks_only && opts.with_peers {
                 (
                     "codeany-tasks",
                     format!(
@@ -451,7 +459,8 @@ fn peer_tools() -> Vec<Value> {
                     },
                     "description": { "type": "string", "description": "One-line summary of the group." },
                     "rules": { "type": "string", "description": "Optional group collaboration rules." },
-                    "lead": { "type": "string", "description": "Optional lead bot name or id (defaults to the first bot)." }
+                    "lead": { "type": "string", "description": "Optional lead bot name or id (defaults to the first bot)." },
+                    "folder": { "type": "string", "description": "Optional existing project or local folder path for the group's shared working directory." }
                 }
             },
         }),
@@ -481,7 +490,7 @@ fn peer_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_group",
-            "description": "Update a group chat's name, description, rules, or designated lead bot. Omit `group` to target the current group chat.",
+            "description": "Update a group chat's name, description, rules, working folder, or designated lead bot. Omit `group` to target the current group chat.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -489,7 +498,8 @@ fn peer_tools() -> Vec<Value> {
                     "name": { "type": "string", "description": "New group name." },
                     "description": { "type": "string", "description": "New group description." },
                     "rules": { "type": "string", "description": "New group rules." },
-                    "lead": { "type": "string", "description": "New lead bot name or id (must be a member of the group)." }
+                    "lead": { "type": "string", "description": "New lead bot name or id (must be a member of the group)." },
+                    "folder": { "type": "string", "description": "New shared working folder path (pass empty string to reset to the group's own folder)." }
                 }
             },
         }),
@@ -803,6 +813,7 @@ fn browser_tools() -> Vec<Value> {
                     "description": "Browser operation to perform. Use 'steps' to batch multiple actions (e.g. open + wait + click/type + read) in a single call."
                 },
                 "device": device,
+                "session": { "type": "string", "description": "Optional automation session id (e.g. 'thread:<id>')." },
                 "mode": { "type": "string", "enum": ["auto", "user", "headless"], "description": "Default 'auto' (user extension if connected, else headless Chromium)." },
                 "tab_id": { "type": "integer", "description": "Target tab id from tabs/open (optional; defaults to the active/latest tab in the session)." },
                 "url": { "type": "string", "description": "URL for open/navigate, or origin for allow_site/revoke_site." },
@@ -842,6 +853,7 @@ fn computer_tools() -> Vec<Value> {
                     "description": "Computer Use operation to perform."
                 },
                 "device": device,
+                "session": { "type": "string", "description": "Optional automation session id (e.g. 'thread:<id>')." },
                 "request": { "type": "boolean", "description": "For permissions: prompt macOS Accessibility / Screen Recording dialog." },
                 "app": { "type": "string", "description": "Target app name or bundle_id (from apps)." },
                 "window": { "description": "Optional window id or title." },
@@ -1267,9 +1279,12 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
         }
         "codeany_browser" if opts.includes_domain("browser") => {
             let action = req_str("action")?;
-            let session = opts
-                .thread
-                .map(|t| format!("thread:{t}"))
+            let session = args["session"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| opts.thread.map(|t| format!("thread:{t}")))
                 .unwrap_or_else(|| "mcp".to_string());
             let mode = args["mode"].as_str();
             let reply = match action {
@@ -1289,6 +1304,7 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
                     p.remove("action");
                     p.remove("device");
                     p.remove("mode");
+                    p.remove("session");
                     browser_cli::call_action(device, other, Value::Object(p), mode, Some(&session), true)?
                 }
             };
@@ -1296,9 +1312,12 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
         }
         "codeany_computer" if opts.includes_domain("computer") => {
             let action = req_str("action")?;
-            let session = opts
-                .thread
-                .map(|t| format!("thread:{t}"))
+            let session = args["session"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| opts.thread.map(|t| format!("thread:{t}")))
                 .unwrap_or_else(|| "mcp".to_string());
             let reply = match action {
                 "permissions" => computer_cli::permissions(device, args["request"].as_bool().unwrap_or(false))?,
@@ -1313,6 +1332,7 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
                     let mut p = args.as_object().cloned().unwrap_or_default();
                     p.remove("action");
                     p.remove("device");
+                    p.remove("session");
                     if let Some(ax) = p.remove("ax_action") {
                         p.insert("action".into(), ax);
                     }
@@ -1691,5 +1711,26 @@ mod tests {
         let names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"codeany_browser"));
         assert!(names.contains(&"codeany_computer"));
+    }
+
+    #[test]
+    fn automation_only_domains_expose_minimal_surface_with_session_param() {
+        let args: Vec<String> = ["--domains", "browser,computer"].into_iter().map(str::to_string).collect();
+        let opts = parse_options(&args);
+        let init = answer("initialize", &json!({}), &opts).unwrap();
+        assert_eq!(init["serverInfo"]["name"], "codeany-automation");
+        assert!(init["instructions"].as_str().unwrap().contains("steps"));
+
+        let list = answer("tools/list", &json!({}), &opts).unwrap();
+        let tools = list["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["codeany_browser", "codeany_computer"]);
+        for tool in tools {
+            assert!(
+                tool["inputSchema"]["properties"].get("session").is_some(),
+                "missing session param on {}",
+                tool["name"]
+            );
+        }
     }
 }

@@ -23,6 +23,7 @@ const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_AGENT_PAGES: usize = 20;
 const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_DOWNLOAD_FILE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
 
 /// Persisted in CodeAny's `integrations` SQLite table under `provider = "fastclaw"`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -129,6 +130,101 @@ pub struct ProducedFile {
     pub url: String,
     #[serde(default)]
     pub data_url: String,
+}
+
+impl ProducedFile {
+    /// Whether this produced file is a displayable image, inferred from its
+    /// MIME type, `data_url`, or filename extension.
+    pub fn is_image(&self) -> bool {
+        let ct = self.content_type.trim().to_ascii_lowercase();
+        if ct.starts_with("image/") && !ct.contains("svg") {
+            return true;
+        }
+        let du = self.data_url.trim().to_ascii_lowercase();
+        if du.starts_with("data:image/") && !du.starts_with("data:image/svg") {
+            return true;
+        }
+        (!self.name.is_empty() && crate::threads::is_image_path(Path::new(&self.name)))
+            || (!self.path.is_empty() && crate::threads::is_image_path(Path::new(&self.path)))
+    }
+
+    /// Decode an inline `data:...;base64,...` payload on this produced file.
+    pub fn decode_data_url(&self) -> Option<Vec<u8>> {
+        decode_data_url(&self.data_url).map(|(_, bytes)| bytes)
+    }
+
+    /// Infer a raster image extension from content_type, data_url, or magic bytes.
+    pub fn inferred_image_ext(&self, bytes: &[u8]) -> Option<&'static str> {
+        image_ext_for_mime(&self.content_type)
+            .or_else(|| {
+                decode_data_url_mime(&self.data_url).and_then(image_ext_for_mime)
+            })
+            .or_else(|| image_ext_from_bytes(bytes))
+    }
+
+    /// Candidate Markdown link/image target strings that a cloud agent might
+    /// write when referring to this produced file.
+    pub fn ref_candidates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |s: String| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+
+        if !self.url.trim().is_empty() {
+            let u = self.url.trim();
+            push(u.to_string());
+            if let Ok(parsed) = Url::parse(u) {
+                push(parsed.path().to_string());
+                if let Some(q) = parsed.query() {
+                    push(format!("{}?{q}", parsed.path()));
+                }
+            }
+        }
+        if !self.data_url.trim().is_empty() {
+            push(self.data_url.trim().to_string());
+        }
+
+        let raw_path = self.path.trim();
+        let cleaned = raw_path
+            .strip_prefix("sandbox:")
+            .unwrap_or(raw_path)
+            .strip_prefix("file://")
+            .unwrap_or(raw_path)
+            .trim_start_matches("./")
+            .trim_start_matches('/');
+        let rel = cleaned.strip_prefix("workspace/").unwrap_or(cleaned);
+        let name = self.name.trim();
+        let rel = if rel.is_empty() { name } else { rel };
+
+        if !raw_path.is_empty() {
+            push(raw_path.to_string());
+        }
+        if !rel.is_empty() {
+            push(rel.to_string());
+            push(format!("./{rel}"));
+            push(format!("/{rel}"));
+            push(format!("/workspace/{rel}"));
+            push(format!("workspace/{rel}"));
+            push(format!("./workspace/{rel}"));
+            push(format!("file:///workspace/{rel}"));
+            push(format!("sandbox:/workspace/{rel}"));
+            push(format!("sandbox:/{rel}"));
+            push(format!("sandbox:{rel}"));
+        }
+        if !name.is_empty() && name != rel {
+            push(name.to_string());
+            push(format!("./{name}"));
+            push(format!("/{name}"));
+            push(format!("/workspace/{name}"));
+            push(format!("file:///workspace/{name}"));
+            push(format!("sandbox:/workspace/{name}"));
+            push(format!("sandbox:{name}"));
+        }
+        out
+    }
 }
 
 /// Incremental events emitted while streaming a FastClaw chat completion.
@@ -558,35 +654,99 @@ impl Client {
         Ok(outcome)
     }
 
-    /// Download a produced file URL returned by FastClaw, enforcing same-origin
-    /// before attaching the Bearer token.
+    /// Whether a Markdown image URL points to this FastClaw server (same origin
+    /// or a FastClaw API path) and should be fetched with FastClaw credentials.
+    pub fn is_fastclaw_asset_url(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.starts_with("/v1/") || trimmed.starts_with("/api/") {
+            return true;
+        }
+        let Ok(base) = Url::parse(&self.base_url) else {
+            return false;
+        };
+        let Ok(target) = Url::parse(trimmed) else {
+            return false;
+        };
+        target.origin() == base.origin()
+    }
+
+    /// Download a produced file URL returned by FastClaw.
+    ///
+    /// Attaches the Bearer token ONLY for same-origin requests, follows up to
+    /// `MAX_DOWNLOAD_REDIRECTS` redirects without leaking credentials across
+    /// origins, and allows signed HTTPS cross-origin downloads (e.g. CDN/R2).
     pub async fn download_file(&self, file_url: &str) -> Result<Vec<u8>> {
         let base = Url::parse(&self.base_url).context("invalid base URL")?;
-        let target = if file_url.starts_with('/') {
-            base.join(file_url).context("invalid relative file URL")?
+        let base_local = is_local_or_private_host(&base);
+        let trimmed = file_url.trim();
+        if trimmed.is_empty() {
+            bail!("empty file URL");
+        }
+        let mut current = if trimmed.starts_with('/') {
+            base.join(trimmed).context("invalid relative file URL")?
+        } else if trimmed.contains("://") {
+            Url::parse(trimmed).context("invalid file URL")?
         } else {
-            Url::parse(file_url).context("invalid file URL")?
+            let mut base_dir = base.clone();
+            if !base_dir.path().ends_with('/') {
+                let p = format!("{}/", base_dir.path());
+                base_dir.set_path(&p);
+            }
+            base_dir.join(trimmed).context("invalid relative file URL")?
         };
-        if target.origin() != base.origin() {
-            bail!("refusing to send FastClaw credentials to a different origin");
+
+        for hop in 0..=MAX_DOWNLOAD_REDIRECTS {
+            let same_origin = current.origin() == base.origin();
+            if !same_origin {
+                if current.scheme() != "https" {
+                    bail!("refusing insecure cross-origin file download");
+                }
+                if !base_local && is_local_or_private_host(&current) {
+                    bail!("refusing cross-origin download from local or private host");
+                }
+            }
+            let mut req = self.http.get(current.clone());
+            if same_origin {
+                req = req.bearer_auth(&self.api_key);
+            }
+            let resp = req
+                .send()
+                .await
+                .context("could not download file from FastClaw")?;
+            let status = resp.status();
+            if status.is_redirection() {
+                if hop == MAX_DOWNLOAD_REDIRECTS {
+                    bail!("too many redirects downloading file from FastClaw");
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("redirect missing Location header"))?;
+                current = current.join(loc).context("invalid redirect URL")?;
+                continue;
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(parse_api_error(status.as_u16(), &body));
+            }
+            if let Some(len) = resp.content_length()
+                && len as usize > MAX_DOWNLOAD_FILE_BYTES
+            {
+                bail!("produced file exceeds size limit");
+            }
+            let bytes = resp.bytes().await.context("could not read file bytes")?;
+            if bytes.len() > MAX_DOWNLOAD_FILE_BYTES {
+                bail!("produced file exceeds size limit");
+            }
+            return Ok(bytes.to_vec());
         }
-        let resp = self
-            .http
-            .get(target)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .context("could not download file from FastClaw")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(parse_api_error(status.as_u16(), &body));
-        }
-        let bytes = resp.bytes().await.context("could not read file bytes")?;
-        if bytes.len() > MAX_DOWNLOAD_FILE_BYTES {
-            bail!("produced file exceeds size limit");
-        }
-        Ok(bytes.to_vec())
+        bail!("could not download file from FastClaw")
     }
 }
 
@@ -641,8 +801,11 @@ where
     {
         on_event(StreamEvent::TextDelta(content.to_string()));
     }
-    if let Some(files) = parse_files_field(val.get("files")) {
-        outcome.files = files.clone();
+    if let Some(files) = parse_files_field(
+        val.get("files")
+            .or_else(|| val["choices"].get(0).and_then(|c| c.get("message")).and_then(|m| m.get("files"))),
+    ) {
+        merge_produced_files(&mut outcome.files, &files);
         on_event(StreamEvent::Files(files));
     }
     Ok(outcome)
@@ -709,7 +872,7 @@ where
             "running" | "started" | "in_progress" => {
                 on_event(StreamEvent::ToolStart { id, name });
             }
-            "done" | "completed" => {
+            "done" | "completed" | "finished" | "success" | "succeeded" => {
                 on_event(StreamEvent::ToolEnd { id, ok: true });
             }
             "error" | "failed" => {
@@ -733,8 +896,12 @@ where
         }
     }
 
-    if let Some(files) = parse_files_field(val.get("files")) {
-        outcome.files = files.clone();
+    let files_val = val
+        .get("files")
+        .or_else(|| val["choices"].get(0).and_then(|c| c.get("delta")).and_then(|d| d.get("files")))
+        .or_else(|| val["choices"].get(0).and_then(|c| c.get("message")).and_then(|m| m.get("files")));
+    if let Some(files) = parse_files_field(files_val) {
+        merge_produced_files(&mut outcome.files, &files);
         on_event(StreamEvent::Files(files));
     }
 
@@ -751,6 +918,391 @@ fn parse_files_field(val: Option<&Value>) -> Option<Vec<ProducedFile>> {
         .filter_map(|v| serde_json::from_value::<ProducedFile>(v.clone()).ok())
         .collect();
     (!files.is_empty()).then_some(files)
+}
+
+fn merge_produced_files(dst: &mut Vec<ProducedFile>, incoming: &[ProducedFile]) {
+    for file in incoming {
+        let existing = dst.iter_mut().find(|prev| {
+            (!file.path.is_empty() && prev.path == file.path)
+                || (!file.url.is_empty() && prev.url == file.url)
+                || (file.path.is_empty() && prev.path.is_empty() && !file.name.is_empty() && prev.name == file.name)
+        });
+        if let Some(prev) = existing {
+            if prev.name.is_empty() && !file.name.is_empty() {
+                prev.name = file.name.clone();
+            }
+            if prev.path.is_empty() && !file.path.is_empty() {
+                prev.path = file.path.clone();
+            }
+            if prev.size == 0 && file.size > 0 {
+                prev.size = file.size;
+            }
+            if prev.content_type.is_empty() && !file.content_type.is_empty() {
+                prev.content_type = file.content_type.clone();
+            }
+            if prev.url.is_empty() && !file.url.is_empty() {
+                prev.url = file.url.clone();
+            }
+            if prev.data_url.is_empty() && !file.data_url.is_empty() {
+                prev.data_url = file.data_url.clone();
+            }
+        } else {
+            dst.push(file.clone());
+        }
+    }
+}
+
+fn decode_data_url_mime(raw: &str) -> Option<&str> {
+    let rest = raw.trim().strip_prefix("data:")?;
+    let (meta, _) = rest.split_once(',')?;
+    let mime = meta.split(';').next()?.trim();
+    (!mime.is_empty()).then_some(mime)
+}
+
+/// Decode a `data:<mime>;base64,<payload>` URL into `(mime, bytes)`.
+pub fn decode_data_url(raw: &str) -> Option<(String, Vec<u8>)> {
+    let rest = raw.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let mime = parts.next()?.trim().to_ascii_lowercase();
+    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    if mime.is_empty() || !is_base64 {
+        return None;
+    }
+    let clean: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() > (MAX_DOWNLOAD_FILE_BYTES / 3 + 2) * 4 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(clean.as_bytes()).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_DOWNLOAD_FILE_BYTES {
+        return None;
+    }
+    Some((mime, bytes))
+}
+
+pub fn image_ext_for_mime(mime: &str) -> Option<&'static str> {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+pub fn image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::WebP => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Format a filesystem path as a CommonMark link/image destination.
+pub fn format_markdown_dest(dest: &Path) -> String {
+    let s = dest.to_string_lossy();
+    if s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>')) {
+        format!("<{s}>")
+    } else {
+        s.into_owned()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MarkdownLinkTarget {
+    is_image: bool,
+    /// Byte range of the raw destination token inside `](...)` (including `<...>` if present).
+    dest_range: std::ops::Range<usize>,
+    /// Unwrapped destination URL/path string.
+    url: String,
+}
+
+/// Scan Markdown text for `[...](dest)` and `![...](dest)` destinations while
+/// skipping fenced code blocks and inline code spans.
+fn scan_markdown_targets(text: &str) -> Vec<MarkdownLinkTarget> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut out = Vec::new();
+
+    while i < len {
+        if line_start {
+            let mut j = i;
+            let mut indent = 0;
+            while j < len && bytes[j] == b' ' && indent < 3 {
+                j += 1;
+                indent += 1;
+            }
+            if j < len && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut count = 0;
+                while j + count < len && bytes[j + count] == ch {
+                    count += 1;
+                }
+                if count >= 3 {
+                    let line_end = text[j + count..].find('\n').map_or(len, |off| j + count + off + 1);
+                    if let Some((fch, flen)) = fence {
+                        if fch == ch && count >= flen && text[j + count..line_end].trim().is_empty() {
+                            fence = None;
+                        }
+                    } else {
+                        fence = Some((ch, count));
+                    }
+                    i = line_end;
+                    line_start = true;
+                    continue;
+                }
+            }
+            if fence.is_some() {
+                i = text[i..].find('\n').map_or(len, |off| i + off + 1);
+                line_start = true;
+                continue;
+            }
+        }
+
+        let b = bytes[i];
+        if b == b'\n' {
+            i += 1;
+            line_start = true;
+            continue;
+        }
+        line_start = false;
+
+        if b == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+
+        // Skip inline code spans (`...`).
+        if b == b'`' {
+            let mut ticks = 0;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let mut k = i + ticks;
+            let mut found = None;
+            while k < len {
+                if bytes[k] == b'`' {
+                    let mut close = 0;
+                    while k + close < len && bytes[k + close] == b'`' {
+                        close += 1;
+                    }
+                    if close == ticks {
+                        found = Some(k + close);
+                        break;
+                    }
+                    k += close;
+                } else {
+                    k += 1;
+                }
+            }
+            i = found.unwrap_or(i + ticks);
+            continue;
+        }
+
+        if (b == b'!' && i + 1 < len && bytes[i + 1] == b'[') || b == b'[' {
+            let is_image = b == b'!';
+            let bracket_start = if is_image { i + 1 } else { i };
+            let mut k = bracket_start + 1;
+            let mut depth = 1usize;
+            while k < len && depth > 0 {
+                match bytes[k] {
+                    b'\\' if k + 1 < len => k += 2,
+                    b'[' => {
+                        depth += 1;
+                        k += 1;
+                    }
+                    b']' => {
+                        depth -= 1;
+                        k += 1;
+                    }
+                    _ => k += 1,
+                }
+            }
+            if depth == 0 && k < len && bytes[k] == b'(' {
+                let mut d = k + 1;
+                while d < len && bytes[d].is_ascii_whitespace() {
+                    d += 1;
+                }
+                if d < len && bytes[d] == b'<' {
+                    let start = d;
+                    d += 1;
+                    while d < len && bytes[d] != b'>' && bytes[d] != b'\n' {
+                        if bytes[d] == b'\\' && d + 1 < len {
+                            d += 2;
+                        } else {
+                            d += 1;
+                        }
+                    }
+                    if d < len && bytes[d] == b'>' {
+                        let url = text[start + 1..d].trim().to_string();
+                        let end = d + 1;
+                        let mut close = end;
+                        while close < len && bytes[close] != b')' && bytes[close] != b'\n' {
+                            close += 1;
+                        }
+                        if close < len && bytes[close] == b')' {
+                            out.push(MarkdownLinkTarget {
+                                is_image,
+                                dest_range: start..end,
+                                url,
+                            });
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                } else if d < len && bytes[d] != b')' {
+                    let start = d;
+                    let mut paren_depth = 0usize;
+                    while d < len {
+                        match bytes[d] {
+                            b'\\' if d + 1 < len => d += 2,
+                            b'(' => {
+                                paren_depth += 1;
+                                d += 1;
+                            }
+                            b')' => {
+                                if paren_depth == 0 {
+                                    break;
+                                }
+                                paren_depth -= 1;
+                                d += 1;
+                            }
+                            c if c.is_ascii_whitespace() => break,
+                            _ => d += 1,
+                        }
+                    }
+                    let end = d;
+                    let mut close = end;
+                    let mut quote: Option<u8> = None;
+                    while close < len {
+                        let c = bytes[close];
+                        if let Some(q) = quote {
+                            if c == b'\\' && close + 1 < len {
+                                close += 2;
+                                continue;
+                            }
+                            if c == q {
+                                quote = None;
+                            }
+                            close += 1;
+                        } else if c == b'"' || c == b'\'' {
+                            quote = Some(c);
+                            close += 1;
+                        } else if c == b')' {
+                            break;
+                        } else if c == b'\n' {
+                            break;
+                        } else {
+                            close += 1;
+                        }
+                    }
+                    if close < len && bytes[close] == b')' && end > start {
+                        out.push(MarkdownLinkTarget {
+                            is_image,
+                            dest_range: start..end,
+                            url: text[start..end].to_string(),
+                        });
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract unique Markdown image destination URLs (`![...](url)`) from `text`.
+pub fn extract_markdown_image_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for target in scan_markdown_targets(text) {
+        if target.is_image && !target.url.is_empty() && !urls.iter().any(|u| u == &target.url) {
+            urls.push(target.url);
+        }
+    }
+    urls
+}
+
+fn percent_decode_simple(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn target_matches_candidates(raw_url: &str, candidates: &[String]) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if candidates.iter().any(|c| c == trimmed) {
+        return true;
+    }
+    let decoded = percent_decode_simple(trimmed);
+    if decoded != trimmed && candidates.iter().any(|c| c == &decoded) {
+        return true;
+    }
+    let stripped = decoded.split(['?', '#']).next().unwrap_or("").trim();
+    if !stripped.is_empty() && stripped != decoded && candidates.iter().any(|c| c == stripped) {
+        return true;
+    }
+    false
+}
+
+/// Rewrite Markdown image/link targets matching any of `candidates` to `dest`,
+/// without touching inline code spans or fenced code blocks.
+pub fn rewrite_markdown_file_refs(text: &str, candidates: &[String], dest: &Path) -> (String, bool) {
+    if candidates.is_empty() || !text.contains("](") {
+        return (text.to_string(), false);
+    }
+    let targets = scan_markdown_targets(text);
+    let formatted = format_markdown_dest(dest);
+    let mut out = text.to_string();
+    let mut replaced = false;
+    for target in targets.into_iter().rev() {
+        if target_matches_candidates(&target.url, candidates) {
+            out.replace_range(target.dest_range, &formatted);
+            replaced = true;
+        }
+    }
+    (out, replaced)
+}
+
+/// Rewrite any Markdown image/link destination equal to `raw_url` to `dest`.
+pub fn rewrite_markdown_exact_url(text: &str, raw_url: &str, dest: &Path) -> (String, bool) {
+    if raw_url.is_empty() || !text.contains("](") {
+        return (text.to_string(), false);
+    }
+    let targets = scan_markdown_targets(text);
+    let formatted = format_markdown_dest(dest);
+    let mut out = text.to_string();
+    let mut replaced = false;
+    for target in targets.into_iter().rev() {
+        if target.url.trim() == raw_url.trim() {
+            out.replace_range(target.dest_range, &formatted);
+            replaced = true;
+        }
+    }
+    (out, replaced)
 }
 
 fn encode_image_data_url(path: &Path) -> Option<String> {
@@ -1024,6 +1576,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, "Hi there");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn merges_multiple_sse_files_chunks_and_supports_delta_files() {
+        let mut outcome = StreamOutcome::default();
+        let mut events = Vec::new();
+        let lines = [
+            r#"data: {"choices":[{"delta":{"files":[{"name":"a.png","path":"a.png","content_type":"image/png","url":"/v1/files/a.png"}]}}]}"#,
+            r#"data: {"choices":[{"delta":{}}],"files":[{"name":"b.jpg","path":"sub/b.jpg","content_type":"image/jpeg","url":"/v1/files/b.jpg"}]}"#,
+            "data: [DONE]",
+        ];
+        for line in lines {
+            let _ = process_sse_line(line, &mut outcome, &mut |ev| events.push(ev)).unwrap();
+        }
+        assert_eq!(outcome.files.len(), 2);
+        assert_eq!(outcome.files[0].name, "a.png");
+        assert_eq!(outcome.files[1].path, "sub/b.jpg");
+    }
+
+    #[test]
+    fn decodes_data_urls_and_rewrites_markdown_refs_without_touching_inline_code() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfake");
+        let data_url = format!("data:image/png;base64,{png_b64}");
+        let (mime, bytes) = decode_data_url(&data_url).unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+
+        let file = ProducedFile {
+            name: "idoubi.png".into(),
+            path: "idoubi.png".into(),
+            size: 123,
+            content_type: "image/png".into(),
+            url: "https://cloud.fastclaw.ai/v1/files/idoubi.png".into(),
+            data_url: String::new(),
+        };
+        assert!(file.is_image());
+
+        let md = "搞定 👇\n\n![idoubi.ai 截图](idoubi.png)\n\n已存到工作区 `idoubi.png`（约 670 KB）。\n```md\n![code](idoubi.png)\n```";
+        let dest = Path::new("/tmp/threads/42/files/1_0_idoubi.png");
+        let (rewritten, replaced) = rewrite_markdown_file_refs(md, &file.ref_candidates(), dest);
+        assert!(replaced);
+        assert!(rewritten.contains("![idoubi.ai 截图](/tmp/threads/42/files/1_0_idoubi.png)"));
+        assert!(rewritten.contains("`idoubi.png`"));
+        assert!(rewritten.contains("```md\n![code](idoubi.png)\n```"));
+
+        let extracted = extract_markdown_image_urls(&format!(
+            "Look: ![inline]({data_url}) and `![skip](data:image/png;base64,AAA=)`"
+        ));
+        assert_eq!(extracted, vec![data_url]);
+    }
+
+    #[tokio::test]
+    async fn download_file_follows_same_origin_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /v1/files/1 "));
+            let resp = "HTTP/1.1 302 Found\r\nLocation: /v1/raw/1.png\r\nContent-Length: 0\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /v1/raw/1.png "));
+            let payload = b"PNGDATA";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(payload).await.unwrap();
+        });
+
+        let client = Client::new(format!("http://{addr}"), "fc_test_key_12345".into()).unwrap();
+        let bytes = client.download_file("/v1/files/1").await.unwrap();
+        assert_eq!(bytes, b"PNGDATA");
         server.await.unwrap();
     }
 }

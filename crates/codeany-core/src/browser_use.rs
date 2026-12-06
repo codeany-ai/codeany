@@ -442,7 +442,8 @@ async fn call_headless(tool: &str, args: Value) -> Result<Value> {
                 );
                 id
             };
-            cdp_navigate(&cdp_url, &url).await?;
+            let ua_override = browser_host::user_agent_override(port).await;
+            cdp_navigate(&cdp_url, &url, ua_override).await?;
             let snap = cdp_snapshot(&cdp_url, tab_id, args["screenshot"].as_bool().unwrap_or(false)).await?;
             update_tab_meta(tab_id, &snap).await;
             Ok(snap)
@@ -450,7 +451,8 @@ async fn call_headless(tool: &str, args: Value) -> Result<Value> {
         "browser_navigate" => {
             let (tab_id, cdp_url) = get_tab(&args).await?;
             let url = validate_headless_url(args["url"].as_str().unwrap_or(""))?;
-            cdp_navigate(&cdp_url, &url).await?;
+            let ua_override = browser_host::user_agent_override(port).await;
+            cdp_navigate(&cdp_url, &url, ua_override).await?;
             let snap = cdp_snapshot(&cdp_url, tab_id, args["screenshot"].as_bool().unwrap_or(false)).await?;
             update_tab_meta(tab_id, &snap).await;
             Ok(snap)
@@ -671,6 +673,38 @@ async fn update_tab_meta(tab_id: u64, snap: &Value) {
 
 // ---- Low-level CDP helpers -------------------------------------------------
 
+async fn cdp_send_wait(
+    tx: &mut futures::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        Message,
+    >,
+    rx: &mut futures::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    >,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+    tx.send(Message::Text(payload.into())).await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(Ok(msg)) = rx.next().await {
+            if let Message::Text(text) = msg
+                && let Ok(val) = serde_json::from_str::<Value>(&text)
+                && val["id"].as_u64() == Some(id)
+            {
+                if let Some(err) = val.get("error") {
+                    bail!("CDP {method} error: {}", err["message"].as_str().unwrap_or(&err.to_string()));
+                }
+                return Ok(val["result"].clone());
+            }
+        }
+        bail!("CDP connection closed while waiting for {method}");
+    })
+    .await
+    .with_context(|| format!("timed out waiting for CDP {method}"))?
+}
+
 async fn cdp_command(cdp_url: &str, commands: &[(&str, Value)]) -> Result<Vec<Value>> {
     let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(cdp_url))
         .await
@@ -678,51 +712,51 @@ async fn cdp_command(cdp_url: &str, commands: &[(&str, Value)]) -> Result<Vec<Va
     let (mut tx, mut rx) = ws.split();
     let mut results = Vec::with_capacity(commands.len());
     for (idx, (method, params)) in commands.iter().enumerate() {
-        let id = (idx + 1) as u64;
-        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        tx.send(Message::Text(payload.into())).await?;
-        let reply = tokio::time::timeout(Duration::from_secs(20), async {
-            while let Some(Ok(msg)) = rx.next().await {
-                if let Message::Text(text) = msg
-                    && let Ok(val) = serde_json::from_str::<Value>(&text)
-                    && val["id"].as_u64() == Some(id)
-                {
-                    if let Some(err) = val.get("error") {
-                        bail!("CDP {method} error: {}", err["message"].as_str().unwrap_or(&err.to_string()));
-                    }
-                    return Ok(val["result"].clone());
-                }
-            }
-            bail!("CDP connection closed while waiting for {method}");
-        })
-        .await
-        .with_context(|| format!("timed out waiting for CDP {method}"))??;
+        let reply = cdp_send_wait(&mut tx, &mut rx, (idx + 1) as u64, method, params.clone()).await?;
         results.push(reply);
     }
     let _ = tx.close().await;
     Ok(results)
 }
 
-async fn cdp_navigate(cdp_url: &str, url: &str) -> Result<()> {
-    cdp_command(
-        cdp_url,
-        &[
-            ("Page.enable", json!({})),
-            ("Page.navigate", json!({ "url": url })),
-        ],
-    )
-    .await?;
-    // Poll `document.readyState` briefly until interactive/complete (up to 8s).
+async fn cdp_navigate(cdp_url: &str, url: &str, ua_override: Option<Value>) -> Result<()> {
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(cdp_url))
+        .await
+        .context("timed out connecting to Chromium CDP")??;
+    let (mut tx, mut rx) = ws.split();
+    let mut id = 1u64;
+    if let Some(params) = ua_override {
+        let _ = cdp_send_wait(&mut tx, &mut rx, id, "Emulation.setUserAgentOverride", params).await;
+        id += 1;
+    }
+    cdp_send_wait(&mut tx, &mut rx, id, "Page.enable", json!({})).await?;
+    id += 1;
+    cdp_send_wait(&mut tx, &mut rx, id, "Page.navigate", json!({ "url": url })).await?;
+    id += 1;
+    // Keep this CDP session open while polling `document.readyState` so the UA
+    // override remains active throughout the initial page load and subresources.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let state = cdp_eval(cdp_url, "document.readyState").await.unwrap_or(Value::Null);
-        if matches!(state.as_str(), Some("interactive" | "complete"))
+        let eval = cdp_send_wait(
+            &mut tx,
+            &mut rx,
+            id,
+            "Runtime.evaluate",
+            json!({ "expression": "document.readyState", "returnByValue": true }),
+        )
+        .await;
+        id += 1;
+        let state = eval
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(str::to_string));
+        if matches!(state.as_deref(), Some("interactive" | "complete"))
             || tokio::time::Instant::now() >= deadline
         {
             break;
         }
     }
+    let _ = tx.close().await;
     Ok(())
 }
 

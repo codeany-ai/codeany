@@ -1,5 +1,7 @@
 //! Peer messaging, bot management, and group chat operations shared by CLI and MCP.
 
+use std::path::PathBuf;
+
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
@@ -437,6 +439,7 @@ pub fn list_groups_tool(device: Option<&str>) -> Result<String> {
                 "name": g.name,
                 "description": g.description,
                 "rules": g.rules,
+                "folder": g.folder,
                 "lead_bot": g.lead_bot,
                 "lead_name": lead_name,
                 "members": members,
@@ -474,7 +477,12 @@ pub fn create_group_tool(device: Option<&str>, args: &Value) -> Result<String> {
         ));
     }
 
-    let mut group = codeany_core::bots::Group::new(name.to_string(), bot_ids, None);
+    let folder = args["folder"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut group = codeany_core::bots::Group::new(name.to_string(), bot_ids, folder);
     if let Some(desc) = args["description"].as_str() {
         group.description = desc.trim().to_string();
     }
@@ -572,6 +580,14 @@ pub fn update_group_tool(
     }
     if let Some(rules) = args["rules"].as_str() {
         group.rules = rules.trim().to_string();
+    }
+    if let Some(raw_folder) = args.get("folder") {
+        if raw_folder.is_null() {
+            group.folder = None;
+        } else if let Some(s) = raw_folder.as_str() {
+            let trimmed = s.trim();
+            group.folder = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+        }
     }
     if let Some(lead_q) = args["lead"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         let lead_bot = find_bot_ref(&bots, lead_q).ok_or_else(|| anyhow!("lead bot not found: {lead_q}"))?;

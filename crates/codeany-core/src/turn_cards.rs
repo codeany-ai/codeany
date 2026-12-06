@@ -41,7 +41,29 @@ pub enum AutomationSetupCard {
 }
 
 fn bare_tool_name(title: &str) -> &str {
-    title.rsplit("__").next().unwrap_or(title).trim()
+    let tail = title
+        .trim()
+        .rsplit("__")
+        .next()
+        .unwrap_or(title)
+        .rsplit(':')
+        .next()
+        .unwrap_or(title)
+        .rsplit('/')
+        .next()
+        .unwrap_or(title)
+        .trim();
+    for prefix in [
+        "mcp_codeany_automation_",
+        "mcp_codeany_tasks_",
+        "codeany_automation_",
+        "codeany_tasks_",
+    ] {
+        if let Some(rest) = tail.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    tail
 }
 
 /// Check whether a shell command string invokes the `codeany` CLI with `subcommand`

@@ -1420,6 +1420,7 @@ fn init_agent_isolation() {
 /// Sync user auth & config files into CodeAny's isolated agent homes so logins
 /// refreshed outside CodeAny stay available without sharing session history.
 pub(crate) fn sync_agent_homes() {
+    crate::mcp_launch::sync_automation_mcp_configs();
     let agents_root = agl::config::home().join("agents");
     if let Some(orig) = ORIGINAL_AGENT_ENV.get() {
         if orig.codex_isolated {

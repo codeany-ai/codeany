@@ -61,12 +61,15 @@ pub fn is_server_mode() -> bool {
     SERVER_MODE.load(Ordering::Acquire)
 }
 
-/// Materialize the built-in `codeany` skill under `~/.codeany/skills/codeany/`.
+/// Materialize the built-in `codeany` skill under `~/.codeany/skills/codeany/`
+/// and synchronize minimal automation MCP entries (`codeany_automation`) for
+/// detected local agents.
 pub fn sync_builtin_skills() {
     let dir = paths::home().join("skills").join(codeany_skills::SKILL_NAME);
     if let Err(err) = codeany_skills::sync_to(&dir) {
         eprintln!("codeany: sync builtin skills: {err:#}");
     }
+    mcp_launch::sync_automation_mcp_configs();
 }
 
 /// A command to run out of sight. Windows opens a console window for every

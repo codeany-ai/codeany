@@ -4571,44 +4571,42 @@ impl AgentPanel {
             }
         }
         let mut script_images: Vec<AttachmentItem> = Vec::new();
-        if scope.has_mutating_tool {
-            if !remote {
-                let mut local_imgs = Vec::new();
-                for &ix in &turn.visible {
-                    if let Some(ChatItem::Assistant(text)) = thread.items.get(ix) {
-                        let text = without_control_lines(text);
-                        extract_generated_links(
-                            &text,
-                            workspace.as_deref(),
-                            scope,
-                            &mut local_imgs,
-                            &mut deliverables,
-                        );
-                    }
+        if !remote {
+            let mut local_imgs = Vec::new();
+            for &ix in &turn.visible {
+                if let Some(ChatItem::Assistant(text)) = thread.items.get(ix) {
+                    let text = without_control_lines(text);
+                    extract_generated_links(
+                        &text,
+                        workspace.as_deref(),
+                        scope,
+                        &mut local_imgs,
+                        &mut deliverables,
+                    );
                 }
-                local_imgs.retain(|p| !contains_file_path(&gallery_images, p, false));
-                script_images.extend(local_imgs.into_iter().map(AttachmentItem::same));
-            } else if let Some(ref device) = machine {
-                let visible_texts: Vec<String> = turn
-                    .visible
-                    .iter()
-                    .filter_map(|&ix| match thread.items.get(ix) {
-                        Some(ChatItem::Assistant(text)) => Some(without_control_lines(text).into_owned()),
-                        _ => None,
-                    })
-                    .collect();
-                let refs: Vec<&str> = visible_texts.iter().map(String::as_str).collect();
-                self.collect_remote_generated_files(
-                    device,
-                    workspace.as_deref(),
-                    &refs,
-                    scope,
-                    &mut script_images,
-                    &mut deliverables,
-                    cx,
-                );
-                script_images.retain(|item| !contains_file_path(&gallery_images, &item.target, true));
             }
+            local_imgs.retain(|p| !contains_file_path(&gallery_images, p, false));
+            script_images.extend(local_imgs.into_iter().map(AttachmentItem::same));
+        } else if let Some(ref device) = machine {
+            let visible_texts: Vec<String> = turn
+                .visible
+                .iter()
+                .filter_map(|&ix| match thread.items.get(ix) {
+                    Some(ChatItem::Assistant(text)) => Some(without_control_lines(text).into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let refs: Vec<&str> = visible_texts.iter().map(String::as_str).collect();
+            self.collect_remote_generated_files(
+                device,
+                workspace.as_deref(),
+                &refs,
+                scope,
+                &mut script_images,
+                &mut deliverables,
+                cx,
+            );
+            script_images.retain(|item| !contains_file_path(&gallery_images, &item.target, true));
         }
         let card_key = turn.visible.last().copied().or_else(|| turn.work.last().copied()).unwrap_or(0);
         if !script_images.is_empty() {
@@ -5387,9 +5385,6 @@ impl AgentPanel {
         files_out: &mut Vec<PathBuf>,
         cx: &Context<Self>,
     ) {
-        if !scope.has_mutating_tool || scope.window.is_none() {
-            return;
-        }
         let mut candidates = Vec::new();
         for text in texts {
             extract_remote_link_candidates(text, workspace, &mut candidates);
@@ -5397,6 +5392,7 @@ impl AgentPanel {
         if candidates.is_empty() {
             return;
         }
+        let allow_mtime_probe = scope.has_mutating_tool && scope.window.is_some();
         let mut to_probe = Vec::new();
         let mut confirmed_images = Vec::new();
         {
@@ -5405,6 +5401,17 @@ impl AgentPanel {
                 if contains_file_path(files_out, &path, true)
                     || images_out.iter().any(|item| item.target == path)
                 {
+                    continue;
+                }
+                if is_thread_produced_file(&path, true) {
+                    if is_image_path(&path) {
+                        confirmed_images.push(path);
+                    } else if is_deliverable_extension(&path) {
+                        push_unique_file(files_out, path, true);
+                    }
+                    continue;
+                }
+                if !allow_mtime_probe {
                     continue;
                 }
                 let key = (machine.to_string(), path.clone());
@@ -6768,8 +6775,11 @@ impl AgentPanel {
         }
         if thread.is_bot_chat() || thread.is_group_chat() {
             let dir = thread.chat_workspace()?;
-            let _ = std::fs::create_dir_all(&dir);
-            return dir.exists().then_some(dir);
+            let custom = thread.group.as_ref().and_then(|g| g.folder.as_ref()).is_some();
+            if !custom {
+                let _ = std::fs::create_dir_all(&dir);
+            }
+            return (custom || dir.exists()).then_some(dir);
         }
         let dir = thread.worktree.as_ref()?.dir_for(thread.project.as_deref()?);
         dir.exists().then_some(dir)
@@ -8307,8 +8317,52 @@ pub(super) fn generated_tool_images(item: &ChatItem) -> Vec<PathBuf> {
     images.clone()
 }
 
+/// Whether `path` lives inside a thread's own downloaded-files directory
+/// (`<codeany_home>/threads/<thread_id>/files/<name>`), such as files
+/// materialized from a FastClaw cloud agent turn.
+pub(super) fn is_thread_produced_file(path: &std::path::Path, remote: bool) -> bool {
+    let Some(files_dir) = path.parent() else {
+        return false;
+    };
+    if files_dir.file_name().and_then(|n| n.to_str()) != Some("files") {
+        return false;
+    }
+    let Some(thread_dir) = files_dir.parent() else {
+        return false;
+    };
+    let Some(thread_id) = thread_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if thread_id.is_empty() || !thread_id.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let Some(threads_dir) = thread_dir.parent() else {
+        return false;
+    };
+    if threads_dir.file_name().and_then(|n| n.to_str()) != Some("threads") {
+        return false;
+    }
+    if !remote {
+        let expected_root = crate::paths::home().join("threads");
+        if threads_dir == expected_root {
+            return true;
+        }
+        if let (Ok(a), Ok(b)) = (threads_dir.canonicalize(), expected_root.canonicalize())
+            && a == b
+        {
+            return true;
+        }
+    }
+    threads_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| matches!(name, ".codeany" | ".codeany-dev"))
+}
+
 /// Extract local images and files linked in Markdown ONLY when `scope` confirms
-/// they were created/modified during this turn.
+/// they were created/modified during this turn (or materialized in a thread's
+/// own downloaded-files directory).
 fn extract_generated_links(
     text: &str,
     workspace: Option<&std::path::Path>,
@@ -8329,7 +8383,7 @@ fn extract_generated_links(
             Node::Image(image) => {
                 if let Some(resolved) = crate::style::resolve_file_link(&image.url, workspace, false)
                     && is_image_path(&resolved.path)
-                    && scope.produced_local_file(&resolved.path)
+                    && (scope.produced_local_file(&resolved.path) || is_thread_produced_file(&resolved.path, false))
                     && cached_image_dimensions(&resolved.path).is_some()
                 {
                     push_unique_file(images_out, resolved.path, false);
@@ -8338,7 +8392,7 @@ fn extract_generated_links(
             Node::Link(link) => {
                 if let Some(resolved) = crate::style::resolve_file_link(&link.url, workspace, false)
                     && !resolved.has_line_anchor
-                    && scope.produced_local_file(&resolved.path)
+                    && (scope.produced_local_file(&resolved.path) || is_thread_produced_file(&resolved.path, false))
                 {
                     if is_image_path(&resolved.path) {
                         if cached_image_dimensions(&resolved.path).is_some() {

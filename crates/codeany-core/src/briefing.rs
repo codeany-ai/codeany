@@ -112,10 +112,15 @@ pub fn connectors_text(has_mcp: bool) -> String {
 
 /// Unified Browser Use & Computer Use briefing injected into every local agent
 /// session when at least one automation capability is enabled, so all agents
-/// (Claude, Antigravity, Hermes, Pi, Gemini, OMP, Kiro, OpenCode, etc.) can
-/// operate directly on turn 0 without reading SKILL.md, running `--help`, or
-/// failing sandboxed retries.
-pub fn automation(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<String> {
+/// (Claude, Antigravity, Gemini, Cursor, Kiro, OpenCode, Hermes, Pi, OMP, etc.)
+/// can operate directly on turn 0 without reading SKILL.md, running `--help`,
+/// or failing sandboxed retries.
+pub fn automation(
+    thread_id: u64,
+    has_automation_mcp: bool,
+    is_claude: bool,
+    is_codex: bool,
+) -> Option<String> {
     let policy = crate::automation::policy();
     let browser_on = policy.browser_use_enabled || policy.headless_browser_enabled;
     let computer_on = crate::computer_use::supported() && policy.computer_use_enabled;
@@ -126,7 +131,30 @@ pub fn automation(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<Str
         .map(|p| shell_quote(&p.to_string_lossy()))
         .unwrap_or_else(|_| "codeany".to_string());
     let cmd = format!("{}{exe}", codeany_home_prefix());
+    Some(automation_text(
+        thread_id,
+        &cmd,
+        policy.browser_use_enabled,
+        policy.headless_browser_enabled,
+        computer_on,
+        has_automation_mcp,
+        is_claude,
+        is_codex,
+    ))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn automation_text(
+    thread_id: u64,
+    cmd: &str,
+    browser_user: bool,
+    browser_headless: bool,
+    computer_on: bool,
+    has_automation_mcp: bool,
+    is_claude: bool,
+    is_codex: bool,
+) -> String {
+    let browser_on = browser_user || browser_headless;
     if is_codex {
         let mut caps = Vec::new();
         if browser_on {
@@ -135,21 +163,28 @@ pub fn automation(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<Str
         if computer_on {
             caps.push(format!("`{cmd} computer ...`"));
         }
-        return Some(format!(
+        return format!(
             "<codeany-automation>\n\
              Prefer your native browser/computer-use tools first. If unavailable or targeting a remote `--device`, CodeAny's built-in automation CLI is also enabled: {}.\n\
              </codeany-automation>\n\n",
             caps.join(" and ")
-        ));
+        );
     }
 
-    if is_claude {
+    if has_automation_mcp {
+        let session_hint = if is_claude {
+            String::new()
+        } else {
+            format!(" Pass `session: \"thread:{thread_id}\"` to isolate state/approvals for this thread.")
+        };
         let mut lines = vec![
             "<codeany-automation>".to_string(),
-            "CodeAny built-in automation MCP tools are enabled and ready (no need to call `status`/`permissions` first):".to_string(),
+            format!(
+                "CodeAny built-in automation MCP tools are enabled and ready — go straight to the action without reading SKILL.md or calling `status`/`permissions` first.{session_hint}"
+            ),
         ];
         if browser_on {
-            let mode_desc = match (policy.browser_use_enabled, policy.headless_browser_enabled) {
+            let mode_desc = match (browser_user, browser_headless) {
                 (true, true) => "Chrome extension (`user`) with headless Chromium fallback",
                 (true, false) => "user Chrome extension (`user`)",
                 (false, true) => "headless Chromium (`headless`)",
@@ -161,21 +196,26 @@ pub fn automation(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<Str
         }
         if computer_on {
             lines.push(
-                "- macOS Computer Use (`codeany_computer`): call `open`/`state`/`apps` then `click`/`type`/`key`/`scroll`, or batch multiple actions in ONE call with `action: \"steps\"` and `steps: [...]`. Target app windows are brought to the foreground automatically."
+                "- macOS Computer Use (`codeany_computer`): call `open`/`state`/`apps` then `click`/`type`/`key`/`scroll`, and prefer `action: \"steps\"` with `steps: [...]` to batch sequential interactions (e.g. click + wait + type/submit) in ONE call. Target windows are brought forward automatically; pass `screenshot: false` when the accessibility tree already has everything you need."
                     .to_string(),
             );
         }
+        if !is_claude {
+            lines.push(format!(
+                "Fallback only if the MCP tool is not listed in your toolset: `{cmd} computer|browser ... --session thread:{thread_id}`."
+            ));
+        }
         lines.push("</codeany-automation>\n\n".to_string());
-        return Some(lines.join("\n"));
+        return lines.join("\n");
     }
 
     let mut lines = vec![
         "<codeany-automation>".to_string(),
         "CodeAny built-in automation is ENABLED and ready on this device. Go straight to the action — do NOT waste turns reading SKILL.md, `--help`, `browser status`, or `computer permissions` first.".to_string(),
-        "IMPORTANT (sandboxed shells): `codeany` talks to the local CodeAny daemon over loopback TCP and reads `$CODEANY_HOME`. If your shell tool runs commands in a sandbox by default, run `codeany` with sandbox bypass directly on the first attempt instead of failing and retrying. Omit `--json` for compact UI trees, and prefer `steps` to batch multiple actions in ONE command.".to_string(),
+        "IMPORTANT (sandboxed shells): `codeany` talks to the local CodeAny daemon over loopback TCP and reads `$CODEANY_HOME`. If your shell tool runs commands in a sandbox by default, run `codeany` with sandbox bypass directly on the first attempt instead of failing and retrying. Omit `--json` for compact UI trees, ALWAYS prefer `steps` to batch sequential actions in ONE command, and do NOT open screenshots with `read_file` when the accessibility tree already shows the needed controls or text (pass `--no-screenshot` to stay fast).".to_string(),
     ];
     if browser_on {
-        let mode_desc = match (policy.browser_use_enabled, policy.headless_browser_enabled) {
+        let mode_desc = match (browser_user, browser_headless) {
             (true, true) => "user Chrome extension when connected, else headless Chromium",
             (true, false) => "user Chrome extension (logged-in Chrome tabs)",
             (false, true) => "headless Chromium",
@@ -193,7 +233,7 @@ pub fn automation(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<Str
         lines.push(format!("- Batch (preferred; supports click/type/key/scroll/wait): {cmd} computer steps --app \"<AppName>\" --session thread:{thread_id} --steps '[{{\"action\":\"click\",\"x\":380,\"y\":49}},{{\"action\":\"type\",\"text\":\"...\",\"submit\":true}},{{\"action\":\"wait\",\"ms\":1200}}]'"));
     }
     lines.push("</codeany-automation>\n\n".to_string());
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn codeany_home_prefix() -> String {
@@ -272,5 +312,22 @@ mod tests {
         let sk = skills(false);
         assert!(sk.contains("SKILL.md"));
         assert!(sk.contains("skills show"));
+
+        // Non-Claude agent with minimal automation MCP (e.g. Antigravity / Gemini / Cursor).
+        let agy_mcp = automation_text(99, "codeany", true, true, true, true, false, false);
+        assert!(agy_mcp.contains("codeany_computer"));
+        assert!(agy_mcp.contains("codeany_browser"));
+        assert!(agy_mcp.contains("thread:99"));
+        assert!(agy_mcp.contains("screenshot: false"));
+
+        // Claude with per-session MCP does not need explicit session hint or CLI fallback.
+        let claude_mcp = automation_text(99, "codeany", true, false, true, true, true, false);
+        assert!(claude_mcp.contains("codeany_computer"));
+        assert!(!claude_mcp.contains("Fallback only"));
+
+        // CLI fallback agent gets batching + avoid unnecessary read_file guidance.
+        let cli_auto = automation_text(99, "codeany", false, true, true, false, false, false);
+        assert!(cli_auto.contains("codeany computer steps"));
+        assert!(cli_auto.contains("read_file"));
     }
 }

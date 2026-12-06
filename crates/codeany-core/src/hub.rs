@@ -247,6 +247,9 @@ pub struct Shared {
     group_turn_can_plan: HashMap<u64, bool>,
     /// Snapshot of a member's `seen` index before its turn started (for silent plan rewind / failover).
     group_seen_backup: HashMap<u64, usize>,
+    /// Member threads whose group switched working folders while they were busy:
+    /// retired as soon as their in-flight turn ends so the next turn starts fresh in the new folder.
+    stale_members: HashSet<u64>,
     /// In-flight private peer exchanges initiated by an active member thread turn (keyed by member thread id).
     pub active_peer_exchanges: HashMap<u64, Vec<bots::PeerExchange>>,
     /// Cancellation tokens for in-flight cloud agent turns (e.g. FastClaw).
@@ -295,6 +298,7 @@ impl Shared {
             group_planning_tried: HashMap::new(),
             group_turn_can_plan: HashMap::new(),
             group_seen_backup: HashMap::new(),
+            stale_members: HashSet::new(),
             active_peer_exchanges: HashMap::new(),
             cloud_cancels: HashMap::new(),
             unloaded_remote: HashMap::new(),
@@ -1284,12 +1288,13 @@ impl Engine {
             // The command reaches CodeAny on a device, which a server has not.
             let names: Vec<String> = s.hosts.iter().filter(|h| !h.ssh).map(|h| h.name.clone()).collect();
             let devices = crate::device_cli::briefing(id, &names).unwrap_or_default();
-            let protocol = s
-                .thread(id)
-                .and_then(|t| agl_bridge::agent_protocol(&t.agent));
+            let agent_id = s.thread(id).map(|t| t.agent.clone()).unwrap_or_default();
+            let protocol = agl_bridge::agent_protocol(&agent_id);
             let has_mcp = protocol.is_some_and(crate::mcp_launch::supports_auto_inject);
             let is_claude = protocol == Some(agl::agents::Protocol::Claude);
             let is_codex = protocol == Some(agl::agents::Protocol::Codex);
+            crate::mcp_launch::sync_automation_mcp_configs();
+            let has_automation_mcp = crate::mcp_launch::agent_has_automation_mcp(&agent_id, protocol);
             let tasks = crate::briefing::tasks(id, has_mcp).unwrap_or_default();
             let from_name = s
                 .thread(id)
@@ -1302,8 +1307,8 @@ impl Engine {
                 .unwrap_or_else(|| "agent".to_string());
             let peers = crate::briefing::peers(id, &from_name, has_mcp).unwrap_or_default();
             let connectors = crate::briefing::connectors(has_mcp).unwrap_or_default();
-            let automation = crate::briefing::automation(id, is_claude, is_codex).unwrap_or_default();
-            let skills = crate::briefing::skills(has_mcp);
+            let automation = crate::briefing::automation(id, has_automation_mcp, is_claude, is_codex).unwrap_or_default();
+            let skills = crate::briefing::skills(has_mcp || has_automation_mcp);
             devices + &tasks + &peers + &connectors + &automation + &skills
         } else {
             String::new()
@@ -1431,6 +1436,7 @@ impl Engine {
                     return Err(anyhow::anyhow!(err));
                 }
                 let client = crate::fastclaw::active_client()?;
+                let mut streamed_text = String::new();
                 let outcome = client
                     .stream_chat(
                         &agent_id,
@@ -1439,40 +1445,14 @@ impl Engine {
                         &images,
                         cancel_for_req,
                         |ev| {
+                            if let crate::fastclaw::StreamEvent::TextDelta(ref delta) = ev {
+                                streamed_text.push_str(delta);
+                            }
                             let _ = tx.unbounded_send(ev);
                         },
                     )
                     .await?;
-                let mut downloaded: Vec<(crate::fastclaw::ProducedFile, std::path::PathBuf)> = Vec::new();
-                if !outcome.files.is_empty() {
-                    let files_dir = crate::paths::thread_dir(id).join("files");
-                    let _ = std::fs::create_dir_all(&files_dir);
-                    for file in &outcome.files {
-                        if file.url.is_empty() {
-                            continue;
-                        }
-                        if let Ok(bytes) = client.download_file(&file.url).await {
-                            let raw_name = if !file.name.is_empty() {
-                                file.name.as_str()
-                            } else {
-                                file.path.rsplit('/').next().unwrap_or("file")
-                            };
-                            let safe_name: String = raw_name
-                                .chars()
-                                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
-                                .collect();
-                            let safe_name = if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
-                                "file".to_string()
-                            } else {
-                                safe_name
-                            };
-                            let dest = files_dir.join(format!("{}_{}", crate::threads::now_secs(), safe_name));
-                            if std::fs::write(&dest, &bytes).is_ok() {
-                                downloaded.push((file.clone(), dest));
-                            }
-                        }
-                    }
-                }
+                let downloaded = download_fastclaw_assets(&client, id, &outcome.files, &streamed_text).await;
                 Ok::<_, anyhow::Error>(downloaded)
             });
 
@@ -1523,41 +1503,7 @@ impl Engine {
                         if !downloaded.is_empty() {
                             let mut s = this.sm();
                             if let Some(thread) = s.thread_mut(id) {
-                                let mut extra_links = Vec::new();
-                                for (file, dest) in downloaded {
-                                    let dest_str = dest.to_string_lossy().to_string();
-                                    let ws_ref = format!("/workspace/{}", file.path.trim_start_matches('/'));
-                                    let mut replaced = false;
-                                    for item in thread.items.iter_mut().rev() {
-                                        if let ChatItem::Assistant(text) = item {
-                                            if !file.path.is_empty() && text.contains(&ws_ref) {
-                                                *text = text.replace(&ws_ref, &dest_str);
-                                                replaced = true;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if !replaced {
-                                        let label = if file.name.is_empty() { file.path.as_str() } else { file.name.as_str() };
-                                        if file.content_type.starts_with("image/") {
-                                            extra_links.push(format!("![{label}]({dest_str})"));
-                                        } else {
-                                            extra_links.push(format!("[{label}]({dest_str})"));
-                                        }
-                                    }
-                                }
-                                if !extra_links.is_empty() {
-                                    let suffix = extra_links.join("\n");
-                                    match thread.items.last_mut() {
-                                        Some(ChatItem::Assistant(text)) => {
-                                            if !text.is_empty() {
-                                                text.push_str("\n\n");
-                                            }
-                                            text.push_str(&suffix);
-                                        }
-                                        _ => thread.items.push(ChatItem::Assistant(suffix)),
-                                    }
-                                }
+                                apply_fastclaw_downloaded_assets(&mut thread.items, downloaded);
                             }
                         }
                         ("completed".to_string(), None)
@@ -3644,21 +3590,39 @@ impl Engine {
                     (id, Vec::new())
                 }
                 Some(id) => {
-                    let thread = s.thread_mut(id).expect("the chat is there");
-                    thread.title = group.name.clone();
-                    let chat = thread.group.as_mut().expect("a chat");
-                    let gone: Vec<u64> = chat.members.iter().filter(|(bot, _)| !group.bots.contains(bot)).map(|(_, m)| *m).collect();
-                    chat.members.retain(|bot, _| group.bots.contains(bot));
-                    chat.seen.retain(|bot, _| group.bots.contains(bot));
-                    chat.bots = group.bots.clone();
-                    chat.folder = group.folder.clone();
-                    let renewed = old.is_some_and(|old| old.folder != group.folder || old.rules != group.rules);
+                    let (gone, prev_chat_folder) = {
+                        let thread = s.thread_mut(id).expect("the chat is there");
+                        thread.title = group.name.clone();
+                        let chat = thread.group.as_mut().expect("a chat");
+                        let gone: Vec<u64> = chat.members.iter().filter(|(bot, _)| !group.bots.contains(bot)).map(|(_, m)| *m).collect();
+                        chat.members.retain(|bot, _| group.bots.contains(bot));
+                        chat.seen.retain(|bot, _| group.bots.contains(bot));
+                        chat.bots = group.bots.clone();
+                        let prev = std::mem::replace(&mut chat.folder, group.folder.clone());
+                        (gone, prev)
+                    };
+                    let folder_changed =
+                        old.as_ref().is_some_and(|old| old.folder != group.folder) || prev_chat_folder != group.folder;
+                    let renewed = folder_changed || old.as_ref().is_some_and(|old| old.rules != group.rules);
                     if renewed {
-                        let idle: Vec<u64> =
-                            s.store.threads.iter().filter(|t| t.member_of == Some(id)).map(|t| t.id).filter(|m| !at_work(&s, *m)).collect();
-                        for member in idle {
-                            if let Some(session) = s.sessions.remove(&member) {
-                                agl_bridge::backend(session.machine.as_deref()).close(session.id);
+                        let members: Vec<u64> =
+                            s.store.threads.iter().filter(|t| t.member_of == Some(id)).map(|t| t.id).collect();
+                        let mut retired = HashSet::new();
+                        for member in members {
+                            if at_work(&s, member) {
+                                if folder_changed {
+                                    s.stale_members.insert(member);
+                                }
+                            } else {
+                                retired.insert(member);
+                                if let Some(session) = s.sessions.remove(&member) {
+                                    agl_bridge::backend(session.machine.as_deref()).close(session.id);
+                                }
+                            }
+                        }
+                        if folder_changed && !retired.is_empty() {
+                            if let Some(chat) = s.thread_mut(id).and_then(|t| t.group.as_mut()) {
+                                chat.members.retain(|_, m| !retired.contains(m));
                             }
                         }
                     }
@@ -3822,7 +3786,11 @@ impl Engine {
             if !new.iter().any(|m| m.from.as_deref() != Some(bot)) {
                 return None;
             }
-            let images: Vec<std::path::PathBuf> = new.iter().flat_map(|m| m.images.clone()).collect();
+            let images: Vec<std::path::PathBuf> = new
+                .iter()
+                .filter(|m| m.from.as_deref() != Some(bot))
+                .flat_map(|m| m.images.clone())
+                .collect();
             if thread.bot.is_some() {
                 let (member, text) = next_topic(&mut s, id, &me, from);
                 (member, UserMessage { text, images, ..Default::default() })
@@ -3931,7 +3899,18 @@ impl Engine {
             if let Some(m) = message.as_mut() {
                 m.direct_messages = exchanges.clone();
             }
-            (chat, bot.to_owned(), private, message, can_plan, prev_seen, exchanges)
+            let bot_owned = bot.to_owned();
+            if s.stale_members.remove(&id) {
+                if let Some(session) = s.sessions.remove(&id) {
+                    agl_bridge::backend(session.machine.as_deref()).close(session.id);
+                }
+                if let Some(group) = s.thread_mut(chat).and_then(|t| t.group.as_mut())
+                    && group.members.get(&bot_owned) == Some(&id)
+                {
+                    group.members.remove(&bot_owned);
+                }
+            }
+            (chat, bot_owned, private, message, can_plan, prev_seen, exchanges)
         };
         let _ = exchanges;
         match message {
@@ -5527,6 +5506,12 @@ fn tidy_bot_folders(store: &mut Store) -> bool {
     let mut changed = false;
     let private: HashSet<u64> = store.threads.iter().filter(|t| t.is_bot_chat() && t.group.is_some()).map(|t| t.id).collect();
     let folders: HashMap<String, Option<std::path::PathBuf>> = store.bots.iter().map(|b| (b.id.clone(), b.folder.clone())).collect();
+    let group_folders: HashMap<String, Option<std::path::PathBuf>> = store
+        .groups
+        .iter()
+        .filter(|g| g.device.is_none())
+        .map(|g| (g.id.clone(), g.folder.clone()))
+        .collect();
     for thread in &mut store.threads {
         if thread.member_of.is_some() && thread.machine.is_none() && thread.project.take().is_some() {
             changed = true;
@@ -5538,6 +5523,17 @@ fn tidy_bot_folders(store: &mut Store) -> bool {
             && group.folder != *folder
         {
             group.folder = folder.clone();
+            changed = true;
+        }
+        // A group chat's folder is its group's.
+        if thread.machine.is_none()
+            && thread.is_group_chat()
+            && let Some(chat) = &mut thread.group
+            && let Some(gid) = &chat.group
+            && let Some(folder) = group_folders.get(gid)
+            && chat.folder != *folder
+        {
+            chat.folder = folder.clone();
             changed = true;
         }
     }
@@ -5901,17 +5897,38 @@ fn chat_messages(items: &[ChatItem], bot: &str, thread: u64, updated: u64) -> Ve
 fn member_reply(transcript: &[ChatItem], member: u64, work: Range<usize>, bot: &str, private: bool) -> Option<GroupMessage> {
     let items = transcript.get(work.clone())?;
     let (reply, error) = turn_answer(items);
+    let mut generated_images = Vec::new();
+    for item in items {
+        if let ChatItem::Tool {
+            title,
+            status: crate::threads::ToolStatus::Done,
+            images,
+            ..
+        } = item
+            && title == "Generate image"
+        {
+            for path in images {
+                if !generated_images.contains(path) {
+                    generated_images.push(path.clone());
+                }
+            }
+        }
+    }
     let mut message = match (reply, error) {
         (Some(text), _) if !bots::is_pass(&text) => GroupMessage::bot(bot, text, false),
         (None, Some(error)) => GroupMessage::bot(bot, error, true),
         (None, None)
-            if (private || crate::turn_cards::has_interactive_card(items))
-                && items.iter().any(|i| matches!(i, ChatItem::Tool { .. } | ChatItem::Plan(_) | ChatItem::Approval { .. })) =>
+            if !generated_images.is_empty()
+                || ((private || crate::turn_cards::has_interactive_card(items))
+                    && items.iter().any(|i| matches!(i, ChatItem::Tool { .. } | ChatItem::Plan(_) | ChatItem::Approval { .. }))) =>
         {
             GroupMessage::bot(bot, String::new(), false)
         }
         _ => return None,
     };
+    if !message.error && !generated_images.is_empty() {
+        message.images = generated_images;
+    }
     message.thread = Some(member);
     message.work = Some(work);
     Some(message)
@@ -6014,6 +6031,233 @@ fn turn_answer(items: &[ChatItem]) -> (Option<String>, Option<String>) {
         Some(after.join("\n\n"))
     };
     (text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()), error)
+}
+
+#[derive(Clone, Debug)]
+enum DownloadedFastClawAsset {
+    Produced {
+        file: crate::fastclaw::ProducedFile,
+        dest: std::path::PathBuf,
+        is_image: bool,
+    },
+    InlineMarkdown {
+        raw_url: String,
+        dest: std::path::PathBuf,
+    },
+}
+
+fn sanitize_fastclaw_filename(raw: &str, fallback_stem: &str, image_ext: Option<&str>) -> String {
+    let mut safe: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        safe = fallback_stem.to_string();
+    }
+    if let Some(ext) = image_ext
+        && !crate::threads::is_image_path(std::path::Path::new(&safe))
+    {
+        safe.push('.');
+        safe.push_str(ext);
+    }
+    safe
+}
+
+async fn download_fastclaw_assets(
+    client: &crate::fastclaw::Client,
+    thread_id: u64,
+    files: &[crate::fastclaw::ProducedFile],
+    streamed_text: &str,
+) -> Vec<DownloadedFastClawAsset> {
+    let mut downloaded = Vec::new();
+    let files_dir = crate::paths::thread_dir(thread_id).join("files");
+    let mut dir_created = false;
+    let mut ensure_dir = || {
+        if !dir_created {
+            let _ = std::fs::create_dir_all(&files_dir);
+            dir_created = true;
+        }
+    };
+    let now = crate::threads::now_secs();
+    let mut next_ix = 0usize;
+    let mut covered_candidates: Vec<String> = Vec::new();
+
+    for file in files {
+        let bytes = if !file.url.trim().is_empty() {
+            match client.download_file(&file.url).await {
+                Ok(bytes) => Some(bytes),
+                Err(_) => file.decode_data_url(),
+            }
+        } else {
+            file.decode_data_url()
+        };
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        let inferred_ext = file.inferred_image_ext(&bytes);
+        let is_image = file.is_image() || inferred_ext.is_some();
+        let raw_name = if !file.name.trim().is_empty() {
+            file.name.trim()
+        } else {
+            file.path.trim().rsplit('/').next().unwrap_or("")
+        };
+        let safe_name = sanitize_fastclaw_filename(
+            raw_name,
+            if is_image { "image" } else { "file" },
+            is_image.then_some(inferred_ext).flatten(),
+        );
+        ensure_dir();
+        let dest = files_dir.join(format!("{now}_{next_ix}_{safe_name}"));
+        next_ix += 1;
+        if std::fs::write(&dest, &bytes).is_ok() {
+            covered_candidates.extend(file.ref_candidates());
+            downloaded.push(DownloadedFastClawAsset::Produced {
+                file: file.clone(),
+                dest,
+                is_image,
+            });
+        }
+    }
+
+    // Also materialize inline `data:image/...;base64,...` images and same-origin
+    // FastClaw image URLs embedded directly in Markdown that weren't already
+    // downloaded via `outcome.files`.
+    for raw_url in crate::fastclaw::extract_markdown_image_urls(streamed_text) {
+        if covered_candidates.iter().any(|c| c == raw_url.trim()) {
+            continue;
+        }
+        if raw_url.trim().to_ascii_lowercase().starts_with("data:image/") {
+            let Some((mime, bytes)) = crate::fastclaw::decode_data_url(&raw_url) else {
+                continue;
+            };
+            let Some(ext) = crate::fastclaw::image_ext_for_mime(&mime)
+                .or_else(|| crate::fastclaw::image_ext_from_bytes(&bytes))
+            else {
+                continue;
+            };
+            ensure_dir();
+            let dest = files_dir.join(format!("{now}_{next_ix}_inline.{ext}"));
+            next_ix += 1;
+            if std::fs::write(&dest, &bytes).is_ok() {
+                covered_candidates.push(raw_url.clone());
+                downloaded.push(DownloadedFastClawAsset::InlineMarkdown { raw_url, dest });
+            }
+        } else if client.is_fastclaw_asset_url(&raw_url) {
+            let Ok(bytes) = client.download_file(&raw_url).await else {
+                continue;
+            };
+            let Some(ext) = crate::fastclaw::image_ext_from_bytes(&bytes) else {
+                continue;
+            };
+            ensure_dir();
+            let dest = files_dir.join(format!("{now}_{next_ix}_image.{ext}"));
+            next_ix += 1;
+            if std::fs::write(&dest, &bytes).is_ok() {
+                covered_candidates.push(raw_url.clone());
+                downloaded.push(DownloadedFastClawAsset::InlineMarkdown { raw_url, dest });
+            }
+        }
+    }
+
+    downloaded
+}
+
+fn apply_fastclaw_downloaded_assets(items: &mut Vec<ChatItem>, assets: Vec<DownloadedFastClawAsset>) {
+    if assets.is_empty() {
+        return;
+    }
+    let turn_start = items
+        .iter()
+        .rposition(|item| matches!(item, ChatItem::User(_) | ChatItem::TurnEnd { .. }))
+        .map_or(0, |ix| ix + 1);
+
+    let mut produced_images: Vec<std::path::PathBuf> = Vec::new();
+    let mut extra_file_links: Vec<String> = Vec::new();
+
+    for asset in assets {
+        match asset {
+            DownloadedFastClawAsset::Produced { file, dest, is_image } => {
+                let candidates = file.ref_candidates();
+                let mut replaced = false;
+                for item in &mut items[turn_start..] {
+                    if let ChatItem::Assistant(text) = item {
+                        let (rewritten, did_replace) =
+                            crate::fastclaw::rewrite_markdown_file_refs(text, &candidates, &dest);
+                        if did_replace {
+                            *text = rewritten;
+                            replaced = true;
+                        }
+                    }
+                }
+                if is_image {
+                    if !produced_images.contains(&dest) {
+                        produced_images.push(dest);
+                    }
+                } else if !replaced {
+                    let label = if !file.name.trim().is_empty() {
+                        file.name.trim().to_string()
+                    } else if !file.path.trim().is_empty() {
+                        file.path.trim().to_string()
+                    } else {
+                        dest.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".to_string())
+                    };
+                    extra_file_links.push(format!(
+                        "[{label}]({})",
+                        crate::fastclaw::format_markdown_dest(&dest)
+                    ));
+                }
+            }
+            DownloadedFastClawAsset::InlineMarkdown { raw_url, dest } => {
+                for item in &mut items[turn_start..] {
+                    if let ChatItem::Assistant(text) = item {
+                        let (rewritten, did_replace) =
+                            crate::fastclaw::rewrite_markdown_exact_url(text, &raw_url, &dest);
+                        if did_replace {
+                            *text = rewritten;
+                        }
+                    }
+                }
+                if !produced_images.contains(&dest) {
+                    produced_images.push(dest);
+                }
+            }
+        }
+    }
+
+    if !extra_file_links.is_empty() {
+        let suffix = extra_file_links.join("\n");
+        match items.last_mut() {
+            Some(ChatItem::Assistant(text)) => {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&suffix);
+            }
+            _ => items.push(ChatItem::Assistant(suffix)),
+        }
+    }
+
+    if !produced_images.is_empty() {
+        let mut insert_at = items.len();
+        while insert_at > turn_start && matches!(items[insert_at - 1], ChatItem::Assistant(_)) {
+            insert_at -= 1;
+        }
+        items.insert(
+            insert_at,
+            ChatItem::Tool {
+                id: "fastclaw-files".to_string(),
+                title: "Generate image".to_string(),
+                detail: None,
+                path: None,
+                output: None,
+                status: crate::threads::ToolStatus::Done,
+                code: None,
+                images: produced_images,
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6162,6 +6406,69 @@ mod bot_tests {
         chat.model = Some("private".into());
         update_private_chat_defaults(&mut chat, Some(&old), &new);
         assert_eq!((chat.agent.as_str(), chat.model.as_deref(), chat.effort, chat.access), ("codex", Some("private"), None, new.access));
+    }
+
+    #[test]
+    fn fastclaw_downloaded_images_rewrite_refs_and_populate_member_reply_images() {
+        use super::{
+            DownloadedFastClawAsset, apply_fastclaw_downloaded_assets, member_reply,
+        };
+        let dest = std::path::PathBuf::from("/tmp/.codeany/threads/77/files/1700000000_0_idoubi.png");
+        let pdf_dest = std::path::PathBuf::from("/tmp/.codeany/threads/77/files/1700000000_1_report.pdf");
+        let mut items = vec![
+            ChatItem::User("给 idoubi.ai 截个图".into()),
+            ChatItem::Assistant(
+                "搞定 👇\n\n![idoubi.ai 截图](idoubi.png)\n\n已存到工作区 `idoubi.png`。".into(),
+            ),
+        ];
+        apply_fastclaw_downloaded_assets(
+            &mut items,
+            vec![
+                DownloadedFastClawAsset::Produced {
+                    file: crate::fastclaw::ProducedFile {
+                        name: "idoubi.png".into(),
+                        path: "idoubi.png".into(),
+                        size: 670_000,
+                        content_type: "image/png".into(),
+                        url: "https://cloud.fastclaw.ai/v1/files/idoubi.png".into(),
+                        data_url: String::new(),
+                    },
+                    dest: dest.clone(),
+                    is_image: true,
+                },
+                DownloadedFastClawAsset::Produced {
+                    file: crate::fastclaw::ProducedFile {
+                        name: "report.pdf".into(),
+                        path: "report.pdf".into(),
+                        size: 1200,
+                        content_type: "application/pdf".into(),
+                        url: "https://cloud.fastclaw.ai/v1/files/report.pdf".into(),
+                        data_url: String::new(),
+                    },
+                    dest: pdf_dest.clone(),
+                    is_image: false,
+                },
+            ],
+        );
+        let reply = member_reply(&items, 77, 0..items.len(), "fc_bot", true).unwrap();
+        assert_eq!(reply.images, vec![dest.clone()]);
+        assert!(reply.text.contains("![idoubi.ai 截图](/tmp/.codeany/threads/77/files/1700000000_0_idoubi.png)"));
+        assert!(reply.text.contains("`idoubi.png`"));
+        assert!(!reply.text.contains("![idoubi.png]("));
+        assert!(reply.text.contains("[report.pdf](/tmp/.codeany/threads/77/files/1700000000_1_report.pdf)"));
+
+        // An image-only FastClaw turn (no text) still produces a reply with images.
+        let mut image_only = vec![ChatItem::User("draw".into())];
+        apply_fastclaw_downloaded_assets(
+            &mut image_only,
+            vec![DownloadedFastClawAsset::InlineMarkdown {
+                raw_url: "data:image/png;base64,AAA=".into(),
+                dest: dest.clone(),
+            }],
+        );
+        let reply = member_reply(&image_only, 77, 0..image_only.len(), "fc_bot", false).unwrap();
+        assert!(reply.text.is_empty());
+        assert_eq!(reply.images, vec![dest]);
     }
 
     #[test]
@@ -6932,5 +7239,131 @@ mod bot_tests {
         s.tasks.get_mut(&local_id).unwrap()[0].status = "completed".into();
         s.tasks.get_mut(&local_id).unwrap()[0].ended_at = Some(2);
         assert!(s.is_idle());
+    }
+
+    #[test]
+    fn group_folder_binding_updates_workspace_and_retires_member_sessions() {
+        use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc};
+        use super::{Engine, Shared, Store, Thread, bots, rt};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let root = std::env::temp_dir().join(format!("codeany-group-folder-test-{}", std::process::id()));
+            let proj_a = root.join("project-a");
+            let proj_b = root.join("project-b");
+            let _ = std::fs::create_dir_all(&proj_a);
+            let _ = std::fs::create_dir_all(&proj_b);
+
+            let bot_a = bots::Bot::new("Alpha".into(), "🦊".into(), "codex".into(), "edit".into());
+            let bot_b = bots::Bot::new("Beta".into(), "🦉".into(), "claude".into(), "edit".into());
+            let mut store = Store::default();
+            store.bots.push(bot_a.clone());
+            store.bots.push(bot_b.clone());
+
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(Shared::new(store))),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            let mut group = bots::Group::new(
+                "Project Squad".into(),
+                vec![bot_a.id.clone(), bot_b.id.clone()],
+                Some(proj_a.clone()),
+            );
+
+            let chat_id = engine.update(|e, cx| e.save_group(group.clone(), None, cx));
+
+            // 1. Bound folder is stored on both Group and Chat and used by member threads.
+            let (idle_member_id, busy_member_id) = engine.update(|e, _| {
+                let mut s = e.sm();
+                let chat = s.thread(chat_id).unwrap();
+                assert_eq!(chat.chat_workspace().as_deref(), Some(proj_a.as_path()));
+                assert_eq!(s.store.group(&group.id).and_then(|g| g.folder.as_deref()), Some(proj_a.as_path()));
+
+                let mut idle_member = Thread::new(None, "codex".into(), "edit".into());
+                idle_member.bot = Some(bot_a.id.clone());
+                idle_member.member_of = Some(chat_id);
+                let idle_id = idle_member.id;
+
+                let mut busy_member = Thread::new(None, "claude".into(), "edit".into());
+                busy_member.bot = Some(bot_b.id.clone());
+                busy_member.member_of = Some(chat_id);
+                let busy_id = busy_member.id;
+
+                assert_eq!(idle_member.cwd(Some(chat)).as_deref(), Some(proj_a.as_path()));
+                s.store.threads.push(idle_member);
+                s.store.threads.push(busy_member);
+                let members = &mut s.thread_mut(chat_id).unwrap().group.as_mut().unwrap().members;
+                members.insert(bot_a.id.clone(), idle_id);
+                members.insert(bot_b.id.clone(), busy_id);
+                s.running.insert(busy_id);
+                (idle_id, busy_id)
+            });
+
+            // 2. Switching to project-b retires the idle member mapping (keeping its historical thread)
+            //    and marks the busy member stale so it retires once its in-flight turn completes.
+            group.folder = Some(proj_b.clone());
+            engine.update(|e, cx| e.save_group(group.clone(), None, cx));
+            engine.update(|e, _| {
+                let s = e.s();
+                let chat = s.thread(chat_id).unwrap();
+                assert_eq!(chat.chat_workspace().as_deref(), Some(proj_b.as_path()));
+                let members = &chat.group.as_ref().unwrap().members;
+                assert!(!members.contains_key(&bot_a.id));
+                assert_eq!(members.get(&bot_b.id), Some(&busy_member_id));
+                assert!(s.thread(idle_member_id).is_some());
+                assert!(s.stale_members.contains(&busy_member_id));
+                let mut probe = Thread::new(None, "codex".into(), "edit".into());
+                probe.bot = Some(bot_a.id.clone());
+                probe.member_of = Some(chat_id);
+                assert_eq!(probe.cwd(Some(chat)).as_deref(), Some(proj_b.as_path()));
+            });
+
+            // 3. Clearing folder reverts back to the group's own workspace directory.
+            group.folder = None;
+            engine.update(|e, cx| e.save_group(group.clone(), None, cx));
+            engine.update(|e, _| {
+                let s = e.s();
+                let chat = s.thread(chat_id).unwrap();
+                assert_eq!(
+                    chat.chat_workspace(),
+                    Some(crate::paths::group_dir(&group.id).join("workspace"))
+                );
+                assert_eq!(s.store.group(&group.id).and_then(|g| g.folder.as_ref()), None::<&PathBuf>);
+            });
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn tidy_bot_folders_syncs_group_chat_folder_with_group() {
+        use std::path::PathBuf;
+        use super::{Store, Thread, bots, tidy_bot_folders};
+
+        let target = PathBuf::from("/tmp/codeany-synced-group-folder");
+        let group = bots::Group::new("Sync Team".into(), vec!["bot_a".into(), "bot_b".into()], Some(target.clone()));
+        let mut chat = Thread::new(None, String::new(), "ask".into());
+        chat.group = Some(bots::Chat {
+            group: Some(group.id.clone()),
+            bots: group.bots.clone(),
+            folder: None,
+            ..Default::default()
+        });
+        let chat_id = chat.id;
+        let mut store = Store::default();
+        store.groups.push(group.clone());
+        store.threads.push(chat);
+
+        assert!(tidy_bot_folders(&mut store));
+        let updated = store.threads.iter().find(|t| t.id == chat_id).unwrap();
+        assert_eq!(updated.chat_workspace(), Some(target));
+
+        let _ = std::fs::remove_dir_all(crate::paths::group_dir(&group.id));
     }
 }

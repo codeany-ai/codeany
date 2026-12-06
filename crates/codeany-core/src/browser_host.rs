@@ -76,6 +76,7 @@ static PORT_FORWARDS: Mutex<Option<HashMap<(String, u16), ActiveForward>>> = Mut
 struct ChromiumDaemon {
     port: u16,
     child: Child,
+    ua_override: Option<Value>,
 }
 
 /// The local WebSocket URL of this device's browser streaming service, started on first use.
@@ -170,6 +171,8 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
         }
     };
 
+    let ua_override = user_agent_override(port).await;
+
     let (target_id, cdp_url) = match create_page_target(port).await {
         Ok(target) => target,
         Err(err) => {
@@ -178,7 +181,18 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
         }
     };
 
-    let run_result = run_cdp_session(&mut ws, &cdp_url, width, height, dpr, supports_png, initial_url, ports).await;
+    let run_result = run_cdp_session(
+        &mut ws,
+        &cdp_url,
+        width,
+        height,
+        dpr,
+        supports_png,
+        initial_url,
+        ports,
+        ua_override,
+    )
+    .await;
     if let Err(err) = run_result {
         let _ = send_json(&mut ws, json!({ "event": "error", "message": format!("{err:#}") })).await;
     }
@@ -203,6 +217,7 @@ async fn send_cdp(tx: &mut CdpSink, next_id: &mut u64, method: &str, params: Val
     Ok(id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cdp_session(
     client_ws: &mut WebSocketStream<TcpStream>,
     cdp_url: &str,
@@ -212,6 +227,7 @@ async fn run_cdp_session(
     supports_png: bool,
     initial_url: Option<String>,
     ports: Vec<u16>,
+    ua_override: Option<Value>,
 ) -> Result<()> {
     let (cdp_ws, _) = tokio_tungstenite::connect_async(cdp_url)
         .await
@@ -228,6 +244,9 @@ async fn run_cdp_session(
 
     send_cdp(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await?;
     send_cdp(&mut cdp_tx, &mut next_id, "Runtime.enable", json!({})).await?;
+    if let Some(ua_params) = ua_override {
+        let _ = send_cdp(&mut cdp_tx, &mut next_id, "Emulation.setUserAgentOverride", ua_params).await;
+    }
     apply_viewport(&mut cdp_tx, &mut next_id, width, height, dpr).await?;
 
     let ready_url = initial_url.clone().unwrap_or_default();
@@ -572,6 +591,7 @@ pub(crate) async fn ensure_chromium() -> Result<u16> {
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
+        "--disable-blink-features=AutomationControlled",
         "--disable-dev-shm-usage",
         "--disable-gpu",
         "--hide-scrollbars",
@@ -612,7 +632,16 @@ pub(crate) async fn ensure_chromium() -> Result<u16> {
         while let Ok(Some(_)) = lines.next_line().await {}
     });
 
-    *guard = Some(ChromiumDaemon { port, child });
+    let ua_override = fetch_chromium_version(port)
+        .await
+        .as_ref()
+        .and_then(build_user_agent_override);
+
+    *guard = Some(ChromiumDaemon {
+        port,
+        child,
+        ua_override,
+    });
     Ok(port)
 }
 
@@ -623,15 +652,146 @@ fn parse_devtools_port(line: &str) -> Option<u16> {
     port_str.parse().ok()
 }
 
-async fn cdp_alive(port: u16) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() else {
-        return false;
-    };
-    client
+async fn fetch_chromium_version(port: u16) -> Option<Value> {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
+    let resp = client
         .get(format!("http://127.0.0.1:{port}/json/version"))
         .send()
         .await
-        .is_ok_and(|r| r.status().is_success())
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+async fn cdp_alive(port: u16) -> bool {
+    fetch_chromium_version(port).await.is_some()
+}
+
+/// Build `Emulation.setUserAgentOverride` parameters that strip the `HeadlessChrome`
+/// token from both `User-Agent` and `Sec-CH-UA` Client Hints so WAFs (e.g. X.com /
+/// Cloudflare) do not immediately reject the remote headless Chromium with HTTP 403.
+pub(crate) async fn user_agent_override(port: u16) -> Option<Value> {
+    {
+        let guard = CHROMIUM.lock().await;
+        if let Some(daemon) = guard.as_ref()
+            && daemon.port == port
+            && let Some(ua) = daemon.ua_override.clone()
+        {
+            return Some(ua);
+        }
+    }
+    let version = fetch_chromium_version(port).await?;
+    let ua = build_user_agent_override(&version)?;
+    let mut guard = CHROMIUM.lock().await;
+    if let Some(daemon) = guard.as_mut()
+        && daemon.port == port
+    {
+        daemon.ua_override = Some(ua.clone());
+    }
+    Some(ua)
+}
+
+fn extract_product_version<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let idx = text.find(prefix)?;
+    let rest = &text[idx + prefix.len()..];
+    let ver = rest.split_whitespace().next()?;
+    (!ver.is_empty()).then_some(ver)
+}
+
+fn build_user_agent_override(version_info: &Value) -> Option<Value> {
+    let arch = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+    let bitness = if cfg!(target_pointer_width = "64") { "64" } else { "32" };
+    build_user_agent_override_for(version_info, arch, bitness)
+}
+
+fn build_user_agent_override_for(version_info: &Value, arch: &str, bitness: &str) -> Option<Value> {
+    let raw_ua = version_info["User-Agent"].as_str()?.trim();
+    if raw_ua.is_empty() {
+        return None;
+    }
+    let user_agent = raw_ua
+        .replace("HeadlessChrome/", "Chrome/")
+        .replace("HeadlessChromium/", "Chromium/")
+        .replace("HeadlessEdg/", "Edg/");
+
+    let ua_ver = extract_product_version(&user_agent, "Chrome/")
+        .or_else(|| extract_product_version(&user_agent, "Chromium/"));
+    let browser_ver = version_info["Browser"]
+        .as_str()
+        .and_then(|b| b.split_once('/').map(|(_, v)| v.trim()))
+        .filter(|v| !v.is_empty());
+
+    // Prefer the full Chromium version from `/json/version`'s `Browser` field when
+    // its major version matches the UA (Chrome freezes the UA minor digits to `.0.0.0`).
+    let full_version = match (browser_ver, ua_ver) {
+        (Some(bv), Some(uv)) if bv.split('.').next() == uv.split('.').next() => bv,
+        (Some(bv), None) => bv,
+        (_, Some(uv)) => uv,
+        (None, None) => "135.0.0.0",
+    };
+    let major = full_version.split('.').next().unwrap_or("135");
+
+    let (brands, full_version_list) = if let Some(edg_ver) = extract_product_version(&user_agent, "Edg/") {
+        let edg_major = edg_ver.split('.').next().unwrap_or(major);
+        (
+            json!([
+                { "brand": "Microsoft Edge", "version": edg_major },
+                { "brand": "Chromium", "version": major },
+                { "brand": "Not-A.Brand", "version": "24" },
+            ]),
+            json!([
+                { "brand": "Microsoft Edge", "version": edg_ver },
+                { "brand": "Chromium", "version": full_version },
+                { "brand": "Not-A.Brand", "version": "24.0.0.0" },
+            ]),
+        )
+    } else {
+        (
+            json!([
+                { "brand": "Google Chrome", "version": major },
+                { "brand": "Chromium", "version": major },
+                { "brand": "Not-A.Brand", "version": "24" },
+            ]),
+            json!([
+                { "brand": "Google Chrome", "version": full_version },
+                { "brand": "Chromium", "version": full_version },
+                { "brand": "Not-A.Brand", "version": "24.0.0.0" },
+            ]),
+        )
+    };
+
+    let (nav_platform, ch_platform, platform_version) =
+        if user_agent.contains("Macintosh") || user_agent.contains("Mac OS X") {
+            ("MacIntel", "macOS", "15.0.0")
+        } else if user_agent.contains("Windows") {
+            ("Win32", "Windows", "15.0.0")
+        } else {
+            let nav = if user_agent.contains("aarch64") || arch == "arm" {
+                "Linux aarch64"
+            } else {
+                "Linux x86_64"
+            };
+            (nav, "Linux", "6.6.0")
+        };
+
+    Some(json!({
+        "userAgent": user_agent,
+        "platform": nav_platform,
+        "userAgentMetadata": {
+            "brands": brands,
+            "fullVersionList": full_version_list,
+            "fullVersion": full_version,
+            "platform": ch_platform,
+            "platformVersion": platform_version,
+            "architecture": arch,
+            "model": "",
+            "mobile": false,
+            "bitness": bitness,
+            "wow64": false,
+        }
+    }))
 }
 
 pub(crate) async fn create_page_target(port: u16) -> Result<(String, String)> {
@@ -1446,16 +1606,61 @@ pub async fn resolve_local_browser_url(machine: &str, raw: &str) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        TUNNEL_FRAME_DATA, TUNNEL_FRAME_OPEN, bind_local_forward_listeners, decode_tunnel_frame, encode_tunnel_frame,
-        is_loopback_url, loopback_host, parse_devtools_port, parse_loopback_target, parse_ss_ports, pump_tcp_stream,
-        rewrite_loopback_url, serve, start_tunnel_link, unrewrite_loopback_url,
+        TUNNEL_FRAME_DATA, TUNNEL_FRAME_OPEN, bind_local_forward_listeners, build_user_agent_override_for,
+        decode_tunnel_frame, encode_tunnel_frame, is_loopback_url, loopback_host, parse_devtools_port,
+        parse_loopback_target, parse_ss_ports, pump_tcp_stream, rewrite_loopback_url, serve, start_tunnel_link,
+        unrewrite_loopback_url,
     };
+    use serde_json::json;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::{TcpListener, TcpStream},
         sync::mpsc,
     };
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn builds_clean_user_agent_override_from_headless_version_info() {
+        let mac_ver = json!({
+            "Browser": "HeadlessChrome/135.0.7049.84",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/135.0.0.0 Safari/537.36",
+        });
+        let mac = build_user_agent_override_for(&mac_ver, "arm", "64").unwrap();
+        assert_eq!(
+            mac["userAgent"],
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+        );
+        assert_eq!(mac["platform"], "MacIntel");
+        assert_eq!(mac["userAgentMetadata"]["platform"], "macOS");
+        assert_eq!(mac["userAgentMetadata"]["architecture"], "arm");
+        assert_eq!(mac["userAgentMetadata"]["bitness"], "64");
+        assert_eq!(mac["userAgentMetadata"]["fullVersion"], "135.0.7049.84");
+        assert_eq!(mac["userAgentMetadata"]["brands"][0]["brand"], "Google Chrome");
+        assert_eq!(mac["userAgentMetadata"]["brands"][0]["version"], "135");
+        assert!(!mac.to_string().contains("Headless"));
+
+        let linux_ver = json!({
+            "Browser": "HeadlessChrome/134.0.6998.165",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/134.0.6998.165 Safari/537.36",
+        });
+        let linux = build_user_agent_override_for(&linux_ver, "x86", "64").unwrap();
+        assert_eq!(linux["platform"], "Linux x86_64");
+        assert_eq!(linux["userAgentMetadata"]["platform"], "Linux");
+        assert_eq!(linux["userAgentMetadata"]["architecture"], "x86");
+        assert!(!linux.to_string().contains("Headless"));
+
+        let edge_ver = json!({
+            "Browser": "HeadlessEdg/134.0.3124.93",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/134.0.0.0 Safari/537.36 Edg/134.0.3124.93",
+        });
+        let edge = build_user_agent_override_for(&edge_ver, "x86", "64").unwrap();
+        assert_eq!(edge["platform"], "Win32");
+        assert_eq!(edge["userAgentMetadata"]["platform"], "Windows");
+        assert_eq!(edge["userAgentMetadata"]["brands"][0]["brand"], "Microsoft Edge");
+        assert!(!edge.to_string().contains("Headless"));
+
+        assert!(build_user_agent_override_for(&json!({}), "x86", "64").is_none());
+    }
 
     #[test]
     fn extracts_devtools_port_from_chromium_stderr() {

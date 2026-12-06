@@ -1,13 +1,16 @@
 //! Make or edit a bot and start or edit a group chat of bots.
 
+use std::path::PathBuf;
+
 use crate::style::AppButtonStyle as _;
 
 use agl::protocol::AgentInfo;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    menu::DropdownMenu as _,
     popover::Popover,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,6 +22,7 @@ use crate::bots::{self, Bot, GROUP_MAX, GROUP_MIN};
 use crate::desktop_core::BotProfile;
 use crate::i18n::{t, tf};
 use crate::model_picker::{ModelPicker, ModelPickerEvent};
+use crate::project_dialog::{FolderPicker, FolderPickerEvent};
 use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
 
@@ -627,6 +631,14 @@ pub struct GroupDialog {
     picked: Vec<String>,
     /// Designated lead/coordinator bot id (AGC handles per-turn routing automatically).
     lead_bot: Option<String>,
+    /// The device the workspace lives on (`None`: this device).
+    machine: Option<String>,
+    /// Existing projects in the active workspace, offered for quick binding.
+    projects: Vec<PathBuf>,
+    /// The folder its bots share; `None`: the group chat's own workspace.
+    folder: Option<PathBuf>,
+    /// Remote folder picker dialog while it is open.
+    picker: Option<(Entity<FolderPicker>, Subscription)>,
     _subscription: Subscription,
 }
 
@@ -634,7 +646,14 @@ impl EventEmitter<GroupDialogEvent> for GroupDialog {}
 
 impl GroupDialog {
     /// A dialog for a new group, or editing `group`.
-    pub fn new(bots: Vec<Bot>, group: Option<bots::Group>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        bots: Vec<Bot>,
+        group: Option<bots::Group>,
+        machine: Option<String>,
+        projects: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editing = group.is_some();
         let group = group.unwrap_or_else(|| bots::Group::new(String::new(), Vec::new(), None));
         let input = cx.new(|cx| {
@@ -644,12 +663,25 @@ impl GroupDialog {
         });
         let picked = group.bots.clone();
         let lead_bot = group.lead_bot.clone().or_else(|| picked.first().cloned());
+        let folder = group.folder.clone();
         let _subscription = cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.submit(cx);
             }
         });
-        Self { group, editing, title: input, bots, picked, lead_bot, _subscription }
+        Self {
+            group,
+            editing,
+            title: input,
+            bots,
+            picked,
+            lead_bot,
+            machine,
+            projects,
+            folder,
+            picker: None,
+            _subscription,
+        }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -678,6 +710,7 @@ impl GroupDialog {
         let mut group = self.group.clone();
         group.name = title;
         group.bots = self.picked.clone();
+        group.folder = self.folder.clone();
         group.routing_mode = bots::RoutingMode::Auto;
         group.dispatch_order = bots::DispatchOrder::Auto;
         group.lead_bot = self
@@ -686,6 +719,156 @@ impl GroupDialog {
             .filter(|id| self.picked.contains(id))
             .or_else(|| self.picked.first().cloned());
         cx.emit(GroupDialogEvent::Save(group));
+    }
+
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(machine) = self.machine.clone() {
+            let picker = cx.new(|cx| FolderPicker::new(machine, window, cx));
+            let subscription = cx.subscribe_in(&picker, window, |this, _, event: &FolderPickerEvent, window, cx| {
+                window.close_dialog(cx);
+                this.picker = None;
+                if let FolderPickerEvent::Pick(dir) = event {
+                    this.folder = Some(dir.clone());
+                }
+                cx.notify();
+            });
+            self.picker = Some((picker.clone(), subscription));
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .w(px(crate::project_dialog::WIDTH))
+                    .centered()
+                    .title(t("Shared folder"))
+                    .on_ok(|_, _, _| false)
+                    .child(picker.clone())
+            });
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t("Choose").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| {
+                this.folder = Some(path);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_folder_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let current = self.folder.clone();
+        let dialog = cx.entity().downgrade();
+        let projects = self.projects.clone();
+        let selected = current.clone();
+
+        let (icon, label_text, is_default) = match &current {
+            Some(dir) => (IconName::Folder, crate::threads::project_label(dir), false),
+            None => (IconName::FolderRoot, t("The group chat's own folder").to_string(), true),
+        };
+
+        let trigger = Button::new("group-folder-select")
+            .outline()
+            .w_full()
+            .h(layout::CONTROL)
+            .px(layout::SPACE_2)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_2)
+                    .text_size(TEXT)
+                    .child(Icon::new(icon).size(ICON).flex_none().text_color(theme.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_left()
+                            .text_color(if is_default { theme.muted_foreground } else { theme.foreground })
+                            .child(label_text),
+                    )
+                    .child(Icon::new(IconName::ChevronDown).size(ICON).flex_none().text_color(theme.muted_foreground)),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                let reset = dialog.clone();
+                menu = menu.item(
+                    crate::style::menu_item_with_icon(t("The group chat's own folder"), IconName::FolderRoot)
+                        .checked(selected.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = reset.update(cx, |this, cx| {
+                                this.folder = None;
+                                cx.notify();
+                            });
+                        }),
+                );
+                if !projects.is_empty() {
+                    menu = menu.separator();
+                    for project in &projects {
+                        let pick = dialog.clone();
+                        let path = project.clone();
+                        let is_selected = selected.as_ref() == Some(project);
+                        menu = menu.item(
+                            crate::style::menu_item_with_icon(crate::threads::project_label(project), IconName::Folder)
+                                .checked(is_selected)
+                                .on_click(move |_, _, cx| {
+                                    let _ = pick.update(cx, |this, cx| {
+                                        this.folder = Some(path.clone());
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu = menu.separator();
+                let browse = dialog.clone();
+                menu.item(
+                    crate::style::menu_item_with_icon(t("Choose folder…"), IconName::FolderPlus).on_click(
+                        move |_, window, cx| {
+                            let _ = browse.update(cx, |this, cx| this.choose_folder(window, cx));
+                        },
+                    ),
+                )
+            });
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(layout::SPACE_1)
+            .child(div().w_full().min_w_0().overflow_hidden().child(trigger))
+            .when_some(current, |this, dir| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(rems(0.82))
+                        .text_color(theme.muted_foreground)
+                        .child(dir.display().to_string()),
+                )
+            })
+            .child(
+                div()
+                    .text_size(rems(0.84))
+                    .text_color(theme.muted_foreground)
+                    .child(t("Every bot in the group works here, so each can use what the others made.")),
+            )
+            .into_any_element()
     }
 
     fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -718,7 +901,7 @@ impl Render for GroupDialog {
         let too_few = self.bots.len() < GROUP_MIN;
         let list = div()
             .id("group-bots")
-            .max_h(px(320.))
+            .max_h(px(260.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -805,6 +988,7 @@ impl Render for GroupDialog {
             .flex_col()
             .gap(layout::SPACE_3)
             .child(field("Group name", Input::new(&self.title).text_size(TEXT)))
+            .child(field("Shared folder", self.render_folder_picker(cx)))
             .child(
                 div()
                     .flex()

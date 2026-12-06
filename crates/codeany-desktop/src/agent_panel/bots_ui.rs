@@ -216,17 +216,29 @@ impl AgentPanel {
 
     /// Start a group chat, or edit group chat `id`.
     pub(crate) fn open_group_dialog(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        let group = match id {
+        let (group, machine) = match id {
             Some(id) => {
                 let s = self.s();
-                let Some(group) = s.thread(id).and_then(|t| s.store.group_of(t)) else { return };
-                Some(group.clone())
+                let Some(thread) = s.thread(id) else { return };
+                let Some(group) = s.store.group_of(thread) else { return };
+                let machine = group.device.clone().or_else(|| thread.machine.clone());
+                (Some(group.clone()), machine)
             }
-            None => None,
+            None => {
+                let machine = self
+                    .s()
+                    .store
+                    .workspaces
+                    .iter()
+                    .find(|w| Some(&w.id) == self.workspace.as_ref())
+                    .and_then(|w| w.device.clone());
+                (None, machine)
+            }
         };
         let all = self.workspace_bots();
+        let projects = self.device_projects();
         let editing = group.is_some();
-        let dialog = cx.new(|cx| GroupDialog::new(all, group, window, cx));
+        let dialog = cx.new(|cx| GroupDialog::new(all, group, machine, projects, window, cx));
         let subscription = cx.subscribe_in(&dialog, window, move |this: &mut Self, _, event: &GroupDialogEvent, window, cx| {
             this.on_group_dialog(id, event, window, cx)
         });
@@ -1077,14 +1089,6 @@ impl AgentPanel {
                 }
                 let scope = super::TurnGenerationScope::from_slice(slice, None, None, true);
                 live_bubbles = turn_bubbles(slice);
-                prepare_reply_bubbles(
-                    &mut live_bubbles,
-                    workspace,
-                    remote,
-                    scope,
-                    &mut linked_images,
-                    &mut file_cards,
-                );
                 if let Some(device) = machine {
                     let refs: Vec<&str> = live_bubbles.iter().map(String::as_str).collect();
                     self.collect_remote_generated_files(
@@ -1096,7 +1100,18 @@ impl AgentPanel {
                         &mut file_cards,
                         cx,
                     );
+                    for item in &remote_images {
+                        super::push_unique_file(&mut linked_images, item.target.clone(), true);
+                    }
                 }
+                prepare_reply_bubbles(
+                    &mut live_bubbles,
+                    workspace,
+                    remote,
+                    scope,
+                    &mut linked_images,
+                    &mut file_cards,
+                );
                 step_label = live_bot_step_label(slice);
             }
         }
@@ -1596,7 +1611,6 @@ impl AgentPanel {
         };
         let mut remote_images: Vec<super::AttachmentItem> = Vec::new();
         if !is_error {
-            prepare_reply_bubbles(&mut bubbles, workspace, remote, scope, &mut images, &mut file_cards);
             if let Some(device) = machine {
                 let refs: Vec<&str> = bubbles.iter().map(String::as_str).collect();
                 self.collect_remote_generated_files(
@@ -1608,7 +1622,11 @@ impl AgentPanel {
                     &mut file_cards,
                     cx,
                 );
+                for item in &remote_images {
+                    super::push_unique_file(&mut images, item.target.clone(), true);
+                }
             }
+            prepare_reply_bubbles(&mut bubbles, workspace, remote, scope, &mut images, &mut file_cards);
         }
         let mut image_items = self.resolve_attachment_items(&images, machine, cx);
         for item in remote_images {
@@ -2535,10 +2553,19 @@ fn prepare_reply_bubbles(
         images: &mut Vec<PathBuf>,
     ) -> bool {
         if remote {
+            let Some(resolved) = crate::style::resolve_file_link(url, workspace, true) else {
+                return false;
+            };
+            if super::contains_file_path(images, &resolved.path, true) {
+                return true;
+            }
+            if super::is_image_path(&resolved.path) && super::is_thread_produced_file(&resolved.path, true) {
+                images.push(resolved.path);
+                return true;
+            }
             return false;
         }
-        let Some(path) = workspace
-            .and_then(|workspace| crate::style::local_path(url, Some(workspace)))
+        let Some(path) = crate::style::local_path(url, workspace)
             .filter(|path| super::is_image_path(path) && path.is_file() && super::cached_image_dimensions(path).is_some())
         else {
             return false;
@@ -2546,7 +2573,7 @@ fn prepare_reply_bubbles(
         if super::contains_file_path(images, &path, false) {
             return true;
         }
-        if !scope.produced_local_file(&path) {
+        if !scope.produced_local_file(&path) && !super::is_thread_produced_file(&path, false) {
             return false;
         }
         images.push(path);
@@ -2567,7 +2594,7 @@ fn prepare_reply_bubbles(
             && !resolved.has_line_anchor
             && !super::is_image_path(&resolved.path)
             && super::is_deliverable_extension(&resolved.path)
-            && scope.produced_local_file(&resolved.path)
+            && (scope.produced_local_file(&resolved.path) || super::is_thread_produced_file(&resolved.path, false))
         {
             super::push_unique_file(files, resolved.path, false);
         }
@@ -2595,8 +2622,7 @@ fn prepare_reply_bubbles(
                     let replacement = if previewed {
                         String::new()
                     } else if !remote
-                        && let Some(existing) = workspace
-                            .and_then(|w| crate::style::local_path(&image.url, Some(w)))
+                        && let Some(existing) = crate::style::local_path(&image.url, workspace)
                             .filter(|p| p.is_file())
                     {
                         let label = if !image.alt.trim().is_empty() {
@@ -3217,5 +3243,57 @@ mod tests {
             last_chat_preview(&chat, &[], false).as_deref(),
             Some("这台 Mac 上，当前的慢是因为索引还没跑完。 详情看 报告。")
         );
+    }
+
+    #[test]
+    fn bot_replies_preview_fastclaw_thread_files_and_remote_images_cleanly() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let files_dir = root.join(".codeany").join("threads").join("987654").join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let shot = files_dir.join("1765033600_idoubi.png");
+        image::RgbImage::new(8, 6).save(&shot).unwrap();
+
+        // Even with no workspace and a default (no-mutating-tool) scope, images
+        // downloaded into a thread's `files/` directory preview cleanly without
+        // leaving stray alt-text bubbles behind.
+        let mut bubbles = vec![
+            "搞定 👇".to_string(),
+            format!("![idoubi.ai 截图]({})", shot.display()),
+            format!("![idoubi.png]({})", shot.display()),
+        ];
+        let mut images = Vec::new();
+        let mut files = Vec::new();
+        prepare_reply_bubbles(
+            &mut bubbles,
+            None,
+            false,
+            super::super::TurnGenerationScope::default(),
+            &mut images,
+            &mut files,
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(images, vec![shot]);
+        assert_eq!(bubbles, vec!["搞定 👇".to_string()]);
+
+        // On a remote device, markdown images whose target is already in `images`
+        // (or lives in `.codeany/threads/<id>/files/`) are collected & stripped
+        // cleanly instead of collapsing into plain alt text.
+        let remote_shot = std::path::PathBuf::from("/home/dev/.codeany/threads/42/files/1_idoubi.jpg");
+        let mut remote_bubbles = vec![
+            "再试一次：".to_string(),
+            format!("![idoubi.ai 首页]({})", remote_shot.display()),
+        ];
+        let mut remote_images = Vec::new();
+        let mut remote_files = Vec::new();
+        prepare_reply_bubbles(
+            &mut remote_bubbles,
+            None,
+            true,
+            super::super::TurnGenerationScope::default(),
+            &mut remote_images,
+            &mut remote_files,
+        );
+        assert_eq!(remote_images, vec![remote_shot]);
+        assert_eq!(remote_bubbles, vec!["再试一次：".to_string()]);
     }
 }

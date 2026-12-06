@@ -501,6 +501,7 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
     } else if method == "automation.config" {
         if params.as_object().is_some_and(|m| !m.is_empty()) {
             let updated = crate::automation::update_policy(&params)?;
+            crate::mcp_launch::sync_automation_mcp_configs();
             Ok(serde_json::to_value(updated)?)
         } else {
             Ok(serde_json::to_value(crate::automation::policy())?)

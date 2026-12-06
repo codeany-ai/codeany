@@ -20,10 +20,10 @@ pub const USAGE: &str = "usage:
   codeany bots update <bot_name_or_id> [--name <name>] [--description <text>] [--instructions <text>] [--agent <id>] [--model <id>] [--access <mode>] [--avatar <emoji>]
   codeany bots delete <bot_name_or_id>
   codeany groups [list] [--device <name>]
-  codeany groups create --name <name> --bots <b1,b2,...> [--description <text>] [--rules <text>] [--lead <bot>]
+  codeany groups create --name <name> --bots <b1,b2,...> [--description <text>] [--rules <text>] [--lead <bot>] [--folder <path>]
   codeany groups add <bot_name_or_id> [--group <group_name_or_id>] [--thread <id>]
   codeany groups remove <bot_name_or_id> [--group <group_name_or_id>] [--thread <id>]
-  codeany groups update [--group <group_name_or_id>] [--thread <id>] [--name <name>] [--description <text>] [--rules <text>] [--lead <bot>]";
+  codeany groups update [--group <group_name_or_id>] [--thread <id>] [--name <name>] [--description <text>] [--rules <text>] [--lead <bot>] [--folder <path>]";
 
 pub fn run(args: &[String]) -> i32 {
     match cli(args) {
@@ -227,6 +227,7 @@ fn cli_groups(rest: &[String]) -> Result<String> {
     let mut description: Option<String> = None;
     let mut rules: Option<String> = None;
     let mut lead: Option<String> = None;
+    let mut folder: Option<String> = None;
     let mut bots_list: Vec<String> = Vec::new();
     let mut words: Vec<String> = Vec::new();
 
@@ -244,6 +245,7 @@ fn cli_groups(rest: &[String]) -> Result<String> {
             "--description" | "--desc" => description = Some(next_val("--description")?),
             "--rules" => rules = Some(next_val("--rules")?),
             "--lead" => lead = Some(next_val("--lead")?),
+            "--folder" | "--project" | "-p" => folder = Some(next_val("--folder")?),
             "--bots" => {
                 let raw = next_val("--bots")?;
                 for part in raw.split([',', '，']) {
@@ -293,6 +295,7 @@ fn cli_groups(rest: &[String]) -> Result<String> {
             if let Some(v) = description { params["description"] = json!(v); }
             if let Some(v) = rules { params["rules"] = json!(v); }
             if let Some(v) = lead { params["lead"] = json!(v); }
+            if let Some(v) = folder { params["folder"] = json!(v); }
             crate::peer_ops::create_group_tool(device.as_deref(), &params)
         }
         "add" | "remove" => {
@@ -312,6 +315,7 @@ fn cli_groups(rest: &[String]) -> Result<String> {
             if let Some(v) = description { params["description"] = json!(v); }
             if let Some(v) = rules { params["rules"] = json!(v); }
             if let Some(v) = lead { params["lead"] = json!(v); }
+            if let Some(v) = folder { params["folder"] = json!(v); }
             crate::peer_ops::update_group_tool(device.as_deref(), &params, thread)
         }
         _ => unreachable!(),

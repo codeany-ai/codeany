@@ -1165,7 +1165,24 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
             .or_else(|| code.lines().next().map(String::from));
         return (kind.to_string(), detail, None);
     }
-    let bare_name = name.rsplit("__").next().unwrap_or(name);
+    let bare_tail = name
+        .trim()
+        .rsplit("__")
+        .next()
+        .unwrap_or(name)
+        .rsplit(':')
+        .next()
+        .unwrap_or(name)
+        .rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .trim();
+    let bare_name = bare_tail
+        .strip_prefix("mcp_codeany_automation_")
+        .or_else(|| bare_tail.strip_prefix("mcp_codeany_tasks_"))
+        .or_else(|| bare_tail.strip_prefix("codeany_automation_"))
+        .or_else(|| bare_tail.strip_prefix("codeany_tasks_"))
+        .unwrap_or(bare_tail);
     if bare_name == "codeany_browser" || bare_name.starts_with("browser_") {
         let action = str_field(input, "action")
             .unwrap_or_else(|| bare_name.strip_prefix("browser_").unwrap_or("browser"));

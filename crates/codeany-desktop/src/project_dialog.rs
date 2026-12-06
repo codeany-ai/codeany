@@ -391,7 +391,7 @@ impl EventEmitter<FolderPickerEvent> for FolderPicker {}
 
 impl FolderPicker {
     /// Opens on the device's home folder.
-    fn new(machine: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(machine: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let path = cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/folder"));
         let new_name = cx.new(|cx| InputState::new(window, cx).placeholder(t("Folder name")));
         let _subscriptions = [
