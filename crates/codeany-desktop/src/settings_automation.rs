@@ -348,11 +348,20 @@ impl Settings {
         let sr_ok = computer
             .as_ref()
             .is_some_and(|c| c["screen_recording"].as_bool().unwrap_or(false));
+        let app_label = computer
+            .as_ref()
+            .and_then(|c| c["app_name"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if cfg!(debug_assertions) { "CodeAny Dev" } else { "CodeAny" })
+            .to_string();
         let comp_hint = if comp_supported {
             if ax_ok && sr_ok {
                 t("Ready — Accessibility and Screen Recording permissions are granted.").to_string()
             } else {
-                t("Requires macOS Accessibility and Screen Recording permissions below.").to_string()
+                tf(
+                    "Enable “{app}” in macOS Accessibility and Screen Recording below.",
+                    &[("app", app_label.clone())],
+                )
             }
         } else {
             t("Computer Use is currently available on macOS devices only.").to_string()
@@ -698,6 +707,7 @@ impl Settings {
                                     .child(t("Not granted")),
                             );
                         if !is_remote {
+                            let should_request = id_prefix == "open-macos-ax" || ax_ok;
                             controls = controls.child(
                                 Button::new(id_prefix)
                                     .outline()
@@ -705,8 +715,10 @@ impl Settings {
                                     .disabled(busy)
                                     .app_label(t("Open System Settings"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if should_request {
+                                            this.check_computer_permissions(true, cx);
+                                        }
                                         cx.open_url(settings_url);
-                                        this.check_computer_permissions(true, cx);
                                     })),
                             );
                         }
@@ -750,7 +762,7 @@ impl Settings {
                                     div()
                                         .text_size(TEXT)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(t("macOS Permissions")),
+                                        .child(tf("macOS Permissions ({app})", &[("app", app_label.clone())])),
                                 )
                                 .child(
                                     Button::new("check-computer-perms")

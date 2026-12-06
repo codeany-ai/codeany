@@ -30,6 +30,12 @@ pub fn resolve_tool_name(action: &str) -> Result<&'static str> {
     }
 }
 
+fn perm_granted(value: &Value) -> bool {
+    value
+        .as_bool()
+        .unwrap_or_else(|| value.as_str().is_some_and(|s| s.eq_ignore_ascii_case("granted")))
+}
+
 /// Check (and optionally prompt for) macOS Accessibility & Screen Recording permissions.
 pub async fn permissions(request: bool) -> Result<Value> {
     let policy = automation::policy();
@@ -50,16 +56,28 @@ pub async fn permissions(request: bool) -> Result<Value> {
         .await
         .unwrap_or_else(|err| {
             json!({
-                "accessibility": false,
-                "screen_recording": false,
+                "accessibility": "denied",
+                "screen_recording": "denied",
                 "error": format!("{err:#}"),
             })
+        });
+    let app_name = reply["app_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if cfg!(debug_assertions) {
+                "CodeAny Dev".to_string()
+            } else {
+                "CodeAny".to_string()
+            }
         });
     Ok(json!({
         "supported": true,
         "enabled": policy.computer_use_enabled,
-        "accessibility": reply["accessibility"].as_bool().unwrap_or(false),
-        "screen_recording": reply["screen_recording"].as_bool().unwrap_or(false),
+        "accessibility": perm_granted(&reply["accessibility"]),
+        "screen_recording": perm_granted(&reply["screen_recording"]),
+        "app_name": app_name,
         "auto_allow_apps": policy.computer_auto_allow_apps,
         "allowed_apps": policy.allowed_apps,
         "blocked_apps": policy.blocked_apps,
@@ -178,5 +196,15 @@ mod tests {
         assert_eq!(resolve_tool_name("set-value").unwrap(), "computer_set_value");
         assert_eq!(resolve_tool_name("steps").unwrap(), "computer_steps");
         assert!(resolve_tool_name("nope").is_err());
+    }
+
+    #[test]
+    fn parses_agl_string_and_bool_permission_states() {
+        assert!(perm_granted(&json!("granted")));
+        assert!(perm_granted(&json!("Granted")));
+        assert!(perm_granted(&json!(true)));
+        assert!(!perm_granted(&json!("denied")));
+        assert!(!perm_granted(&json!(false)));
+        assert!(!perm_granted(&Value::Null));
     }
 }

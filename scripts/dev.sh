@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 PROJECT=${1:-$PWD}
 # `make dev PROJECT=~/x` passes the tilde through unexpanded.
 case $PROJECT in "~"*) PROJECT="$HOME${PROJECT#"~"}" ;; esac
-APP_BIN=target/codeany.app/Contents/MacOS/codeany
+APP_BIN="target/CodeAny Dev.app/Contents/MacOS/codeany"
 STAMP=target/.dev-stamp
 WATCH="src crates skills assets build.rs packaging/macos packaging/ssh Cargo.toml Cargo.lock"
 APP_PID=

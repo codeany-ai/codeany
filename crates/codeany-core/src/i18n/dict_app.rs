@@ -205,6 +205,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Permissions required", "需要授予权限"),
     ("Ready — Accessibility and Screen Recording permissions are granted.", "已就绪 — 辅助功能与录屏权限均已开启。"),
     ("Requires macOS Accessibility and Screen Recording permissions below.", "需要先在下方开启 macOS 辅助功能与录屏权限。"),
+    ("Enable “{app}” in macOS Accessibility and Screen Recording below.", "请在下方 macOS 系统设置中勾选「{app}」的辅助功能与录屏权限。"),
+    ("macOS Permissions ({app})", "macOS 系统权限（请勾选「{app}」）"),
     ("Computer Use is currently available on macOS devices only.", "电脑控制目前仅支持 macOS 设备。"),
     ("Check Permissions", "检测权限"),
     ("Granted", "已开启"),
