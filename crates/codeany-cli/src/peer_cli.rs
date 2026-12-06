@@ -343,7 +343,7 @@ pub fn briefing(thread_id: u64, from_name: &str, has_mcp: bool) -> Option<String
          You have built-in commands for private peer messaging and managing CodeAny bots & group chats:\n\
          - List bots & agents: {env_prefix}{exe} peers\n\
          - Send private message to a bot/agent: {env_prefix}{exe} ask \"<bot_name>\" --thread {thread_id} --from {from_q} \"<message>\"\n\
-         - Create a bot: {env_prefix}{exe} bots create --name \"<name>\" --description \"<desc>\" [--instructions \"<persona>\"] [--agent codex|claude|antigravity] [--access full|edit]\n\
+         - Create a bot: {env_prefix}{exe} bots create --name \"<name>\" --description \"<desc>\" [--instructions \"<persona>\"] [--agent codex|claude|antigravity] [--access full|edit|ask|read_only]\n\
          - Edit a bot: {env_prefix}{exe} bots update \"<bot_name>\" [--name ...] [--description ...] [--instructions ...] [--agent ...] [--access ...]\n\
          - Delete a bot: {env_prefix}{exe} bots delete \"<bot_name>\"\n\
          - List groups: {env_prefix}{exe} groups list\n\

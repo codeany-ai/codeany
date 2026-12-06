@@ -91,14 +91,18 @@ impl AgentPanel {
                 if bot.is_cloud() {
                     return;
                 }
-                // Prefer the live private chat's agent/model/effort if present.
+                // Prefer the live private chat's agent/model/effort/access if present.
                 if let Some(chat) = s.store.threads.iter().find(|t| {
                     t.machine == bot.device && t.is_bot_chat() && t.bot.as_deref() == Some(bot.id.as_str())
-                }) && !chat.agent.is_empty()
-                {
-                    bot.agent = chat.agent.clone();
-                    bot.model = chat.model.clone();
-                    bot.effort = chat.effort.clone();
+                }) {
+                    if !chat.agent.is_empty() {
+                        bot.agent = chat.agent.clone();
+                        bot.model = chat.model.clone();
+                        bot.effort = chat.effort.clone();
+                    }
+                    if !chat.access.is_empty() {
+                        bot.access = chat.access.clone();
+                    }
                 }
                 let machine = bot.device.clone();
                 (Some(bot), machine)
@@ -126,8 +130,13 @@ impl AgentPanel {
             let s = self.s();
             (s.store.agent.clone(), s.store.model.clone(), s.store.effort.clone())
         };
+        let default_access = if self.access.is_empty() {
+            "full".to_string()
+        } else {
+            self.access.clone()
+        };
         let editing = id.is_some();
-        let dialog = cx.new(|cx| BotDialog::new(bot, machine, agents, favorites, default, window, cx));
+        let dialog = cx.new(|cx| BotDialog::new(bot, machine, agents, favorites, default, default_access, window, cx));
         let subscription = cx.subscribe_in(&dialog, window, move |this: &mut Self, _, event, window, cx| {
             this.on_bot_dialog(id.as_deref(), event, window, cx)
         });
@@ -156,11 +165,16 @@ impl AgentPanel {
                         self.picker.update(cx, |picker, cx| picker.ensure_models(agent, cx));
                     }
                 } else {
+                    let access = profile
+                        .access
+                        .clone()
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or_else(|| "full".to_string());
                     let Some(id) = self.hub.update(cx, |hub, cx| {
                         hub.create_bot(
                             profile.clone(),
                             profile.agent.clone().or_else(|| self.agent.clone()),
-                            "full".to_string(),
+                            access,
                             self.workspace.clone(),
                             cx,
                         )

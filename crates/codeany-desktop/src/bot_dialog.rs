@@ -8,6 +8,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    menu::DropdownMenu as _,
     popover::Popover,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,6 +22,7 @@ use crate::i18n::{t, tf};
 use crate::model_picker::{ModelPicker, ModelPickerEvent};
 use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
+use crate::threads::{ACCESS_LEVELS, access_name};
 
 pub const WIDTH: f32 = 520.;
 pub const BOT_WIDTH: f32 = 440.;
@@ -43,6 +45,7 @@ pub struct BotDialog {
     agent: String,
     model: Option<String>,
     effort: Option<String>,
+    access: String,
     agents: Vec<AgentInfo>,
     agent_notice: Option<String>,
     composer_default: (Option<String>, Option<String>, Option<String>),
@@ -85,9 +88,18 @@ pub(crate) fn format_agent_model(agent_name: &str, model_name: &str) -> String {
     format!("{agent_name} · {model_name}")
 }
 
+/// Normalize a bot access level to a known agl access id, falling back to `"full"`.
+fn normalize_access(access: &str) -> String {
+    ACCESS_LEVELS
+        .iter()
+        .find(|(id, _)| *id == access)
+        .map(|(id, _)| (*id).to_string())
+        .unwrap_or_else(|| "full".to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AgentInfo, format_agent_model, select_initial_agent};
+    use super::{AgentInfo, format_agent_model, normalize_access, select_initial_agent};
 
     #[test]
     fn delayed_agent_detection_initializes_a_new_bot_once() {
@@ -114,6 +126,16 @@ mod tests {
         assert_eq!(format_agent_model("Codex", "GPT-5.4"), "Codex · GPT-5.4");
         assert_eq!(format_agent_model("Claude", "Claude"), "Claude");
     }
+
+    #[test]
+    fn normalizes_unknown_access_levels_to_full() {
+        assert_eq!(normalize_access("full"), "full");
+        assert_eq!(normalize_access("edit"), "edit");
+        assert_eq!(normalize_access("ask"), "ask");
+        assert_eq!(normalize_access("read_only"), "read_only");
+        assert_eq!(normalize_access(""), "full");
+        assert_eq!(normalize_access("custom"), "full");
+    }
 }
 
 impl EventEmitter<BotDialogEvent> for BotDialog {}
@@ -126,37 +148,59 @@ impl BotDialog {
         agents: Option<Result<Vec<AgentInfo>, String>>,
         favorites: Vec<(String, String)>,
         default: (Option<String>, Option<String>, Option<String>),
+        default_access: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (bot_id, shape, color, legacy_avatar, name, description, agent, model, effort) = match bot {
-            Some(bot) => match bot_avatars::parse(&bot.avatar) {
-                Some((shape, color)) => (
-                    Some(bot.id),
+        let default_access = normalize_access(&default_access);
+        let (bot_id, shape, color, legacy_avatar, name, description, agent, model, effort, access) = match bot {
+            Some(bot) => {
+                let access = if bot.access.is_empty() {
+                    default_access.clone()
+                } else {
+                    normalize_access(&bot.access)
+                };
+                match bot_avatars::parse(&bot.avatar) {
+                    Some((shape, color)) => (
+                        Some(bot.id),
+                        Some(shape),
+                        color,
+                        None,
+                        bot.name,
+                        bot.description,
+                        bot.agent,
+                        bot.model,
+                        bot.effort,
+                        access,
+                    ),
+                    None => (
+                        Some(bot.id),
+                        None,
+                        bot_avatars::default_color(),
+                        Some(bot.avatar),
+                        bot.name,
+                        bot.description,
+                        bot.agent,
+                        bot.model,
+                        bot.effort,
+                        access,
+                    ),
+                }
+            }
+            None => {
+                let (shape, color) = bot_avatars::pick_default(crate::threads::now_secs() as usize);
+                (
+                    None,
                     Some(shape),
                     color,
                     None,
-                    bot.name,
-                    bot.description,
-                    bot.agent,
-                    bot.model,
-                    bot.effort,
-                ),
-                None => (
-                    Some(bot.id),
+                    String::new(),
+                    String::new(),
+                    String::new(),
                     None,
-                    bot_avatars::default_color(),
-                    Some(bot.avatar),
-                    bot.name,
-                    bot.description,
-                    bot.agent,
-                    bot.model,
-                    bot.effort,
-                ),
-            },
-            None => {
-                let (shape, color) = bot_avatars::pick_default(crate::threads::now_secs() as usize);
-                (None, Some(shape), color, None, String::new(), String::new(), String::new(), None, None)
+                    None,
+                    default_access,
+                )
             }
         };
         let name = cx.new(|cx| {
@@ -188,6 +232,7 @@ impl BotDialog {
             agent,
             model,
             effort,
+            access,
             agents: Vec::new(),
             agent_notice: None,
             composer_default: default,
@@ -392,6 +437,70 @@ impl BotDialog {
             .into_any_element()
     }
 
+    fn set_access(&mut self, access: &str, cx: &mut Context<Self>) {
+        let access = normalize_access(access);
+        if self.access != access {
+            self.access = access;
+            cx.notify();
+        }
+    }
+
+    fn render_access_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let current = self.access.clone();
+        let entity = cx.entity().downgrade();
+        Button::new("bot-access")
+            .outline()
+            .w_full()
+            .h(px(38.))
+            .px(layout::SPACE_3)
+            .rounded(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_2)
+                    .text_size(TEXT)
+                    .child(
+                        Icon::new(crate::style::access_icon(&current))
+                            .size(ICON)
+                            .flex_none()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_left()
+                            .child(access_name(&current)),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(ICON)
+                            .flex_none()
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for (id, name) in ACCESS_LEVELS {
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        crate::style::menu_item_with_icon(t(name), crate::style::access_icon(id))
+                            .checked(current == id)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_access(id, cx)).ok();
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -444,7 +553,7 @@ impl BotDialog {
                 agent: (!self.agent.is_empty()).then(|| self.agent.clone()),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                access: None,
+                access: Some(self.access.clone()),
             }));
         }
     }
@@ -576,6 +685,7 @@ impl Render for BotDialog {
             .child(shape_grid)
             .child(color_grid)
             .child(div().mt(px(18.)).child(field("Agent and model", self.render_model_picker(cx))))
+            .child(div().mt(px(14.)).child(field("Permissions", self.render_access_picker(cx))))
             .child(
                 div()
                     .mt(px(20.))

@@ -71,6 +71,16 @@ pub fn chrome_button(id: &'static str) -> Button {
         .p_0()
 }
 
+/// The icon for an agl access level (`full`, `edit`, `ask`, `read_only`).
+pub fn access_icon(access: &str) -> IconName {
+    match access {
+        "edit" => IconName::FilePen,
+        "ask" => IconName::ShieldQuestionMark,
+        "read_only" => IconName::Lock,
+        _ => IconName::LockOpen,
+    }
+}
+
 pub use crate::threads::Typography;
 
 #[derive(Clone, Default)]
