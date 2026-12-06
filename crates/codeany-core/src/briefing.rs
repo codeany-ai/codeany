@@ -188,9 +188,9 @@ pub fn automation(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<Str
     }
     if computer_on {
         lines.push("macOS Computer Use (interactive commands automatically bring the target app window to the foreground):".to_string());
-        lines.push(format!("- Open / inspect: {cmd} computer open --app \"<AppName>\" --session thread:{thread_id} | {cmd} computer state --app \"<AppName>\" --session thread:{thread_id} | {cmd} computer apps --session thread:{thread_id}"));
-        lines.push(format!("- Interact: {cmd} computer click --app \"<AppName>\" --element <n> --session thread:{thread_id} | {cmd} computer type --app \"<AppName>\" --text \"<text>\" [--element <n>] [--submit] --session thread:{thread_id} | {cmd} computer key --app \"<AppName>\" --key \"<combo>\" --session thread:{thread_id}"));
-        lines.push(format!("- Batch (preferred): {cmd} computer steps --app \"<AppName>\" --session thread:{thread_id} --steps '[{{\"action\":\"key\",\"key\":\"cmd+t\"}},{{\"action\":\"type\",\"text\":\"...\",\"submit\":true}}]'"));
+        lines.push(format!("- Open / inspect: {cmd} computer open --app \"<AppName>\" --session thread:{thread_id} | {cmd} computer state --app \"<AppName>\" [--no-screenshot] --session thread:{thread_id} | {cmd} computer apps --session thread:{thread_id}"));
+        lines.push(format!("- Interact: {cmd} computer click --app \"<AppName>\" (--element <n> | --x <px> --y <px>) [--double] --session thread:{thread_id} | {cmd} computer type --app \"<AppName>\" --text \"<text>\" [--element <n>] [--clear] [--submit] --session thread:{thread_id} | {cmd} computer key --app \"<AppName>\" --key \"<combo>\" --session thread:{thread_id}"));
+        lines.push(format!("- Batch (preferred; supports click/type/key/scroll/wait): {cmd} computer steps --app \"<AppName>\" --session thread:{thread_id} --steps '[{{\"action\":\"click\",\"x\":380,\"y\":49}},{{\"action\":\"type\",\"text\":\"...\",\"submit\":true}},{{\"action\":\"wait\",\"ms\":1200}}]'"));
     }
     lines.push("</codeany-automation>\n\n".to_string());
     Some(lines.join("\n"))

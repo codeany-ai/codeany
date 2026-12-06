@@ -46,22 +46,22 @@ Controls native macOS apps via Accessibility + Screen Recording, with built-in b
 ```sh
 codeany computer permissions [--request] [--device <name>] [--json]
 codeany computer apps [--device <name>]
-codeany computer open --app "<AppNameOrBundleId>" [--device <name>]
-codeany computer state --app "<AppNameOrBundleId>" [--window <id>] [--device <name>]
-codeany computer click --app "<AppName>" (--element <n> | --x <px> --y <px>) [--state <id>] [--double] [--right] [--device <name>]
-codeany computer type --app "<AppName>" --text "<text>" [--element <n>] [--state <id>] [--submit] [--device <name>]
-codeany computer key --app "<AppName>" --key "<combo>" [--state <id>] [--device <name>]
-codeany computer scroll --app "<AppName>" [--direction up|down|left|right] [--amount <n>] [--x <px> --y <px>] [--device <name>]
+codeany computer open --app "<AppNameOrBundleId>" [--no-screenshot] [--device <name>]
+codeany computer state --app "<AppNameOrBundleId>" [--window <id>] [--no-screenshot] [--device <name>]
+codeany computer click --app "<AppName>" (--element <n> | --x <px> --y <px>) [--state <id>] [--double] [--right] [--no-screenshot] [--device <name>]
+codeany computer type --app "<AppName>" --text "<text>" [--element <n>] [--state <id>] [--clear] [--submit] [--no-screenshot] [--device <name>]
+codeany computer key --app "<AppName>" --key "<combo>" [--state <id>] [--no-screenshot] [--device <name>]
+codeany computer scroll --app "<AppName>" [--direction up|down|left|right] [--amount <n>] [--x <px> --y <px>] [--no-screenshot] [--device <name>]
 codeany computer drag --app "<AppName>" --from-x <x1> --from-y <y1> --to-x <x2> --to-y <y2> [--device <name>]
-codeany computer set-value --app "<AppName>" --element <n> --value "<val>" [--state <id>] [--device <name>]
-codeany computer action --app "<AppName>" --element <n> --action "<ax_action>" [--state <id>] [--device <name>]
-codeany computer steps --app "<AppName>" --steps '<json-array>' [--state <id>] [--device <name>]
+codeany computer set-value --app "<AppName>" --element <n> --value "<val>" [--state <id>] [--no-screenshot] [--device <name>]
+codeany computer action --app "<AppName>" --element <n> --action "<ax_action>" [--state <id>] [--no-screenshot] [--device <name>]
+codeany computer steps --app "<AppName>" --steps '<json-array>' [--state <id>] [--no-screenshot] [--device <name>]
 codeany computer stop [--device <name>]
 ```
 
-Batch example (`steps` — open a new tab and run a command in one call):
+Batch example (`steps` — supports `click`, `type`, `key`, `scroll`, `set_value`, `action`, `wait` in one call):
 ```sh
-codeany computer steps --app "Termany" --steps '[{"action":"key","key":"cmd+t"},{"action":"type","text":"codex \"what day is today?\"","submit":true}]'
+codeany computer steps --app "Termany" --steps '[{"action":"key","key":"cmd+t"},{"action":"type","text":"codex \"what day is today?\"","submit":true},{"action":"wait","ms":1200}]'
 ```
 
 ## Authorization & Safety

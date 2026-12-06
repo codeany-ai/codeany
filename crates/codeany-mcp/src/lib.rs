@@ -859,8 +859,13 @@ fn computer_tools() -> Vec<Value> {
                 "state_id": { "type": "string", "description": "State token from previous state/action for stale-state safety." },
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                 "amount": { "type": "number" },
-                "steps": { "type": "array", "items": { "type": "object" }, "description": "Batch steps for steps action." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Batch steps for steps action (supports click, type, key, scroll, set_value, action, wait)." },
+                "double": { "type": "boolean", "description": "Double-click (sets count=2)." },
+                "count": { "type": "integer", "description": "Click count (1-3)." },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
                 "foreground": { "type": "boolean" },
+                "screenshot": { "type": "boolean", "description": "Set false to skip screenshot capture and return only the accessibility tree." },
+                "clear": { "type": "boolean", "description": "Select all and clear existing text before typing." },
                 "submit": { "type": "boolean" }
             }
         }

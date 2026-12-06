@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -59,6 +59,8 @@ impl Default for Policy {
 
 static SESSION_SITES: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
 static SESSION_APPS: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
+static LAST_SHOT_PRUNE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const SHOT_PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 fn session_sites() -> &'static Mutex<HashMap<String, HashSet<String>>> {
     SESSION_SITES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -355,7 +357,20 @@ pub async fn require_app_approval(
 pub fn save_shot(prefix: &str, mime: &str, base64_data: &str) -> Result<PathBuf> {
     let dir = crate::paths::shots_dir();
     std::fs::create_dir_all(&dir)?;
-    prune_old_shots(&dir, Duration::from_secs(24 * 3600));
+    let should_prune = {
+        let mut last = LAST_SHOT_PRUNE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap();
+        let due = last.is_none_or(|t| t.elapsed() >= SHOT_PRUNE_INTERVAL);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    };
+    if should_prune {
+        prune_old_shots(&dir, Duration::from_secs(24 * 3600));
+    }
     let ext = match mime {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",

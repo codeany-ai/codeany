@@ -14,16 +14,16 @@ pub const USAGE: &str = "usage:
   codeany computer enable | disable [--device <name>] [--json]
   codeany computer allow-app <bundle_id> | revoke-app <bundle_id> [--device <name>] [--json]
   codeany computer apps [--device <name>] [--json]
-  codeany computer state --app <app> [--window <id>] [--device <name>] [--json]
-  codeany computer open --app <app> [--device <name>] [--json]
-  codeany computer click --app <app> (--element <n> | --x <px> --y <px>) [--state <id>] [--foreground] [--device <name>] [--json]
-  codeany computer type --app <app> --text <text> [--element <n>] [--state <id>] [--submit] [--foreground] [--device <name>] [--json]
-  codeany computer key --app <app> --key <combo> [--state <id>] [--foreground] [--device <name>] [--json]
-  codeany computer scroll --app <app> [--direction up|down|left|right] [--amount <n>] [--x <px> --y <px>] [--state <id>] [--device <name>] [--json]
-  codeany computer drag --app <app> --from-x <x1> --from-y <y1> --to-x <x2> --to-y <y2> [--state <id>] [--device <name>] [--json]
-  codeany computer set-value --app <app> --element <n> --value <val> [--state <id>] [--device <name>] [--json]
-  codeany computer action --app <app> --element <n> --action <ax_action> [--state <id>] [--device <name>] [--json]
-  codeany computer steps --app <app> --steps '<json-array>' [--state <id>] [--device <name>] [--json]
+  codeany computer state --app <app> [--window <id>] [--no-screenshot] [--device <name>] [--json]
+  codeany computer open --app <app> [--no-screenshot] [--device <name>] [--json]
+  codeany computer click --app <app> (--element <n> | --x <px> --y <px>) [--double] [--right] [--state <id>] [--no-foreground] [--no-screenshot] [--device <name>] [--json]
+  codeany computer type --app <app> --text <text> [--element <n>] [--clear] [--submit] [--state <id>] [--no-foreground] [--no-screenshot] [--device <name>] [--json]
+  codeany computer key --app <app> --key <combo> [--state <id>] [--no-foreground] [--no-screenshot] [--device <name>] [--json]
+  codeany computer scroll --app <app> [--direction up|down|left|right] [--amount <n>] [--x <px> --y <px>] [--state <id>] [--no-foreground] [--no-screenshot] [--device <name>] [--json]
+  codeany computer drag --app <app> --from-x <x1> --from-y <y1> --to-x <x2> --to-y <y2> [--state <id>] [--no-screenshot] [--device <name>] [--json]
+  codeany computer set-value --app <app> --element <n> --value <val> [--state <id>] [--no-screenshot] [--device <name>] [--json]
+  codeany computer action --app <app> --element <n> --action <ax_action> [--state <id>] [--no-screenshot] [--device <name>] [--json]
+  codeany computer steps --app <app> --steps '<json-array>' [--state <id>] [--no-foreground] [--no-screenshot] [--device <name>] [--json]
   codeany computer stop | reset [--session <id>] [--device <name>] [--json]";
 
 pub fn run(args: &[String]) -> i32 {
@@ -102,6 +102,8 @@ fn cli(args: &[String]) -> Result<()> {
     let mut dy: Option<f64> = None;
     let mut steps: Option<Value> = None;
     let mut foreground: Option<bool> = None;
+    let mut screenshot: Option<bool> = None;
+    let mut clear = false;
     let mut submit = false;
     let mut double_click = false;
     let mut right_click = false;
@@ -135,7 +137,7 @@ fn cli(args: &[String]) -> Result<()> {
             "--to-x" => to_x = Some(val("--to-x")?.parse().map_err(|_| anyhow!("--to-x expects a number"))?),
             "--to-y" => to_y = Some(val("--to-y")?.parse().map_err(|_| anyhow!("--to-y expects a number"))?),
             "--text" => text = Some(val("--text")?),
-            "--key" => key = Some(val("--key")?),
+            "--key" | "--keys" => key = Some(val(arg)?),
             "--value" => value = Some(val("--value")?),
             "--action" => ax_action = Some(val("--action")?),
             "--state" => state_id = Some(val("--state")?),
@@ -146,10 +148,12 @@ fn cli(args: &[String]) -> Result<()> {
             "--steps" => steps = Some(serde_json::from_str(&val("--steps")?)?),
             "--foreground" => foreground = Some(true),
             "--no-foreground" => foreground = Some(false),
+            "--clear" => clear = true,
             "--submit" => submit = true,
             "--double" => double_click = true,
             "--right" => right_click = true,
-            "--screenshot" => {}
+            "--screenshot" => screenshot = Some(true),
+            "--no-screenshot" => screenshot = Some(false),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -198,23 +202,31 @@ fn cli(args: &[String]) -> Result<()> {
             if let Some(v) = y {
                 a.insert("y".into(), json!(v));
             }
-            if let Some(v) = from_x {
-                a.insert("from_x".into(), json!(v));
+            if let (Some(fx), Some(fy)) = (from_x, from_y) {
+                a.insert("from".into(), json!({ "x": fx, "y": fy }));
+            } else {
+                if let Some(v) = from_x {
+                    a.insert("from_x".into(), json!(v));
+                }
+                if let Some(v) = from_y {
+                    a.insert("from_y".into(), json!(v));
+                }
             }
-            if let Some(v) = from_y {
-                a.insert("from_y".into(), json!(v));
-            }
-            if let Some(v) = to_x {
-                a.insert("to_x".into(), json!(v));
-            }
-            if let Some(v) = to_y {
-                a.insert("to_y".into(), json!(v));
+            if let (Some(tx), Some(ty)) = (to_x, to_y) {
+                a.insert("to".into(), json!({ "x": tx, "y": ty }));
+            } else {
+                if let Some(v) = to_x {
+                    a.insert("to_x".into(), json!(v));
+                }
+                if let Some(v) = to_y {
+                    a.insert("to_y".into(), json!(v));
+                }
             }
             if let Some(v) = text {
                 a.insert("text".into(), json!(v));
             }
             if let Some(v) = key {
-                a.insert("key".into(), json!(v));
+                a.insert("keys".into(), json!(v));
             }
             if let Some(v) = value {
                 a.insert("value".into(), json!(v));
@@ -251,11 +263,17 @@ fn cli(args: &[String]) -> Result<()> {
             if let Some(fg) = foreground {
                 a.insert("foreground".into(), json!(fg));
             }
+            if let Some(shot) = screenshot {
+                a.insert("screenshot".into(), json!(shot));
+            }
+            if clear {
+                a.insert("clear".into(), json!(true));
+            }
             if submit {
                 a.insert("submit".into(), json!(true));
             }
             if double_click {
-                a.insert("clicks".into(), json!(2));
+                a.insert("count".into(), json!(2));
             }
             if right_click {
                 a.insert("button".into(), json!("right"));
@@ -268,9 +286,9 @@ fn cli(args: &[String]) -> Result<()> {
                             a.insert("text".into(), json!(v));
                         }
                     }
-                    "key" if !a.contains_key("key") => {
+                    "key" if !a.contains_key("keys") => {
                         if let Some(v) = extra {
-                            a.insert("key".into(), json!(v));
+                            a.insert("keys".into(), json!(v));
                         }
                     }
                     "click" if !a.contains_key("element") && !a.contains_key("x") => {
@@ -294,19 +312,79 @@ fn cli(args: &[String]) -> Result<()> {
 
     if want_json {
         println!("{}", serde_json::to_string_pretty(&reply)?);
-    } else if let Some(tree) = reply["tree"].as_str() {
-        let app_name = reply["app"]["name"].as_str().unwrap_or("");
-        let state = reply["state_id"].as_str().unwrap_or("");
-        println!("# {app_name} (state_id: {state})");
-        if let Some(done) = reply["done"].as_str() {
-            println!("done: {done}");
-        }
-        if let Some(shot) = reply["screenshot_path"].as_str() {
-            println!("screenshot: {shot}");
-        }
-        println!("\n{tree}");
+    } else if let Some(formatted) = format_compact(&reply) {
+        print!("{formatted}");
     } else {
         println!("{}", serde_json::to_string_pretty(&reply)?);
     }
+    if let Some(step_err) = reply["step_error"].as_str().filter(|s| !s.is_empty()) {
+        bail!("{step_err}");
+    }
     Ok(())
+}
+
+fn format_compact(reply: &Value) -> Option<String> {
+    let tree = reply["tree"].as_str()?;
+    let mut out = String::new();
+    let app_name = reply["app"]["name"].as_str().unwrap_or("");
+    let state = reply["state_id"].as_str().unwrap_or("");
+    out.push_str(&format!("# {app_name} (state_id: {state})\n"));
+    if let Some(done) = reply["done"].as_str() {
+        out.push_str(&format!("done: {done}\n"));
+    }
+    if let Some(steps) = reply["steps"].as_array().filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = steps.iter().filter_map(Value::as_str).collect();
+        if !parts.is_empty() {
+            out.push_str(&format!("steps: {}\n", parts.join(" -> ")));
+        }
+    }
+    if let Some(step_err) = reply["step_error"].as_str().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("step_error: {step_err}\n"));
+    }
+    if let Some(err) = reply["error"].as_str().filter(|s| !s.is_empty()) {
+        let msg = reply["message"].as_str().unwrap_or("");
+        if msg.is_empty() {
+            out.push_str(&format!("error: {err}\n"));
+        } else {
+            out.push_str(&format!("error: {err}: {msg}\n"));
+        }
+    }
+    if let Some(shot) = reply["screenshot_path"].as_str() {
+        if let (Some(w), Some(h)) = (
+            reply["screenshot"]["width"].as_u64(),
+            reply["screenshot"]["height"].as_u64(),
+        ) {
+            out.push_str(&format!("screenshot: {shot} ({w}x{h})\n"));
+        } else {
+            out.push_str(&format!("screenshot: {shot}\n"));
+        }
+    }
+    out.push('\n');
+    out.push_str(tree);
+    if !tree.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_output_includes_screenshot_dimensions_steps_and_errors() {
+        let reply = json!({
+            "state_id": "s5",
+            "app": { "name": "网易云音乐" },
+            "tree": "window [1]\n",
+            "screenshot": { "width": 1057, "height": 752, "scale": 1.0 },
+            "screenshot_path": "/tmp/shot.jpg",
+            "steps": ["foreground left click at (812, 183) screen points"],
+            "step_error": "step 2 (computer_type): `text` is required"
+        });
+        let text = format_compact(&reply).unwrap();
+        assert!(text.contains("screenshot: /tmp/shot.jpg (1057x752)"));
+        assert!(text.contains("steps: foreground left click"));
+        assert!(text.contains("step_error: step 2 (computer_type): `text` is required"));
+    }
 }
