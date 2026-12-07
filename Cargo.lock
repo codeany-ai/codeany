@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "codeany"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "codeany-cli",
  "codeany-core",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "codeany-cli"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "agc-core",
  "agl",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "codeany-core"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "agc-core",
  "agl",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "codeany-desktop"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "agc-core",
  "agl",
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "codeany-mcp"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "agl",
  "anyhow",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "codeany-skills"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "anyhow",
 ]
