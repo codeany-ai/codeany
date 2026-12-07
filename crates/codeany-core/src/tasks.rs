@@ -523,6 +523,7 @@ pub struct ScheduledTask {
 
 impl ScheduledTask {
     pub fn new(title: String, prompt: String, schedule: Schedule, target: Target, context: RunContext) -> Self {
+        let fresh = matches!(target, Target::Bot(_));
         let mut task = Self {
             id: crate::ids::new(crate::ids::TASK),
             title,
@@ -532,7 +533,7 @@ impl ScheduledTask {
             schedule,
             owner: Owner::User,
             target,
-            fresh: false,
+            fresh,
             context,
             created_at: Local::now().timestamp(),
             device: None,
@@ -675,6 +676,8 @@ mod tests {
         group_chat.group = Some(crate::bots::Chat { group: Some("grp_1".into()), ..Default::default() });
         let to_bot = ScheduledTask::new("a".into(), "p".into(), schedule.clone(), Target::Bot("bot_1".into()), context.clone());
         let to_group = ScheduledTask::new("b".into(), "p".into(), schedule, Target::Group("grp_1".into()), context);
+        assert!(to_bot.fresh, "bot tasks should default to starting a new topic each run");
+        assert!(!to_group.fresh);
         assert!(to_bot.concerns(&bot_chat) && !to_bot.concerns(&group_chat));
         assert!(to_group.concerns(&group_chat) && !to_group.concerns(&bot_chat));
     }

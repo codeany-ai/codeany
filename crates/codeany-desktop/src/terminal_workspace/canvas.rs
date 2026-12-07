@@ -25,7 +25,7 @@ use super::{
 
 const SPLIT_GAP: Pixels = px(8.);
 const PANE_CARD_RADIUS: Pixels = px(10.);
-const PANE_HEADER_HEIGHT: Pixels = px(36.);
+const PANE_HEADER_HEIGHT: Pixels = px(34.);
 
 impl TerminalWorkspace {
     /// Browser-style multi-tab strip for the active terminal page: tab icons,
@@ -667,8 +667,7 @@ impl TerminalWorkspace {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let live = self.panes.get(pane_id);
-        let fallback = super::model::default_shell_name();
-        let title = self.pane_title(pane_id, &fallback);
+        let (title, path_suffix) = self.pane_header_label(pane_id);
         let exited = live.is_some_and(|p| p.exited);
         let status_text = live.and_then(|p| p.status.clone());
         let status_kind = live.and_then(|p| p.status_kind.clone());
@@ -686,7 +685,7 @@ impl TerminalWorkspace {
                 .h(px(22.))
                 .p_0()
                 .text_color(theme.muted_foreground)
-                .child(Icon::new(icon).size(px(13.)))
+                .child(Icon::new(icon).size(px(13.5)))
         };
 
         let status_pill = status_text.or_else(|| {
@@ -706,11 +705,12 @@ impl TerminalWorkspace {
             };
             div()
                 .flex_none()
-                .px_1p5()
-                .py(px(1.))
+                .px(px(7.))
+                .py(px(1.5))
                 .rounded_full()
-                .bg(color.opacity(0.14))
-                .text_xs()
+                .bg(color.opacity(0.11))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .child(label)
         });
@@ -722,15 +722,15 @@ impl TerminalWorkspace {
         let restart_id = pane_id.to_string();
         let close_id = pane_id.to_string();
 
-        // Rex-style clean card header: subtle muted action buttons always visible
-        // on the top-right (matching reference screenshot), brightening on hover.
+        // Rex-style clean card header: subtle muted action icons on top-right,
+        // brightening gently on hover.
         let actions_bar = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(2.))
-            .opacity(if active_visual || exited { 0.85 } else { 0.5 })
-            .group_hover(group_name.clone(), |d| d.opacity(1.0))
+            .gap(px(4.))
+            .opacity(if exited { 0.85 } else if active_visual { 0.58 } else { 0.42 })
+            .group_hover(group_name.clone(), |d| d.opacity(0.95))
             .when(exited, |bar| {
                 bar.child(
                     pane_action("restart", IconName::RotateCw)
@@ -795,8 +795,10 @@ impl TerminalWorkspace {
                     .app_tooltip(t("Close Pane (⌘W)")),
             );
 
-        let glyph = self.render_pane_glyph(pane_id, px(16.), cx);
+        let glyph = self.render_pane_glyph(pane_id, px(15.), cx);
+        let header_font_size = (theme.font_size * 0.93).clamp(px(12.), px(15.));
 
+        // Seamless Rex-style header: no bottom divider line, two-tone title + muted cwd.
         let header = div()
             .h(PANE_HEADER_HEIGHT)
             .flex_none()
@@ -805,35 +807,55 @@ impl TerminalWorkspace {
             .items_center()
             .gap_2()
             .bg(theme.background)
-            .border_b_1()
-            .border_color(theme.border.opacity(0.55))
             .child(glyph)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(TEXT)
-                    .when(active_visual, |d| d.font_weight(FontWeight::MEDIUM))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_color(if active_visual {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .child(title),
+                    .text_size(header_font_size)
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(260.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if active_visual {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(title),
+                    )
+                    .when_some(path_suffix, |row, path| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(theme.muted_foreground)
+                                .child(path),
+                        )
+                    }),
             )
             .children(status_pill)
             .when(zoomed, |bar| {
                 bar.child(
                     div()
                         .flex_none()
-                        .px_1p5()
-                        .py(px(1.))
+                        .px(px(7.))
+                        .py(px(1.5))
                         .rounded_full()
-                        .bg(theme.primary.opacity(0.14))
-                        .text_xs()
+                        .bg(theme.primary.opacity(0.11))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary)
                         .child(t("Zoomed")),
                 )
@@ -843,10 +865,9 @@ impl TerminalWorkspace {
         let body: AnyElement = match live.map(|p| &p.terminal) {
             Some(Ok(term)) => div()
                 .flex_1()
+                .w_full()
                 .min_h_0()
                 .min_w_0()
-                .px_1()
-                .pb_1()
                 .child(term.clone())
                 .into_any_element(),
             Some(Err(err)) => div()

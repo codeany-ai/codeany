@@ -20,8 +20,8 @@ pub fn tasks(thread_id: u64, has_mcp: bool) -> Option<String> {
          CodeAny has built-in scheduled tasks (reminders, recurring checks, scheduled runs). \
          Use these commands directly (do not inspect CodeAny files or use system cron; timezone is {tz}; minimum repeat interval is 5m):\n\
          - {env_prefix}{exe} tasks list --thread {thread_id} --json\n\
-         - {env_prefix}{exe} tasks create --thread {thread_id} --title \"<title>\" --prompt \"<what to do when triggered>\" (--every 5m | --cron \"0 9 * * *\" | --at \"YYYY-MM-DD HH:MM\") --json\n\
-         - {env_prefix}{exe} tasks update <id> --thread {thread_id} [--title ...] [--prompt ...] [--every|--cron|--at ...] [--enable|--disable] --json\n\
+         - {env_prefix}{exe} tasks create --thread {thread_id} --title \"<title>\" --prompt \"<what to do when triggered>\" (--every 5m | --cron \"0 9 * * *\" | --at \"YYYY-MM-DD HH:MM\") [--fresh|--no-fresh] --json\n\
+         - {env_prefix}{exe} tasks update <id> --thread {thread_id} [--title ...] [--prompt ...] [--every|--cron|--at ...] [--enable|--disable] [--fresh|--no-fresh] --json\n\
          - {env_prefix}{exe} tasks delete <id> --thread {thread_id} --json\n\
          </codeany-tasks>\n\n"
     ))

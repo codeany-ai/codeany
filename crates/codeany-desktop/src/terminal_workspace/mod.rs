@@ -657,6 +657,56 @@ impl TerminalWorkspace {
             .unwrap_or_else(|| SharedString::from(fallback.to_string()))
     }
 
+    /// Rex-style two-tone header label for a pane: `(primary_title, muted_cwd)`.
+    /// Condenses noisy CLI launch flags (e.g. `agy --dangerously-skip-permissions`)
+    /// into the clean agent name (`Antigravity`) paired with the abbreviated `cwd`.
+    pub(crate) fn pane_header_label(
+        &self,
+        pane_id: &str,
+    ) -> (SharedString, Option<SharedString>) {
+        let fallback = super::model::default_shell_name();
+        let raw_title = self.raw_pane_title(pane_id);
+        let meta_cwd = self
+            .pane_meta
+            .get(pane_id)
+            .and_then(|m| m.cwd.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let fallback_cwd = meta_cwd
+            .or_else(|| self.find_pane_cwd(pane_id))
+            .or_else(|| self.resolved_home_cwd());
+        let path_suffix = super::model::extract_terminal_path(raw_title, fallback_cwd.as_deref());
+
+        if let Some(agent) = self.pane_agent(pane_id) {
+            let display = agent_display_name(&agent);
+            let title = raw_title
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !is_noisy_agent_command(t, &agent))
+                .map(|t| SharedString::from(super::model::shorten_terminal_title(t)))
+                .unwrap_or_else(|| SharedString::from(display));
+            let suffix = path_suffix
+                .filter(|p| !title.contains(p.as_str()))
+                .map(SharedString::from);
+            return (title, suffix);
+        }
+
+        let live = self.live_pane_title(pane_id);
+        let primary = match (live, &path_suffix) {
+            (Some(short), Some(path))
+                if path.rsplit('/').next().is_some_and(|base| base == short.as_ref())
+                    || short.as_ref() == path.as_str() =>
+            {
+                SharedString::from(fallback)
+            }
+            (Some(short), _) => short,
+            (None, _) => SharedString::from(fallback),
+        };
+        let suffix = path_suffix
+            .filter(|p| primary.as_ref() != p.as_str())
+            .map(SharedString::from);
+        (primary, suffix)
+    }
+
     pub(crate) fn tab_display_title(&self, tab: &TerminalTab) -> SharedString {
         if let Some(custom) = tab.title.as_deref().filter(|s| !s.trim().is_empty()) {
             return SharedString::from(custom.to_string());
@@ -1370,6 +1420,41 @@ impl TerminalWorkspace {
             cx.notify();
         }
     }
+}
+
+fn agent_display_name(agent: &str) -> &'static str {
+    match agent {
+        "antigravity" => "Antigravity",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "cursor" => "Cursor",
+        "opencode" => "OpenCode",
+        "hermes" => "Hermes",
+        "kimi" => "Kimi",
+        "grok" => "Grok",
+        "droid" => "Droid",
+        "kilocode" => "Kilo Code",
+        "openclaw" => "OpenClaw",
+        _ => "Agent",
+    }
+}
+
+/// True when `raw_title` is just the raw CLI command line (e.g. `agy --dangerously-skip-permissions`)
+/// or bare binary name, where showing the clean agent name + cwd looks much cleaner.
+fn is_noisy_agent_command(raw_title: &str, agent: &str) -> bool {
+    let lower = raw_title.trim().to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    let bin = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let matches_bin = match agent {
+        "antigravity" => matches!(bin, "agy" | "antigravity"),
+        "claude" => matches!(bin, "claude" | "claude-code"),
+        "codex" => bin == "codex",
+        "gemini" => bin == "gemini",
+        "cursor" => matches!(bin, "cursor" | "cursor-agent"),
+        other => bin == other,
+    };
+    matches_bin && (lower == first || lower.contains(" --") || lower.contains(" -"))
 }
 
 fn collect_leaf_specs(node: &PaneNode, fallback_cwd: &Option<PathBuf>) -> Vec<(String, Option<PathBuf>)> {

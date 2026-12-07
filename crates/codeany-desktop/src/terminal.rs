@@ -28,10 +28,20 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-const PADDING: f32 = 6.;
+const PADDING_X: f32 = 12.;
+const PADDING_TOP: f32 = 4.;
+const PADDING_BOTTOM: f32 = 8.;
+
+fn terminal_font_size(mono_font_size: Pixels) -> Pixels {
+    // Monospace faces (e.g. Menlo) read noticeably larger than UI sans-serif at
+    // the same point size; ~0.88x keeps terminal text crisp and balanced
+    // (12.5 px at the default 14 px UI size, matching Rex).
+    let scaled = (f32::from(mono_font_size) * 0.88 * 2.0).round() / 2.0;
+    px(scaled.clamp(10.5, 18.0))
+}
 
 fn line_height(font_size: Pixels) -> Pixels {
-    px((f32::from(font_size) * 1.4).ceil())
+    px((f32::from(font_size) * 1.35).ceil())
 }
 
 actions!(terminal, [Copy, Paste, SendTab, SendShiftTab, Clear]);
@@ -96,6 +106,32 @@ impl TermSize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct TermThemeColors {
+    dark: bool,
+    fg: Hsla,
+    bg: Hsla,
+    cursor: Hsla,
+}
+
+impl TermThemeColors {
+    fn from_theme(theme: &gpui_kit::component::Theme) -> Self {
+        Self {
+            dark: theme.is_dark(),
+            fg: theme.foreground,
+            bg: theme.background,
+            cursor: theme.caret,
+        }
+    }
+}
+
+struct VisibleBgSpan {
+    row: usize,
+    start_col: usize,
+    width_in_cells: f32,
+    color: Hsla,
+}
+
 struct VisibleCell {
     row: usize,
     column: usize,
@@ -122,6 +158,8 @@ pub struct TerminalView {
     machine: Option<String>,
     size: TermSize,
     bounds: Bounds<Pixels>,
+    bounds_measured: bool,
+    theme_colors: TermThemeColors,
     title: SharedString,
     exited: bool,
     selecting: bool,
@@ -266,8 +304,8 @@ impl TerminalView {
         let size = TermSize {
             columns: 80,
             lines: 24,
-            cell_width: px(8.),
-            cell_height: line_height(cx.theme().font_size),
+            cell_width: px(7.5),
+            cell_height: line_height(terminal_font_size(cx.theme().mono_font_size)),
         };
         let (tx, rx) = mpsc::unbounded();
         let listener = Listener(tx);
@@ -334,8 +372,8 @@ impl TerminalView {
         let size = TermSize {
             columns: 80,
             lines: 24,
-            cell_width: px(8.),
-            cell_height: line_height(cx.theme().font_size),
+            cell_width: px(7.5),
+            cell_height: line_height(terminal_font_size(cx.theme().mono_font_size)),
         };
         let (tx, rx) = mpsc::unbounded();
         let (exit_tx, exit_rx) = mpsc::unbounded();
@@ -393,8 +431,8 @@ impl TerminalView {
         let size = TermSize {
             columns: 80,
             lines: 24,
-            cell_width: px(8.),
-            cell_height: line_height(cx.theme().font_size),
+            cell_width: px(7.5),
+            cell_height: line_height(terminal_font_size(cx.theme().mono_font_size)),
         };
         let (tx, rx) = mpsc::unbounded();
         let (meta_tx, meta_rx) = mpsc::unbounded();
@@ -526,6 +564,8 @@ impl TerminalView {
                 machine,
                 size,
                 bounds: Bounds::default(),
+                bounds_measured: false,
+                theme_colors: TermThemeColors::from_theme(cx.theme()),
                 title: shell_name().into(),
                 exited: false,
                 selecting: false,
@@ -569,7 +609,11 @@ impl TerminalView {
                 self.write(format(&text).into_bytes());
             }
             TermEvent::ColorRequest(index, format) => {
-                let color = self.term.lock().colors()[index].unwrap_or_else(|| default_rgb(index));
+                let color = self
+                    .term
+                    .lock()
+                    .colors()[index]
+                    .unwrap_or_else(|| default_rgb(index, self.theme_colors));
                 self.write(format(color).into_bytes());
             }
             TermEvent::TextAreaSizeRequest(format) => {
@@ -611,6 +655,11 @@ impl TerminalView {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, cell_width: Pixels, cell_height: Pixels, cx: &mut Context<Self>) {
+        // Ignore unlaid-out / hidden zero-size frames so we never shrink a live
+        // PTY down to 2x1 before the pane is measured.
+        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
+            return;
+        }
         self.bounds = bounds;
         let columns = ((bounds.size.width / cell_width).floor() as usize).max(2);
         let lines = ((bounds.size.height / cell_height).floor() as usize).max(1);
@@ -620,7 +669,9 @@ impl TerminalView {
             cell_width,
             cell_height,
         };
-        if size != self.size {
+        let first_measure = !self.bounds_measured;
+        self.bounds_measured = true;
+        if size != self.size || first_measure {
             self.size = size;
             self.term.lock().resize(size);
             match &mut self.link {
@@ -832,15 +883,20 @@ impl TerminalView {
         self.input(b"\x1b[Z".as_slice());
     }
 
-    fn visible_cells(&self, font: &Font, cx: &App) -> (Vec<VisibleCell>, Option<(usize, usize, CursorShape)>) {
+    fn visible_cells(
+        &self,
+        font: &Font,
+        theme_colors: TermThemeColors,
+        cx: &App,
+    ) -> (Vec<VisibleBgSpan>, Vec<VisibleCell>, Option<(usize, usize, CursorShape)>) {
         let term = self.term.lock();
         let content = term.renderable_content();
         let colors = content.colors;
         let offset = content.display_offset as i32;
         let selection = content.selection;
-        let theme_fg = cx.theme().foreground;
         let selection_bg = cx.theme().selection;
 
+        let mut bg_spans: Vec<VisibleBgSpan> = Vec::new();
         let mut cells = Vec::new();
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset;
@@ -852,24 +908,42 @@ impl TerminalView {
                 continue;
             }
 
-            let mut fg = resolve_color(cell.fg, colors, true);
+            let mut fg = resolve_color(cell.fg, colors, true, theme_colors);
             let mut bg = match cell.bg {
                 AnsiColor::Named(NamedColor::Background) => None,
-                color => Some(resolve_color(color, colors, false)),
+                color => Some(resolve_color(color, colors, false, theme_colors)),
             };
             if cell.flags.contains(Flags::INVERSE) {
-                let old_bg = bg.unwrap_or_else(|| resolve_color(cell.bg, colors, false));
+                let old_bg = bg.unwrap_or(theme_colors.bg);
                 bg = Some(fg);
                 fg = old_bg;
             }
             if cell.flags.contains(Flags::DIM) {
-                fg = fg.opacity(0.66);
-            }
-            if fg == rgb_to_hsla(default_rgb(NamedColor::Foreground as usize)) {
-                fg = theme_fg;
+                fg = fg.opacity(if theme_colors.dark { 0.66 } else { 0.62 });
             }
             if selection.is_some_and(|s| s.contains(indexed.point)) {
                 bg = Some(selection_bg);
+            }
+
+            let row_u = row as usize;
+            let col_u = indexed.point.column.0;
+            let width_in_cells = if cell.flags.contains(Flags::WIDE_CHAR) { 2. } else { 1. };
+
+            if let Some(background) = bg {
+                if let Some(last) = bg_spans.last_mut()
+                    && last.row == row_u
+                    && last.color == background
+                    && (last.start_col as f32 + last.width_in_cells - col_u as f32).abs() < 0.01
+                {
+                    last.width_in_cells += width_in_cells;
+                } else {
+                    bg_spans.push(VisibleBgSpan {
+                        row: row_u,
+                        start_col: col_u,
+                        width_in_cells,
+                        color: background,
+                    });
+                }
             }
 
             let mut run_font = font.clone();
@@ -894,7 +968,7 @@ impl TerminalView {
                 cell.c
             };
             let strike = cell.flags.contains(Flags::STRIKEOUT);
-            if ch == ' ' && bg.is_none() && underline.is_none() && !strike && cell.zerowidth().is_none() {
+            if ch == ' ' && underline.is_none() && !strike && cell.zerowidth().is_none() {
                 continue;
             }
             let mut text = String::new();
@@ -906,7 +980,7 @@ impl TerminalView {
                 len: text.len(),
                 font: run_font,
                 color: fg,
-                background_color: bg,
+                background_color: None,
                 underline,
                 strikethrough: strike.then(|| {
                     StrikethroughStyle {
@@ -916,9 +990,9 @@ impl TerminalView {
                 }),
             };
             cells.push(VisibleCell {
-                row: row as usize,
-                column: indexed.point.column.0,
-                width_in_cells: if cell.flags.contains(Flags::WIDE_CHAR) { 2. } else { 1. },
+                row: row_u,
+                column: col_u,
+                width_in_cells,
                 text: text.into(),
                 run,
             });
@@ -933,7 +1007,7 @@ impl TerminalView {
             })
             .flatten();
 
-        (cells, cursor)
+        (bg_spans, cells, cursor)
     }
 }
 
@@ -1209,12 +1283,19 @@ async fn run_remote(
         }
     };
 
+    let mut cols = size.columns as u16;
+    let mut rows = size.lines as u16;
+    let mut pending_input: Vec<Vec<u8>> = Vec::new();
+    if !wait_initial_resize(&mut from_view, &mut cols, &mut rows, &mut pending_input, 120).await {
+        return;
+    }
+
     let one_shot_cmd = command.as_ref().filter(|(_, keep_open)| !*keep_open).map(|(c, _)| c.clone());
     let opened = async {
         let cwd = resolve_cwd.await?;
         let ws = connect.await?;
         let (mut sink, mut stream) = ws.split();
-        let mut open_obj = json!({ "cwd": cwd, "bot": bot, "cols": size.columns, "rows": size.lines });
+        let mut open_obj = json!({ "cwd": cwd, "bot": bot, "cols": cols, "rows": rows });
         if let Some(cmd) = &one_shot_cmd {
             open_obj["command"] = json!(cmd);
         }
@@ -1244,6 +1325,20 @@ async fn run_remote(
             return;
         }
     };
+
+    let (prev_cols, prev_rows) = (cols, rows);
+    if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
+        let _ = sink.close().await;
+        return;
+    }
+    if (cols, rows) != (prev_cols, prev_rows) {
+        let _ = sink
+            .send(Message::Text(json!({ "resize": { "cols": cols, "rows": rows } }).to_string().into()))
+            .await;
+    }
+    for bytes in pending_input.drain(..) {
+        let _ = sink.send(Message::Binary(bytes.into())).await;
+    }
 
     if let Some((cmd, keep_open)) = command {
         if keep_open {
@@ -1332,23 +1427,35 @@ async fn run_mux(
 
     let mut cols = size.columns as u16;
     let mut rows = size.lines as u16;
+    let mut pending_input: Vec<Vec<u8>> = Vec::new();
     let mut attached_once = false;
     let mut legacy_open = false;
     let mut backoff_ms: u64 = 400;
 
+    // Wait briefly for the view's first real layout bounds so the PTY starts
+    // (or reattaches) at the full pane width instead of hardcoded 80x24.
+    if !wait_initial_resize(&mut from_view, &mut cols, &mut rows, &mut pending_input, 150).await {
+        return;
+    }
+
     loop {
+        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
+            return;
+        }
+        let attach_cols = cols;
+        let attach_rows = rows;
         let opened = async {
             let ws = crate::agl_bridge::open(machine.as_deref(), crate::pty_host::SERVICE).await?;
             let (mut sink, mut stream) = ws.split();
             let req = if legacy_open {
-                json!({ "open": { "cwd": cwd, "cols": cols, "rows": rows } })
+                json!({ "open": { "cwd": cwd, "cols": attach_cols, "rows": attach_rows } })
             } else {
                 json!({
                     "attach": {
                         "id": session_id,
                         "cwd": cwd,
-                        "cols": cols,
-                        "rows": rows,
+                        "cols": attach_cols,
+                        "rows": attach_rows,
                         "restart": restart,
                     }
                 })
@@ -1427,6 +1534,35 @@ async fn run_mux(
                 continue;
             }
         };
+
+        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
+            let _ = sink.close().await;
+            return;
+        }
+        if (cols, rows) != (attach_cols, attach_rows) {
+            let msg = json!({ "resize": { "cols": cols, "rows": rows } }).to_string();
+            if sink.send(Message::Text(msg.into())).await.is_err() {
+                if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+                    return;
+                }
+                backoff_ms = (backoff_ms * 2).min(5_000);
+                continue;
+            }
+        }
+        let mut send_failed = false;
+        for bytes in pending_input.drain(..) {
+            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                send_failed = true;
+                break;
+            }
+        }
+        if send_failed {
+            if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+                return;
+            }
+            backoff_ms = (backoff_ms * 2).min(5_000);
+            continue;
+        }
 
         let mut shell_exited = false;
         loop {
@@ -1563,6 +1699,55 @@ async fn run_ssh_fallback(
     true
 }
 
+/// Drain any already-queued view messages, keeping the latest resize dimensions
+/// and buffering any early user input. Returns `false` if the view closed.
+fn drain_pending_view_msgs(
+    from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
+    cols: &mut u16,
+    rows: &mut u16,
+    pending_input: &mut Vec<Vec<u8>>,
+) -> bool {
+    loop {
+        match from_view.try_recv() {
+            Ok(RemoteMsg::Resize { cols: c, rows: r }) => {
+                *cols = c;
+                *rows = r;
+            }
+            Ok(RemoteMsg::Input(bytes)) => pending_input.push(bytes),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return true,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Wait briefly (up to `max_wait_ms`) for the first layout-measured resize from
+/// `TerminalView::set_bounds` so the initial PTY open/attach uses the true pane
+/// dimensions instead of a hardcoded 80x24 fallback.
+async fn wait_initial_resize(
+    from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
+    cols: &mut u16,
+    rows: &mut u16,
+    pending_input: &mut Vec<Vec<u8>>,
+    max_wait_ms: u64,
+) -> bool {
+    let deadline = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return true,
+            msg = from_view.recv() => match msg {
+                Some(RemoteMsg::Resize { cols: c, rows: r }) => {
+                    *cols = c;
+                    *rows = r;
+                    return drain_pending_view_msgs(from_view, cols, rows, pending_input);
+                }
+                Some(RemoteMsg::Input(bytes)) => pending_input.push(bytes),
+                None => return false,
+            }
+        }
+    }
+}
+
 /// Sleep `delay_ms` before re-attaching while still tracking resize events and
 /// exiting immediately if the view is closed.
 async fn wait_for_reconnect(
@@ -1591,16 +1776,18 @@ async fn wait_for_reconnect(
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let theme_colors = TermThemeColors::from_theme(&theme);
+        self.theme_colors = theme_colors;
         // A terminal lays text out in a grid, so it needs a monospace font.
         let font = font(theme.mono_font_family.clone());
-        let font_size = theme.mono_font_size;
+        let font_size = terminal_font_size(theme.mono_font_size);
         let cell_height = line_height(font_size);
         let font_id = window.text_system().resolve_font(&font);
         let cell_width = ['M', 'W', 'm', '@'].into_iter()
             .filter_map(|ch| window.text_system().advance(font_id, font_size, ch).ok())
             .fold(font_size * 0.55, |width, advance| width.max(advance.width));
 
-        let (cells, cursor) = self.visible_cells(&font, cx);
+        let (bg_spans, cells, cursor) = self.visible_cells(&font, theme_colors, cx);
         let focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
         let view_for_input = view.clone();
@@ -1615,7 +1802,10 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(theme.background)
-            .p(px(PADDING))
+            .pl(px(PADDING_X))
+            .pr(px(PADDING_X))
+            .pt(px(PADDING_TOP))
+            .pb(px(PADDING_BOTTOM))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear))
@@ -1648,21 +1838,31 @@ impl Render for TerminalView {
                                     ElementInputHandler::new(bounds, view_for_input.clone()),
                                     cx,
                                 );
-                                for cell in cells {
-                                    let origin = bounds.origin + point(
-                                        cell_width * cell.column as f32,
-                                        cell_height * cell.row as f32,
-                                    );
-                                    let width = cell_width * cell.width_in_cells;
-                                    let cell_bounds = Bounds::new(origin, size(width, cell_height));
-                                    if let Some(background) = cell.run.background_color {
-                                        window.paint_quad(fill(cell_bounds, background));
+                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                    // Pass 1: paint merged contiguous backgrounds first so adjacent
+                                    // cells never leave hairline gaps or clip neighboring glyphs.
+                                    for span in bg_spans {
+                                        let origin = bounds.origin + point(
+                                            cell_width * span.start_col as f32,
+                                            cell_height * span.row as f32,
+                                        );
+                                        let width = cell_width * span.width_in_cells;
+                                        window.paint_quad(fill(
+                                            Bounds::new(origin, size(width, cell_height)),
+                                            span.color,
+                                        ));
                                     }
-                                    let line = window.text_system().shape_line(cell.text, font_size, &[cell.run], None);
-                                    window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
+                                    // Pass 2: paint glyphs aligned to their cell grid.
+                                    for cell in cells {
+                                        let origin = bounds.origin + point(
+                                            cell_width * cell.column as f32,
+                                            cell_height * cell.row as f32,
+                                        );
+                                        let width = cell_width * cell.width_in_cells;
+                                        let line = window.text_system().shape_line(cell.text, font_size, &[cell.run], None);
                                         let _ = line.paint(origin, cell_height, TextAlign::Center, Some(width), window, cx);
-                                    });
-                                }
+                                    }
+                                });
                             },
                         )
                         .absolute()
@@ -1672,24 +1872,26 @@ impl Render for TerminalView {
                         let left = cell_width * col as f32;
                         let top = cell_height * row as f32;
                         let cursor = div().absolute().left(left).top(top);
+                        let block_opacity = if theme_colors.dark { 0.52 } else { 0.36 };
                         let cursor = match (shape, focused) {
                             (_, false) => cursor
                                 .w(cell_width)
                                 .h(cell_height)
                                 .border_1()
-                                .border_color(theme.caret),
+                                .border_color(theme.caret.opacity(0.55)),
                             (CursorShape::Beam, _) => {
-                                cursor.w(px(2.)).h(cell_height).bg(theme.caret)
+                                cursor.w(px(1.5)).h(cell_height).bg(theme.caret)
                             }
                             (CursorShape::Underline, _) => cursor
-                                .top(top + cell_height - px(2.))
+                                .top(top + cell_height - px(1.5))
                                 .w(cell_width)
-                                .h(px(2.))
+                                .h(px(1.5))
                                 .bg(theme.caret),
                             _ => cursor
                                 .w(cell_width)
                                 .h(cell_height)
-                                .bg(theme.caret.opacity(0.6)),
+                                .rounded(px(1.))
+                                .bg(theme.caret.opacity(block_opacity)),
                         };
                         this.child(cursor)
                     })
@@ -1846,43 +2048,74 @@ fn rgb_to_hsla(color: Rgb) -> Hsla {
     .into()
 }
 
-fn resolve_color(color: AnsiColor, colors: &Colors, foreground: bool) -> Hsla {
+fn hsla_to_rgb(color: Hsla) -> Rgb {
+    let rgba: Rgba = color.into();
+    Rgb {
+        r: (rgba.r.clamp(0., 1.) * 255.).round() as u8,
+        g: (rgba.g.clamp(0., 1.) * 255.).round() as u8,
+        b: (rgba.b.clamp(0., 1.) * 255.).round() as u8,
+    }
+}
+
+fn resolve_color(color: AnsiColor, colors: &Colors, foreground: bool, theme: TermThemeColors) -> Hsla {
     let index = match color {
         AnsiColor::Spec(rgb) => return rgb_to_hsla(rgb),
         AnsiColor::Indexed(index) => index as usize,
-        AnsiColor::Named(named) => {
-            let named = match named {
-                NamedColor::Foreground if !foreground => NamedColor::Background,
-                other => other,
-            };
-            named as usize
-        }
+        AnsiColor::Named(named) => match named {
+            NamedColor::Foreground if foreground => return theme.fg,
+            NamedColor::Foreground => return theme.bg,
+            NamedColor::Background => return theme.bg,
+            NamedColor::BrightForeground => return theme.fg,
+            NamedColor::DimForeground => return theme.fg.opacity(if theme.dark { 0.66 } else { 0.62 }),
+            NamedColor::Cursor => return theme.cursor,
+            other => other as usize,
+        },
     };
-    rgb_to_hsla(colors[index].unwrap_or_else(|| default_rgb(index)))
+    rgb_to_hsla(colors[index].unwrap_or_else(|| default_rgb(index, theme)))
 }
 
-/// A VS Code–like dark palette, followed by the xterm 256-color cube.
-fn default_rgb(index: usize) -> Rgb {
-    const ANSI: [(u8, u8, u8); 16] = [
-        (0x00, 0x00, 0x00),
-        (0xcd, 0x31, 0x31),
-        (0x0d, 0xbc, 0x79),
-        (0xe5, 0xe5, 0x10),
-        (0x24, 0x72, 0xc8),
-        (0xbc, 0x3f, 0xbc),
-        (0x11, 0xa8, 0xcd),
-        (0xe5, 0xe5, 0xe5),
-        (0x66, 0x66, 0x66),
-        (0xf1, 0x4c, 0x4c),
-        (0x23, 0xd1, 0x8b),
-        (0xf5, 0xf5, 0x43),
-        (0x3b, 0x8e, 0xea),
-        (0xd6, 0x70, 0xd6),
-        (0x29, 0xb8, 0xdb),
-        (0xff, 0xff, 0xff),
+/// Theme-aware 16-color ANSI palette (crisp GitHub/Rex-like light palette on
+/// light themes, calm One-Dark-like palette on dark themes) + xterm 256-color cube.
+fn default_rgb(index: usize, theme: TermThemeColors) -> Rgb {
+    const ANSI_DARK: [(u8, u8, u8); 16] = [
+        (0x1f, 0x23, 0x29),
+        (0xe0, 0x6c, 0x75),
+        (0x56, 0xc2, 0x71),
+        (0xe5, 0xc0, 0x7b),
+        (0x61, 0xaf, 0xef),
+        (0xc6, 0x78, 0xdd),
+        (0x56, 0xb6, 0xc2),
+        (0xd4, 0xd8, 0xe0),
+        (0x70, 0x78, 0x85),
+        (0xf2, 0x77, 0x7a),
+        (0x73, 0xd9, 0x8c),
+        (0xf0, 0xd1, 0x8a),
+        (0x7c, 0xc0, 0xf7),
+        (0xd8, 0x91, 0xed),
+        (0x70, 0xc9, 0xd4),
+        (0xf5, 0xf7, 0xfa),
     ];
+    const ANSI_LIGHT: [(u8, u8, u8); 16] = [
+        (0x1f, 0x23, 0x28),
+        (0xcf, 0x22, 0x2e),
+        (0x11, 0x63, 0x29),
+        (0x9a, 0x67, 0x00),
+        (0x09, 0x69, 0xda),
+        (0x82, 0x50, 0xdf),
+        (0x1b, 0x7c, 0x83),
+        (0x57, 0x60, 0x6a),
+        (0x6e, 0x77, 0x81),
+        (0xa4, 0x0e, 0x26),
+        (0x1a, 0x7f, 0x37),
+        (0x7d, 0x4e, 0x00),
+        (0x21, 0x8b, 0xff),
+        (0xa4, 0x75, 0xf9),
+        (0x31, 0x92, 0xaa),
+        (0x24, 0x29, 0x2f),
+    ];
+    let ansi = if theme.dark { &ANSI_DARK } else { &ANSI_LIGHT };
     let (r, g, b) = match index {
-        0..=15 => crate::style::ansi(index).unwrap_or(ANSI[index]),
+        0..=15 => crate::style::ansi(index).unwrap_or(ansi[index]),
         16..=231 => {
             let i = index - 16;
             let level = |v: usize| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
@@ -1892,17 +2125,40 @@ fn default_rgb(index: usize) -> Rgb {
             let v = (8 + (index - 232) * 10) as u8;
             (v, v, v)
         }
-        i if i == NamedColor::Foreground as usize => (0xcc, 0xcc, 0xcc),
-        i if i == NamedColor::Background as usize => (0x1e, 0x1e, 0x1e),
-        i if i == NamedColor::Cursor as usize => (0xcc, 0xcc, 0xcc),
-        // Dim and bright variants of the named colors.
-        i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
-            let (r, g, b) = ANSI[i - NamedColor::DimBlack as usize];
-            ((r as f32 * 0.66) as u8, (g as f32 * 0.66) as u8, (b as f32 * 0.66) as u8)
+        i if i == NamedColor::Foreground as usize || i == NamedColor::BrightForeground as usize => {
+            let rgb = hsla_to_rgb(theme.fg);
+            (rgb.r, rgb.g, rgb.b)
         }
-        i if i == NamedColor::BrightForeground as usize => (0xff, 0xff, 0xff),
-        i if i == NamedColor::DimForeground as usize => (0x88, 0x88, 0x88),
-        _ => (0xcc, 0xcc, 0xcc),
+        i if i == NamedColor::Background as usize => {
+            let rgb = hsla_to_rgb(theme.bg);
+            (rgb.r, rgb.g, rgb.b)
+        }
+        i if i == NamedColor::Cursor as usize => {
+            let rgb = hsla_to_rgb(theme.cursor);
+            (rgb.r, rgb.g, rgb.b)
+        }
+        // Dim variants of the named colors.
+        i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
+            let (r, g, b) = crate::style::ansi(i - NamedColor::DimBlack as usize)
+                .unwrap_or(ansi[i - NamedColor::DimBlack as usize]);
+            if theme.dark {
+                ((r as f32 * 0.66) as u8, (g as f32 * 0.66) as u8, (b as f32 * 0.66) as u8)
+            } else {
+                let bg = hsla_to_rgb(theme.bg);
+                let blend = |c: u8, bg_c: u8| ((c as f32 * 0.65) + (bg_c as f32 * 0.35)) as u8;
+                (blend(r, bg.r), blend(g, bg.g), blend(b, bg.b))
+            }
+        }
+        i if i == NamedColor::DimForeground as usize => {
+            let fg = hsla_to_rgb(theme.fg);
+            let bg = hsla_to_rgb(theme.bg);
+            let blend = |c: u8, bg_c: u8| ((c as f32 * 0.65) + (bg_c as f32 * 0.35)) as u8;
+            (blend(fg.r, bg.r), blend(fg.g, bg.g), blend(fg.b, bg.b))
+        }
+        _ => {
+            let rgb = hsla_to_rgb(theme.fg);
+            (rgb.r, rgb.g, rgb.b)
+        }
     };
     Rgb { r, g, b }
 }
@@ -2003,12 +2259,13 @@ mod remote_tests {
 mod shell_command_tests {
     use std::path::PathBuf;
 
-    use alacritty_terminal::term::TermMode;
-    use gpui_kit::{Keystroke, Modifiers};
+    use alacritty_terminal::{term::TermMode, vte::ansi::{NamedColor, Rgb}};
+    use gpui_kit::{Keystroke, Modifiers, px, rgb};
 
     use super::{
-        format_pasted_paths, keystroke_to_bytes, shell_command_for, utf16_to_utf8_offset,
-        utf8_to_utf16_offset,
+        RemoteMsg, TermThemeColors, default_rgb, format_pasted_paths, keystroke_to_bytes,
+        line_height, shell_command_for, terminal_font_size, utf16_to_utf8_offset,
+        utf8_to_utf16_offset, wait_initial_resize,
     };
 
     #[cfg(not(windows))]
@@ -2097,5 +2354,49 @@ mod shell_command_tests {
             &[("FOO".into(), "bar".into())],
         );
         assert_eq!(win, r"$env:FOO='bar'; & 'C:\Users\u\AppData\Roaming\npm\codex.cmd' login");
+    }
+
+    #[test]
+    fn terminal_typography_scales_cleanly_for_monospace() {
+        assert_eq!(terminal_font_size(px(14.)), px(12.5));
+        assert_eq!(line_height(terminal_font_size(px(14.))), px(17.));
+        assert_eq!(terminal_font_size(px(10.)), px(10.5));
+        assert_eq!(terminal_font_size(px(24.)), px(18.));
+    }
+
+    #[test]
+    fn default_rgb_reports_light_and_dark_theme_colors_for_osc_and_ansi() {
+        let light = TermThemeColors {
+            dark: false,
+            fg: rgb(0x1c1c1f).into(),
+            bg: rgb(0xffffff).into(),
+            cursor: rgb(0x4955d8).into(),
+        };
+        let dark = TermThemeColors {
+            dark: true,
+            fg: rgb(0xececee).into(),
+            bg: rgb(0x18181b).into(),
+            cursor: rgb(0xc7c9ff).into(),
+        };
+        assert_eq!(default_rgb(NamedColor::Background as usize, light), Rgb { r: 0xff, g: 0xff, b: 0xff });
+        assert_eq!(default_rgb(NamedColor::Background as usize, dark), Rgb { r: 0x18, g: 0x18, b: 0x1b });
+        // Light yellow (index 3) is warm readable amber, not neon dark-mode yellow.
+        assert_eq!(default_rgb(3, light), Rgb { r: 0x9a, g: 0x67, b: 0x00 });
+        assert_ne!(default_rgb(3, light), default_rgb(3, dark));
+    }
+
+    #[tokio::test]
+    async fn wait_initial_resize_captures_layout_size_and_buffers_early_input() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(RemoteMsg::Input(b"hi".to_vec())).unwrap();
+        tx.send(RemoteMsg::Resize { cols: 128, rows: 40 }).unwrap();
+        tx.send(RemoteMsg::Resize { cols: 132, rows: 42 }).unwrap();
+
+        let mut cols = 80;
+        let mut rows = 24;
+        let mut pending = Vec::new();
+        assert!(wait_initial_resize(&mut rx, &mut cols, &mut rows, &mut pending, 150).await);
+        assert_eq!((cols, rows), (132, 42));
+        assert_eq!(pending, vec![b"hi".to_vec()]);
     }
 }

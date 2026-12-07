@@ -1321,6 +1321,8 @@ mod shell {
                 return;
             }
         };
+        let explicit_size = req.get("cols").and_then(Value::as_u64).is_some()
+            && req.get("rows").and_then(Value::as_u64).is_some();
         let size = (cells(&req["cols"], 80), cells(&req["rows"], 24));
         let restart = req["restart"].as_bool().unwrap_or(false);
         let command = req["command"].as_str().map(ToOwned::to_owned);
@@ -1355,7 +1357,7 @@ mod shell {
             let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
             return;
         }
-        if reattached {
+        if reattached && explicit_size {
             session.resize(size);
         }
 

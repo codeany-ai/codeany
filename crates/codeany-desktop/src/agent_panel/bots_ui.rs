@@ -866,18 +866,21 @@ impl AgentPanel {
                 skip_next = false;
                 continue;
             }
-            // Where a private chat's next topic starts, with a fresh context.
-            if ix > 0 && group.topics.iter().skip(1).any(|topic| topic.from == ix) {
+            // Where a private chat's next topic or a scheduled task run starts.
+            let is_new_topic = ix > 0 && group.topics.iter().skip(1).any(|topic| topic.from == ix);
+            let is_task_run = message.from.is_none() && message.task.is_some();
+            if let Some(label) = chat_divider_label(is_new_topic, is_task_run, message.at) {
                 messages = messages.child(
                     div()
-                        .mt(px(22.))
+                        .when(ix > 0, |this| this.mt(px(22.)))
+                        .when(ix == 0, |this| this.mb(px(18.)))
                         .flex()
                         .items_center()
                         .gap(layout::SPACE_3)
                         .text_size(TEXT)
                         .text_color(theme.muted_foreground)
                         .child(div().flex_1().h(px(1.)).bg(theme.border))
-                        .child(t("New topic"))
+                        .child(label)
                         .child(div().flex_1().h(px(1.)).bg(theme.border)),
                 );
                 previous = None;
@@ -3038,9 +3041,26 @@ fn group_menu(panel: WeakEntity<AgentPanel>, id: u64) -> impl Fn(PopupMenu, &mut
     }
 }
 
+fn chat_divider_label(is_new_topic: bool, is_task_run: bool, at: u64) -> Option<String> {
+    let time = (at > 0).then(|| clock_time(at)).filter(|s| !s.is_empty());
+    if is_new_topic {
+        Some(match time {
+            Some(time) => format!("{} · {time}", t("New topic")),
+            None => t("New topic").to_string(),
+        })
+    } else if is_task_run {
+        time
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{last_chat_preview, live_bot_step_label, markdown_preview_text, mention_query, needs_wide_bubble, prepare_reply_bubbles, turn_bubbles};
+    use super::{
+        chat_divider_label, clock_time, last_chat_preview, live_bot_step_label, markdown_preview_text, mention_query,
+        needs_wide_bubble, prepare_reply_bubbles, t, turn_bubbles,
+    };
     use crate::bots::{self, GroupMessage};
     use crate::threads::{ChatItem, ToolStatus};
 
@@ -3295,5 +3315,24 @@ mod tests {
         );
         assert_eq!(remote_images, vec![remote_shot]);
         assert_eq!(remote_bubbles, vec!["再试一次：".to_string()]);
+    }
+
+    #[test]
+    fn chat_divider_label_includes_time_for_new_topics_and_task_runs() {
+        let ts = 1_765_026_000;
+        let expected_time = clock_time(ts);
+        assert!(!expected_time.is_empty());
+        assert_eq!(
+            chat_divider_label(true, true, ts),
+            Some(format!("{} · {expected_time}", t("New topic")))
+        );
+        assert_eq!(
+            chat_divider_label(true, false, ts),
+            Some(format!("{} · {expected_time}", t("New topic")))
+        );
+        assert_eq!(chat_divider_label(false, true, ts), Some(expected_time));
+        assert_eq!(chat_divider_label(false, false, ts), None);
+        assert_eq!(chat_divider_label(true, false, 0), Some(t("New topic").to_string()));
+        assert_eq!(chat_divider_label(false, true, 0), None);
     }
 }

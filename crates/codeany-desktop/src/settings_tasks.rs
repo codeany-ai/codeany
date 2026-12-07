@@ -627,10 +627,11 @@ impl Settings {
         let choices: Vec<(Target, bool, String)> = match &editor.target {
             Target::Bot(_) | Target::Group(_) => {
                 let name = name_of(&editor.target).unwrap_or_default();
-                let mut choices = vec![(editor.target.clone(), false, target_label(&editor.target, false, &name))];
+                let mut choices = Vec::new();
                 if matches!(editor.target, Target::Bot(_)) {
                     choices.push((editor.target.clone(), true, target_label(&editor.target, true, &name)));
                 }
+                choices.push((editor.target.clone(), false, target_label(&editor.target, false, &name)));
                 choices
             }
             Target::NewThread | Target::Thread(_) => {

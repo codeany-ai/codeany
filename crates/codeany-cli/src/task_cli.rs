@@ -19,7 +19,8 @@ pub const USAGE: &str = "usage:
       --timezone <tz>    IANA timezone for --cron (default: device local timezone)
       --thread <id>      bind to this thread/bot/group (or set CODEANY_THREAD)
       --target <target>  override target: new | thread:<id> | bot:<id> | group:<id>
-      --fresh            start a fresh session/topic on each run
+      --fresh            start a fresh session/topic on each run (default on for bot chats)
+      --no-fresh         continue the current session/topic instead of starting fresh
       --disabled         create paused
       --project <dir>    working folder (for --target new)
       --agent <name>     agent id (for --target new)
@@ -344,8 +345,8 @@ pub fn briefing(thread_id: u64, has_mcp: bool) -> Option<String> {
          CodeAny has built-in scheduled tasks (reminders, recurring checks, scheduled runs). \
          Use these commands directly (do not inspect CodeAny files or use system cron; timezone is {tz}; minimum repeat interval is 5m):\n\
          - {exe} tasks list --thread {thread_id} --json\n\
-         - {exe} tasks create --thread {thread_id} --title \"<title>\" --prompt \"<what to do when triggered>\" (--every 5m | --cron \"0 9 * * *\" | --at \"YYYY-MM-DD HH:MM\") --json\n\
-         - {exe} tasks update <id> --thread {thread_id} [--title ...] [--prompt ...] [--every|--cron|--at ...] [--enable|--disable] --json\n\
+         - {exe} tasks create --thread {thread_id} --title \"<title>\" --prompt \"<what to do when triggered>\" (--every 5m | --cron \"0 9 * * *\" | --at \"YYYY-MM-DD HH:MM\") [--fresh|--no-fresh] --json\n\
+         - {exe} tasks update <id> --thread {thread_id} [--title ...] [--prompt ...] [--every|--cron|--at ...] [--enable|--disable] [--fresh|--no-fresh] --json\n\
          - {exe} tasks delete <id> --thread {thread_id} --json\n\
          </codeany-tasks>\n\n"
     ))

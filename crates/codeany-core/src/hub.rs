@@ -4786,7 +4786,13 @@ impl Engine {
         // Marked as the task's; a run of a task that starts afresh, in the
         // thread it continues, starts a new session there.
         let fresh = task.fresh && task.target == Target::Thread(thread);
-        let message = UserMessage { text: task.prompt.clone(), task: Some(task.id.clone()), fresh, ..Default::default() };
+        let message = UserMessage {
+            text: task.prompt.clone(),
+            task: Some(task.id.clone()),
+            fresh,
+            at: Some(crate::threads::now_secs()),
+            ..Default::default()
+        };
         let turn_id = self.enqueue(thread, message, cx);
         {
             let mut s = self.sm();
@@ -7054,6 +7060,7 @@ mod bot_tests {
             let task_id = created["id"].as_str().unwrap().to_string();
             assert_eq!(created["title"], "喝水提醒");
             assert_eq!(created["enabled"], true);
+            assert_eq!(created["fresh"], true);
             assert!(created["next_run_at"].as_i64().is_some());
             assert_eq!(
                 serde_json::from_value::<Target>(created["target"].clone()).unwrap(),
@@ -7093,7 +7100,7 @@ mod bot_tests {
                 );
                 assert!(denied.is_err());
 
-                // Update schedule and pause.
+                // Update schedule, fresh, and pause.
                 let updated = e
                     .command(
                         "tasks.update",
@@ -7102,12 +7109,14 @@ mod bot_tests {
                             "id": task_id,
                             "schedule_expr": "15m",
                             "enabled": false,
+                            "fresh": false,
                         }),
                         cx,
                     )
                     .unwrap();
                 assert_eq!(updated["schedule"]["expr"], "15m");
                 assert_eq!(updated["enabled"], false);
+                assert_eq!(updated["fresh"], false);
                 assert!(updated["next_run_at"].is_null());
 
                 // Delete.

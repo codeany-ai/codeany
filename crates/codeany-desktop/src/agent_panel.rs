@@ -5757,22 +5757,37 @@ impl AgentPanel {
                 .flex_col()
                 .items_end()
                 .gap(layout::SPACE_2)
-                // Where a new session starts: the agent remembers none of what is above.
-                .when(message.fresh, |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .mb(layout::SPACE_2)
-                            .flex()
-                            .items_center()
-                            .gap(layout::SPACE_3)
-                            .text_size(TEXT)
-                            .text_color(theme.muted_foreground)
-                            .child(div().flex_1().h(px(1.)).bg(theme.border))
-                            .child(t("New session"))
-                            .child(div().flex_1().h(px(1.)).bg(theme.border)),
-                    )
-                })
+                // Where a new session or scheduled task run starts.
+                .when_some(
+                    {
+                        let time = message.at.filter(|&at| at > 0).map(clock_time).filter(|s| !s.is_empty());
+                        if message.fresh {
+                            Some(match time {
+                                Some(time) => format!("{} · {time}", t("New session")),
+                                None => t("New session").to_string(),
+                            })
+                        } else if message.task.is_some() {
+                            time
+                        } else {
+                            None
+                        }
+                    },
+                    |this, label| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .mb(layout::SPACE_2)
+                                .flex()
+                                .items_center()
+                                .gap(layout::SPACE_3)
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(div().flex_1().h(px(1.)).bg(theme.border))
+                                .child(label)
+                                .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                        )
+                    },
+                )
                 // Sent by a scheduled task, which a click opens.
                 .when_some(message.task.clone(), |this, task| {
                     let title = self.s().store.tasks.iter().find(|t| t.id == task).map(|t| t.title.clone());

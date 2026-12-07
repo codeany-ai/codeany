@@ -284,7 +284,7 @@ fn task_tools(include_device: bool) -> Vec<Value> {
         "schedule_expr": schedule_expr,
         "timezone": timezone,
         "enabled": { "type": "boolean", "description": "Whether the task is active immediately. Default true." },
-        "fresh": { "type": "boolean", "description": "Start a fresh session/topic on each run instead of continuing prior context. Default false." }
+        "fresh": { "type": "boolean", "description": "Start a fresh session/topic on each run instead of continuing prior context. Defaults to true for bot chats, false for threads." }
     });
     let mut update_props = json!({
         "id": { "type": "string", "description": "The scheduled task's id (from list_scheduled_tasks or create_scheduled_task)." },

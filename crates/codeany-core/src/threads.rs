@@ -86,6 +86,9 @@ pub struct UserMessage {
     /// what came before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
+    /// When the message was sent (Unix seconds), recorded for scheduled runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     /// Source device ID for paths in `images` that originated on a remote
     /// device (e.g. dragged from a remote file tree). Consumed when dispatching
     /// so files already on the target device are passed straight through.

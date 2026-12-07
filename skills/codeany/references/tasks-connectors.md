@@ -6,8 +6,8 @@ Use CodeAny scheduled tasks for reminders, recurring checks, and delayed runs (n
 
 ```sh
 codeany tasks list [--thread <id>] [--all] --json
-codeany tasks create [--thread <id>] --title "<title>" --prompt "<what to do>" (--every 5m | --cron "0 9 * * *" | --at "YYYY-MM-DD HH:MM") [--target new|thread:<id>|bot:<id>|group:<id>] --json
-codeany tasks update <task_id> [--title ...] [--prompt ...] [--every|--cron|--at ...] [--enable|--disable] --json
+codeany tasks create [--thread <id>] --title "<title>" --prompt "<what to do>" (--every 5m | --cron "0 9 * * *" | --at "YYYY-MM-DD HH:MM") [--target new|thread:<id>|bot:<id>|group:<id>] [--fresh|--no-fresh] --json
+codeany tasks update <task_id> [--title ...] [--prompt ...] [--every|--cron|--at ...] [--enable|--disable] [--fresh|--no-fresh] --json
 codeany tasks run <task_id> --json
 codeany tasks delete <task_id> --json
 ```

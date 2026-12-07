@@ -1943,7 +1943,7 @@ impl Workspace {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().min_w_0().child(content));
+            .child(div().flex_1().w_full().min_h_0().min_w_0().child(content));
 
         let sidebar = div()
             .size_full().min_w_0().flex().flex_col().bg(theme.sidebar)
@@ -3779,7 +3779,7 @@ impl Render for Workspace {
             .flex_col()
             .child(self.render_header(reserve_window_buttons, cx))
             .when_some(self.render_service_upgrade_banner(cx), |this, banner| this.child(banner))
-            .child(div().flex_1().min_h_0().min_w_0().child(content));
+            .child(div().flex_1().w_full().min_h_0().min_w_0().child(content));
 
         let surfaces_visible = self.surfaces.read(cx).is_visible();
         // Expanded, the panel takes the conversation's place.
