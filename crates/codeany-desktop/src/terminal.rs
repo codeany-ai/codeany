@@ -192,6 +192,14 @@ pub struct TerminalView {
     title: SharedString,
     exited: bool,
     selecting: bool,
+    /// Mouse button currently pressed and forwarded to the PTY under `TermMode::MOUSE_MODE`.
+    mouse_reported_button: Option<MouseButton>,
+    /// Last 0-based viewport `(col, row)` reported to the PTY for drag/motion deduplication.
+    last_mouse_cell: Option<(usize, usize)>,
+    /// Fractional scroll remainders (in cell units) so smooth trackpad scrolls
+    /// accumulate across events instead of rounding small deltas to zero.
+    scroll_remainder_x: f32,
+    scroll_remainder_y: f32,
     /// Active IME composition text (preedit), rendered inline at the cursor.
     marked_text: String,
     /// Selected sub-range within `marked_text` in UTF-16 code units.
@@ -624,6 +632,10 @@ impl TerminalView {
                 title: shell_name().into(),
                 exited: false,
                 selecting: false,
+                mouse_reported_button: None,
+                last_mouse_cell: None,
+                scroll_remainder_x: 0.0,
+                scroll_remainder_y: 0.0,
                 marked_text: String::new(),
                 marked_selected_range: None,
                 focus_handle: cx.focus_handle(),
@@ -739,6 +751,17 @@ impl TerminalView {
         }
     }
 
+    fn viewport_cell(&self, position: Point<Pixels>) -> (usize, usize) {
+        let local = position - self.bounds.origin;
+        let cell_w = f32::from(self.size.cell_width).max(1.0);
+        let cell_h = f32::from(self.size.cell_height).max(1.0);
+        let col = ((f32::from(local.x).max(0.) / cell_w) as usize)
+            .min(self.size.columns.saturating_sub(1));
+        let row = ((f32::from(local.y).max(0.) / cell_h) as usize)
+            .min(self.size.lines.saturating_sub(1));
+        (col, row)
+    }
+
     fn grid_point(&self, position: Point<Pixels>) -> (GridPoint, Side) {
         let local = position - self.bounds.origin;
         let x = f32::from(local.x).max(0.) / f32::from(self.size.cell_width);
@@ -751,6 +774,27 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = *self.term.lock().mode();
+        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
+            self.focus_handle.focus(window, cx);
+            if let Some(btn) = mouse_button_code(event.button) {
+                let cell = self.viewport_cell(event.position);
+                if let Some(bytes) =
+                    encode_mouse_report(mode, btn, cell.0, cell.1, true, &event.modifiers)
+                {
+                    self.term.lock().selection = None;
+                    self.selecting = false;
+                    self.mouse_reported_button = Some(event.button);
+                    self.last_mouse_cell = Some(cell);
+                    self.write(bytes);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
         self.focus_handle.focus(window, cx);
         let (point, side) = self.grid_point(event.position);
         let kind = match event.click_count {
@@ -764,42 +808,135 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+        if self.selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let (point, side) = self.grid_point(event.position);
+            if let Some(selection) = self.term.lock().selection.as_mut() {
+                selection.update(point, side);
+            }
+            cx.notify();
             return;
         }
-        let (point, side) = self.grid_point(event.position);
-        if let Some(selection) = self.term.lock().selection.as_mut() {
-            selection.update(point, side);
+
+        let mode = *self.term.lock().mode();
+        if !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+            return;
         }
-        cx.notify();
+        if let Some(reported) = self.mouse_reported_button {
+            if event.pressed_button == Some(reported) {
+                if let Some(btn) = mouse_button_code(reported) {
+                    let cell = self.viewport_cell(event.position);
+                    if self.last_mouse_cell != Some(cell) {
+                        self.last_mouse_cell = Some(cell);
+                        if let Some(bytes) = encode_mouse_report(
+                            mode,
+                            btn + 32,
+                            cell.0,
+                            cell.1,
+                            true,
+                            &event.modifiers,
+                        ) {
+                            self.write(bytes);
+                        }
+                    }
+                }
+            }
+        } else if event.pressed_button.is_none()
+            && mode.contains(TermMode::MOUSE_MOTION)
+            && !event.modifiers.shift
+            && self.bounds.contains(&event.position)
+        {
+            let cell = self.viewport_cell(event.position);
+            if self.last_mouse_cell != Some(cell) {
+                self.last_mouse_cell = Some(cell);
+                if let Some(bytes) =
+                    encode_mouse_report(mode, 35, cell.0, cell.1, true, &event.modifiers)
+                {
+                    self.write(bytes);
+                }
+            }
+        }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = false;
-        let mut term = self.term.lock();
-        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-            term.selection = None;
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting && event.button == MouseButton::Left {
+            self.selecting = false;
+            let mut term = self.term.lock();
+            if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+                term.selection = None;
+            }
+            cx.notify();
+            return;
         }
-        cx.notify();
+        if self.mouse_reported_button == Some(event.button) {
+            self.mouse_reported_button = None;
+            self.last_mouse_cell = None;
+            let mode = *self.term.lock().mode();
+            if mode.intersects(TermMode::MOUSE_MODE) {
+                if let Some(btn) = mouse_button_code(event.button) {
+                    let cell = self.viewport_cell(event.position);
+                    if let Some(bytes) =
+                        encode_mouse_report(mode, btn, cell.0, cell.1, false, &event.modifiers)
+                    {
+                        self.write(bytes);
+                    }
+                }
+            }
+        }
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(self.size.cell_height);
-        let lines = (delta.y / self.size.cell_height).round() as i32;
-        if lines == 0 {
+        cx.stop_propagation();
+        if event.touch_phase == TouchPhase::Started {
+            self.scroll_remainder_x = 0.0;
+            self.scroll_remainder_y = 0.0;
+        }
+
+        let (step_x, step_y) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x, delta.y),
+            ScrollDelta::Pixels(delta) => {
+                let cell_w = f32::from(self.size.cell_width).max(1.0);
+                let cell_h = f32::from(self.size.cell_height).max(1.0);
+                (f32::from(delta.x) / cell_w, f32::from(delta.y) / cell_h)
+            }
+        };
+
+        // Keep vertical trackpad swipes from emitting accidental horizontal wheel events.
+        let (cols, lines) = if step_y.abs() >= step_x.abs() {
+            if step_y != 0.0 {
+                self.scroll_remainder_x = 0.0;
+            }
+            (0, accumulate_scroll_steps(&mut self.scroll_remainder_y, step_y))
+        } else {
+            self.scroll_remainder_y = 0.0;
+            (accumulate_scroll_steps(&mut self.scroll_remainder_x, step_x), 0)
+        };
+
+        if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.scroll_remainder_x = 0.0;
+            self.scroll_remainder_y = 0.0;
+        }
+
+        if lines == 0 && cols == 0 {
             return;
         }
+
+        let cell = self.viewport_cell(event.position);
         let mut term = self.term.lock();
-        if term.mode().contains(TermMode::ALT_SCREEN) {
-            // Full-screen programs like `less` scroll with the arrow keys.
-            let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
-            let bytes = key.repeat(lines.unsigned_abs() as usize);
-            drop(term);
-            self.write(bytes);
-        } else {
-            term.scroll_display(Scroll::Delta(lines));
+        let mode = *term.mode();
+        match resolve_scroll_action(mode, lines, cols, cell, &event.modifiers) {
+            ScrollAction::Write(bytes) => {
+                drop(term);
+                self.write(bytes);
+            }
+            ScrollAction::DisplayDelta(delta) => {
+                term.scroll_display(Scroll::Delta(delta));
+                cx.notify();
+            }
+            ScrollAction::None => {}
         }
-        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -807,6 +944,27 @@ impl TerminalView {
             return;
         }
         let mode = *self.term.lock().mode();
+        let mods = &event.keystroke.modifiers;
+        if !mode.contains(TermMode::ALT_SCREEN)
+            && mods.shift
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+        {
+            let scroll = match event.keystroke.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                "home" => Some(Scroll::Top),
+                "end" => Some(Scroll::Bottom),
+                _ => None,
+            };
+            if let Some(scroll) = scroll {
+                self.term.lock().scroll_display(scroll);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         if let Some(bytes) = keystroke_to_bytes(&event.keystroke, mode) {
             self.input(bytes);
             cx.stop_propagation();
@@ -2070,6 +2228,7 @@ impl Render for TerminalView {
             .fold(font_size * 0.55, |width, advance| width.max(advance.width));
 
         let (bg_spans, segments, cursor) = self.visible_cells(&font, theme_colors, cx);
+        let mouse_reporting = self.term.lock().mode().intersects(TermMode::MOUSE_MODE);
         let focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
         let view_for_input = view.clone();
@@ -2097,9 +2256,16 @@ impl Render for TerminalView {
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .cursor(CursorStyle::IBeam)
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .cursor(if mouse_reporting { CursorStyle::Arrow } else { CursorStyle::IBeam })
             .child(
                 div()
                     .relative()
@@ -2236,6 +2402,152 @@ impl Render for TerminalView {
                         )
                     }),
             )
+    }
+}
+
+const MAX_SCROLL_EVENTS_PER_TICK: usize = 100;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScrollAction {
+    Write(Vec<u8>),
+    DisplayDelta(i32),
+    None,
+}
+
+fn mouse_button_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        _ => None,
+    }
+}
+
+fn mouse_modifier_bits(modifiers: &Modifiers) -> u8 {
+    let mut bits = 0u8;
+    if modifiers.shift {
+        bits |= 4;
+    }
+    if modifiers.alt {
+        bits |= 8;
+    }
+    if modifiers.control {
+        bits |= 16;
+    }
+    bits
+}
+
+fn encode_mouse_report(
+    mode: TermMode,
+    button: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    modifiers: &Modifiers,
+) -> Option<Vec<u8>> {
+    let mods = mouse_modifier_bits(modifiers);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let cb = button | mods;
+        let cx = col + 1;
+        let cy = row + 1;
+        let suffix = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes());
+    }
+
+    let cb = (if pressed { button } else { 3 }) | mods;
+
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        if col >= 2015 || row >= 2015 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(9);
+        out.extend_from_slice(b"\x1b[M");
+        let push_utf8_coord = |out: &mut Vec<u8>, v: u32| {
+            let ch = char::from_u32(v).unwrap_or(' ');
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        };
+        push_utf8_coord(&mut out, cb as u32 + 32);
+        push_utf8_coord(&mut out, col as u32 + 33);
+        push_utf8_coord(&mut out, row as u32 + 33);
+        return Some(out);
+    }
+
+    if col >= 223 || row >= 223 {
+        return None;
+    }
+    Some(vec![
+        0x1b,
+        b'[',
+        b'M',
+        cb.saturating_add(32),
+        (col as u8) + 33,
+        (row as u8) + 33,
+    ])
+}
+
+fn accumulate_scroll_steps(remainder: &mut f32, step: f32) -> i32 {
+    if step == 0.0 || !step.is_finite() {
+        return 0;
+    }
+    if *remainder != 0.0 && remainder.signum() != step.signum() {
+        *remainder = 0.0;
+    }
+    *remainder += step;
+    let whole = remainder.trunc() as i32;
+    *remainder -= whole as f32;
+    whole
+}
+
+fn resolve_scroll_action(
+    mode: TermMode,
+    lines: i32,
+    cols: i32,
+    cell: (usize, usize),
+    modifiers: &Modifiers,
+) -> ScrollAction {
+    // Programs that opted into mouse reporting (Codex, Claude Code fullscreen,
+    // OpenCode, Gemini CLI, vim, tmux, etc.) expect mouse wheel events rather
+    // than synthesized Up/Down arrows (which cycle prompt input history).
+    if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift {
+        let (button, count) = if lines != 0 {
+            (if lines > 0 { 64 } else { 65 }, lines.unsigned_abs() as usize)
+        } else if cols != 0 {
+            (if cols > 0 { 66 } else { 67 }, cols.unsigned_abs() as usize)
+        } else {
+            return ScrollAction::None;
+        };
+        if let Some(one) = encode_mouse_report(mode, button, cell.0, cell.1, true, modifiers) {
+            let count = count.min(MAX_SCROLL_EVENTS_PER_TICK);
+            let mut out = Vec::with_capacity(one.len() * count);
+            for _ in 0..count {
+                out.extend_from_slice(&one);
+            }
+            return ScrollAction::Write(out);
+        }
+        return ScrollAction::None;
+    }
+
+    if mode.contains(TermMode::ALT_SCREEN) {
+        // Alternate scroll mode (DECSET 1007): translate wheel ticks into arrow
+        // keys for pagers like `less` when mouse reporting is off.
+        if mode.contains(TermMode::ALTERNATE_SCROLL) && !modifiers.shift && lines != 0 {
+            let key: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let count = (lines.unsigned_abs() as usize).min(MAX_SCROLL_EVENTS_PER_TICK);
+            return ScrollAction::Write(key.repeat(count));
+        }
+        return ScrollAction::None;
+    }
+
+    if lines != 0 {
+        ScrollAction::DisplayDelta(lines)
+    } else {
+        ScrollAction::None
     }
 }
 
@@ -2571,12 +2883,18 @@ mod remote_tests {
 mod shell_command_tests {
     use std::path::PathBuf;
 
-    use alacritty_terminal::{term::TermMode, vte::ansi::{NamedColor, Rgb}};
+    use alacritty_terminal::{
+        Term,
+        event::VoidListener,
+        term::{self, TermMode},
+        vte::ansi::{NamedColor, Processor, Rgb},
+    };
     use gpui_kit::{Keystroke, Modifiers, px, rgb};
 
     use super::{
-        RemoteMsg, TermThemeColors, default_rgb, format_pasted_paths, keystroke_to_bytes,
-        line_height, shell_command_for, terminal_font_size, utf16_to_utf8_offset,
+        RemoteMsg, ScrollAction, TermSize, TermThemeColors, accumulate_scroll_steps, default_rgb,
+        encode_mouse_report, format_pasted_paths, keystroke_to_bytes, line_height,
+        resolve_scroll_action, shell_command_for, terminal_font_size, utf16_to_utf8_offset,
         utf8_to_utf16_offset, wait_initial_resize,
     };
 
@@ -2710,5 +3028,156 @@ mod shell_command_tests {
         assert!(wait_initial_resize(&mut rx, &mut cols, &mut rows, &mut pending, 150).await);
         assert_eq!((cols, rows), (132, 42));
         assert_eq!(pending, vec![b"hi".to_vec()]);
+    }
+
+    #[test]
+    fn encodes_sgr_x10_and_utf8_mouse_reports() {
+        let none = Modifiers::default();
+        let ctrl = Modifiers::control();
+
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(
+            encode_mouse_report(sgr, 0, 0, 0, true, &none),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(sgr, 0, 0, 0, false, &none),
+            Some(b"\x1b[<0;1;1m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(sgr, 64, 299, 49, true, &none),
+            Some(b"\x1b[<64;300;50M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(sgr, 65, 9, 4, true, &ctrl),
+            Some(b"\x1b[<81;10;5M".to_vec())
+        );
+
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            encode_mouse_report(x10, 0, 0, 0, true, &none),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_report(x10, 0, 0, 0, false, &none),
+            Some(vec![0x1b, b'[', b'M', 35, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_report(x10, 64, 0, 0, true, &none),
+            Some(vec![0x1b, b'[', b'M', 96, 33, 33])
+        );
+        assert_eq!(encode_mouse_report(x10, 0, 223, 0, true, &none), None);
+
+        let utf8 = TermMode::MOUSE_REPORT_CLICK | TermMode::UTF8_MOUSE;
+        let report = encode_mouse_report(utf8, 64, 100, 10, true, &none).unwrap();
+        assert!(report.starts_with(b"\x1b[M"));
+        assert_eq!(encode_mouse_report(utf8, 64, 2015, 0, true, &none), None);
+    }
+
+    #[test]
+    fn resolves_scroll_for_tui_agents_pagers_and_primary_scrollback() {
+        let none = Modifiers::default();
+        let shift = Modifiers::shift();
+
+        // Fullscreen TUI agent (Codex, Claude Code fullscreen, OpenCode, Gemini CLI)
+        // in alt screen + SGR mouse mode must receive SGR wheel events, NOT arrows.
+        let agent_mode = TermMode::ALT_SCREEN
+            | TermMode::ALTERNATE_SCROLL
+            | TermMode::MOUSE_DRAG
+            | TermMode::SGR_MOUSE;
+        assert_eq!(
+            resolve_scroll_action(agent_mode, 2, 0, (10, 5), &none),
+            ScrollAction::Write(b"\x1b[<64;11;6M\x1b[<64;11;6M".to_vec())
+        );
+        assert_eq!(
+            resolve_scroll_action(agent_mode, -1, 0, (10, 5), &none),
+            ScrollAction::Write(b"\x1b[<65;11;6M".to_vec())
+        );
+        assert_eq!(
+            resolve_scroll_action(agent_mode, 0, 1, (10, 5), &none),
+            ScrollAction::Write(b"\x1b[<66;11;6M".to_vec())
+        );
+        assert_eq!(
+            resolve_scroll_action(agent_mode, 0, -1, (10, 5), &none),
+            ScrollAction::Write(b"\x1b[<67;11;6M".to_vec())
+        );
+        // Holding Shift in alt-screen mouse mode bypasses mouse reporting without
+        // falling back to Up/Down arrows.
+        assert_eq!(
+            resolve_scroll_action(agent_mode, 1, 0, (10, 5), &shift),
+            ScrollAction::None
+        );
+
+        // Inline TUI with mouse reporting in primary screen: Shift+scroll scrolls
+        // the terminal's own scrollback buffer.
+        let inline_mouse = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(
+            resolve_scroll_action(inline_mouse, 1, 0, (3, 2), &none),
+            ScrollAction::Write(b"\x1b[<64;4;3M".to_vec())
+        );
+        assert_eq!(
+            resolve_scroll_action(inline_mouse, 3, 0, (3, 2), &shift),
+            ScrollAction::DisplayDelta(3)
+        );
+
+        // Pager like `less` (alt screen + alternate scroll, no mouse mode) gets arrows,
+        // respecting APP_CURSOR.
+        let pager = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(
+            resolve_scroll_action(pager, 2, 0, (0, 0), &none),
+            ScrollAction::Write(b"\x1b[A\x1b[A".to_vec())
+        );
+        assert_eq!(
+            resolve_scroll_action(pager | TermMode::APP_CURSOR, -1, 0, (0, 0), &none),
+            ScrollAction::Write(b"\x1bOB".to_vec())
+        );
+
+        // Alt-screen app that explicitly disabled alternate scroll (`?1007l`) and did
+        // not request mouse mode must not receive synthesized arrow keys.
+        assert_eq!(
+            resolve_scroll_action(TermMode::ALT_SCREEN, 1, 0, (0, 0), &none),
+            ScrollAction::None
+        );
+
+        // Plain shell / inline agent without mouse mode scrolls terminal scrollback.
+        assert_eq!(
+            resolve_scroll_action(TermMode::default(), 4, 0, (0, 0), &none),
+            ScrollAction::DisplayDelta(4)
+        );
+    }
+
+    #[test]
+    fn parsed_tui_escape_sequences_switch_scroll_behavior_end_to_end() {
+        let size = TermSize { columns: 80, lines: 24, cell_width: px(8.), cell_height: px(16.) };
+        let mut term = Term::new(term::Config::default(), &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+        let none = Modifiers::default();
+
+        // Enter fullscreen TUI agent mode (alt screen + SGR mouse capture).
+        parser.advance(&mut term, b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        assert_eq!(
+            resolve_scroll_action(*term.mode(), 1, 0, (4, 8), &none),
+            ScrollAction::Write(b"\x1b[<64;5;9M".to_vec())
+        );
+
+        // Exit TUI agent back to shell prompt.
+        parser.advance(&mut term, b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l");
+        assert_eq!(
+            resolve_scroll_action(*term.mode(), 3, 0, (4, 8), &none),
+            ScrollAction::DisplayDelta(3)
+        );
+    }
+
+    #[test]
+    fn accumulates_fractional_trackpad_scroll_and_resets_on_direction_flip() {
+        let mut rem = 0.0;
+        assert_eq!(accumulate_scroll_steps(&mut rem, 0.35), 0);
+        assert_eq!(accumulate_scroll_steps(&mut rem, 0.35), 0);
+        assert_eq!(accumulate_scroll_steps(&mut rem, 0.35), 1);
+        assert!((rem - 0.05).abs() < 1e-5);
+
+        // Flipping scroll direction clears stale opposite-sign remainder immediately.
+        assert_eq!(accumulate_scroll_steps(&mut rem, -1.2), -1);
+        assert!((rem + 0.2).abs() < 1e-5);
     }
 }

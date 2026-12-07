@@ -95,6 +95,251 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Tracks DEC private terminal modes (alt screen, mouse reporting, SGR/UTF-8
+/// mouse encoding, alternate scroll, application cursor, bracketed paste) from
+/// scrollback bytes evicted out of the bounded mux replay ring buffer, so a
+/// reattaching client still restores active TUI modes.
+#[derive(Clone, Debug)]
+struct EvictedDecModes {
+    state: DecModeScanState,
+    current_param: Option<u16>,
+    params: Vec<u16>,
+    app_cursor: bool,
+    alt_screen: bool,
+    mouse_mode: EvictedMouseMode,
+    mouse_encoding: EvictedMouseEncoding,
+    alternate_scroll: bool,
+    bracketed_paste: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecModeScanState {
+    Ground,
+    Esc,
+    CsiStart,
+    CsiPrivate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictedMouseMode {
+    None,
+    Click,
+    Drag,
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictedMouseEncoding {
+    Normal,
+    Utf8,
+    Sgr,
+}
+
+impl Default for EvictedDecModes {
+    fn default() -> Self {
+        Self {
+            state: DecModeScanState::Ground,
+            current_param: None,
+            params: Vec::new(),
+            app_cursor: false,
+            alt_screen: false,
+            mouse_mode: EvictedMouseMode::None,
+            mouse_encoding: EvictedMouseEncoding::Normal,
+            alternate_scroll: true,
+            bracketed_paste: false,
+        }
+    }
+}
+
+impl EvictedDecModes {
+    fn reset_modes(&mut self) {
+        self.app_cursor = false;
+        self.alt_screen = false;
+        self.mouse_mode = EvictedMouseMode::None;
+        self.mouse_encoding = EvictedMouseEncoding::Normal;
+        self.alternate_scroll = true;
+        self.bracketed_paste = false;
+    }
+
+    fn advance_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.advance(b);
+        }
+    }
+
+    fn advance(&mut self, byte: u8) {
+        match self.state {
+            DecModeScanState::Ground => {
+                if byte == 0x1b {
+                    self.state = DecModeScanState::Esc;
+                }
+            }
+            DecModeScanState::Esc => match byte {
+                b'[' => self.state = DecModeScanState::CsiStart,
+                b'c' => {
+                    self.reset_modes();
+                    self.state = DecModeScanState::Ground;
+                }
+                0x1b => {}
+                _ => self.state = DecModeScanState::Ground,
+            },
+            DecModeScanState::CsiStart => match byte {
+                b'?' => {
+                    self.params.clear();
+                    self.current_param = None;
+                    self.state = DecModeScanState::CsiPrivate;
+                }
+                0x1b => self.state = DecModeScanState::Esc,
+                _ => self.state = DecModeScanState::Ground,
+            },
+            DecModeScanState::CsiPrivate => match byte {
+                b'0'..=b'9' => {
+                    let digit = (byte - b'0') as u16;
+                    self.current_param = Some(
+                        self.current_param
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(digit),
+                    );
+                }
+                b';' => {
+                    if self.params.len() < 16 {
+                        self.params.push(self.current_param.take().unwrap_or(0));
+                    } else {
+                        self.current_param = None;
+                    }
+                }
+                b'h' | b'l' => {
+                    if let Some(p) = self.current_param.take() {
+                        if self.params.len() < 16 {
+                            self.params.push(p);
+                        }
+                    }
+                    let enable = byte == b'h';
+                    let count = self.params.len();
+                    for i in 0..count {
+                        let param = self.params[i];
+                        self.apply_mode(param, enable);
+                    }
+                    self.params.clear();
+                    self.state = DecModeScanState::Ground;
+                }
+                0x1b => {
+                    self.params.clear();
+                    self.current_param = None;
+                    self.state = DecModeScanState::Esc;
+                }
+                _ => {
+                    self.params.clear();
+                    self.current_param = None;
+                    self.state = DecModeScanState::Ground;
+                }
+            },
+        }
+    }
+
+    fn apply_mode(&mut self, param: u16, enable: bool) {
+        match param {
+            1 => self.app_cursor = enable,
+            47 | 1047 | 1049 => self.alt_screen = enable,
+            1000 => {
+                self.mouse_mode = if enable {
+                    EvictedMouseMode::Click
+                } else {
+                    EvictedMouseMode::None
+                };
+            }
+            1002 => {
+                self.mouse_mode = if enable {
+                    EvictedMouseMode::Drag
+                } else {
+                    EvictedMouseMode::None
+                };
+            }
+            1003 => {
+                self.mouse_mode = if enable {
+                    EvictedMouseMode::Motion
+                } else {
+                    EvictedMouseMode::None
+                };
+            }
+            1005 => {
+                if enable {
+                    self.mouse_encoding = EvictedMouseEncoding::Utf8;
+                } else if self.mouse_encoding == EvictedMouseEncoding::Utf8 {
+                    self.mouse_encoding = EvictedMouseEncoding::Normal;
+                }
+            }
+            1006 => {
+                if enable {
+                    self.mouse_encoding = EvictedMouseEncoding::Sgr;
+                } else if self.mouse_encoding == EvictedMouseEncoding::Sgr {
+                    self.mouse_encoding = EvictedMouseEncoding::Normal;
+                }
+            }
+            1007 => self.alternate_scroll = enable,
+            2004 => self.bracketed_paste = enable,
+            _ => {}
+        }
+    }
+
+    fn prefix_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.alt_screen {
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        if self.app_cursor {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        match self.mouse_mode {
+            EvictedMouseMode::None => {}
+            EvictedMouseMode::Click => out.extend_from_slice(b"\x1b[?1000h"),
+            EvictedMouseMode::Drag => out.extend_from_slice(b"\x1b[?1002h"),
+            EvictedMouseMode::Motion => out.extend_from_slice(b"\x1b[?1003h"),
+        }
+        match self.mouse_encoding {
+            EvictedMouseEncoding::Normal => {}
+            EvictedMouseEncoding::Utf8 => out.extend_from_slice(b"\x1b[?1005h"),
+            EvictedMouseEncoding::Sgr => out.extend_from_slice(b"\x1b[?1006h"),
+        }
+        if !self.alternate_scroll {
+            out.extend_from_slice(b"\x1b[?1007l");
+        }
+        if self.bracketed_paste {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        out
+    }
+}
+
+fn push_mux_scrollback(
+    scrollback: &mut VecDeque<u8>,
+    evicted_modes: &mut EvictedDecModes,
+    chunk: &[u8],
+    limit: usize,
+) {
+    if chunk.len() >= limit {
+        for b in scrollback.drain(..) {
+            evicted_modes.advance(b);
+        }
+        let split = chunk.len() - limit;
+        evicted_modes.advance_slice(&chunk[..split]);
+        scrollback.extend(&chunk[split..]);
+        return;
+    }
+    let overflow = scrollback
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(limit);
+    if overflow > 0 {
+        let drain = overflow.min(scrollback.len());
+        for b in scrollback.drain(..drain) {
+            evicted_modes.advance(b);
+        }
+    }
+    scrollback.extend(chunk);
+}
+
 /// Strip ANSI CSI/OSC escape sequences and carriage-return overwrites to yield
 /// clean readable text for `codeany term read`.
 pub fn strip_ansi(bytes: &[u8]) -> String {
@@ -1464,6 +1709,7 @@ mod shell {
 
     struct MuxState {
         scrollback: VecDeque<u8>,
+        evicted_modes: EvictedDecModes,
         meta: MuxMeta,
         pinned_agent: bool,
         pinned_status: bool,
@@ -1520,6 +1766,7 @@ mod shell {
                 in_tx,
                 state: Mutex::new(MuxState {
                     scrollback: VecDeque::with_capacity(64 * 1024),
+                    evicted_modes: EvictedDecModes::default(),
                     meta,
                     pinned_agent: false,
                     pinned_status: false,
@@ -1623,16 +1870,17 @@ mod shell {
                             {
                                 let mut state = sess.state.lock().unwrap();
                                 state.meta.last_output_at = now_epoch_secs();
-                                let overflow = state
-                                    .scrollback
-                                    .len()
-                                    .saturating_add(chunk.len())
-                                    .saturating_sub(MUX_SCROLLBACK_BYTES);
-                                if overflow > 0 {
-                                    let drain = overflow.min(state.scrollback.len());
-                                    state.scrollback.drain(..drain);
-                                }
-                                state.scrollback.extend(&chunk);
+                                let MuxState {
+                                    scrollback,
+                                    evicted_modes,
+                                    ..
+                                } = &mut *state;
+                                push_mux_scrollback(
+                                    scrollback,
+                                    evicted_modes,
+                                    &chunk,
+                                    MUX_SCROLLBACK_BYTES,
+                                );
 
                                 let mut changed = false;
                                 if let Some(title) = osc_title {
@@ -1739,7 +1987,9 @@ mod shell {
 
         fn snapshot(&self) -> (Vec<u8>, MuxMeta) {
             let state = self.state.lock().unwrap();
-            let buf: Vec<u8> = state.scrollback.iter().copied().collect();
+            let mut buf = state.evicted_modes.prefix_bytes();
+            buf.reserve(state.scrollback.len());
+            buf.extend(state.scrollback.iter().copied());
             (buf, state.meta.clone())
         }
 
@@ -2148,5 +2398,50 @@ mod resolve_tests {
         assert_eq!(parsed.port, 41234);
         assert_eq!(parsed.token, "secret-token");
         assert_eq!(parsed.protocol, DAEMON_PROTOCOL);
+    }
+
+    #[test]
+    fn evicted_dec_modes_preserves_tui_mouse_and_alt_screen_across_scrollback_overflow() {
+        let mut scrollback = VecDeque::new();
+        let mut evicted = EvictedDecModes::default();
+
+        // Within capacity: no bytes evicted, so replay needs no synthetic prefix.
+        push_mux_scrollback(
+            &mut scrollback,
+            &mut evicted,
+            b"\x1b[?1049h\x1b[?1000;1002;1006h\x1b[?2004hhello",
+            128,
+        );
+        assert!(evicted.prefix_bytes().is_empty());
+
+        // Overflow past capacity: startup DECSET sequences are evicted and tracked.
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'x'; 128], 128);
+        assert_eq!(
+            evicted.prefix_bytes(),
+            b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h"
+        );
+
+        // Disabling alternate scroll (?1007l) is also preserved when evicted.
+        push_mux_scrollback(&mut scrollback, &mut evicted, b"\x1b[?1007l", 128);
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'y'; 128], 128);
+        assert_eq!(
+            evicted.prefix_bytes(),
+            b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?1007l\x1b[?2004h"
+        );
+
+        // Clean exit (DECRST) or full reset (RIS) clears evicted modes back to defaults.
+        push_mux_scrollback(
+            &mut scrollback,
+            &mut evicted,
+            b"\x1b[?1006l\x1b[?1002l\x1b[?1049l\x1b[?2004l\x1b[?1007h",
+            128,
+        );
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'z'; 128], 128);
+        assert!(evicted.prefix_bytes().is_empty());
+
+        // RIS (\x1bc) resets all active modes at once.
+        push_mux_scrollback(&mut scrollback, &mut evicted, b"\x1b[?1049h\x1b[?1000h\x1bc", 8);
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'a'; 8], 8);
+        assert!(evicted.prefix_bytes().is_empty());
     }
 }
