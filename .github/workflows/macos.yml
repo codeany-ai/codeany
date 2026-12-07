@@ -53,6 +53,23 @@ jobs:
           [[ "v$version" == "$TAG" ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.0"
+          cache: false
+      - name: Build imc sidecar
+        env:
+          IMC_REPO: https://github.com/thinkany-ai/imc.git
+          IMC_REV: 33db792ff45dc1401c2a7d77c99be796a59802ce
+        run: |
+          set -euo pipefail
+          imc_dir="$RUNNER_TEMP/imc-src"
+          rm -rf "$imc_dir"
+          git clone --depth 1 "$IMC_REPO" "$imc_dir"
+          git -C "$imc_dir" fetch --depth 1 origin "$IMC_REV"
+          git -C "$imc_dir" checkout --detach "$IMC_REV"
+          (cd "$imc_dir" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X main.version=0.1.0" -o "$RUNNER_TEMP/imc" ./cmd/imc)
+          "$RUNNER_TEMP/imc" version
       - name: Sign and notarize
         env:
           THINKANY_CERTIFICATE: ${{ secrets.THINKANY_CERTIFICATE }}
@@ -91,7 +108,7 @@ jobs:
           unset THINKANY_CERTIFICATE THINKANY_CERTIFICATE_PASSWORD THINKANY_API_KEY THINKANY_API_KEY_ID THINKANY_API_ISSUER CODEANY_SPARKLE_PRIVATE_KEY
 
           umask 022
-          CODEANY_NOTARY_KEYCHAIN="$keychain" CODEANY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package
+          CODEANY_IMC_BIN="$RUNNER_TEMP/imc" CODEANY_NOTARY_KEYCHAIN="$keychain" CODEANY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package
       - uses: actions/upload-artifact@v4
         with:
           name: codeany-macos-${{ steps.version.outputs.version }}

@@ -74,6 +74,15 @@ if [ ! -x "$bin" ] || ! cmp -s "$tmp/codeany" "$bin"; then
     mv -f "$stage" "$bin"
     updated=true
 fi
+if tar -xzf "$tmp/codeany.tar.gz" -C "$tmp" imc 2>/dev/null && [ -f "$tmp/imc" ]; then
+    imc_bin="$DIR/imc"
+    if [ ! -x "$imc_bin" ] || ! cmp -s "$tmp/imc" "$imc_bin"; then
+        imc_stage=$(mktemp "$DIR/.imc.XXXXXX")
+        cp "$tmp/imc" "$imc_stage"
+        chmod 755 "$imc_stage"
+        mv -f "$imc_stage" "$imc_bin"
+    fi
+fi
 echo "Installed $bin ($version)"
 
 case ":$PATH:" in

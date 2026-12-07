@@ -62,6 +62,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: server
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.0"
+          cache: false
+      - name: Build imc sidecar
+        shell: bash
+        env:
+          IMC_REPO: https://github.com/thinkany-ai/imc.git
+          IMC_REV: 33db792ff45dc1401c2a7d77c99be796a59802ce
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          case "$TARGET" in
+            linux_x86_64)   goos=linux;   goarch=amd64; ext="" ;;
+            linux_aarch64)  goos=linux;   goarch=arm64; ext="" ;;
+            macos_aarch64)  goos=darwin;  goarch=arm64; ext="" ;;
+            macos_x86_64)   goos=darwin;  goarch=amd64; ext="" ;;
+            windows_x86_64) goos=windows; goarch=amd64; ext=".exe" ;;
+            *) echo "unknown target $TARGET" >&2; exit 1 ;;
+          esac
+          imc_dir="$RUNNER_TEMP/imc-src"
+          rm -rf "$imc_dir"
+          git clone --depth 1 "$IMC_REPO" "$imc_dir"
+          git -C "$imc_dir" fetch --depth 1 origin "$IMC_REV"
+          git -C "$imc_dir" checkout --detach "$IMC_REV"
+          out="$PWD/target/release/imc${ext}"
+          (cd "$imc_dir" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags "-s -w -X main.version=0.1.0" -o "$out" ./cmd/imc)
       - name: Build
         run: cargo build --release --locked --no-default-features
       - name: Test
@@ -73,8 +101,9 @@ jobs:
           NAME="codeany-server_${VERSION}_${{ matrix.target }}.tar.gz"
           mkdir -p target/packages
           binary=codeany
-          if [[ "$RUNNER_OS" == Windows ]]; then binary=codeany.exe; fi
-          tar -czf "target/packages/$NAME" -C target/release "$binary"
+          imc_bin=imc
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=codeany.exe; imc_bin=imc.exe; fi
+          tar -czf "target/packages/$NAME" -C target/release "$binary" "$imc_bin"
           (cd target/packages && if command -v sha256sum >/dev/null; then sha256sum "$NAME"; else shasum -a 256 "$NAME"; fi > "$NAME.sha256")
       - name: Exercise the Windows installer, live upgrade and logon registration
         if: runner.os == 'Windows'
@@ -122,14 +151,24 @@ jobs:
           security import "$work/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
           tar -xzf "${archive[0]}" -C "$work" codeany
+          tar -xzf "${archive[0]}" -C "$work" imc 2>/dev/null || true
           codesign --force --options runtime --timestamp --identifier ai.codeany.server \
             --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/codeany"
           codesign --verify --strict "$work/codeany"
-          ditto -c -k --keepParent "$work/codeany" "$work/server.zip"
+          pack_files=(codeany)
+          if [ -f "$work/imc" ]; then
+            codesign --force --options runtime --timestamp --identifier ai.codeany.imc \
+              --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/imc"
+            codesign --verify --strict "$work/imc"
+            pack_files+=(imc)
+          fi
+          mkdir -p "$work/notary-dir"
+          for f in "${pack_files[@]}"; do cp -p "$work/$f" "$work/notary-dir/$f"; done
+          ditto -c -k --keepParent "$work/notary-dir" "$work/server.zip"
           xcrun notarytool submit "$work/server.zip" --wait --output-format json \
             --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" > "$work/notary.json"
           test "$(plutil -extract status raw -o - "$work/notary.json")" = Accepted
-          tar -czf "${archive[0]}" -C "$work" codeany
+          tar -czf "${archive[0]}" -C "$work" "${pack_files[@]}"
           (cd packages && shasum -a 256 *.tar.gz > "$(basename "${archive[0]}").sha256")
       - uses: actions/upload-artifact@v4
         with:

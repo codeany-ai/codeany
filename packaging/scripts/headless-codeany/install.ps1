@@ -59,6 +59,16 @@ try {
             if (-not $restart -and $LASTEXITCODE -ne 0) { throw 'Cannot stop the previous CodeAny service.' }
             [IO.File]::Replace($staged, $destination, (Join-Path $tmp 'previous.exe'))
         }
+        tar.exe -xzf $archive -C $tmp imc.exe 2>$null
+        $stagedImc = Join-Path $tmp 'imc.exe'
+        if ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($stagedImc)) {
+            $destImc = Join-Path $dir 'imc.exe'
+            if (-not [IO.File]::Exists($destImc)) {
+                [IO.File]::Move($stagedImc, $destImc)
+            } elseif ((Get-FileHash -LiteralPath $stagedImc).Hash -ne (Get-FileHash -LiteralPath $destImc).Hash) {
+                [IO.File]::Replace($stagedImc, $destImc, (Join-Path $tmp 'previous-imc.exe'))
+            }
+        }
     } finally {
         try {
             if ($restart) { Start-Process -FilePath $destination -ArgumentList 'serve' -WindowStyle Hidden }

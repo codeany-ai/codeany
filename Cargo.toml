@@ -97,6 +97,7 @@ extended-description = "CodeAny: a lightweight coding-agent app with an editor."
 depends = "$auto, libwebkit2gtk-4.1-0, libxkbcommon-x11-0, libvulkan1"
 assets = [
     ["target/release/codeany", "usr/bin/", "755"],
+    ["target/release/imc", "usr/bin/", "755"],
     ["packaging/linux/codeany.desktop", "usr/share/applications/", "644"],
     ["assets/codeany.png", "usr/share/pixmaps/codeany.png", "644"],
 ]

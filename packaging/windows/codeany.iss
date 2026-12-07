@@ -31,6 +31,7 @@ WizardStyle=modern
 
 [Files]
 Source: "{#Source}\codeany.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Source}\imc.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\packages\codeany.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

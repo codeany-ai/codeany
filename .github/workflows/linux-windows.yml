@@ -32,6 +32,23 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.0"
+          cache: false
+      - name: Build imc sidecar
+        env:
+          IMC_REPO: https://github.com/thinkany-ai/imc.git
+          IMC_REV: 33db792ff45dc1401c2a7d77c99be796a59802ce
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          imc_dir="$RUNNER_TEMP/imc-src"
+          rm -rf "$imc_dir"
+          git clone --depth 1 "$IMC_REPO" "$imc_dir"
+          git -C "$imc_dir" fetch --depth 1 origin "$IMC_REV"
+          git -C "$imc_dir" checkout --detach "$IMC_REV"
+          (cd "$imc_dir" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w -X main.version=0.1.0" -o "$GITHUB_WORKSPACE/target/release/imc" ./cmd/imc)
       - name: Build
         run: cargo build --release --locked
       - name: Test
@@ -44,7 +61,7 @@ jobs:
           cargo deb --no-build --output "target/packages/codeany_${VERSION}_amd64.deb"
           STAGE="target/packages/CodeAny_${VERSION}_linux_x86_64"
           mkdir -p "$STAGE"
-          cp target/release/codeany packaging/linux/codeany.desktop "$STAGE/"
+          cp target/release/codeany target/release/imc packaging/linux/codeany.desktop "$STAGE/"
           cp assets/codeany.png "$STAGE/codeany.png"
           tar -czf "$STAGE.tar.gz" -C target/packages "$(basename "$STAGE")"
           rm -rf "$STAGE"
@@ -60,6 +77,33 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.0"
+          cache: false
+      - name: Build imc sidecar
+        shell: pwsh
+        env:
+          IMC_REPO: https://github.com/thinkany-ai/imc.git
+          IMC_REV: 33db792ff45dc1401c2a7d77c99be796a59802ce
+        run: |
+          New-Item -ItemType Directory -Force target/release | Out-Null
+          $imcDir = Join-Path $env:RUNNER_TEMP 'imc-src'
+          if (Test-Path $imcDir) { Remove-Item -Recurse -Force $imcDir }
+          git clone --depth 1 $env:IMC_REPO $imcDir
+          git -C $imcDir fetch --depth 1 origin $env:IMC_REV
+          git -C $imcDir checkout --detach $env:IMC_REV
+          $out = Join-Path $env:GITHUB_WORKSPACE 'target/release/imc.exe'
+          Push-Location $imcDir
+          try {
+            $env:CGO_ENABLED = '0'
+            $env:GOOS = 'windows'
+            $env:GOARCH = 'amd64'
+            go build -ldflags "-s -w -X main.version=0.1.0" -o $out ./cmd/imc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
       - name: Build
         run: cargo build --release --locked
       - name: Test
@@ -71,7 +115,7 @@ jobs:
           New-Item -ItemType Directory -Force target/packages | Out-Null
           magick assets/codeany.png -define icon:auto-resize=256,128,64,48,32,16 target/packages/codeany.ico
           iscc /DVersion=$version /DSource=..\..\target\release packaging\windows\codeany.iss
-          Compress-Archive -Path target/release/codeany.exe -DestinationPath "target/packages/CodeAny_${version}_windows_x64.zip"
+          Compress-Archive -Path target/release/codeany.exe,target/release/imc.exe -DestinationPath "target/packages/CodeAny_${version}_windows_x64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: codeany-windows-x64
