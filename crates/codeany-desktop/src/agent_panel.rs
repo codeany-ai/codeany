@@ -3,6 +3,8 @@
 use crate::style::AppButtonStyle as _;
 
 mod bots_ui;
+mod choice_card;
+mod ui_cards;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -29,8 +31,9 @@ use std::{cell::{Ref, RefCell, RefMut}, rc::Rc};
 
 use codeany_core::turn_cards::{
     AutomationSetupCard, ConnectorCardData, ConnectorCardStatus, extract_automation_setup_cards,
-    extract_connector_cards,
+    extract_choice_card_from_text, extract_connector_cards,
 };
+use codeany_core::ui_cards::{MessageSegment, has_ui_cards, split_message_ui_segments};
 use crate::hub::{Hub, HubEvent, PromptState, Shared};
 
 use crate::{
@@ -215,6 +218,7 @@ pub enum AgentPanelEvent {
     OpenFile { machine: Option<String>, path: PathBuf },
     OpenDirectory { machine: Option<String>, path: PathBuf },
     OpenUrl { machine: Option<String>, url: String },
+    OpenGenerativeUi { thread_id: u64, title: String, card: codeany_core::ui_cards::UiCard },
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
     TurnFinished,
@@ -382,6 +386,14 @@ pub struct AgentPanel {
     connector_icon_fetches: RefCell<HashSet<String>>,
     /// Bumped whenever a connector card's status or icon updates so virtualized rows re-measure.
     connector_card_rev: u64,
+    /// Draft and submitted state for inline interactive choice cards, keyed by `(thread_id, item_ix)`.
+    choice_card_drafts: HashMap<(u64, usize), choice_card::ChoiceCardDraft>,
+    /// Bumped whenever a choice card's selection or custom input updates so virtualized rows re-measure.
+    choice_card_rev: u64,
+    /// State for declarative `codeany-ui` inline cards (secrets, forms, carousels, tables).
+    ui_cards_state: RefCell<ui_cards::UiCardsStore>,
+    /// Bumped whenever a `codeany-ui` card updates so virtualized rows re-measure.
+    ui_card_rev: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -607,6 +619,10 @@ impl AgentPanel {
             connector_card_states: HashMap::new(),
             connector_icon_fetches: RefCell::new(HashSet::new()),
             connector_card_rev: 0,
+            choice_card_drafts: HashMap::new(),
+            choice_card_rev: 0,
+            ui_cards_state: RefCell::new(ui_cards::UiCardsStore::default()),
+            ui_card_rev: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -1381,6 +1397,10 @@ impl AgentPanel {
 
     fn retry_pending_prompt(&mut self, id: u64, turn_id: &str, cx: &mut Context<Self>) {
         self.hub.update(cx, |hub, cx| hub.retry_pending_prompt(id, turn_id, cx));
+    }
+
+    pub fn submit_from_surface(&mut self, thread_id: u64, prompt: String, cx: &mut Context<Self>) {
+        self.resume_thread_after_card(thread_id, prompt, cx);
     }
 
     fn resume_thread_after_card(&mut self, thread_id: u64, prompt: String, cx: &mut Context<Self>) {
@@ -4099,8 +4119,8 @@ impl AgentPanel {
             self.chat_list.clone(),
             // Each row is laid out on its own, so `mx_auto` inside has no
             // parent to center against: a full-width row centers it.
-            cx.processor(|this: &mut Self, ix: usize, _window, cx| {
-                div().w_full().flex().justify_center().child(this.render_chat_row(ix, cx)).into_any_element()
+            cx.processor(|this: &mut Self, ix: usize, window, cx| {
+                div().w_full().flex().justify_center().child(this.render_chat_row(ix, window, cx)).into_any_element()
             }),
         )
         .size_full();
@@ -4388,7 +4408,7 @@ impl AgentPanel {
                 let is_latest = n == last;
                 let live = is_latest && show_live_status && turn.end.is_none();
                 let probe_rev = if thread.machine.is_some() { self.remote_probe_rev } else { 0 };
-                (n, turn.user, live, is_latest, running, paused, turn.end, turn.ms, probe_rev, self.connector_card_rev)
+                (n, turn.user, live, is_latest, running, paused, turn.end, turn.ms, probe_rev, self.connector_card_rev, self.choice_card_rev, self.ui_card_rev)
                     .hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
@@ -4421,7 +4441,7 @@ impl AgentPanel {
 
     /// One row of the transcript: a turn, the "Working…" line, or the
     /// bottom margin.
-    fn render_chat_row(&self, n: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_chat_row(&self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut row = div()
             .w_full()
             .min_w_0()
@@ -4471,7 +4491,13 @@ impl AgentPanel {
         }
         let is_latest = n + 1 == self.chat_turns.len();
         let live = is_latest && show_live_status && turn.end.is_none();
-        row = self.render_turn_body(row, &thread, turn, live, is_latest, first, cx);
+        let next_user_text = self.chat_turns.get(n + 1).and_then(|next| {
+            next.user.and_then(|ix| match thread.items.get(ix) {
+                Some(ChatItem::User(msg)) => Some(msg.text.as_str()),
+                _ => None,
+            })
+        });
+        row = self.render_turn_body(row, &thread, turn, live, is_latest, first, next_user_text, Some(window), cx);
         if let Some(end) = turn.end {
             row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, end, cx));
         }
@@ -4498,11 +4524,14 @@ impl AgentPanel {
             live,
             is_latest,
             true,
+            None,
+            None,
             cx,
         );
         Some(div().id(key).min_w_0().child(body).into_any_element())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_turn_body(
         &self,
         mut row: Div,
@@ -4511,13 +4540,60 @@ impl AgentPanel {
         live: bool,
         is_latest: bool,
         first: bool,
+        next_user_text: Option<&str>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = cx.theme().clone();
+        let (machine, workspace) = self.thread_location(thread.id);
+        let ui_card_items: Vec<(usize, Vec<MessageSegment>)> = if !live {
+            turn.visible
+                .iter()
+                .copied()
+                .filter_map(|ix| {
+                    let ChatItem::Assistant(text) = thread.items.get(ix)? else {
+                        return None;
+                    };
+                    if crate::threads::provider_error(text).is_some() {
+                        return None;
+                    }
+                    let clean = without_control_lines(text);
+                    has_ui_cards(&clean).then(|| (ix, split_message_ui_segments(&clean)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let choice_card = (!live)
+            .then(|| {
+                turn.visible.iter().rev().copied().find_map(|ix| {
+                    if ui_card_items.iter().any(|(ui_ix, _)| *ui_ix == ix) {
+                        return None;
+                    }
+                    let ChatItem::Assistant(text) = thread.items.get(ix)? else {
+                        return None;
+                    };
+                    if crate::threads::provider_error(text).is_some() {
+                        return None;
+                    }
+                    let clean = without_control_lines(text);
+                    extract_choice_card_from_text(&clean).map(|card| (ix, card))
+                })
+            })
+            .flatten();
+        let choice_item_ix = choice_card.as_ref().map(|(ix, _)| *ix);
+        let visible_without_choice: Vec<usize> = turn
+            .visible
+            .iter()
+            .copied()
+            .filter(|&ix| {
+                Some(ix) != choice_item_ix && !ui_card_items.iter().any(|(ui_ix, _)| *ui_ix == ix)
+            })
+            .collect();
         let has_work = turn.work.iter().any(|&ix| !is_hidden(&thread.items[ix]));
         if live || !has_work {
             // In progress: everything in order, the newest steps open.
-            let mut ixs: Vec<usize> = turn.work.iter().chain(&turn.visible).copied().collect();
+            let mut ixs: Vec<usize> = turn.work.iter().chain(&visible_without_choice).copied().collect();
             ixs.sort_unstable();
             row = row.children(self.render_blocks(thread.id, &thread.items, &ixs, first, live, cx));
         } else {
@@ -4550,12 +4626,103 @@ impl AgentPanel {
             if open {
                 row = row.children(self.render_blocks(thread.id, &thread.items, &turn.work, false, false, cx));
             }
-            row = row.children(self.render_blocks(thread.id, &thread.items, &turn.visible, false, false, cx));
+            row = row.children(self.render_blocks(thread.id, &thread.items, &visible_without_choice, false, false, cx));
+        }
+        let can_resume = is_latest && !live && !self.s().running.contains(&thread.id);
+        if !ui_card_items.is_empty() {
+            let panel = cx.entity().downgrade();
+            for (ix, segments) in &ui_card_items {
+                for (seg_ix, seg) in segments.iter().enumerate() {
+                    match seg {
+                        MessageSegment::Markdown(md_text) => {
+                            let md = bind_markdown_links(
+                                crate::style::markdown(
+                                    ("uimd", ix * 64 + seg_ix),
+                                    normalize_message_bold(md_text).into_owned(),
+                                    cx,
+                                )
+                                .selectable(true),
+                                panel.clone(),
+                                machine.clone(),
+                                workspace.clone(),
+                            );
+                            row = row.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .mt(layout::SPACE_3)
+                                    .text_size(TEXT)
+                                    .line_height(relative(1.6))
+                                    .child(md),
+                            );
+                        }
+                        MessageSegment::Card(card) => {
+                            row = row.child(self.render_ui_card(
+                                thread.id,
+                                *ix,
+                                seg_ix,
+                                card,
+                                can_resume,
+                                next_user_text,
+                                machine.as_deref(),
+                                workspace.as_ref(),
+                                window.as_deref_mut(),
+                                cx,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((ix, ref card)) = choice_card {
+            let panel = cx.entity().downgrade();
+            let render_md = |id_prefix: &'static str, md_text: &str, cx: &mut Context<Self>| {
+                let md = bind_markdown_links(
+                    crate::style::markdown(
+                        (id_prefix, ix),
+                        normalize_message_bold(md_text).into_owned(),
+                        cx,
+                    )
+                    .selectable(true),
+                    panel.clone(),
+                    machine.clone(),
+                    workspace.clone(),
+                );
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .mt(layout::SPACE_3)
+                    .text_size(TEXT)
+                    .line_height(relative(1.6))
+                    .child(md)
+            };
+            if !card.prefix_markdown.is_empty() {
+                row = row.child(render_md("choice-pre", &card.prefix_markdown, cx));
+            }
+            let top_gap = if !card.prefix_markdown.is_empty() || !visible_without_choice.is_empty() || has_work {
+                layout::SPACE_3
+            } else if first {
+                px(0.)
+            } else {
+                layout::SPACE_3
+            };
+            row = row.child(
+                div().mt(top_gap).child(self.render_choice_card(
+                    thread.id,
+                    ix,
+                    card,
+                    can_resume,
+                    next_user_text,
+                    cx,
+                )),
+            );
+            if !card.suffix_markdown.is_empty() {
+                row = row.child(render_md("choice-post", &card.suffix_markdown, cx));
+            }
         }
         // Show file cards and image previews ONLY for files/images actually
         // generated or written during this turn — never for existing workspace
         // files merely read or referenced in the reply.
-        let (machine, workspace) = self.thread_location(thread.id);
         let remote = machine.is_some();
         let end_at = turn.end.and_then(|ix| match thread.items.get(ix) {
             Some(ChatItem::TurnEnd { at, .. }) => *at,
@@ -4636,7 +4803,6 @@ impl AgentPanel {
                 )),
             );
         }
-        let can_resume = is_latest && !live && !self.s().running.contains(&thread.id);
         let connector_cards = extract_connector_cards(&thread.items, &turn.work);
         for (card_ix, card) in connector_cards.iter().enumerate() {
             if !card.avatar_url.is_empty() {

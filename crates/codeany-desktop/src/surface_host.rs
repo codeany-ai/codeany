@@ -32,6 +32,8 @@ pub enum SurfaceHostEvent {
     ToggleSidebar,
     /// Go to the previous (`false`) or next conversation.
     Navigate(bool),
+    /// Submit an interactive Generative UI payload back to an agent thread.
+    SubmitToThread { thread_id: u64, text: String },
 }
 
 /// What the conversation's header offers at its left, which the expanded
@@ -134,7 +136,7 @@ impl SurfaceHost {
 
     fn extension_allowed(&self, id: &str) -> bool {
         if self.ctx.bot_chat {
-            return matches!(id, "terminal" | "files" | "preview" | "browser");
+            return matches!(id, "terminal" | "files" | "preview" | "browser" | "generative_ui");
         }
         true
     }
@@ -369,6 +371,42 @@ impl SurfaceHost {
             surfaces::PreviewSurface::new(machine, path, host, window, cx)
         }));
         self.open.push(OpenSurface { extension, surface, title: None, preview });
+        self.visible = true;
+        self.activate(self.open.len() - 1, window, cx);
+    }
+
+    /// Open a sandboxed Generative UI WebView tab beside the conversation
+    /// (for interactive charts, maps, or custom HTML/CSS/JS widgets).
+    pub fn open_generative_ui(
+        &mut self,
+        thread_id: u64,
+        title: String,
+        card: codeany_core::ui_cards::UiCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(extension) = self
+            .extensions
+            .iter()
+            .find(|e| e.manifest().id == "generative_ui")
+            .cloned()
+        else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        let host = Host::new(move |request, window, cx| {
+            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+        });
+        let tab_title: SharedString = title.clone().into();
+        let surface: Box<dyn Surface> = Box::new(cx.new(|cx| {
+            surfaces::GenerativeUiSurface::new(thread_id, title, card, host, window, cx)
+        }));
+        self.open.push(OpenSurface {
+            extension,
+            surface,
+            title: Some(tab_title),
+            preview: None,
+        });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
     }
@@ -624,6 +662,9 @@ impl SurfaceHost {
                         self.open[ix].surface.open_url(&url, window, cx);
                     }
                 }
+            }
+            Request::SubmitToThread { thread_id, text } => {
+                cx.emit(SurfaceHostEvent::SubmitToThread { thread_id, text });
             }
         }
     }

@@ -105,6 +105,7 @@ package() {
         "${sign[@]}" "$framework/Versions/B/Autoupdate"
         "${sign[@]}" "$framework/Versions/B/Updater.app"
         "${sign[@]}" "$framework/Versions/B"
+        [ ! -f "$app/Contents/MacOS/imc" ] || "${sign[@]}" "$app/Contents/MacOS/imc"
         "${sign[@]}" "$app"
         /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 

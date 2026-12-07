@@ -283,6 +283,66 @@ impl AgentPanel {
         }
     }
 
+    pub(crate) fn open_im_channels_for_bot(
+        &mut self,
+        bot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.s().store.bot(&bot_id).cloned() else { return };
+        let title = tf("IM Channels · {name}", &[("name", bot.name.clone())]);
+        let dialog = cx.new(|cx| {
+            crate::im_channel_dialog::ImChannelDialog::new(
+                "bot".into(),
+                bot.id.clone(),
+                bot.name.clone(),
+                bot.device.clone(),
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |popup, _, _| {
+            popup
+                .w(px(crate::im_channel_dialog::WIDTH))
+                .centered()
+                .title(title.clone())
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
+    }
+
+    pub(crate) fn open_im_channels_for_group(
+        &mut self,
+        thread_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let info = {
+            let s = self.s();
+            s.thread(thread_id).and_then(|t| {
+                let gid = t.group.as_ref()?.group.clone()?;
+                let name = s
+                    .store
+                    .group(&gid)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| t.title.clone());
+                Some((gid, name, t.machine.clone()))
+            })
+        };
+        let Some((gid, name, device)) = info else { return };
+        let title = tf("IM Channels · {name}", &[("name", name.clone())]);
+        let dialog = cx.new(|cx| {
+            crate::im_channel_dialog::ImChannelDialog::new("group".into(), gid, name, device, cx)
+        });
+        window.open_dialog(cx, move |popup, _, _| {
+            popup
+                .w(px(crate::im_channel_dialog::WIDTH))
+                .centered()
+                .title(title.clone())
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
+    }
+
     /// Bots imported from FastClaw on `device` (`None` = this device).
     pub(crate) fn imported_fastclaw_bots(&self, device: Option<&str>) -> Vec<Bot> {
         self.s()
@@ -292,6 +352,27 @@ impl AgentPanel {
             .filter(|b| b.device.as_deref() == device && b.is_fastclaw())
             .cloned()
             .collect()
+    }
+
+    /// Local or remote Bots and Groups on `device` (`None` = this device) that
+    /// an IM channel can bind to: `(kind, id, display_name)`.
+    pub(crate) fn im_targets_on_device(&self, device: Option<&str>) -> Vec<(String, String, String)> {
+        let s = self.s();
+        let mut out: Vec<(String, String, String)> = s
+            .store
+            .bots
+            .iter()
+            .filter(|b| b.device.as_deref() == device)
+            .map(|b| ("bot".to_string(), b.id.clone(), b.name.clone()))
+            .collect();
+        out.extend(
+            s.store
+                .groups
+                .iter()
+                .filter(|g| g.device.as_deref() == device)
+                .map(|g| ("group".to_string(), g.id.clone(), g.name.clone())),
+        );
+        out
     }
 
     /// Import or refresh FastClaw cloud agents as read-only bots on `device`.
@@ -1411,6 +1492,7 @@ impl AgentPanel {
         let has_text = !text.trim().is_empty();
         let images = message.images.clone();
         let task = message.task.clone();
+        let im_source = message.im_source.clone();
         let row_group = SharedString::from(format!("bot-user-row-{ix}"));
 
         let hover_actions = (has_text || !images.is_empty()).then(|| {
@@ -1473,6 +1555,23 @@ impl AgentPanel {
             .flex_col()
             .items_end()
             .gap(layout::SPACE_2)
+            .when_some(im_source, |this, src| {
+                let channel = src.channel_label();
+                let label = if !src.sender_name.trim().is_empty() && src.channel != "wechat" {
+                    format!("{} · {}", src.sender_name.trim(), channel)
+                } else {
+                    format!("{} · {}", t("You"), channel)
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(rems(0.78))
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+            })
             .when_some(task, |this, task_id| {
                 let title = self.s().store.tasks.iter().find(|t| t.id == task_id).map(|t| t.title.clone());
                 this.child(
@@ -3009,8 +3108,8 @@ fn bot_menu(
     is_cloud: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let (open, edit, delete) = (panel.clone(), panel.clone(), panel.clone());
-        let (a, c, d) = (id.clone(), id.clone(), id.clone());
+        let (open, edit, im_panel, delete) = (panel.clone(), panel.clone(), panel.clone(), panel.clone());
+        let (a, c, im_id, d) = (id.clone(), id.clone(), id.clone(), id.clone());
         let menu = menu.item(crate::style::menu_item_with_icon(t("Open chat"), IconName::MessageCircle).on_click(move |_, window, cx| {
             open.update(cx, |this, cx| this.open_bot(&a, window, cx)).ok();
         }));
@@ -3021,7 +3120,12 @@ fn bot_menu(
                 edit.update(cx, |this, cx| this.open_bot_dialog(Some(c.clone()), window, cx)).ok();
             }))
         };
-        menu.separator()
+        menu.item(crate::style::menu_item_with_icon(t("IM Channels…"), IconName::Send).on_click(move |_, window, cx| {
+            im_panel
+                .update(cx, |this, cx| this.open_im_channels_for_bot(im_id.clone(), window, cx))
+                .ok();
+        }))
+        .separator()
             .item(crate::style::menu_item_with_icon(t("Delete…"), IconName::Trash).on_click(move |_, window, cx| {
                 delete.update(cx, |this, cx| this.confirm_delete_bot(d.clone(), window, cx)).ok();
             }))
@@ -3030,9 +3134,14 @@ fn bot_menu(
 
 fn group_menu(panel: WeakEntity<AgentPanel>, id: u64) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let (edit, delete) = (panel.clone(), panel.clone());
+        let (edit, im_panel, delete) = (panel.clone(), panel.clone(), panel.clone());
         menu.item(crate::style::menu_item_with_icon(t("Edit group chat…"), IconName::UserPlus).on_click(move |_, window, cx| {
             edit.update(cx, |this, cx| this.open_group_dialog(Some(id), window, cx)).ok();
+        }))
+        .item(crate::style::menu_item_with_icon(t("IM Channels…"), IconName::Send).on_click(move |_, window, cx| {
+            im_panel
+                .update(cx, |this, cx| this.open_im_channels_for_group(id, window, cx))
+                .ok();
         }))
         .separator()
         .item(crate::style::menu_item_with_icon(t("Delete…"), IconName::Trash).on_click(move |_, window, cx| {

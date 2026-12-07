@@ -26,6 +26,8 @@ pub mod grok_bot;
 pub mod hub;
 pub mod i18n;
 pub mod ids;
+pub mod im_bridge;
+pub mod imc;
 pub mod live;
 pub mod mcp_launch;
 pub mod paths;
@@ -47,6 +49,7 @@ pub mod terminal_model;
 pub mod themes;
 pub mod threads;
 pub mod turn_cards;
+pub mod ui_cards;
 pub mod usage;
 
 static SERVER_MODE: AtomicBool = AtomicBool::new(false);

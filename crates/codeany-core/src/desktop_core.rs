@@ -775,6 +775,10 @@ pub struct Snapshot {
     pub member_turns: HashMap<u64, (String, usize)>,
     #[serde(default)]
     pub active_peer_exchanges: HashMap<u64, Vec<crate::bots::PeerExchange>>,
+    #[serde(default)]
+    pub group_queued: HashSet<u64>,
+    #[serde(default)]
+    pub cloud_running: HashSet<u64>,
     pub pending: HashMap<u64, VecDeque<PendingPrompt>>,
     pub notes: HashMap<u64, String>,
     pub unread: HashSet<u64>,
@@ -901,6 +905,8 @@ fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory) -> Result<
         running: s.running.clone(),
         member_turns: s.member_turns.clone(),
         active_peer_exchanges: s.active_peer_exchanges.clone(),
+        group_queued: s.active_group_queues(),
+        cloud_running: s.active_cloud_turns(),
         pending: s.pending_prompts.clone(),
         notes: s.notes.clone(),
         unread: s.unread.clone(),
@@ -1266,6 +1272,14 @@ pub(crate) fn snapshot_is_local_idle(snapshot: &Snapshot) -> bool {
             .active_peer_exchanges
             .iter()
             .any(|(id, list)| !list.is_empty() && local_threads.contains(id))
+        && !snapshot
+            .group_queued
+            .iter()
+            .any(|id| local_threads.contains(id))
+        && !snapshot
+            .cloud_running
+            .iter()
+            .any(|id| local_threads.contains(id))
         && !snapshot.background.iter().any(|(id, list)| {
             local_threads.contains(id) && list.iter().any(agl::protocol::BackgroundTask::running)
         })
@@ -2009,5 +2023,30 @@ mod tests {
         )
         .unwrap();
         assert!(!snapshot_is_local_idle(&snap));
+        shared.store.tasks.clear();
+
+        // Local bot member turns, sequential group queues, and cloud bot turns
+        // all block deferred service upgrades until finished.
+        shared.member_turns.insert(local_id, ("turn-1".into(), 0));
+        let snap: Snapshot = serde_json::from_value(
+            snapshot(&shared, &json!({}), &mut history).unwrap(),
+        )
+        .unwrap();
+        assert!(!shared.is_idle());
+        assert!(!snapshot_is_local_idle(&snap));
+        shared.member_turns.remove(&local_id);
+
+        shared.client_group_queued.insert(local_id);
+        assert!(!shared.is_idle());
+        shared.client_group_queued.remove(&local_id);
+
+        shared.client_cloud_running.insert(local_id);
+        assert!(!shared.is_idle());
+        shared.client_cloud_running.remove(&local_id);
+
+        // Remote group/cloud states never block local idle.
+        shared.client_group_queued.insert(remote_id);
+        shared.client_cloud_running.insert(remote_id);
+        assert!(shared.is_idle());
     }
 }

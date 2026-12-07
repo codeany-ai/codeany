@@ -14,10 +14,12 @@ mod browser;
 mod device;
 mod diff;
 mod files;
+pub(crate) mod generative_ui;
 pub(crate) mod preview;
 mod pull_request;
 mod terminal;
 
+pub(crate) use generative_ui::GenerativeUiSurface;
 pub(crate) use preview::PreviewSurface;
 pub(crate) use terminal::{TerminalSurface, command_title};
 
@@ -55,6 +57,8 @@ pub enum Request {
     OpenInEditor { machine: Option<String>, path: PathBuf },
     /// Open a URL in the browser surface.
     OpenUrl(String),
+    /// Submit an interactive Generative UI payload back to an agent thread.
+    SubmitToThread { thread_id: u64, text: String },
 }
 
 /// The host side of an extension: how a surface reaches the rest of the app.
@@ -191,6 +195,7 @@ pub fn builtin() -> Vec<Rc<dyn Extension>> {
         Rc::new(terminal::TerminalExt::default()),
         Rc::new(files::Files::default()),
         Rc::new(preview::PreviewExt::default()),
+        Rc::new(generative_ui::GenerativeUiExt::default()),
         #[cfg(feature = "artifacts")]
         Rc::new(artifacts::Artifacts),
         Rc::new(diff::Diff::default()),

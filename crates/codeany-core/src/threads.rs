@@ -72,6 +72,33 @@ pub struct PlanEntry {
     pub status: String,
 }
 
+/// External IM channel metadata for a message that arrived from an IM bridge
+/// (e.g. WeChat or Telegram via `imc` sidecar).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImSource {
+    /// Channel slug: `"wechat"`, `"telegram"`, etc.
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender_name: String,
+}
+
+impl ImSource {
+    pub fn channel_label(&self) -> String {
+        match self.channel.as_str() {
+            "wechat" => "WeChat".into(),
+            "telegram" => "Telegram".into(),
+            "feishu" => "Feishu".into(),
+            "slack" => "Slack".into(),
+            "discord" => "Discord".into(),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// What the user sent: text, and the files attached to it (`images`: pasted
 /// images at first, any file since; the name stays for saved threads).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -94,6 +121,9 @@ pub struct UserMessage {
     /// so files already on the target device are passed straight through.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub attachment_machines: std::collections::HashMap<PathBuf, String>,
+    /// Present when this message originated from an external IM channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_source: Option<ImSource>,
 }
 
 impl From<String> for UserMessage {

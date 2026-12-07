@@ -208,6 +208,7 @@ pub fn run() -> i32 {
         });
         let engine = hub::start(spawner, crate::desktop_core::changed);
         crate::desktop_core::start(&engine);
+        crate::im_bridge::start(engine.clone());
         // Advertise only after the SDK and this owner's engine can handle
         // requests, including a first connection from an SSH client.
         if let Err(err) = crate::sync::write_core_file().await {
@@ -263,7 +264,7 @@ pub fn run() -> i32 {
         };
         #[cfg(not(unix))]
         let terminate = std::future::pending::<()>();
-        tokio::select! {
+        let exit = tokio::select! {
             _ = terminate => 0,
             _ = async {
                 // A scheduled Windows process may have no console. Losing
@@ -275,7 +276,9 @@ pub fn run() -> i32 {
             _ = device_cli::yielded() => 0,
             _ = server_updater::restart_requested() => 0,
             _ = crate::desktop_core::deferred_restart_requested() => 0,
-        }
+        };
+        crate::imc::stop_sidecar().await;
+        exit
     }));
     // Drop local tasks (including SleepGuard) before draining and optional exec.
     drop(local);

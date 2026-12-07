@@ -8,7 +8,7 @@ use gpui_kit::*;
 // Re-export pure core modules so desktop UI files keep concise `crate::…` paths.
 pub use codeany_core::{
     agl_bridge, browser_host, chat_tabs, command, db, desktop_devices, exec, fastclaw, git,
-    grok_bot, i18n, ids, live, paths, peer, power, project_logo, pty_host, remote, rt,
+    grok_bot, i18n, ids, imc, live, paths, peer, power, project_logo, pty_host, remote, rt,
     script_connect, serve, server_updater, service, ssh, ssh_migration, sync, tasks, themes, usage,
 };
 pub use codeany_cli::{connector_cli, peer_cli, task_cli, term_cli, thread_cli};
@@ -430,6 +430,7 @@ mod agent_panel;
 mod autostart;
 mod background;
 mod bot_dialog;
+mod im_channel_dialog;
 mod file_tree;
 mod git_panel;
 mod hub_view;

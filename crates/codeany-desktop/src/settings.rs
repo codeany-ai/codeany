@@ -42,6 +42,8 @@ mod script_pane;
 mod workspaces_pane;
 #[path = "settings_integrations.rs"]
 mod integrations_pane;
+#[path = "settings_im_channels.rs"]
+mod im_channels_pane;
 #[path = "settings_automation.rs"]
 mod automation_pane;
 
@@ -369,6 +371,7 @@ pub struct Settings {
     connany: integrations_pane::ConnanyState,
     fastclaw: integrations_pane::CloudAgentState,
     grok_bot: integrations_pane::GrokBotState,
+    imc: im_channels_pane::ImChannelsState,
     automation: automation_pane::AutomationState,
 }
 
@@ -465,6 +468,7 @@ impl Settings {
             connany: integrations_pane::ConnanyState::default(),
             fastclaw: integrations_pane::CloudAgentState::default(),
             grok_bot: integrations_pane::GrokBotState::default(),
+            imc: im_channels_pane::ImChannelsState::default(),
             automation: automation_pane::AutomationState::default(),
         }
     }
@@ -4894,7 +4898,7 @@ mod env_tests {
 }
 
 /// `text` as a QR code image (dark modules on white, with a quiet zone).
-fn qr_image(text: &str) -> Option<Arc<Image>> {
+pub(crate) fn qr_image(text: &str) -> Option<Arc<Image>> {
     use qrcode::{EcLevel, QrCode, render::svg};
     let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::L).ok()?;
     let svg = code

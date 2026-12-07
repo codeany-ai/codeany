@@ -28,6 +28,11 @@ VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$PROFILE/codeany" "$APP/Contents/MacOS/codeany"
+IMC_BIN="${CODEANY_IMC_BIN:-$HOME/.codeany/bin/imc}"
+if [ -f "$IMC_BIN" ]; then
+    cp "$IMC_BIN" "$APP/Contents/MacOS/imc"
+    chmod +x "$APP/Contents/MacOS/imc"
+fi
 cp "assets/$ICON.icns" "$APP/Contents/Resources/"
 sed -e "s|@NAME@|$NAME|g" -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" \
     -e "s|@VERSION@|$VERSION|g" -e "s|@ICON_ENTRY@|<key>CFBundleIconFile</key><string>$ICON</string>|g" \

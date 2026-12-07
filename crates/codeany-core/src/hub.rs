@@ -254,6 +254,10 @@ pub struct Shared {
     pub active_peer_exchanges: HashMap<u64, Vec<bots::PeerExchange>>,
     /// Cancellation tokens for in-flight cloud agent turns (e.g. FastClaw).
     cloud_cancels: HashMap<u64, tokio_util::sync::CancellationToken>,
+    /// Client-side mirrors of server-owned `group_queue` and `cloud_cancels` keys
+    /// (populated from `desktop_core::Snapshot` so desktop-side `is_idle()` matches).
+    pub client_group_queued: HashSet<u64>,
+    pub client_cloud_running: HashSet<u64>,
     /// Remote threads whose metadata is in memory but whose transcript `items`
     /// have not been fetched yet (or were evicted to cap memory).
     pub unloaded_remote: HashMap<u64, RemoteTranscript>,
@@ -301,6 +305,8 @@ impl Shared {
             stale_members: HashSet::new(),
             active_peer_exchanges: HashMap::new(),
             cloud_cancels: HashMap::new(),
+            client_group_queued: HashSet::new(),
+            client_cloud_running: HashSet::new(),
             unloaded_remote: HashMap::new(),
             loading_remote: HashSet::new(),
             load_errors: HashMap::new(),
@@ -486,8 +492,22 @@ impl Shared {
             || self.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(PendingPrompt::is_submitted)
     }
 
-    /// Whether no local agent turn, queued prompt, bot reply, background task,
-    /// peer exchange, or scheduled task is currently active on this device.
+    /// Local/all group thread IDs that currently have queued sequential bot targets.
+    pub fn active_group_queues(&self) -> HashSet<u64> {
+        self.group_queue
+            .iter()
+            .filter_map(|(&id, q)| (!q.is_empty()).then_some(id))
+            .collect()
+    }
+
+    /// Thread IDs that currently have an in-flight cloud bot turn (FastClaw / Grok Bot).
+    pub fn active_cloud_turns(&self) -> HashSet<u64> {
+        self.cloud_cancels.keys().copied().collect()
+    }
+
+    /// Whether no local agent turn, queued prompt, bot reply, sequential group
+    /// queue, cloud bot turn, background task, peer exchange, or scheduled task
+    /// is currently active on this device.
     /// Remote threads mirrored from other devices do not count as local work.
     pub fn is_idle(&self) -> bool {
         let is_local = |id: u64| self.thread(id).is_some_and(|t| t.machine.is_none());
@@ -497,6 +517,13 @@ impl Shared {
                 .iter()
                 .any(|(&id, q)| !q.is_empty() && is_local(id))
             && !self.member_turns.keys().any(|&id| is_local(id))
+            && !self
+                .group_queue
+                .iter()
+                .any(|(&id, q)| !q.is_empty() && is_local(id))
+            && !self.cloud_cancels.keys().any(|&id| is_local(id))
+            && !self.client_group_queued.iter().any(|&id| is_local(id))
+            && !self.client_cloud_running.iter().any(|&id| is_local(id))
             && self.task_runs.is_empty()
             && !self.store.tasks.iter().any(|task| {
                 task.device.is_none() && task.last_status == crate::tasks::RunStatus::Running
@@ -1309,7 +1336,22 @@ impl Engine {
             let connectors = crate::briefing::connectors(has_mcp).unwrap_or_default();
             let automation = crate::briefing::automation(id, has_automation_mcp, is_claude, is_codex).unwrap_or_default();
             let skills = crate::briefing::skills(has_mcp || has_automation_mcp);
-            devices + &tasks + &peers + &connectors + &automation + &skills
+            // Only inject Generative UI card instructions for interactive desktop
+            // 1:1 threads — never for headless server mode, IM-bridged bot/group
+            // chats, peer `codeany ask` calls, or scheduled tasks.
+            let supports_ui_cards = !crate::is_server_mode()
+                && s.thread(id).is_some_and(|t| {
+                    t.bot.is_none()
+                        && t.member_of.is_none()
+                        && t.group.is_none()
+                        && t.task.is_none()
+                });
+            let ui_cards = if supports_ui_cards {
+                crate::briefing::ui_cards()
+            } else {
+                String::new()
+            };
+            devices + &tasks + &peers + &connectors + &automation + &skills + &ui_cards
         } else {
             String::new()
         };
@@ -3682,8 +3724,10 @@ impl Engine {
                 (decision.targets, decision.dispatch_order)
             };
             let thread = s.thread_mut(id).expect("the thread is there");
+            crate::im_bridge::note_user_message(id, message.im_source.as_ref());
             let mut said = GroupMessage::user(message.text, message.images);
             said.task = message.task;
+            said.im_source = message.im_source;
             let chat = thread.group.as_mut().expect("a group");
             chat.messages.push(said);
             chat.last_question_by = None;
@@ -4126,6 +4170,26 @@ impl Engine {
     }
 
     fn post_to_group(&mut self, group_id: u64, bot: &str, message: GroupMessage, cx: &mut Cx<Self>) {
+        let im_notify = {
+            let s = self.s();
+            s.thread(group_id).and_then(|thread| {
+                let bot_name = s
+                    .store
+                    .bot(bot)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| bot.to_string());
+                if let Some(ref bot_id) = thread.bot {
+                    Some(("bot".to_string(), bot_id.clone(), bot_name, false))
+                } else {
+                    thread
+                        .group
+                        .as_ref()
+                        .and_then(|g| g.group.clone())
+                        .map(|gid| ("group".to_string(), gid, bot_name, true))
+                }
+            })
+        };
+        let im_message = message.clone();
         let (wake, dispatch_order): (Vec<agc_core::RouteTarget>, bots::DispatchOrder) = {
             let mut s = self.sm();
             let Some(thread) = s.thread(group_id) else { return };
@@ -4179,6 +4243,16 @@ impl Engine {
             let _ = self.advance_group_queue(group_id, cx);
         }
         self.s().store.save();
+        if let Some((target_kind, target_id, bot_name, is_group)) = im_notify {
+            crate::im_bridge::notify_group_reply(
+                group_id,
+                &target_kind,
+                &target_id,
+                &bot_name,
+                is_group,
+                &im_message,
+            );
+        }
         cx.emit(HubEvent::ThreadChanged(group_id));
         cx.emit(HubEvent::TurnFinished);
         cx.notify();
