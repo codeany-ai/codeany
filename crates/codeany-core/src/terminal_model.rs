@@ -42,6 +42,67 @@ pub enum FocusDirection {
     Down,
 }
 
+/// Target region when dragging a pane onto another pane card (Rex-style).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneDropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+/// Floating pane card hovering over the split-pane canvas (Rex-style).
+/// Position and size are stored normalized in `[0.0, 1.0]` relative to canvas
+/// bounds so resizing the window scales floating cards smoothly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingPane {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub minimized: bool,
+}
+
+impl FloatingPane {
+    pub const MIN_WIDTH: f32 = 0.24;
+    pub const MIN_HEIGHT: f32 = 0.22;
+
+    pub fn clamp_geometry(&mut self) {
+        self.width = self.width.clamp(Self::MIN_WIDTH, 0.96);
+        self.height = self.height.clamp(Self::MIN_HEIGHT, 0.94);
+        self.x = self.x.clamp(0.0, (1.0 - self.width).max(0.0));
+        self.y = self.y.clamp(0.0, (1.0 - self.height).max(0.0));
+    }
+
+    pub fn into_leaf(self) -> PaneNode {
+        PaneNode::Leaf {
+            id: self.id,
+            cwd: self.cwd,
+            title: self.title,
+        }
+    }
+
+    pub fn clone_fresh(&self) -> Self {
+        Self {
+            id: new_id(),
+            cwd: self.cwd.clone(),
+            title: self.title.clone(),
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            minimized: false,
+        }
+    }
+}
+
 /// Normalized rectangle in `[0.0, 1.0]^2` for spatial pane navigation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaneRect {
@@ -459,6 +520,157 @@ impl PaneNode {
         let next = (pos as isize + delta).rem_euclid(len) as usize;
         Some(ids[next].clone())
     }
+
+    /// Extract the leaf `target_id` out of the split tree, promoting its sibling
+    /// in place of the parent split. Returns `(remaining_tree, extracted_leaf)`.
+    pub fn detach_pane(self, target_id: &str) -> (Option<Self>, Option<Self>) {
+        match self {
+            Self::Leaf { id, cwd, title } if id == target_id => {
+                (None, Some(Self::Leaf { id, cwd, title }))
+            }
+            leaf @ Self::Leaf { .. } => (Some(leaf), None),
+            Self::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                if first.contains_pane(target_id) {
+                    let (next_first, extracted) = first.detach_pane(target_id);
+                    let remaining = match next_first {
+                        None => Some(*second),
+                        Some(r) => Some(Self::Split {
+                            id,
+                            axis,
+                            ratio,
+                            first: Box::new(r),
+                            second,
+                        }),
+                    };
+                    (remaining, extracted)
+                } else if second.contains_pane(target_id) {
+                    let (next_second, extracted) = second.detach_pane(target_id);
+                    let remaining = match next_second {
+                        None => Some(*first),
+                        Some(r) => Some(Self::Split {
+                            id,
+                            axis,
+                            ratio,
+                            first,
+                            second: Box::new(r),
+                        }),
+                    };
+                    (remaining, extracted)
+                } else {
+                    (
+                        Some(Self::Split {
+                            id,
+                            axis,
+                            ratio,
+                            first,
+                            second,
+                        }),
+                        None,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Insert `pane` next to `target_id` according to `zone` (Left/Right/Top/Bottom).
+    pub fn insert_pane_at(&mut self, target_id: &str, pane: Self, zone: PaneDropZone) -> bool {
+        match self {
+            Self::Leaf { id, .. } if id == target_id => {
+                let original = std::mem::replace(
+                    self,
+                    Self::Leaf {
+                        id: String::new(),
+                        cwd: None,
+                        title: None,
+                    },
+                );
+                let (axis, first, second) = match zone {
+                    PaneDropZone::Left => (SplitAxis::Horizontal, pane, original),
+                    PaneDropZone::Right | PaneDropZone::Center => {
+                        (SplitAxis::Horizontal, original, pane)
+                    }
+                    PaneDropZone::Top => (SplitAxis::Vertical, pane, original),
+                    PaneDropZone::Bottom => (SplitAxis::Vertical, original, pane),
+                };
+                *self = Self::Split {
+                    id: new_id(),
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                if first.contains_pane(target_id) {
+                    first.insert_pane_at(target_id, pane, zone)
+                } else if second.contains_pane(target_id) {
+                    second.insert_pane_at(target_id, pane, zone)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Swap two leaves' identities and metadata in place without changing split ratios.
+    pub fn swap_panes(&mut self, a: &str, b: &str) -> bool {
+        if a == b || !self.contains_pane(a) || !self.contains_pane(b) {
+            return false;
+        }
+        let leaf_a = self.find_leaf_clone(a);
+        let leaf_b = self.find_leaf_clone(b);
+        let (Some(leaf_a), Some(leaf_b)) = (leaf_a, leaf_b) else {
+            return false;
+        };
+        self.replace_leaves_for_swap(a, &leaf_b, b, &leaf_a);
+        true
+    }
+
+    fn find_leaf_clone(&self, target_id: &str) -> Option<(String, Option<PathBuf>, Option<String>)> {
+        match self {
+            Self::Leaf { id, cwd, title } if id == target_id => {
+                Some((id.clone(), cwd.clone(), title.clone()))
+            }
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .find_leaf_clone(target_id)
+                .or_else(|| second.find_leaf_clone(target_id)),
+        }
+    }
+
+    fn replace_leaves_for_swap(
+        &mut self,
+        a: &str,
+        with_b: &(String, Option<PathBuf>, Option<String>),
+        b: &str,
+        with_a: &(String, Option<PathBuf>, Option<String>),
+    ) {
+        match self {
+            Self::Leaf { id, cwd, title } => {
+                if id == a {
+                    *id = with_b.0.clone();
+                    *cwd = with_b.1.clone();
+                    *title = with_b.2.clone();
+                } else if id == b {
+                    *id = with_a.0.clone();
+                    *cwd = with_a.1.clone();
+                    *title = with_a.2.clone();
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.replace_leaves_for_swap(a, with_b, b, with_a);
+                second.replace_leaves_for_swap(a, with_b, b, with_a);
+            }
+        }
+    }
 }
 
 /// One tab inside a terminal page.
@@ -471,6 +683,8 @@ pub struct TerminalTab {
     pub focused_pane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoomed_pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_panes: Vec<FloatingPane>,
 }
 
 impl TerminalTab {
@@ -483,11 +697,37 @@ impl TerminalTab {
             root,
             focused_pane,
             zoomed_pane: None,
+            floating_panes: Vec::new(),
         }
     }
 
+    pub fn all_pane_ids(&self) -> Vec<String> {
+        let mut ids = self.root.leaf_ids();
+        for fp in &self.floating_panes {
+            ids.push(fp.id.clone());
+        }
+        ids
+    }
+
+    pub fn contains_pane(&self, pane_id: &str) -> bool {
+        self.root.contains_pane(pane_id)
+            || self.floating_panes.iter().any(|fp| fp.id == pane_id)
+    }
+
+    pub fn pane_cwd(&self, pane_id: &str) -> Option<PathBuf> {
+        self.root.leaf_cwd(pane_id).or_else(|| {
+            self.floating_panes
+                .iter()
+                .find(|fp| fp.id == pane_id)
+                .and_then(|fp| fp.cwd.clone())
+        })
+    }
+
     pub fn ensure_valid_focus(&mut self) {
-        if !self.root.contains_pane(&self.focused_pane) {
+        for fp in &mut self.floating_panes {
+            fp.clamp_geometry();
+        }
+        if !self.contains_pane(&self.focused_pane) {
             self.focused_pane = self.root.first_leaf_id();
         }
         if self.root.leaf_count() <= 1
@@ -502,7 +742,11 @@ impl TerminalTab {
 
     pub fn split_focused(&mut self, axis: SplitAxis, fallback_cwd: Option<PathBuf>) -> Option<String> {
         self.ensure_valid_focus();
-        let target = self.focused_pane.clone();
+        let target = if self.root.contains_pane(&self.focused_pane) {
+            self.focused_pane.clone()
+        } else {
+            self.root.first_leaf_id()
+        };
         let cwd = self.root.leaf_cwd(&target).or(fallback_cwd);
         let new_pane_id = self.root.split_pane(&target, axis, cwd)?;
         self.focused_pane = new_pane_id.clone();
@@ -526,6 +770,21 @@ impl TerminalTab {
     /// Close `pane_id`. Returns `true` if panes remain in this tab, or `false`
     /// if the last pane was closed (the tab itself should close).
     pub fn close_pane(&mut self, pane_id: &str) -> bool {
+        if let Some(pos) = self.floating_panes.iter().position(|fp| fp.id == pane_id) {
+            self.floating_panes.remove(pos);
+            if self.focused_pane == pane_id {
+                self.focused_pane = self
+                    .floating_panes
+                    .iter()
+                    .rev()
+                    .find(|fp| !fp.minimized)
+                    .map(|fp| fp.id.clone())
+                    .unwrap_or_else(|| self.root.first_leaf_id());
+            }
+            self.ensure_valid_focus();
+            return true;
+        }
+
         let root = std::mem::replace(
             &mut self.root,
             PaneNode::Leaf {
@@ -544,13 +803,178 @@ impl TerminalTab {
                 self.ensure_valid_focus();
                 true
             }
-            None => false,
+            None => {
+                // If a floating pane exists, promote the topmost one to docked root.
+                if let Some(promoted) = self.floating_panes.pop() {
+                    let promoted_id = promoted.id.clone();
+                    self.root = promoted.into_leaf();
+                    self.focused_pane = promoted_id;
+                    self.zoomed_pane = None;
+                    self.ensure_valid_focus();
+                    true
+                } else {
+                    false
+                }
+            }
         }
+    }
+
+    /// Rearrange `source_pane_id` onto `target_pane_id` at `zone`.
+    /// Works for both docked-to-docked moves and floating-to-docked drops.
+    pub fn move_pane(
+        &mut self,
+        source_pane_id: &str,
+        target_pane_id: &str,
+        zone: PaneDropZone,
+    ) -> bool {
+        if source_pane_id == target_pane_id || !self.root.contains_pane(target_pane_id) {
+            return false;
+        }
+        // Floating pane dragged onto a docked pane: dock it directly into that zone.
+        if let Some(pos) = self.floating_panes.iter().position(|fp| fp.id == source_pane_id) {
+            let fp = self.floating_panes.remove(pos);
+            let pane_id = fp.id.clone();
+            let leaf = fp.into_leaf();
+            if self.root.insert_pane_at(target_pane_id, leaf, zone) {
+                self.focused_pane = pane_id;
+                self.zoomed_pane = None;
+                self.ensure_valid_focus();
+                return true;
+            }
+            return false;
+        }
+        if !self.root.contains_pane(source_pane_id) {
+            return false;
+        }
+        if zone == PaneDropZone::Center {
+            let swapped = self.root.swap_panes(source_pane_id, target_pane_id);
+            if swapped {
+                self.focused_pane = source_pane_id.to_string();
+                self.zoomed_pane = None;
+            }
+            return swapped;
+        }
+        let root = std::mem::replace(
+            &mut self.root,
+            PaneNode::Leaf {
+                id: String::new(),
+                cwd: None,
+                title: None,
+            },
+        );
+        let (remaining, extracted) = root.detach_pane(source_pane_id);
+        let (Some(mut next_root), Some(leaf)) = (remaining, extracted) else {
+            // Shouldn't happen when source != target and both exist.
+            return false;
+        };
+        let inserted = next_root.insert_pane_at(target_pane_id, leaf, zone);
+        self.root = next_root;
+        if inserted {
+            self.focused_pane = source_pane_id.to_string();
+            self.zoomed_pane = None;
+            self.ensure_valid_focus();
+        }
+        inserted
+    }
+
+    /// Pop a docked pane out into a floating card hovering over the canvas.
+    /// Requires at least 2 docked panes so the canvas keeps a base docked pane.
+    pub fn float_pane(&mut self, pane_id: &str) -> bool {
+        if self.root.leaf_count() <= 1 || !self.root.contains_pane(pane_id) {
+            return false;
+        }
+        let root = std::mem::replace(
+            &mut self.root,
+            PaneNode::Leaf {
+                id: String::new(),
+                cwd: None,
+                title: None,
+            },
+        );
+        let (remaining, extracted) = root.detach_pane(pane_id);
+        let (Some(next_root), Some(PaneNode::Leaf { id, cwd, title })) = (remaining, extracted)
+        else {
+            return false;
+        };
+        self.root = next_root;
+        let cascade = (self.floating_panes.len() as f32) * 0.035;
+        let mut fp = FloatingPane {
+            id: id.clone(),
+            cwd,
+            title,
+            x: (0.42 - cascade).max(0.06),
+            y: (0.14 + cascade).min(0.32),
+            width: 0.52,
+            height: 0.68,
+            minimized: false,
+        };
+        fp.clamp_geometry();
+        self.floating_panes.push(fp);
+        self.focused_pane = id;
+        self.zoomed_pane = None;
+        self.ensure_valid_focus();
+        true
+    }
+
+    /// Snap a floating pane back into the docked split tree (splits horizontally on the right).
+    pub fn dock_floating_pane(&mut self, pane_id: &str) -> bool {
+        let Some(pos) = self.floating_panes.iter().position(|fp| fp.id == pane_id) else {
+            return false;
+        };
+        let fp = self.floating_panes.remove(pos);
+        let target_id = if self.root.contains_pane(&self.focused_pane) {
+            self.focused_pane.clone()
+        } else {
+            self.root.first_leaf_id()
+        };
+        let leaf = fp.into_leaf();
+        let inserted = self.root.insert_pane_at(&target_id, leaf, PaneDropZone::Right);
+        if inserted {
+            self.focused_pane = pane_id.to_string();
+            self.zoomed_pane = None;
+            self.ensure_valid_focus();
+        }
+        inserted
+    }
+
+    pub fn bring_floating_to_front(&mut self, pane_id: &str) -> bool {
+        let Some(pos) = self.floating_panes.iter().position(|fp| fp.id == pane_id) else {
+            return false;
+        };
+        if pos + 1 < self.floating_panes.len() {
+            let fp = self.floating_panes.remove(pos);
+            self.floating_panes.push(fp);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_floating_minimized(&mut self, pane_id: &str, minimized: bool) -> bool {
+        let Some(fp) = self.floating_panes.iter_mut().find(|fp| fp.id == pane_id) else {
+            return false;
+        };
+        if fp.minimized == minimized {
+            return false;
+        }
+        fp.minimized = minimized;
+        if minimized && self.focused_pane == pane_id {
+            self.focused_pane = self
+                .floating_panes
+                .iter()
+                .rev()
+                .find(|fp| !fp.minimized)
+                .map(|fp| fp.id.clone())
+                .unwrap_or_else(|| self.root.first_leaf_id());
+        } else if !minimized {
+            self.bring_floating_to_front(pane_id);
+            self.focused_pane = pane_id.to_string();
+        }
+        true
     }
 
     pub fn toggle_zoom(&mut self) -> bool {
         self.ensure_valid_focus();
-        if self.root.leaf_count() <= 1 {
+        if self.root.leaf_count() <= 1 || !self.root.contains_pane(&self.focused_pane) {
             self.zoomed_pane = None;
             return false;
         }
@@ -565,12 +989,14 @@ impl TerminalTab {
     pub fn clone_fresh(&self) -> Self {
         let root = self.root.clone_fresh();
         let focused_pane = root.first_leaf_id();
+        let floating_panes = self.floating_panes.iter().map(FloatingPane::clone_fresh).collect();
         Self {
             id: new_id(),
             title: self.title.clone(),
             root,
             focused_pane,
             zoomed_pane: None,
+            floating_panes,
         }
     }
 }
@@ -641,9 +1067,30 @@ impl TerminalPage {
         self.active_tab
     }
 
-    /// Pane IDs directly in this page's tabs.
+    /// Reorder a tab within this page, keeping `active_tab` tracking the same tab.
+    pub fn move_tab(&mut self, from_index: usize, to_index: usize) -> bool {
+        let len = self.tabs.len();
+        if len < 2 || from_index >= len {
+            return false;
+        }
+        let target = to_index.min(len - 1);
+        if from_index == target {
+            return false;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id.clone());
+        let tab = self.tabs.remove(from_index);
+        self.tabs.insert(target, tab);
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_tab = pos;
+            }
+        }
+        true
+    }
+
+    /// Pane IDs directly in this page's tabs (docked and floating).
     pub fn own_pane_ids(&self) -> Vec<String> {
-        self.tabs.iter().flat_map(|t| t.root.leaf_ids()).collect()
+        self.tabs.iter().flat_map(TerminalTab::all_pane_ids).collect()
     }
 
     pub fn collect_subtree_pane_ids(&self, out: &mut Vec<String>) {
@@ -889,6 +1336,192 @@ impl WorkspaceTerminals {
         let pane_ids = removed.own_pane_ids();
         self.ensure_valid();
         pane_ids
+    }
+
+    /// Reorder a page in the sidebar list.
+    pub fn move_page(&mut self, page_id: &str, to_index: usize) -> bool {
+        let len = self.pages.len();
+        if len < 2 {
+            return false;
+        }
+        let Some(from_index) = self.pages.iter().position(|p| p.id == page_id) else {
+            return false;
+        };
+        let target = to_index.min(len - 1);
+        if from_index == target {
+            return false;
+        }
+        let page = self.pages.remove(from_index);
+        self.pages.insert(target, page);
+        true
+    }
+
+    /// Move a tab from `source_page_id` into `target_page_id` (activating it there).
+    /// Preserves all live pane IDs so running shells/agents never restart.
+    pub fn move_tab_to_page(
+        &mut self,
+        source_page_id: &str,
+        tab_id: &str,
+        target_page_id: &str,
+    ) -> bool {
+        if source_page_id == target_page_id {
+            return false;
+        }
+        if self.find_page(target_page_id).is_none() {
+            return false;
+        }
+        let extracted = {
+            let Some(src) = self.find_page_mut(source_page_id) else {
+                return false;
+            };
+            let Some(pos) = src.tabs.iter().position(|t| t.id == tab_id) else {
+                return false;
+            };
+            let tab = src.tabs.remove(pos);
+            if src.tabs.is_empty() {
+                src.tabs.push(TerminalTab::new(src.cwd.clone()));
+                src.active_tab = 0;
+            } else if src.active_tab >= src.tabs.len() {
+                src.active_tab = src.tabs.len() - 1;
+            } else if pos < src.active_tab {
+                src.active_tab -= 1;
+            }
+            tab
+        };
+        if let Some(dst) = self.find_page_mut(target_page_id) {
+            dst.tabs.push(extracted);
+            dst.active_tab = dst.tabs.len() - 1;
+            self.active_page = Some(target_page_id.to_string());
+            return true;
+        }
+        false
+    }
+
+    /// Move a live pane into another tab (splitting right) or into a new tab
+    /// (`target_tab_id == None`), preserving its pane ID and running PTY.
+    pub fn move_pane_to_tab(
+        &mut self,
+        source_page_id: &str,
+        source_tab_id: &str,
+        pane_id: &str,
+        target_page_id: &str,
+        target_tab_id: Option<&str>,
+    ) -> bool {
+        if source_page_id == target_page_id && target_tab_id == Some(source_tab_id) {
+            return false;
+        }
+        if self.find_page(target_page_id).is_none() {
+            return false;
+        }
+        // If dragging the sole pane of a tab onto the same page's `+` button, nothing to detach.
+        if source_page_id == target_page_id && target_tab_id.is_none() {
+            let is_sole_pane = self
+                .find_page(source_page_id)
+                .and_then(|p| p.tabs.iter().find(|t| t.id == source_tab_id))
+                .is_some_and(|t| t.root.leaf_count() == 1 && t.floating_panes.is_empty());
+            if is_sole_pane {
+                return false;
+            }
+        }
+
+        // Extract the pane leaf from source tab without killing its PTY.
+        let extracted_leaf = {
+            let Some(src_page) = self.find_page_mut(source_page_id) else {
+                return false;
+            };
+            let Some(tab_pos) = src_page.tabs.iter().position(|t| t.id == source_tab_id) else {
+                return false;
+            };
+            let tab = &mut src_page.tabs[tab_pos];
+            if let Some(fpos) = tab.floating_panes.iter().position(|fp| fp.id == pane_id) {
+                let fp = tab.floating_panes.remove(fpos);
+                if tab.focused_pane == pane_id {
+                    tab.focused_pane = tab.root.first_leaf_id();
+                }
+                tab.ensure_valid_focus();
+                fp.into_leaf()
+            } else if tab.root.contains_pane(pane_id) {
+                let root = std::mem::replace(
+                    &mut tab.root,
+                    PaneNode::Leaf {
+                        id: String::new(),
+                        cwd: None,
+                        title: None,
+                    },
+                );
+                let (remaining, extracted) = root.detach_pane(pane_id);
+                let Some(leaf) = extracted else {
+                    if let Some(r) = remaining {
+                        tab.root = r;
+                    }
+                    return false;
+                };
+                match remaining {
+                    Some(next_root) => {
+                        tab.root = next_root;
+                        if tab.focused_pane == pane_id {
+                            tab.focused_pane = tab.root.first_leaf_id();
+                        }
+                        tab.ensure_valid_focus();
+                    }
+                    None => {
+                        if let Some(promoted) = tab.floating_panes.pop() {
+                            let pid = promoted.id.clone();
+                            tab.root = promoted.into_leaf();
+                            tab.focused_pane = pid;
+                            tab.zoomed_pane = None;
+                            tab.ensure_valid_focus();
+                        } else {
+                            src_page.tabs.remove(tab_pos);
+                            if src_page.tabs.is_empty() {
+                                src_page.tabs.push(TerminalTab::new(src_page.cwd.clone()));
+                                src_page.active_tab = 0;
+                            } else if src_page.active_tab >= src_page.tabs.len() {
+                                src_page.active_tab = src_page.tabs.len() - 1;
+                            } else if tab_pos < src_page.active_tab {
+                                src_page.active_tab -= 1;
+                            }
+                        }
+                    }
+                }
+                leaf
+            } else {
+                return false;
+            }
+        };
+
+        let Some(dst_page) = self.find_page_mut(target_page_id) else {
+            return false;
+        };
+        if let Some(dst_tab_id) = target_tab_id {
+            if let Some(dst_pos) = dst_page.tabs.iter().position(|t| t.id == dst_tab_id) {
+                let dst_tab = &mut dst_page.tabs[dst_pos];
+                let anchor = if dst_tab.root.contains_pane(&dst_tab.focused_pane) {
+                    dst_tab.focused_pane.clone()
+                } else {
+                    dst_tab.root.first_leaf_id()
+                };
+                dst_tab.root.insert_pane_at(&anchor, extracted_leaf, PaneDropZone::Right);
+                dst_tab.focused_pane = pane_id.to_string();
+                dst_tab.zoomed_pane = None;
+                dst_tab.ensure_valid_focus();
+                dst_page.active_tab = dst_pos;
+                self.active_page = Some(target_page_id.to_string());
+                return true;
+            }
+        }
+        let new_tab = TerminalTab {
+            id: new_id(),
+            title: None,
+            root: extracted_leaf,
+            focused_pane: pane_id.to_string(),
+            zoomed_pane: None,
+            floating_panes: Vec::new(),
+        };
+        dst_page.tabs.push(new_tab);
+        dst_page.active_tab = dst_page.tabs.len() - 1;
+        self.active_page = Some(target_page_id.to_string());
+        true
     }
 
     pub fn find_page(&self, page_id: &str) -> Option<&TerminalPage> {
@@ -1235,5 +1868,73 @@ mod tests {
             extract_terminal_path(Some("Claude Code"), Some(std::path::Path::new("/tmp"))).as_deref(),
             Some("/tmp")
         );
+    }
+
+    #[test]
+    fn drag_reorders_pages_tabs_and_panes_and_floats_cleanly() {
+        let mut ws = WorkspaceTerminals::default();
+        let p1 = ws.create_page(None, Some("One".into()), None);
+        let p2 = ws.create_page(None, Some("Two".into()), None);
+        let p3 = ws.create_page(None, Some("Three".into()), None);
+
+        // Reorder pages.
+        assert!(ws.move_page(&p3, 0));
+        let ids: Vec<&str> = ws.pages.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec![p3.as_str(), p1.as_str(), p2.as_str()]);
+
+        // Reorder tabs within a page while preserving active_tab identity.
+        let page = ws.find_page_mut(&p1).unwrap();
+        let t0 = page.tabs[0].id.clone();
+        page.add_tab();
+        let t1 = page.tabs[1].id.clone();
+        page.add_tab();
+        let t2 = page.tabs[2].id.clone();
+        page.active_tab = 1; // t1
+        assert!(page.move_tab(1, 0));
+        assert_eq!(page.tabs[0].id, t1);
+        assert_eq!(page.tabs[1].id, t0);
+        assert_eq!(page.tabs[2].id, t2);
+        assert_eq!(page.active_tab, 0);
+
+        // Split, swap, move, float, minimize, and dock panes.
+        let tab = &mut page.tabs[0];
+        let pane_a = tab.focused_pane.clone();
+        let pane_b = tab.split_focused(SplitAxis::Horizontal, None).unwrap();
+        let pane_c = tab.split_focused(SplitAxis::Vertical, None).unwrap();
+        assert_eq!(tab.root.leaf_count(), 3);
+
+        // Center drop swaps A and C in place.
+        assert!(tab.move_pane(&pane_a, &pane_c, PaneDropZone::Center));
+        assert_eq!(tab.root.leaf_count(), 3);
+        assert!(tab.root.contains_pane(&pane_a));
+        assert!(tab.root.contains_pane(&pane_c));
+
+        // Edge drop moves A to top of B.
+        assert!(tab.move_pane(&pane_a, &pane_b, PaneDropZone::Top));
+        assert_eq!(tab.root.leaf_count(), 3);
+        assert_eq!(tab.focused_pane, pane_a);
+
+        // Float pane A, minimize, restore, then dock back onto C.
+        assert!(tab.float_pane(&pane_a));
+        assert_eq!(tab.root.leaf_count(), 2);
+        assert_eq!(tab.floating_panes.len(), 1);
+        assert!(tab.set_floating_minimized(&pane_a, true));
+        assert!(tab.floating_panes[0].minimized);
+        assert!(tab.set_floating_minimized(&pane_a, false));
+        assert!(!tab.floating_panes[0].minimized);
+        assert!(tab.move_pane(&pane_a, &pane_c, PaneDropZone::Bottom));
+        assert_eq!(tab.root.leaf_count(), 3);
+        assert!(tab.floating_panes.is_empty());
+
+        // Move a pane across tabs preserving its pane ID.
+        assert!(ws.move_pane_to_tab(&p1, &t1, &pane_a, &p1, Some(&t0)));
+        let p1_ref = ws.find_page(&p1).unwrap();
+        assert!(p1_ref.tabs.iter().find(|t| t.id == t0).unwrap().contains_pane(&pane_a));
+        assert!(!p1_ref.tabs.iter().find(|t| t.id == t1).unwrap().contains_pane(&pane_a));
+
+        // Move a tab across pages.
+        assert!(ws.move_tab_to_page(&p1, &t0, &p2));
+        assert!(ws.find_page(&p2).unwrap().tabs.iter().any(|t| t.id == t0));
+        assert!(!ws.find_page(&p1).unwrap().tabs.iter().any(|t| t.id == t0));
     }
 }

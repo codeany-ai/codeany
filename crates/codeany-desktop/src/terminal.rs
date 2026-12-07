@@ -4,7 +4,15 @@
 //! The shell runs on this machine, or on another device: then its PTY is
 //! over there ([`crate::pty_host`]) and only its bytes travel.
 
-use std::{borrow::Cow, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use alacritty_terminal::{
     event::{Event as TermEvent, EventListener, Notify, OnResize, WindowSize},
@@ -22,7 +30,8 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Processor, Rgb},
 };
 use anyhow::Context as _;
-use futures::{SinkExt as _, StreamExt as _, channel::mpsc};
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _, channel::mpsc};
+use smallvec::SmallVec;
 use tokio_tungstenite::tungstenite::Message;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -67,11 +76,28 @@ fn shell_name() -> String {
 }
 
 #[derive(Clone)]
-struct Listener(mpsc::UnboundedSender<TermEvent>);
+struct Listener {
+    tx: mpsc::UnboundedSender<TermEvent>,
+    wakeup_pending: Arc<AtomicBool>,
+}
+
+impl Listener {
+    fn new(tx: mpsc::UnboundedSender<TermEvent>) -> Self {
+        Self {
+            tx,
+            wakeup_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        self.0.unbounded_send(event).ok();
+        if matches!(event, TermEvent::Wakeup) {
+            if self.wakeup_pending.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        }
+        self.tx.unbounded_send(event).ok();
     }
 }
 
@@ -132,12 +158,15 @@ struct VisibleBgSpan {
     color: Hsla,
 }
 
-struct VisibleCell {
+struct VisibleSegment {
     row: usize,
-    column: usize,
-    width_in_cells: f32,
+    start_col: usize,
+    /// `Some(width_in_cells)` for wide / combining cells painted centered in their
+    /// cell box; `None` for contiguous single-width runs shaped in one call with
+    /// `force_width = Some(cell_width)` (which hits GPUI's LineLayoutCache).
+    single_cell_width: Option<f32>,
     text: SharedString,
-    run: TextRun,
+    runs: SmallVec<[TextRun; 4]>,
 }
 
 /// What the view tells a shell on another device.
@@ -308,7 +337,8 @@ impl TerminalView {
             cell_height: line_height(terminal_font_size(cx.theme().mono_font_size)),
         };
         let (tx, rx) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
 
         let config = term::Config {
             scrolling_history: 10_000,
@@ -339,7 +369,7 @@ impl TerminalView {
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
-        Ok(Self::build(term, Link::Local(notifier), machine, size, rx, cx))
+        Ok(Self::build(term, Link::Local(notifier), machine, size, rx, wakeup_pending, cx))
     }
 
     /// A shell in `cwd` (or `bot`'s workspace / plain chat `thread`'s folder
@@ -377,7 +407,8 @@ impl TerminalView {
         };
         let (tx, rx) = mpsc::unbounded();
         let (exit_tx, exit_rx) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
         let config = term::Config {
             scrolling_history: 10_000,
             ..Default::default()
@@ -409,7 +440,7 @@ impl TerminalView {
             Some(exit_tx),
             from_view,
         ));
-        Self::build_with_channels(term, Link::Remote(to_remote), view_machine, size, rx, None, Some(exit_rx), cx)
+        Self::build_with_channels(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, None, Some(exit_rx), cx)
     }
 
     /// Attach to (or create) a persistent multiplexer session on this device
@@ -436,7 +467,8 @@ impl TerminalView {
         };
         let (tx, rx) = mpsc::unbounded();
         let (meta_tx, meta_rx) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
         let config = term::Config {
             scrolling_history: 10_000,
             ..Default::default()
@@ -460,7 +492,7 @@ impl TerminalView {
             meta_tx,
             from_view,
         ));
-        Ok(Self::build_with_meta(term, Link::Remote(to_remote), view_machine, size, rx, Some(meta_rx), cx))
+        Ok(Self::build_with_meta(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, Some(meta_rx), cx))
     }
 
     fn build(
@@ -469,9 +501,10 @@ impl TerminalView {
         machine: Option<String>,
         size: TermSize,
         rx: mpsc::UnboundedReceiver<TermEvent>,
+        wakeup_pending: Arc<AtomicBool>,
         cx: &mut App,
     ) -> Entity<Self> {
-        Self::build_with_meta(term, link, machine, size, rx, None, cx)
+        Self::build_with_meta(term, link, machine, size, rx, wakeup_pending, None, cx)
     }
 
     fn build_with_meta(
@@ -480,10 +513,11 @@ impl TerminalView {
         machine: Option<String>,
         size: TermSize,
         rx: mpsc::UnboundedReceiver<TermEvent>,
+        wakeup_pending: Arc<AtomicBool>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
         cx: &mut App,
     ) -> Entity<Self> {
-        Self::build_with_channels(term, link, machine, size, rx, meta_rx, None, cx)
+        Self::build_with_channels(term, link, machine, size, rx, wakeup_pending, meta_rx, None, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -493,6 +527,7 @@ impl TerminalView {
         machine: Option<String>,
         size: TermSize,
         mut rx: mpsc::UnboundedReceiver<TermEvent>,
+        wakeup_pending: Arc<AtomicBool>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
         remote_exit_rx: Option<mpsc::UnboundedReceiver<Option<bool>>>,
         cx: &mut App,
@@ -540,12 +575,32 @@ impl TerminalView {
             }
 
             let events_task = cx.spawn(async move |this, cx| {
+                // Target ~120fps frame pacing during rapid output bursts while
+                // keeping single keystrokes and sparse output at 0ms latency.
+                const FRAME_BUDGET: Duration = Duration::from_millis(8);
+                let mut last_notify = Instant::now() - FRAME_BUDGET;
+
                 while let Some(event) = rx.next().await {
-                    // Coalesce bursts of output into a single repaint.
                     let mut events = vec![event];
                     while let Ok(event) = rx.try_recv() {
                         events.push(event);
                     }
+                    // If we already painted within the current frame window and
+                    // this batch only contains visual wakeups, wait out the rest
+                    // of the 8ms frame budget so fast agent/build streams stay silky
+                    // smooth instead of starving input and drag events.
+                    let only_wakeups = events.iter().all(|e| matches!(e, TermEvent::Wakeup));
+                    let elapsed = last_notify.elapsed();
+                    if only_wakeups && elapsed < FRAME_BUDGET {
+                        cx.background_executor()
+                            .timer(FRAME_BUDGET - elapsed)
+                            .await;
+                        while let Ok(event) = rx.try_recv() {
+                            events.push(event);
+                        }
+                    }
+                    wakeup_pending.store(false, Ordering::Release);
+                    last_notify = Instant::now();
                     let result = this.update(cx, |this: &mut Self, cx| {
                         for event in events {
                             this.handle_event(event, cx);
@@ -888,7 +943,7 @@ impl TerminalView {
         font: &Font,
         theme_colors: TermThemeColors,
         cx: &App,
-    ) -> (Vec<VisibleBgSpan>, Vec<VisibleCell>, Option<(usize, usize, CursorShape)>) {
+    ) -> (Vec<VisibleBgSpan>, Vec<VisibleSegment>, Option<(usize, usize, CursorShape)>) {
         let term = self.term.lock();
         let content = term.renderable_content();
         let colors = content.colors;
@@ -896,8 +951,77 @@ impl TerminalView {
         let selection = content.selection;
         let selection_bg = cx.theme().selection;
 
+        let font_bold = Font {
+            weight: FontWeight::BOLD,
+            ..font.clone()
+        };
+        let font_italic = Font {
+            style: FontStyle::Italic,
+            ..font.clone()
+        };
+        let font_bold_italic = Font {
+            weight: FontWeight::BOLD,
+            style: FontStyle::Italic,
+            ..font.clone()
+        };
+
         let mut bg_spans: Vec<VisibleBgSpan> = Vec::new();
-        let mut cells = Vec::new();
+        let mut segments: Vec<VisibleSegment> = Vec::with_capacity(self.size.lines.saturating_mul(2));
+
+        // Open narrow-cell batch builder: collapses contiguous single-width cells
+        // on the same row (bridging up to 4 spaces) into one `shape_line` call.
+        let mut open_row: usize = usize::MAX;
+        let mut open_start_col: usize = 0;
+        let mut open_next_col: usize = 0;
+        let mut pending_spaces: usize = 0;
+        let mut open_text = String::new();
+        let mut open_runs: SmallVec<[TextRun; 4]> = SmallVec::new();
+
+        let flush_open = |segments: &mut Vec<VisibleSegment>,
+                          open_row: &mut usize,
+                          open_start_col: usize,
+                          open_text: &mut String,
+                          open_runs: &mut SmallVec<[TextRun; 4]>,
+                          pending_spaces: &mut usize| {
+            *pending_spaces = 0;
+            if !open_text.is_empty() {
+                segments.push(VisibleSegment {
+                    row: *open_row,
+                    start_col: open_start_col,
+                    single_cell_width: None,
+                    text: std::mem::take(open_text).into(),
+                    runs: std::mem::take(open_runs),
+                });
+            }
+            *open_row = usize::MAX;
+        };
+
+        let push_run = |runs: &mut SmallVec<[TextRun; 4]>,
+                        len: usize,
+                        run_font: &Font,
+                        color: Hsla,
+                        underline: Option<UnderlineStyle>,
+                        strikethrough: Option<StrikethroughStyle>| {
+            if let Some(last) = runs.last_mut()
+                && last.color == color
+                && last.font.weight == run_font.weight
+                && last.font.style == run_font.style
+                && last.underline == underline
+                && last.strikethrough == strikethrough
+            {
+                last.len += len;
+            } else {
+                runs.push(TextRun {
+                    len,
+                    font: run_font.clone(),
+                    color,
+                    background_color: None,
+                    underline,
+                    strikethrough,
+                });
+            }
+        };
+
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset;
             if row < 0 || row as usize >= self.size.lines {
@@ -927,7 +1051,8 @@ impl TerminalView {
 
             let row_u = row as usize;
             let col_u = indexed.point.column.0;
-            let width_in_cells = if cell.flags.contains(Flags::WIDE_CHAR) { 2. } else { 1. };
+            let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let width_in_cells = if is_wide { 2. } else { 1. };
 
             if let Some(background) = bg {
                 if let Some(last) = bg_spans.last_mut()
@@ -946,13 +1071,6 @@ impl TerminalView {
                 }
             }
 
-            let mut run_font = font.clone();
-            if cell.flags.contains(Flags::BOLD) {
-                run_font.weight = FontWeight::BOLD;
-            }
-            if cell.flags.contains(Flags::ITALIC) {
-                run_font.style = FontStyle::Italic;
-            }
             let underline = cell
                 .flags
                 .intersects(Flags::ALL_UNDERLINES)
@@ -961,41 +1079,129 @@ impl TerminalView {
                     color: Some(fg),
                     wavy: cell.flags.contains(Flags::UNDERCURL),
                 });
-
+            let strikethrough = cell.flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(fg),
+            });
             let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' {
                 ' '
             } else {
                 cell.c
             };
-            let strike = cell.flags.contains(Flags::STRIKEOUT);
-            if ch == ' ' && underline.is_none() && !strike && cell.zerowidth().is_none() {
+            let zerowidth = cell.zerowidth();
+
+            // Blank space without decorations: bridge short space runs (<= 4) inside
+            // an open segment so words on the same line stay in one `shape_line` call.
+            if ch == ' ' && underline.is_none() && strikethrough.is_none() && zerowidth.is_none() {
+                if open_row == row_u && col_u == open_next_col + pending_spaces && pending_spaces < 4 {
+                    pending_spaces += 1;
+                } else if open_row != usize::MAX {
+                    flush_open(
+                        &mut segments,
+                        &mut open_row,
+                        open_start_col,
+                        &mut open_text,
+                        &mut open_runs,
+                        &mut pending_spaces,
+                    );
+                }
                 continue;
             }
-            let mut text = String::new();
-            text.push(ch);
-            if let Some(zerowidth) = cell.zerowidth() {
-                text.extend(zerowidth);
-            }
-            let run = TextRun {
-                len: text.len(),
-                font: run_font,
-                color: fg,
-                background_color: None,
-                underline,
-                strikethrough: strike.then(|| {
-                    StrikethroughStyle {
-                        thickness: px(1.),
-                        color: Some(fg),
-                    }
-                }),
+
+            let bold = cell.flags.contains(Flags::BOLD);
+            let italic = cell.flags.contains(Flags::ITALIC);
+            let run_font = match (bold, italic) {
+                (false, false) => font,
+                (true, false) => &font_bold,
+                (false, true) => &font_italic,
+                (true, true) => &font_bold_italic,
             };
-            cells.push(VisibleCell {
-                row: row_u,
-                column: col_u,
-                width_in_cells,
-                text: text.into(),
-                run,
-            });
+
+            // Wide characters (CJK/emoji), combining marks, or non-ASCII symbols outside
+            // fixed-cell box/block/braille blocks paint centered in their exact cell box;
+            // printable ASCII and box-drawing/braille runs batch into row segments.
+            let batchable = !is_wide
+                && zerowidth.is_none()
+                && (ch.is_ascii()
+                    || matches!(ch, '\u{2500}'..='\u{259F}' | '\u{2800}'..='\u{28FF}'));
+            if !batchable {
+                if open_row != usize::MAX {
+                    flush_open(
+                        &mut segments,
+                        &mut open_row,
+                        open_start_col,
+                        &mut open_text,
+                        &mut open_runs,
+                        &mut pending_spaces,
+                    );
+                }
+                let mut text = String::new();
+                text.push(ch);
+                if let Some(zw) = zerowidth {
+                    text.extend(zw);
+                }
+                let mut runs = SmallVec::new();
+                runs.push(TextRun {
+                    len: text.len(),
+                    font: run_font.clone(),
+                    color: fg,
+                    background_color: None,
+                    underline,
+                    strikethrough,
+                });
+                segments.push(VisibleSegment {
+                    row: row_u,
+                    start_col: col_u,
+                    single_cell_width: Some(width_in_cells),
+                    text: text.into(),
+                    runs,
+                });
+                continue;
+            }
+
+            if open_row != row_u || col_u != open_next_col + pending_spaces {
+                if open_row != usize::MAX {
+                    flush_open(
+                        &mut segments,
+                        &mut open_row,
+                        open_start_col,
+                        &mut open_text,
+                        &mut open_runs,
+                        &mut pending_spaces,
+                    );
+                }
+                open_row = row_u;
+                open_start_col = col_u;
+            } else if pending_spaces > 0 {
+                for _ in 0..pending_spaces {
+                    open_text.push(' ');
+                }
+                push_run(&mut open_runs, pending_spaces, font, theme_colors.fg, None, None);
+                pending_spaces = 0;
+            }
+
+            let start_len = open_text.len();
+            open_text.push(ch);
+            push_run(
+                &mut open_runs,
+                open_text.len() - start_len,
+                run_font,
+                fg,
+                underline,
+                strikethrough,
+            );
+            open_next_col = col_u + 1;
+        }
+
+        if open_row != usize::MAX {
+            flush_open(
+                &mut segments,
+                &mut open_row,
+                open_start_col,
+                &mut open_text,
+                &mut open_runs,
+                &mut pending_spaces,
+            );
         }
 
         let cursor = (content.cursor.shape != CursorShape::Hidden && !self.exited)
@@ -1007,7 +1213,7 @@ impl TerminalView {
             })
             .flatten();
 
-        (bg_spans, cells, cursor)
+        (bg_spans, segments, cursor)
     }
 }
 
@@ -1565,10 +1771,47 @@ async fn run_mux(
         }
 
         let mut shell_exited = false;
+        let mut batch_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         loop {
             tokio::select! {
                 message = stream.next() => match message {
-                    Some(Ok(Message::Binary(bytes))) => print(&term, &bytes),
+                    Some(Ok(Message::Binary(bytes))) => {
+                        batch_buf.clear();
+                        batch_buf.extend_from_slice(&bytes);
+                        let mut disconnected = false;
+                        // Drain immediately-ready frames before locking `term` so heavy
+                        // agent streaming / build output parses in one batched lock.
+                        while batch_buf.len() < 64 * 1024 {
+                            match stream.next().now_or_never() {
+                                Some(Some(Ok(Message::Binary(more)))) => {
+                                    batch_buf.extend_from_slice(&more);
+                                }
+                                Some(Some(Ok(Message::Text(text)))) => {
+                                    let msg: Value = serde_json::from_str(&text).unwrap_or_default();
+                                    if msg["exit"].as_bool() == Some(true) {
+                                        shell_exited = true;
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    if msg["meta"].is_object() {
+                                        if let Ok(meta) = serde_json::from_value::<crate::pty_host::MuxMeta>(msg["meta"].clone()) {
+                                            let _ = meta_tx.unbounded_send(meta);
+                                        }
+                                    }
+                                }
+                                Some(Some(Ok(Message::Close(_)))) | Some(Some(Err(_))) | Some(None) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                                Some(Some(Ok(_))) => {}
+                                None => break,
+                            }
+                        }
+                        print(&term, &batch_buf);
+                        if disconnected {
+                            break;
+                        }
+                    }
                     Some(Ok(Message::Text(text))) => {
                         let msg: Value = serde_json::from_str(&text).unwrap_or_default();
                         if msg["exit"].as_bool() == Some(true) {
@@ -1588,10 +1831,49 @@ async fn run_mux(
                 message = from_view.recv() => {
                     let message = match message {
                         Some(RemoteMsg::Input(bytes)) => Message::Binary(bytes.into()),
-                        Some(RemoteMsg::Resize { cols: c, rows: r }) => {
+                        Some(RemoteMsg::Resize { cols: mut c, rows: mut r }) => {
+                            // Coalesce queued divider-drag resizes so we don't flood
+                            // running TUI agents with redundant SIGWINCH storms.
+                            let mut closed = false;
+                            let mut queued_inputs: Vec<Vec<u8>> = Vec::new();
+                            loop {
+                                match from_view.try_recv() {
+                                    Ok(RemoteMsg::Resize { cols: nc, rows: nr }) => {
+                                        c = nc;
+                                        r = nr;
+                                    }
+                                    Ok(RemoteMsg::Input(bytes)) => queued_inputs.push(bytes),
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if closed {
+                                let _ = sink.close().await;
+                                return;
+                            }
                             cols = c;
                             rows = r;
-                            Message::Text(json!({ "resize": { "cols": c, "rows": r } }).to_string().into())
+                            if sink
+                                .send(Message::Text(json!({ "resize": { "cols": c, "rows": r } }).to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let mut failed = false;
+                            for input in queued_inputs {
+                                if sink.send(Message::Binary(input.into())).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                break;
+                            }
+                            continue;
                         }
                         // The view closed: detach cleanly while the daemon keeps the session alive.
                         None => {
@@ -1787,7 +2069,7 @@ impl Render for TerminalView {
             .filter_map(|ch| window.text_system().advance(font_id, font_size, ch).ok())
             .fold(font_size * 0.55, |width, advance| width.max(advance.width));
 
-        let (bg_spans, cells, cursor) = self.visible_cells(&font, theme_colors, cx);
+        let (bg_spans, segments, cursor) = self.visible_cells(&font, theme_colors, cx);
         let focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
         let view_for_input = view.clone();
@@ -1852,15 +2134,45 @@ impl Render for TerminalView {
                                             span.color,
                                         ));
                                     }
-                                    // Pass 2: paint glyphs aligned to their cell grid.
-                                    for cell in cells {
+                                    // Pass 2: paint row-batched segments (with force_width = cell_width
+                                    // hitting GPUI's LineLayoutCache) and centered wide/combining cells.
+                                    for seg in segments {
                                         let origin = bounds.origin + point(
-                                            cell_width * cell.column as f32,
-                                            cell_height * cell.row as f32,
+                                            cell_width * seg.start_col as f32,
+                                            cell_height * seg.row as f32,
                                         );
-                                        let width = cell_width * cell.width_in_cells;
-                                        let line = window.text_system().shape_line(cell.text, font_size, &[cell.run], None);
-                                        let _ = line.paint(origin, cell_height, TextAlign::Center, Some(width), window, cx);
+                                        if let Some(width_in_cells) = seg.single_cell_width {
+                                            let width = cell_width * width_in_cells;
+                                            let line = window.text_system().shape_line(
+                                                seg.text,
+                                                font_size,
+                                                &seg.runs,
+                                                None,
+                                            );
+                                            let _ = line.paint(
+                                                origin,
+                                                cell_height,
+                                                TextAlign::Center,
+                                                Some(width),
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            let line = window.text_system().shape_line(
+                                                seg.text,
+                                                font_size,
+                                                &seg.runs,
+                                                Some(cell_width),
+                                            );
+                                            let _ = line.paint(
+                                                origin,
+                                                cell_height,
+                                                TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     }
                                 });
                             },
@@ -2186,7 +2498,7 @@ mod remote_tests {
         let cwd = std::env::temp_dir().canonicalize().unwrap();
         let size = TermSize { columns: 100, lines: 30, cell_width: px(8.), cell_height: px(16.) };
         let (tx, mut events) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
         let term = Arc::new(FairMutex::new(Term::new(term::Config::default(), &size, listener.clone())));
         let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let connect = async {
@@ -2227,7 +2539,7 @@ mod remote_tests {
     async fn a_refused_connection_is_explained() {
         let size = TermSize { columns: 100, lines: 30, cell_width: px(8.), cell_height: px(16.) };
         let (tx, mut events) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
         let term = Arc::new(FairMutex::new(Term::new(term::Config::default(), &size, listener.clone())));
         let (_to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
         let connect = async { Err(anyhow::anyhow!("unknown service 'codeany.pty'")) };

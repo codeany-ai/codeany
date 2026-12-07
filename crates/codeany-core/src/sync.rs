@@ -434,7 +434,7 @@ pub async fn server_url() -> Result<String> {
                 if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
                     match route.load(std::sync::atomic::Ordering::Relaxed) {
                         ROUTE_BROWSER => crate::browser_host::serve(ws).await,
-                        ROUTE_PTY => crate::pty_host::serve(ws).await,
+                        ROUTE_PTY => crate::pty_host::proxy_or_serve(ws).await,
                         _ => serve(ws).await,
                     }
                 }
@@ -524,6 +524,28 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
     } else if method == "computer.reset" {
         let session = params["session"].as_str().unwrap_or("default");
         crate::computer_use::reset(session).await
+    } else if method == "terminal.sessions" {
+        let sessions = crate::pty_host::list_mux_sessions_remote().await;
+        Ok(json!({ "sessions": sessions }))
+    } else if method == "terminal.send" {
+        let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+        let text = params["text"].as_str().unwrap_or("");
+        let enter = params["enter"].as_bool().unwrap_or(true);
+        crate::pty_host::send_mux_input_remote(id, text, enter).await?;
+        Ok(json!({ "ok": true }))
+    } else if method == "terminal.read" {
+        let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+        let lines = params["lines"].as_u64().unwrap_or(80).clamp(1, 2000) as usize;
+        let raw = params["raw"].as_bool().unwrap_or(false);
+        let (text, meta) = crate::pty_host::read_mux_output_remote(id, lines, raw).await?;
+        Ok(json!({ "text": text, "meta": meta }))
+    } else if method == "terminal.status" {
+        let meta = crate::pty_host::set_mux_status_remote(&params).await?;
+        Ok(json!({ "ok": true, "meta": meta }))
+    } else if method == "terminal.kill" {
+        let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+        let killed = crate::pty_host::kill_mux_session_remote(id).await;
+        Ok(json!({ "ok": true, "killed": killed }))
     } else if method == "browser.status" {
         Ok(crate::browser_use::status().await)
     } else if method == "browser.call" {
@@ -833,11 +855,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             std::fs::create_dir_all(&dir)?;
             Ok(json!({ "path": dir }))
         }
-        // ---- Headless persistent terminal multiplexer & layout sync ---------
-        "terminal.sessions" => {
-            let sessions = crate::pty_host::list_mux_sessions();
-            Ok(json!({ "sessions": sessions }))
-        }
+        // ---- Headless persistent terminal layout sync -----------------------
         "terminal.layout.get" => {
             let ws_id = params["workspace"].as_str();
             let store = crate::terminal_model::TerminalWorkspaceStore::load();
@@ -854,29 +872,6 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             *store.workspace_mut(ws_id) = layout;
             store.save();
             Ok(json!({ "ok": true }))
-        }
-        "terminal.send" => {
-            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
-            let text = params["text"].as_str().unwrap_or("");
-            let enter = params["enter"].as_bool().unwrap_or(true);
-            crate::pty_host::send_mux_input(id, text, enter)?;
-            Ok(json!({ "ok": true }))
-        }
-        "terminal.read" => {
-            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
-            let lines = params["lines"].as_u64().unwrap_or(80).clamp(1, 2000) as usize;
-            let raw = params["raw"].as_bool().unwrap_or(false);
-            let (text, meta) = crate::pty_host::read_mux_output(id, lines, raw)?;
-            Ok(json!({ "text": text, "meta": meta }))
-        }
-        "terminal.status" => {
-            let meta = crate::pty_host::set_mux_status(&params)?;
-            Ok(json!({ "ok": true, "meta": meta }))
-        }
-        "terminal.kill" => {
-            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
-            let killed = crate::pty_host::kill_mux_session(id);
-            Ok(json!({ "ok": true, "killed": killed }))
         }
         other => Err(anyhow!("unknown method '{other}'")),
     }

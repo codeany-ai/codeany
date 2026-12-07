@@ -348,10 +348,162 @@ fn now_epoch_secs() -> u64 {
 /// The service another device asks for.
 pub const SERVICE: &str = "codeany.pty";
 
+/// Wire protocol version for the standalone persistent `codeany pty-daemon`.
+/// Keeping this independent of the CodeAny desktop/core release version lets
+/// running terminals survive desktop restarts, upgrades, and `codeany serve` restarts.
+pub const DAEMON_PROTOCOL: u64 = 1;
+
 static URL: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
+static DAEMON_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static IS_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+    pub protocol: u64,
+    #[serde(default)]
+    pub version: String,
+}
+
+pub fn daemon_file() -> std::path::PathBuf {
+    crate::paths::home().join("pty-daemon.json")
+}
+
+fn daemon_lock_file() -> std::path::PathBuf {
+    crate::paths::home().join("pty-daemon.lock")
+}
+
+fn daemon_log_file() -> std::path::PathBuf {
+    crate::paths::home().join("pty-daemon.log")
+}
+
+pub fn read_daemon_info() -> Option<DaemonInfo> {
+    let bytes = std::fs::read(daemon_file()).ok()?;
+    let info: DaemonInfo = serde_json::from_slice(&bytes).ok()?;
+    if info.protocol != DAEMON_PROTOCOL || info.port == 0 || info.token.is_empty() {
+        return None;
+    }
+    if !crate::device_cli::pid_alive(info.pid) {
+        return None;
+    }
+    Some(info)
+}
+
+fn remove_daemon_file_if_pid(pid: u32) {
+    let path = daemon_file();
+    let ours = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DaemonInfo>(&bytes).ok())
+        .is_some_and(|info| info.pid == pid);
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn probe_daemon_url(info: &DaemonInfo) -> Option<String> {
+    let addr = ("127.0.0.1", info.port);
+    tokio::time::timeout(std::time::Duration::from_millis(300), TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    Some(format!("ws://127.0.0.1:{}/pty?token={}", info.port, info.token))
+}
+
+fn use_standalone_daemon() -> bool {
+    cfg!(unix)
+        && !cfg!(test)
+        && !IS_DAEMON.load(std::sync::atomic::Ordering::Acquire)
+        && std::env::var_os("CODEANY_EMBEDDED_PTY").is_none()
+}
+
+/// Returns the URL of an already-running local PTY daemon (or embedded listener)
+/// without spawning a new daemon if none is active yet.
+pub async fn existing_daemon_url() -> Option<String> {
+    if use_standalone_daemon() {
+        if let Some(info) = read_daemon_info() {
+            if let Some(url) = probe_daemon_url(&info).await {
+                return Some(url);
+            }
+        }
+    }
+    URL.lock().await.clone()
+}
 
 /// The local URL of the shell service, started on first use.
+///
+/// On Unix desktop/server builds this connects to (or spawns) the standalone
+/// persistent `codeany pty-daemon` so running terminal panes survive desktop
+/// restarts, upgrades, and `codeany serve` restarts.
 pub async fn server_url() -> Result<String> {
+    if use_standalone_daemon() {
+        let _guard = DAEMON_START.lock().await;
+        if let Some(info) = read_daemon_info() {
+            if let Some(url) = probe_daemon_url(&info).await {
+                return Ok(url);
+            }
+        }
+        match ensure_standalone_daemon().await {
+            Ok(url) => return Ok(url),
+            Err(err) => {
+                eprintln!(
+                    "codeany: could not start standalone pty-daemon ({err:#}); falling back to in-process pty"
+                );
+            }
+        }
+    }
+    embedded_server_url().await
+}
+
+#[cfg(unix)]
+async fn ensure_standalone_daemon() -> Result<String> {
+    use std::process::Stdio;
+    let home = crate::paths::home();
+    let _ = std::fs::create_dir_all(&home);
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(daemon_log_file())
+        .context("open pty-daemon.log")?;
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let mut cmd = crate::command(exe);
+    cmd.arg("pty-daemon");
+    cmd.env("CODEANY_HOME", &home);
+    // Restore the user's real agent env vars (CODEX_HOME, CLAUDE_CONFIG_DIR, …)
+    // in case `codeany serve` is the process spawning `pty-daemon`.
+    crate::agl_bridge::restore_agent_env(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    let mut child = cmd.spawn().context("spawn codeany pty-daemon")?;
+    // Reap in background if it exits before us; if we exit first, init/launchd adopts it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(info) = read_daemon_info() {
+            if let Some(url) = probe_daemon_url(&info).await {
+                return Ok(url);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    anyhow::bail!(
+        "timed out waiting for pty-daemon (see {})",
+        daemon_log_file().display()
+    )
+}
+
+#[cfg(not(unix))]
+async fn ensure_standalone_daemon() -> Result<String> {
+    anyhow::bail!("standalone pty-daemon is only supported on Unix")
+}
+
+/// Start (or reuse) an in-process PTY WebSocket listener.
+async fn embedded_server_url() -> Result<String> {
     let mut started = URL.lock().await;
     if let Some(url) = started.clone() {
         return Ok(url);
@@ -363,44 +515,275 @@ pub async fn server_url() -> Result<String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let url = format!("ws://127.0.0.1:{port}/pty?token={token}");
     runtime.spawn(async move {
-        loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(err) => {
-                    eprintln!("codeany: pty listener accept error: {err}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let token = token.clone();
-            tokio::spawn(async move {
-                use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-                let check = |req: &Request, resp: Response| {
-                    let ok = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == format!("token={token}")));
-                    if ok {
-                        Ok(resp)
-                    } else {
-                        let mut refused = ErrorResponse::new(None);
-                        *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
-                        Err(refused)
-                    }
-                };
-                if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
-                    serve(ws).await;
-                }
-            });
-        }
+        serve_listener(listener, token).await;
     });
     *started = Some(url.clone());
     Ok(url)
 }
 
+async fn serve_listener(listener: TcpListener, token: String) {
+    loop {
+        let (socket, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                eprintln!("codeany: pty listener accept error: {err}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let token = token.clone();
+        tokio::spawn(async move {
+            use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+            let check = |req: &Request, resp: Response| {
+                let ok = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == format!("token={token}")));
+                if ok {
+                    Ok(resp)
+                } else {
+                    let mut refused = ErrorResponse::new(None);
+                    *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                    Err(refused)
+                }
+            };
+            if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
+                serve(ws).await;
+            }
+        });
+    }
+}
+
+/// Run the standalone persistent terminal multiplexer daemon (`codeany pty-daemon`).
+/// Survives desktop restarts, upgrades, and `codeany serve` restarts.
+#[cfg(unix)]
+pub fn run_daemon() -> i32 {
+    IS_DAEMON.store(true, std::sync::atomic::Ordering::Release);
+    crate::serve::raise_nofile_limit();
+
+    let lock_path = daemon_lock_file();
+    if let Some(dir) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let lock_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("codeany pty-daemon: cannot open {}: {err}", lock_path.display());
+            return 1;
+        }
+    };
+    let mut locked = false;
+    for attempt in 0..10 {
+        match lock_file.try_lock() {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if read_daemon_info().is_some() {
+                    return 0;
+                }
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                eprintln!("codeany pty-daemon: lock error: {err}");
+                return 1;
+            }
+        }
+    }
+    if !locked {
+        return if read_daemon_info().is_some() { 0 } else { 1 };
+    }
+
+    struct DaemonFileGuard(u32);
+    impl Drop for DaemonFileGuard {
+        fn drop(&mut self) {
+            remove_daemon_file_if_pid(self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let code = crate::agl_bridge::runtime().block_on(async move {
+        let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("codeany pty-daemon: bind failed: {err}");
+                return 1;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                eprintln!("codeany pty-daemon: local_addr failed: {err}");
+                return 1;
+            }
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let info = DaemonInfo {
+            pid,
+            port,
+            token: token.clone(),
+            protocol: DAEMON_PROTOCOL,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        if let Err(err) = agl::config::write_private(
+            &daemon_file(),
+            &serde_json::to_vec(&info).unwrap_or_default(),
+        ) {
+            eprintln!("codeany pty-daemon: write daemon file failed: {err:#}");
+            return 1;
+        }
+        let _guard = DaemonFileGuard(pid);
+        let url = format!("ws://127.0.0.1:{port}/pty?token={token}");
+        *URL.lock().await = Some(url);
+
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = serve_listener(listener, token) => 0,
+            _ = terminate => 0,
+            _ = async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => 0,
+        }
+    });
+    drop(lock_file);
+    code
+}
+
+#[cfg(not(unix))]
+pub fn run_daemon() -> i32 {
+    eprintln!("codeany: standalone pty-daemon is only supported on Unix");
+    1
+}
+
+/// Explicitly stop the standalone persistent PTY daemon (terminating its live shells).
+#[cfg(unix)]
+pub fn stop_daemon() -> Result<bool> {
+    let Some(info) = read_daemon_info() else {
+        let _ = std::fs::remove_file(daemon_file());
+        return Ok(false);
+    };
+    let pid = info.pid;
+    // SAFETY: `pid` came from our private `pty-daemon.json` and passed `pid_alive`.
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !crate::device_cli::pid_alive(pid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    remove_daemon_file_if_pid(pid);
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn stop_daemon() -> Result<bool> {
+    Ok(false)
+}
+
+/// Proxy an incoming `/pty` WebSocket (e.g. from `sync`'s SSH/remote route) to
+/// the standalone `pty-daemon`, or serve it directly when running in-process.
+pub async fn proxy_or_serve(ws: WebSocketStream<TcpStream>) {
+    if !use_standalone_daemon() {
+        serve(ws).await;
+        return;
+    }
+    let Ok(url) = server_url().await else {
+        serve(ws).await;
+        return;
+    };
+    let Ok((upstream, _)) = tokio_tungstenite::connect_async(url.as_str()).await else {
+        serve(ws).await;
+        return;
+    };
+    let (mut client_tx, mut client_rx) = ws.split();
+    let (mut up_tx, mut up_rx) = upstream.split();
+    loop {
+        tokio::select! {
+            msg = client_rx.next() => match msg {
+                Some(Ok(m)) => {
+                    if up_tx.send(m).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+            msg = up_rx.next() => match msg {
+                Some(Ok(m)) => {
+                    if client_tx.send(m).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+        }
+    }
+    let _ = client_tx.close().await;
+    let _ = up_tx.close().await;
+}
+
+/// Single JSON request/response against a running PTY WebSocket server.
+pub async fn rpc_call(url: &str, payload: Value) -> Result<Value> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .context("connect to pty-daemon")?;
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .context("send pty-daemon request")?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .context("pty-daemon request timed out")?
+        .context("pty-daemon closed connection")??;
+    let _ = ws.close(None).await;
+    let text = match reply {
+        Message::Text(t) => t.to_string(),
+        other => anyhow::bail!("unexpected pty-daemon reply: {other:?}"),
+    };
+    let value: Value = serde_json::from_str(&text).context("parse pty-daemon reply")?;
+    if let Some(err) = value["error"].as_str() {
+        anyhow::bail!("{err}");
+    }
+    Ok(value)
+}
+
 pub(crate) async fn serve(mut ws: WebSocketStream<TcpStream>) {
     // The first message selects either an ephemeral shell (`open`) or a
-    // persistent multiplexer command (`attach`, `list`, `send`, `read`, `kill`, `set_status`).
+    // persistent multiplexer command (`attach`, `list`, `send`, `read`, `kill`, `set_status`, `ping`).
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next()).await;
     let Ok(Some(Ok(Message::Text(text)))) = first else { return };
     let request: Value = serde_json::from_str(&text).unwrap_or_default();
+
+    if request.get("ping").is_some_and(|v| v.as_bool() == Some(true) || v.is_object()) {
+        let _ = ws
+            .send(Message::Text(
+                json!({
+                    "ok": true,
+                    "pid": std::process::id(),
+                    "protocol": DAEMON_PROTOCOL,
+                    "version": env!("CARGO_PKG_VERSION"),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        return;
+    }
 
     if request["open"].is_object() {
         let open = &request["open"];
@@ -481,6 +864,10 @@ pub(crate) async fn serve(mut ws: WebSocketStream<TcpStream>) {
 /// Fire-and-forget kill of a persistent mux session (local or on `machine`).
 pub fn kill_mux_session_async(machine: Option<String>, session_id: String) {
     crate::agl_bridge::runtime().spawn(async move {
+        if machine.is_none() && cfg!(unix) {
+            let _ = kill_mux_session_remote(&session_id).await;
+            return;
+        }
         let Ok(mut ws) = crate::agl_bridge::open(machine.as_deref(), SERVICE).await else {
             return;
         };
@@ -510,6 +897,77 @@ pub fn read_mux_output(id: &str, max_lines: usize, raw: bool) -> Result<(String,
 
 pub fn set_mux_status(params: &Value) -> Result<MuxMeta> {
     shell::set_session_status(params)
+}
+
+/// Async headless accessors that transparently target the standalone persistent
+/// `codeany pty-daemon` when active (falling back to in-process sessions on
+/// Windows or in tests). Never eagerly spawns `pty-daemon` when no sessions exist.
+pub async fn list_mux_sessions_remote() -> Vec<MuxMeta> {
+    if !use_standalone_daemon() {
+        return shell::list_sessions();
+    }
+    let Some(url) = existing_daemon_url().await else {
+        return Vec::new();
+    };
+    let Ok(reply) = rpc_call(&url, json!({ "list": {} })).await else {
+        return Vec::new();
+    };
+    serde_json::from_value(reply["sessions"].clone()).unwrap_or_default()
+}
+
+pub async fn kill_mux_session_remote(id: &str) -> bool {
+    if !use_standalone_daemon() {
+        return shell::kill_session(id);
+    }
+    let Some(url) = existing_daemon_url().await else {
+        return false;
+    };
+    rpc_call(&url, json!({ "kill": { "id": id } }))
+        .await
+        .ok()
+        .and_then(|v| v["killed"].as_bool())
+        .unwrap_or(false)
+}
+
+pub async fn send_mux_input_remote(id: &str, text: &str, enter: bool) -> Result<()> {
+    if !use_standalone_daemon() {
+        return shell::send_to_session(id, text, enter);
+    }
+    let url = existing_daemon_url()
+        .await
+        .with_context(|| format!("terminal session not found: {id}"))?;
+    rpc_call(&url, json!({ "send": { "id": id, "text": text, "enter": enter } })).await?;
+    Ok(())
+}
+
+pub async fn read_mux_output_remote(id: &str, max_lines: usize, raw: bool) -> Result<(String, MuxMeta)> {
+    if !use_standalone_daemon() {
+        return shell::read_session(id, max_lines, raw);
+    }
+    let url = existing_daemon_url()
+        .await
+        .with_context(|| format!("terminal session not found: {id}"))?;
+    let reply = rpc_call(
+        &url,
+        json!({ "read": { "id": id, "lines": max_lines, "raw": raw } }),
+    )
+    .await?;
+    let text = reply["text"].as_str().unwrap_or_default().to_string();
+    let meta: MuxMeta = serde_json::from_value(reply["meta"].clone())
+        .context("missing session metadata in pty-daemon reply")?;
+    Ok((text, meta))
+}
+
+pub async fn set_mux_status_remote(params: &Value) -> Result<MuxMeta> {
+    if !use_standalone_daemon() {
+        return shell::set_session_status(params);
+    }
+    let url = existing_daemon_url()
+        .await
+        .context("terminal daemon is not running")?;
+    let reply = rpc_call(&url, json!({ "set_status": params })).await?;
+    serde_json::from_value(reply["meta"].clone())
+        .context("missing session metadata in pty-daemon reply")
 }
 
 /// Expand leading `~` or `~/` against this device's user home directory.
@@ -1056,7 +1514,7 @@ mod shell {
                 created_at: now,
                 last_output_at: now,
             };
-            let (events, _) = tokio::sync::broadcast::channel(256);
+            let (events, _) = tokio::sync::broadcast::channel(2048);
             let session = Arc::new(Self {
                 pty: Mutex::new(Some(pty)),
                 in_tx,
@@ -1122,20 +1580,45 @@ mod shell {
             // completely independent of attached UI clients.
             let weak = Arc::downgrade(&session);
             std::thread::spawn(move || {
-                let mut buffer = [0u8; 16 * 1024];
+                let mut buffer = [0u8; 32 * 1024];
+                let mut last_heuristic_scan =
+                    std::time::Instant::now() - std::time::Duration::from_millis(250);
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(n) => {
                             let Some(sess) = weak.upgrade() else { break };
                             let chunk = buffer[..n].to_vec();
-                            let osc_title = extract_osc_title(&chunk);
-                            let osc_note = extract_osc_notification(&chunk);
-                            let clean_chunk = strip_ansi(&chunk);
-                            let detected_from_chunk = detect_agent_from_text(&clean_chunk);
-                            let working_cue = looks_like_working_chunk(&clean_chunk);
-                            let approval_cue = looks_like_approval_prompt(&clean_chunk);
-                            let done_cue = looks_like_done_cue(&clean_chunk);
+                            let has_osc = chunk.windows(2).any(|w| w == b"\x1b]");
+                            let osc_title = if has_osc { extract_osc_title(&chunk) } else { None };
+                            let osc_note = if has_osc { extract_osc_notification(&chunk) } else { None };
+
+                            // Throttle ANSI-stripping + heuristic agent/status scans to <= 4Hz
+                            // so rapid command output / agent streaming never burns CPU in the
+                            // PTY reader thread.
+                            let run_heuristics = last_heuristic_scan.elapsed()
+                                >= std::time::Duration::from_millis(250);
+                            let (detected_from_chunk, working_cue, approval_cue, done_cue, clean_len) =
+                                if run_heuristics {
+                                    last_heuristic_scan = std::time::Instant::now();
+                                    let tail_slice = if chunk.len() > 2048 {
+                                        &chunk[chunk.len() - 2048..]
+                                    } else {
+                                        &chunk[..]
+                                    };
+                                    let clean_chunk = strip_ansi(tail_slice);
+                                    let len = clean_chunk.trim().len();
+                                    (
+                                        detect_agent_from_text(&clean_chunk),
+                                        looks_like_working_chunk(&clean_chunk),
+                                        looks_like_approval_prompt(&clean_chunk),
+                                        looks_like_done_cue(&clean_chunk),
+                                        len,
+                                    )
+                                } else {
+                                    (None, false, false, false, 0)
+                                };
+
                             let mut meta_changed = None;
                             {
                                 let mut state = sess.state.lock().unwrap();
@@ -1172,7 +1655,7 @@ mod shell {
                                     }
                                 }
                                 // Zero-config automatic agent status engine (OSC notifications + output cues)
-                                if !state.pinned_status {
+                                if !state.pinned_status && (osc_note.is_some() || run_heuristics) {
                                     let next_status: Option<(&str, Option<String>)> = if let Some(note) = osc_note {
                                         let (kind, label) = classify_osc_notification(&note);
                                         Some((kind, Some(label)))
@@ -1181,7 +1664,7 @@ mod shell {
                                     } else if done_cue {
                                         Some(("done", Some("Done".into())))
                                     } else if working_cue
-                                        || (state.meta.agent.is_some() && clean_chunk.trim().len() >= 24)
+                                        || (state.meta.agent.is_some() && clean_len >= 24)
                                     {
                                         Some(("working", None))
                                     } else {
@@ -1361,11 +1844,41 @@ mod shell {
             session.resize(size);
         }
 
+        let mut out_batch: Vec<u8> = Vec::with_capacity(64 * 1024);
         loop {
             tokio::select! {
                 event = rx.recv() => match event {
                     Ok(MuxEvent::Output(bytes)) => {
-                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        out_batch.clear();
+                        out_batch.extend_from_slice(&bytes);
+                        let mut pending_meta: Option<MuxMeta> = None;
+                        let mut saw_exit = false;
+                        // Coalesce immediately-available output chunks into a single WS binary
+                        // frame to cut framing overhead during heavy agent/command output.
+                        while out_batch.len() < 64 * 1024 {
+                            match rx.try_recv() {
+                                Ok(MuxEvent::Output(more)) => out_batch.extend_from_slice(&more),
+                                Ok(MuxEvent::Meta(meta)) => pending_meta = Some(meta),
+                                Ok(MuxEvent::Exit) => {
+                                    saw_exit = true;
+                                    break;
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        if sink.send(Message::Binary(out_batch.clone().into())).await.is_err() {
+                            break;
+                        }
+                        if let Some(meta) = pending_meta {
+                            let msg = json!({ "meta": meta }).to_string();
+                            if sink.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        if saw_exit {
+                            let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
+                            let _ = sink.close().await;
                             break;
                         }
                     }
@@ -1618,5 +2131,22 @@ mod resolve_tests {
         assert!(looks_like_working_chunk("⠋ Thinking..."));
         assert!(looks_like_approval_prompt("Do you want to proceed?\n1. Yes, allow once"));
         assert!(looks_like_done_cue("* Sautéed for 2s · done 12:22"));
+    }
+
+    #[test]
+    fn daemon_info_serialization_preserves_protocol_and_endpoint() {
+        let info = DaemonInfo {
+            pid: std::process::id(),
+            port: 41234,
+            token: "secret-token".into(),
+            protocol: DAEMON_PROTOCOL,
+            version: "0.1.39".into(),
+        };
+        let bytes = serde_json::to_vec(&info).unwrap();
+        let parsed: DaemonInfo = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.pid, info.pid);
+        assert_eq!(parsed.port, 41234);
+        assert_eq!(parsed.token, "secret-token");
+        assert_eq!(parsed.protocol, DAEMON_PROTOCOL);
     }
 }

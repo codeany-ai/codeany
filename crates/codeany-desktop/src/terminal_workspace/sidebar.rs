@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-use super::{TerminalWorkspace, model::TerminalPage};
+use super::{DraggedPage, DraggedPane, DraggedTab, TerminalWorkspace, model::TerminalPage};
 
 impl TerminalWorkspace {
     /// Flat list of terminal pages without the outer scroll container, embedded
@@ -36,6 +36,7 @@ impl TerminalWorkspace {
         active_highlight: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.clear_stale_drag_state(cx);
         let theme = cx.theme().clone();
         let rows = self.render_page_rows(active_highlight, cx);
         div()
@@ -44,6 +45,15 @@ impl TerminalWorkspace {
             .flex()
             .flex_col()
             .gap(px(1.))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedPage>, _, cx| {
+                let drag = event.drag(cx).clone();
+                this.reorder_page_at(&drag.page_id, event.event.position, cx);
+            }))
+            .on_drop(cx.listener(|this, _: &DraggedPage, _, cx| {
+                this.dragging_page = None;
+                this.save_now();
+                cx.notify();
+            }))
             .when(rows.is_empty(), |list| {
                 list.child(
                     div()
@@ -60,6 +70,7 @@ impl TerminalWorkspace {
 
     /// Standalone Terminal sidebar body, matching the Chats sidebar layout.
     pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.clear_stale_drag_state(cx);
         let theme = cx.theme().clone();
 
         let section_header = div()
@@ -101,6 +112,15 @@ impl TerminalWorkspace {
             .pb(layout::SPACE_2)
             .flex()
             .flex_col()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedPage>, _, cx| {
+                let drag = event.drag(cx).clone();
+                this.reorder_page_at(&drag.page_id, event.event.position, cx);
+            }))
+            .on_drop(cx.listener(|this, _: &DraggedPage, _, cx| {
+                this.dragging_page = None;
+                this.save_now();
+                cx.notify();
+            }))
             .child(section_header)
             .when(rows.is_empty(), |list| {
                 list.child(
@@ -234,6 +254,7 @@ impl TerminalWorkspace {
         let id_ctx = id.clone();
         let rename_menu = rename_seed.clone();
         let rename_ctx = rename_seed.clone();
+        let row_group: SharedString = format!("terminal-page-{id}").into();
 
         let first_line = div()
             .h(layout::SIDEBAR_ROW)
@@ -264,13 +285,13 @@ impl TerminalWorkspace {
                     div()
                         .flex_none()
                         .relative()
-                        .group_hover("terminal-page", |this| this.min_w(layout::CONTROL))
+                        .group_hover(row_group.clone(), |this| this.min_w(layout::CONTROL))
                         .h_full()
                         .flex()
                         .items_center()
                         .child(
                             div()
-                                .id(("terminal-page-actions", ix))
+                                .id(SharedString::from(format!("terminal-page-actions-{id}")))
                                 .absolute()
                                 .right(px(0.))
                                 .top_0()
@@ -278,7 +299,7 @@ impl TerminalWorkspace {
                                 .flex()
                                 .items_center()
                                 .invisible()
-                                .group_hover("terminal-page", |this| this.visible())
+                                .group_hover(row_group.clone(), |this| this.visible())
                                 .child(
                                     chrome_button("terminal-page-menu")
                                         .custom(
@@ -291,6 +312,7 @@ impl TerminalWorkspace {
                                         )
                                         .child(Icon::new(IconName::Ellipsis).size(ICON))
                                         .text_color(theme.muted_foreground)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(|_, _, cx| cx.stop_propagation())
                                         .dropdown_menu(move |menu, _, _| {
                                             build_page_menu(
@@ -308,19 +330,78 @@ impl TerminalWorkspace {
 
         let click_id = id.clone();
         let click_rename = rename_seed;
+        let is_being_dragged = self.dragging_page.as_deref() == Some(id.as_str());
+        let page_bounds = self.page_bounds.clone();
+        let measure_id = id.clone();
+        let measure = canvas(
+            move |bounds, _, _| {
+                page_bounds.borrow_mut().insert(measure_id.clone(), bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let drag_payload = DraggedPage {
+            page_id: id.clone(),
+            title: display_title.clone(),
+            agent: primary_agent.clone(),
+        };
+        let drag_start_id = id.clone();
+        let ws_drag = cx.entity().downgrade();
+        let drop_tab_page_id = id.clone();
+        let drop_pane_page_id = id.clone();
 
         div()
-            .id(("terminal-page", ix))
-            .group("terminal-page")
+            .id(SharedString::from(format!("terminal-page-{id}")))
+            .group(row_group)
+            .relative()
             .flex_none()
             .px(layout::SIDEBAR_ROW_INSET)
             .flex()
             .flex_col()
             .rounded(px(10.))
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
             .text_size(TEXT)
-            .when(selected, |this| this.bg(theme.list_active))
-            .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
+            .when(is_being_dragged, |this| {
+                this.opacity(0.38)
+                    .bg(theme.primary.opacity(0.08))
+                    .border_color(theme.primary.opacity(0.35))
+            })
+            .when(!is_being_dragged && selected, |this| this.bg(theme.list_active))
+            .when(!is_being_dragged && !selected, |this| {
+                this.hover(|this| this.bg(theme.list_hover))
+            })
+            .when(!is_renaming, |this| {
+                this.on_drag(drag_payload, move |drag, _, _, cx| {
+                    let _ = ws_drag.update(cx, |this, cx| {
+                        this.dragging_page = Some(drag_start_id.clone());
+                        cx.notify();
+                    });
+                    cx.new(|_| drag.clone())
+                })
+            })
+            .drag_over::<DraggedTab>(|style, _, _, cx| {
+                let theme = cx.theme();
+                style
+                    .bg(theme.primary.opacity(0.12))
+                    .border_color(theme.primary.opacity(0.75))
+            })
+            .on_drop(cx.listener(move |this, drag: &DraggedTab, window, cx| {
+                this.move_tab_to_page(&drag.page_id, &drag.tab_id, &drop_tab_page_id, window, cx);
+            }))
+            .drag_over::<DraggedPane>(|style, _, _, cx| {
+                let theme = cx.theme();
+                style
+                    .bg(theme.primary.opacity(0.12))
+                    .border_color(theme.primary.opacity(0.75))
+            })
+            .on_drop(cx.listener(move |this, drag: &DraggedPane, window, cx| {
+                this.move_pane_to_tab(drag, &drop_pane_page_id, None, window, cx);
+            }))
+            .child(measure)
             .child(first_line)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() == 2 {

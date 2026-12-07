@@ -78,6 +78,9 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     if first == "serve" {
         return Some(codeany_core::serve::run());
     }
+    if first == "pty-daemon" {
+        return Some(codeany_core::pty_host::run_daemon());
+    }
     if first == "link" {
         return Some(codeany_core::remote::serve_cli(args));
     }
