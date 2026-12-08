@@ -436,6 +436,67 @@ fn extract_osc_title(bytes: &[u8]) -> Option<String> {
     last
 }
 
+/// Percent-decode a file URI path (e.g. `my%20dir` → `my dir`).
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract the last OSC 7 working directory (`\x1b]7;file://host/path\x07`) from a raw PTY chunk.
+fn extract_osc_cwd(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut last = None;
+    let mut rest = text.as_ref();
+    while let Some(idx) = rest.find("\x1b]") {
+        rest = &rest[idx + 2..];
+        let Some(body) = rest.strip_prefix("7;") else {
+            continue;
+        };
+        let end = body
+            .find('\x07')
+            .into_iter()
+            .chain(body.find("\x1b\\"))
+            .min();
+        let Some(end) = end else { break };
+        let uri = body[..end].trim();
+        rest = &body[end..];
+        let raw_path = if let Some(after_scheme) = uri.strip_prefix("file://") {
+            after_scheme.find('/').map(|slash| &after_scheme[slash..])
+        } else if uri.starts_with('/') {
+            Some(uri)
+        } else {
+            None
+        };
+        if let Some(raw_path) = raw_path {
+            let decoded = percent_decode_path(raw_path);
+            let normalized = if decoded.len() > 1 {
+                decoded.trim_end_matches('/').to_string()
+            } else {
+                decoded
+            };
+            if normalized.starts_with('/') {
+                last = Some(normalized);
+            }
+        }
+    }
+    last
+}
+
 /// Extract the last OSC 9 / OSC 777 / OSC 99 desktop notification body from a raw PTY chunk.
 fn extract_osc_notification(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
@@ -1460,6 +1521,92 @@ mod shell {
         login
     }
 
+    #[cfg(target_os = "macos")]
+    fn pid_cwd_macos(pid: libc::pid_t) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut vpi = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        // SAFETY: `vpi` is a zeroed buffer matching `PROC_PIDVNODEPATHINFO`.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                vpi.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if ret != size {
+            return None;
+        }
+        // SAFETY: kernel succeeded and wrote a NUL-terminated path into `vip_path` (1024 bytes).
+        let vpi = unsafe { vpi.assume_init() };
+        let raw_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
+            )
+        };
+        let end = raw_bytes.iter().position(|&b| b == 0).unwrap_or(raw_bytes.len());
+        let path = String::from_utf8_lossy(&raw_bytes[..end]).trim().to_string();
+        (!path.is_empty()).then_some(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pgrp_cwd_macos(pgrp: libc::pid_t) -> Option<String> {
+        if pgrp <= 0 {
+            return None;
+        }
+        if let Some(cwd) = pid_cwd_macos(pgrp) {
+            return Some(cwd);
+        }
+        let mut pids = [0 as libc::pid_t; 32];
+        let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+        let ret = unsafe { libc::proc_listpgrppids(pgrp, pids.as_mut_ptr().cast(), buf_bytes) };
+        if ret > 0 {
+            let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+            for &pid in &pids[..count.min(pids.len())] {
+                if let Some(cwd) = pid_cwd_macos(pid) {
+                    return Some(cwd);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn child_cwd_macos(parent_pid: libc::pid_t) -> Option<String> {
+        if parent_pid <= 0 {
+            return None;
+        }
+        let mut pids = [0 as libc::pid_t; 32];
+        let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+        let ret = unsafe { libc::proc_listchildpids(parent_pid, pids.as_mut_ptr().cast(), buf_bytes) };
+        if ret > 0 {
+            let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+            for &pid in &pids[..count.min(pids.len())] {
+                if let Some(cwd) = pid_cwd_macos(pid) {
+                    return Some(cwd);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_cwd_linux(pid: libc::pid_t) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        let s = path.to_string_lossy().into_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
     struct UnixPty {
         child: Child,
         file: Option<File>,
@@ -1473,6 +1620,44 @@ mod shell {
                 unsafe {
                     let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
                 }
+            }
+        }
+
+        fn live_cwd(&self) -> Option<String> {
+            let fg_pgrp = self.file.as_ref().and_then(|file| {
+                // SAFETY: `tcgetpgrp` on an open PTY master fd returns the foreground pgrp or -1.
+                let pgrp = unsafe { libc::tcgetpgrp(file.as_raw_fd()) };
+                (pgrp > 0).then_some(pgrp)
+            });
+            let child_pid = self.child.id() as libc::pid_t;
+
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(pgrp) = fg_pgrp {
+                    if let Some(cwd) = pgrp_cwd_macos(pgrp) {
+                        return Some(cwd);
+                    }
+                }
+                if let Some(cwd) = child_cwd_macos(child_pid) {
+                    return Some(cwd);
+                }
+                pid_cwd_macos(child_pid)
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(pgrp) = fg_pgrp {
+                    if let Some(cwd) = pid_cwd_linux(pgrp) {
+                        return Some(cwd);
+                    }
+                }
+                pid_cwd_linux(child_pid)
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (fg_pgrp, child_pid);
+                None
             }
         }
         fn wait_success(&mut self) -> Option<bool> {
@@ -1774,18 +1959,27 @@ mod shell {
                 events,
             });
 
-            // Background idle-state watcher: runs inside headless `codeany serve`
+            // Background idle-state & live-cwd watcher: runs inside headless `codeany serve`
             // (including on VPS with zero clients attached) so `working` panes
-            // automatically transition to `waiting` (blocked) or `done` once output settles.
+            // automatically transition to `waiting` (blocked) or `done` once output settles,
+            // and `meta.cwd` tracks `cd` even when the shell does not emit OSC 7.
             let weak_idle = Arc::downgrade(&session);
             crate::agl_bridge::runtime().spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     let Some(sess) = weak_idle.upgrade() else { break };
+                    let probed_cwd = sess.probe_live_cwd();
                     let meta_changed = {
                         let mut state = sess.state.lock().unwrap();
                         if state.meta.exited {
                             break;
+                        }
+                        let mut changed = false;
+                        if let Some(cwd) = probed_cwd {
+                            if state.meta.cwd.as_deref() != Some(cwd.as_str()) {
+                                state.meta.cwd = Some(cwd);
+                                changed = true;
+                            }
                         }
                         let quiet_secs = now_epoch_secs().saturating_sub(state.meta.last_output_at);
                         if !state.pinned_status
@@ -1803,19 +1997,18 @@ mod shell {
                             if looks_like_approval_prompt(&tail) {
                                 state.meta.status_kind = Some("waiting".into());
                                 state.meta.status = Some("Needs approval".into());
-                                Some(state.meta.clone())
+                                changed = true;
                             } else if state.meta.agent.is_some() || looks_like_done_cue(&tail) {
                                 state.meta.status_kind = Some("done".into());
                                 state.meta.status = Some("Done".into());
-                                Some(state.meta.clone())
+                                changed = true;
                             } else {
                                 state.meta.status_kind = None;
                                 state.meta.status = None;
-                                Some(state.meta.clone())
+                                changed = true;
                             }
-                        } else {
-                            None
                         }
+                        changed.then(|| state.meta.clone())
                     };
                     if let Some(meta) = meta_changed {
                         let _ = sess.events.send(MuxEvent::Meta(meta));
@@ -1838,6 +2031,7 @@ mod shell {
                             let chunk = buffer[..n].to_vec();
                             let has_osc = chunk.windows(2).any(|w| w == b"\x1b]");
                             let osc_title = if has_osc { extract_osc_title(&chunk) } else { None };
+                            let osc_cwd = if has_osc { extract_osc_cwd(&chunk) } else { None };
                             let osc_note = if has_osc { extract_osc_notification(&chunk) } else { None };
 
                             // Throttle ANSI-stripping + heuristic agent/status scans to <= 4Hz
@@ -1845,6 +2039,11 @@ mod shell {
                             // PTY reader thread.
                             let run_heuristics = last_heuristic_scan.elapsed()
                                 >= std::time::Duration::from_millis(250);
+                            let probed_cwd = if osc_cwd.is_none() && run_heuristics {
+                                sess.probe_live_cwd()
+                            } else {
+                                None
+                            };
                             let (detected_from_chunk, working_cue, approval_cue, done_cue, clean_len) =
                                 if run_heuristics {
                                     last_heuristic_scan = std::time::Instant::now();
@@ -1883,6 +2082,12 @@ mod shell {
                                 );
 
                                 let mut changed = false;
+                                if let Some(cwd) = osc_cwd.or(probed_cwd) {
+                                    if state.meta.cwd.as_deref() != Some(cwd.as_str()) {
+                                        state.meta.cwd = Some(cwd);
+                                        changed = true;
+                                    }
+                                }
                                 if let Some(title) = osc_title {
                                     if state.meta.title.as_deref() != Some(title.as_str()) {
                                         state.meta.title = Some(title.clone());
@@ -1979,6 +2184,14 @@ mod shell {
             }
         }
 
+        fn probe_live_cwd(&self) -> Option<String> {
+            self.pty
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(UnixPty::live_cwd)
+        }
+
         fn resize(&self, size: (u16, u16)) {
             if let Some(pty) = self.pty.lock().unwrap().as_ref() {
                 pty.resize(size);
@@ -1986,7 +2199,13 @@ mod shell {
         }
 
         fn snapshot(&self) -> (Vec<u8>, MuxMeta) {
-            let state = self.state.lock().unwrap();
+            let probed_cwd = self.probe_live_cwd();
+            let mut state = self.state.lock().unwrap();
+            if !state.meta.exited {
+                if let Some(cwd) = probed_cwd {
+                    state.meta.cwd = Some(cwd);
+                }
+            }
             let mut buf = state.evicted_modes.prefix_bytes();
             buf.reserve(state.scrollback.len());
             buf.extend(state.scrollback.iter().copied());
@@ -1994,7 +2213,14 @@ mod shell {
         }
 
         fn meta(&self) -> MuxMeta {
-            self.state.lock().unwrap().meta.clone()
+            let probed_cwd = self.probe_live_cwd();
+            let mut state = self.state.lock().unwrap();
+            if !state.meta.exited {
+                if let Some(cwd) = probed_cwd {
+                    state.meta.cwd = Some(cwd);
+                }
+            }
+            state.meta.clone()
         }
 
         fn terminate(&self) {
@@ -2324,6 +2550,76 @@ mod tests {
             read_until(&mut ws, r#""exit":true"#).await;
         };
         tokio::time::timeout(std::time::Duration::from_secs(30), all).await.expect("shell survived SIGCHLD flood");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mux_session_tracks_live_cwd_after_cd() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("codeany-pty-cwd-{}", uuid::Uuid::new_v4()));
+        let sub = base.join("sub dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let session_id = format!("test-cwd-{}", uuid::Uuid::new_v4());
+
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach = json!({
+            "attach": {
+                "id": session_id,
+                "cwd": base,
+                "cols": 100,
+                "rows": 30
+            }
+        });
+        ws.send(Message::Text(attach.to_string().into())).await.unwrap();
+
+        let expected = sub.to_string_lossy().into_owned();
+        let flow = async {
+            assert!(read_until(&mut ws, r#""ok":true"#).await.contains(r#""ok":true"#));
+            let cmd = format!("cd '{}' && echo CWD_READY_42\r", sub.display());
+            ws.send(Message::Binary(cmd.into_bytes().into())).await.unwrap();
+            read_until(&mut ws, "CWD_READY_42").await;
+
+            // Wait briefly for live cwd probe / OSC 7 update to reflect in mux metadata.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut latest_cwd = None;
+            while std::time::Instant::now() < deadline {
+                let sessions = list_mux_sessions();
+                if let Some(meta) = sessions.into_iter().find(|m| m.id == session_id) {
+                    latest_cwd = meta.cwd.clone();
+                    if latest_cwd.as_deref() == Some(expected.as_str()) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(latest_cwd.as_deref(), Some(expected.as_str()));
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(20), flow).await;
+        kill_mux_session(&session_id);
+        let _ = std::fs::remove_dir_all(&base);
+        res.expect("mux session tracks live cwd in time");
+    }
+
+    #[test]
+    fn extracts_osc7_cwd_with_percent_encoding() {
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file://mini.local/Users/idoubi/code/my%20app/\x07").as_deref(),
+            Some("/Users/idoubi/code/my app")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file:///tmp/demo\x1b\\").as_deref(),
+            Some("/tmp/demo")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file://host/\x07").as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]0;title\x07\x1b]7;file://h/a\x07\x1b]7;file://h/b\x07").as_deref(),
+            Some("/b")
+        );
     }
 }
 

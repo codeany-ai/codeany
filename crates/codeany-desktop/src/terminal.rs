@@ -169,6 +169,24 @@ struct VisibleSegment {
     runs: SmallVec<[TextRun; 4]>,
 }
 
+/// A detected clickable URL/hyperlink under the mouse cursor in the terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalLinkMatch {
+    /// Normalized `http://` or `https://` URL ready to open.
+    url: String,
+    /// Visible viewport cell ranges `(row, start_col, end_col_exclusive)` covered
+    /// by the link (may span multiple rows for wrapped lines).
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl TerminalLinkMatch {
+    fn contains_cell(&self, row: usize, col: usize) -> bool {
+        self.spans
+            .iter()
+            .any(|&(r, start, end)| r == row && col >= start && col < end)
+    }
+}
+
 /// What the view tells a shell on another device.
 enum RemoteMsg {
     Input(Vec<u8>),
@@ -196,6 +214,16 @@ pub struct TerminalView {
     mouse_reported_button: Option<MouseButton>,
     /// Last 0-based viewport `(col, row)` reported to the PTY for drag/motion deduplication.
     last_mouse_cell: Option<(usize, usize)>,
+    /// Last mouse position inside the terminal bounds (for refreshing hovered links on scroll/output).
+    last_hover_position: Option<Point<Pixels>>,
+    /// Last 0-based viewport `(col, row)` inspected for terminal links.
+    last_hover_cell: Option<(usize, usize)>,
+    /// Currently hovered URL/hyperlink in the visible terminal grid.
+    hovered_link: Option<TerminalLinkMatch>,
+    /// Whether the platform link-open modifier (`⌘` on macOS, `Ctrl` elsewhere) is currently held.
+    link_modifier_down: bool,
+    /// Link armed on `Cmd`/`Ctrl` + left mouse down, triggered on mouse up if not dragged away.
+    pending_link_click: Option<(String, Point<Pixels>)>,
     /// Fractional scroll remainders (in cell units) so smooth trackpad scrolls
     /// accumulate across events instead of rounding small deltas to zero.
     scroll_remainder_x: f32,
@@ -258,9 +286,18 @@ pub struct TerminalTitleChanged(pub SharedString);
 /// (detected agent, explicit status pill, title, activity).
 pub struct TerminalMetaChanged(pub crate::pty_host::MuxMeta);
 
+/// The user clicked a URL/hyperlink in the terminal output.
+pub struct TerminalOpenUrl {
+    /// The device the terminal runs on (`None` = this device).
+    pub machine: Option<String>,
+    /// Normalized `http://` or `https://` URL.
+    pub url: String,
+}
+
 impl EventEmitter<TerminalExited> for TerminalView {}
 impl EventEmitter<TerminalTitleChanged> for TerminalView {}
 impl EventEmitter<TerminalMetaChanged> for TerminalView {}
+impl EventEmitter<TerminalOpenUrl> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -613,6 +650,7 @@ impl TerminalView {
                         for event in events {
                             this.handle_event(event, cx);
                         }
+                        this.refresh_hovered_link_if_needed();
                         cx.notify();
                     });
                     if result.is_err() {
@@ -634,6 +672,11 @@ impl TerminalView {
                 selecting: false,
                 mouse_reported_button: None,
                 last_mouse_cell: None,
+                last_hover_position: None,
+                last_hover_cell: None,
+                hovered_link: None,
+                link_modifier_down: false,
+                pending_link_click: None,
                 scroll_remainder_x: 0.0,
                 scroll_remainder_y: 0.0,
                 marked_text: String::new(),
@@ -773,7 +816,97 @@ impl TerminalView {
         (GridPoint::new(Line(line), Column(col)), side)
     }
 
+    fn link_at_position(&self, position: Point<Pixels>) -> Option<TerminalLinkMatch> {
+        if !self.bounds_measured || !self.bounds.contains(&position) {
+            return None;
+        }
+        let (col, row) = self.viewport_cell(position);
+        let term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let point = GridPoint::new(Line(row as i32 - offset), Column(col));
+        detect_link_in_term(&term, self.size, point)
+    }
+
+    fn refresh_hovered_link_if_needed(&mut self) {
+        if let Some(pos) = self.last_hover_position
+            && (self.hovered_link.is_some() || self.link_modifier_down)
+        {
+            self.last_hover_cell = Some(self.viewport_cell(pos));
+            self.hovered_link = self.link_at_position(pos);
+        } else if self.last_hover_position.is_none() {
+            self.last_hover_cell = None;
+            self.hovered_link = None;
+        }
+    }
+
+    fn update_hovered_link(&mut self, position: Point<Pixels>, modifiers: &Modifiers) -> bool {
+        let mod_active = link_modifier_active(modifiers);
+        let mod_changed = self.link_modifier_down != mod_active;
+        self.link_modifier_down = mod_active;
+
+        if !self.bounds_measured || !self.bounds.contains(&position) {
+            let had_link = self.hovered_link.is_some();
+            self.last_hover_position = None;
+            self.last_hover_cell = None;
+            self.hovered_link = None;
+            return had_link || mod_changed;
+        }
+
+        self.last_hover_position = Some(position);
+        let cell = self.viewport_cell(position);
+        if self.last_hover_cell == Some(cell) {
+            return mod_changed && self.hovered_link.is_some();
+        }
+        self.last_hover_cell = Some(cell);
+        let next = self.link_at_position(position);
+        let changed = self.hovered_link != next;
+        self.hovered_link = next;
+        changed || (mod_changed && self.hovered_link.is_some())
+    }
+
+    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !hovered {
+            let had = self.hovered_link.is_some();
+            self.last_hover_position = None;
+            self.last_hover_cell = None;
+            self.hovered_link = None;
+            if had {
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_modifiers_changed(&mut self, event: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mod_active = link_modifier_active(&event.modifiers);
+        if self.link_modifier_down != mod_active {
+            self.link_modifier_down = mod_active;
+            if let Some(pos) = self.last_hover_position {
+                self.last_hover_cell = Some(self.viewport_cell(pos));
+                self.hovered_link = self.link_at_position(pos);
+            }
+            if self.hovered_link.is_some() {
+                cx.notify();
+            }
+        }
+    }
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_modifier_down = link_modifier_active(&event.modifiers);
+        if event.button == MouseButton::Left
+            && event.click_count == 1
+            && self.link_modifier_down
+            && let Some(link) = self.link_at_position(event.position)
+        {
+            self.focus_handle.focus(window, cx);
+            self.hovered_link = Some(link.clone());
+            self.pending_link_click = Some((link.url, event.position));
+            self.selecting = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        self.pending_link_click = None;
+
         let mode = *self.term.lock().mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
             self.focus_handle.focus(window, cx);
@@ -808,6 +941,9 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_link_click.is_some() {
+            return;
+        }
         if self.selecting {
             if event.pressed_button != Some(MouseButton::Left) {
                 return;
@@ -818,6 +954,10 @@ impl TerminalView {
             }
             cx.notify();
             return;
+        }
+
+        if event.pressed_button.is_none() && self.update_hovered_link(event.position, &event.modifiers) {
+            cx.notify();
         }
 
         let mode = *self.term.lock().mode();
@@ -861,6 +1001,25 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some((url, down_pos)) = self.pending_link_click.take()
+        {
+            let dx = f32::from(event.position.x - down_pos.x).abs();
+            let dy = f32::from(event.position.y - down_pos.y).abs();
+            let still_on_link = (dx <= 6.0 && dy <= 6.0)
+                || self
+                    .link_at_position(event.position)
+                    .is_some_and(|link| link.url == url);
+            if still_on_link {
+                cx.emit(TerminalOpenUrl {
+                    machine: self.machine.clone(),
+                    url,
+                });
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.selecting && event.button == MouseButton::Left {
             self.selecting = false;
             let mut term = self.term.lock();
@@ -933,6 +1092,9 @@ impl TerminalView {
             }
             ScrollAction::DisplayDelta(delta) => {
                 term.scroll_display(Scroll::Delta(delta));
+                drop(term);
+                self.last_hover_cell = None;
+                self.refresh_hovered_link_if_needed();
                 cx.notify();
             }
             ScrollAction::None => {}
@@ -1100,6 +1262,7 @@ impl TerminalView {
         &self,
         font: &Font,
         theme_colors: TermThemeColors,
+        link_active: bool,
         cx: &App,
     ) -> (Vec<VisibleBgSpan>, Vec<VisibleSegment>, Option<(usize, usize, CursorShape)>) {
         let term = self.term.lock();
@@ -1108,6 +1271,8 @@ impl TerminalView {
         let offset = content.display_offset as i32;
         let selection = content.selection;
         let selection_bg = cx.theme().selection;
+        let link_accent = cx.theme().primary;
+        let hovered_link = self.hovered_link.as_ref();
 
         let font_bold = Font {
             weight: FontWeight::BOLD,
@@ -1229,14 +1394,22 @@ impl TerminalView {
                 }
             }
 
-            let underline = cell
-                .flags
-                .intersects(Flags::ALL_UNDERLINES)
-                .then(|| UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(fg),
-                    wavy: cell.flags.contains(Flags::UNDERCURL),
-                });
+            let hovered_link_cell = hovered_link.is_some_and(|link| link.contains_cell(row_u, col_u));
+            let underline = if hovered_link_cell {
+                Some(UnderlineStyle {
+                    thickness: px(if link_active { 1.5 } else { 1.0 }),
+                    color: Some(if link_active { link_accent } else { fg.opacity(0.85) }),
+                    wavy: false,
+                })
+            } else {
+                cell.flags
+                    .intersects(Flags::ALL_UNDERLINES)
+                    .then(|| UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(fg),
+                        wavy: cell.flags.contains(Flags::UNDERCURL),
+                    })
+            };
             let strikethrough = cell.flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
                 thickness: px(1.),
                 color: Some(fg),
@@ -2227,8 +2400,20 @@ impl Render for TerminalView {
             .filter_map(|ch| window.text_system().advance(font_id, font_size, ch).ok())
             .fold(font_size * 0.55, |width, advance| width.max(advance.width));
 
-        let (bg_spans, segments, cursor) = self.visible_cells(&font, theme_colors, cx);
+        self.link_modifier_down = link_modifier_active(&window.modifiers());
+        let link_active = self.link_modifier_down;
+        let (bg_spans, segments, cursor) = self.visible_cells(&font, theme_colors, link_active, cx);
         let mouse_reporting = self.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+        let link_cursor = self.hovered_link.is_some() && link_active;
+        let hovered_hint = self.hovered_link.as_ref().and_then(|link| {
+            let &(first_row, first_col, _) = link.spans.first()?;
+            let &(last_row, _, _) = link.spans.last()?;
+            Some((first_row, last_row, first_col, link.url.clone()))
+        });
+        let device_label = self
+            .machine
+            .as_deref()
+            .map(crate::surfaces::preview::device_display_name);
         let focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
         let view_for_input = view.clone();
@@ -2253,6 +2438,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_tab))
             .on_action(cx.listener(Self::send_shift_tab))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_hover(cx.listener(Self::on_hover))
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -2265,7 +2452,13 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
-            .cursor(if mouse_reporting { CursorStyle::Arrow } else { CursorStyle::IBeam })
+            .cursor(if link_cursor {
+                CursorStyle::PointingHand
+            } else if mouse_reporting {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
             .child(
                 div()
                     .relative()
@@ -2390,6 +2583,64 @@ impl Render for TerminalView {
                                 .child(marked_text),
                         )
                     })
+                    .when_some(hovered_hint, |this, (first_row, last_row, first_col, url)| {
+                        let hint_height = px(24.);
+                        let gap = px(4.);
+                        let top = if first_row > 0 {
+                            (cell_height * first_row as f32 - hint_height - gap).max(px(2.))
+                        } else {
+                            cell_height * (last_row + 1) as f32 + gap
+                        };
+                        let max_left = (self.bounds.size.width - px(260.)).max(px(0.));
+                        let left = (cell_width * first_col as f32).min(max_left);
+                        let action_label = if cfg!(target_os = "macos") {
+                            crate::i18n::t("⌘ + Click to open in Browser")
+                        } else {
+                            crate::i18n::t("Ctrl + Click to open in Browser")
+                        };
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(left)
+                                .top(top)
+                                .h(hint_height)
+                                .max_w(px(420.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(if link_active { theme.primary.opacity(0.6) } else { theme.border })
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .font_family(theme.font_family.clone())
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if link_active { theme.primary } else { theme.foreground })
+                                        .child(action_label),
+                                )
+                                .when_some(device_label.clone(), |pill, device| {
+                                    pill.child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("· {device}")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(url),
+                                ),
+                        )
+                    })
                     .when(self.exited, |this| {
                         this.child(
                             div()
@@ -2406,6 +2657,373 @@ impl Render for TerminalView {
 }
 
 const MAX_SCROLL_EVENTS_PER_TICK: usize = 100;
+const MAX_LINK_WRAP_LINES: usize = 8;
+
+fn link_modifier_active(modifiers: &Modifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        modifiers.platform && !modifiers.control && !modifiers.alt
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers.control && !modifiers.platform && !modifiers.alt
+    }
+}
+
+struct LogicalCell {
+    byte_start: usize,
+    byte_end: usize,
+    grid_line: i32,
+    col: usize,
+    width: usize,
+}
+
+fn spans_from_cells(
+    cells: &[LogicalCell],
+    display_offset: i32,
+    visible_lines: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for cell in cells {
+        let row = cell.grid_line + display_offset;
+        if row < 0 || row as usize >= visible_lines {
+            continue;
+        }
+        let row_u = row as usize;
+        let start = cell.col;
+        let end = cell.col + cell.width;
+        if let Some(last) = spans.last_mut()
+            && last.0 == row_u
+            && last.2 == start
+        {
+            last.2 = end;
+        } else {
+            spans.push((row_u, start, end));
+        }
+    }
+    spans
+}
+
+fn validate_web_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Domain(domain) => {
+            if domain.is_empty() {
+                return None;
+            }
+            if !domain.eq_ignore_ascii_case("localhost")
+                && !domain.contains('.')
+                && parsed.port().is_none()
+            {
+                return None;
+            }
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => {}
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_url_stop_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '\\' | '^'
+                | '\u{3000}'..='\u{303F}'
+                | '\u{FF00}'..='\u{FFEF}'
+                | '\u{2500}'..='\u{259F}'
+        )
+}
+
+fn trim_url_end(raw: &str) -> &str {
+    let mut s = raw;
+    loop {
+        let Some(last) = s.chars().last() else {
+            break;
+        };
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' | '>' => true,
+            ')' => {
+                let open = s.bytes().filter(|&b| b == b'(').count();
+                let close = s.bytes().filter(|&b| b == b')').count();
+                close > open
+            }
+            ']' => {
+                let open = s.bytes().filter(|&b| b == b'[').count();
+                let close = s.bytes().filter(|&b| b == b']').count();
+                close > open
+            }
+            '}' => {
+                let open = s.bytes().filter(|&b| b == b'{').count();
+                let close = s.bytes().filter(|&b| b == b'}').count();
+                close > open
+            }
+            _ => false,
+        };
+        if strip {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_url_at_byte(text: &str, target_byte: usize) -> Option<(usize, usize, String)> {
+    if target_byte >= text.len() {
+        return None;
+    }
+
+    // Pass 1: explicit `http://` or `https://` URLs.
+    let mut scan = 0usize;
+    while scan < text.len() {
+        let rest = &text[scan..];
+        let Some(rel) = rest
+            .as_bytes()
+            .windows(7)
+            .position(|w| w.eq_ignore_ascii_case(b"http://") || w.eq_ignore_ascii_case(b"https:/"))
+        else {
+            break;
+        };
+        let start = scan + rel;
+        let tail = &text[start..];
+        let scheme_len = if tail.len() >= 8 && tail.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+            8
+        } else if tail.len() >= 7 && tail.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+            7
+        } else {
+            scan = start + 1;
+            continue;
+        };
+        if start > 0 {
+            let prev = text[..start].chars().last().unwrap_or(' ');
+            if prev.is_ascii_alphanumeric() {
+                scan = start + scheme_len;
+                continue;
+            }
+        }
+        let body_start = start + scheme_len;
+        let mut end = text.len();
+        for (offset, ch) in text[body_start..].char_indices() {
+            if is_url_stop_char(ch) {
+                end = body_start + offset;
+                break;
+            }
+        }
+        let candidate = trim_url_end(&text[start..end]);
+        let trimmed_end = start + candidate.len();
+        if trimmed_end > body_start
+            && start <= target_byte
+            && target_byte < trimmed_end
+            && let Some(url) = validate_web_url(candidate)
+        {
+            return Some((start, trimmed_end, url));
+        }
+        scan = trimmed_end.max(body_start);
+    }
+
+    // Pass 2: scheme-less local dev-server URLs (`localhost:18955`, `127.0.0.1:3000/app`,
+    // `0.0.0.0:8000`, `[::1]:5173`, `[::]:3000`).
+    const LOCAL_PREFIXES: &[&str] = &["localhost:", "127.0.0.1:", "0.0.0.0:", "[::1]:", "[::]:"];
+    for (idx, _) in text.char_indices() {
+        let tail = &text[idx..];
+        let Some(prefix_len) = LOCAL_PREFIXES.iter().find_map(|p| {
+            (tail.len() > p.len() && tail.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+                .then_some(p.len())
+        }) else {
+            continue;
+        };
+        if idx > 0 {
+            let prev = text[..idx].chars().last().unwrap_or(' ');
+            if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '.' | '/' | '@' | ':') {
+                continue;
+            }
+        }
+        let after_colon = &tail[prefix_len..];
+        let port_digits = after_colon
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if port_digits == 0 || port_digits > 5 {
+            continue;
+        }
+        let Ok(port) = after_colon[..port_digits].parse::<u16>() else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        if let Some(next_ch) = after_colon[port_digits..].chars().next()
+            && !is_url_stop_char(next_ch)
+            && !matches!(
+                next_ch,
+                '/' | '?' | '#' | ')' | ']' | '}' | '.' | ',' | ';' | ':' | '!' | '\'' | '"'
+            )
+        {
+            continue;
+        }
+        let mut end = idx + prefix_len + port_digits;
+        if let Some(next_ch) = text[end..].chars().next()
+            && matches!(next_ch, '/' | '?' | '#')
+        {
+            let path_start = end;
+            end = text.len();
+            for (offset, ch) in text[path_start..].char_indices() {
+                if is_url_stop_char(ch) {
+                    end = path_start + offset;
+                    break;
+                }
+            }
+        }
+        let candidate = trim_url_end(&text[idx..end]);
+        let trimmed_end = idx + candidate.len();
+        if idx <= target_byte && target_byte < trimmed_end {
+            let with_scheme = format!("http://{candidate}");
+            if let Some(url) = validate_web_url(&with_scheme) {
+                return Some((idx, trimmed_end, url));
+            }
+        }
+    }
+
+    None
+}
+
+fn detect_link_in_term<T>(
+    term: &Term<T>,
+    size: TermSize,
+    point: GridPoint,
+) -> Option<TerminalLinkMatch> {
+    let grid = term.grid();
+    let columns = grid.columns();
+    if columns == 0 || size.lines == 0 {
+        return None;
+    }
+    let topmost = grid.topmost_line().0;
+    let bottommost = grid.bottommost_line().0;
+    if point.line.0 < topmost || point.line.0 > bottommost {
+        return None;
+    }
+    let last_col = Column(columns - 1);
+    let mut start_line = point.line.0;
+    for _ in 0..MAX_LINK_WRAP_LINES {
+        if start_line <= topmost {
+            break;
+        }
+        if grid[Line(start_line - 1)][last_col]
+            .flags
+            .contains(Flags::WRAPLINE)
+        {
+            start_line -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut end_line = point.line.0;
+    for _ in 0..MAX_LINK_WRAP_LINES {
+        if end_line >= bottommost {
+            break;
+        }
+        if grid[Line(end_line)][last_col]
+            .flags
+            .contains(Flags::WRAPLINE)
+        {
+            end_line += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut text = String::with_capacity(((end_line - start_line + 1) as usize) * columns);
+    let mut cells: Vec<LogicalCell> = Vec::with_capacity(((end_line - start_line + 1) as usize) * columns);
+    let mut hovered_idx: Option<usize> = None;
+
+    for line_idx in start_line..=end_line {
+        let row = &grid[Line(line_idx)];
+        for col in 0..columns {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' {
+                ' '
+            } else {
+                cell.c
+            };
+            let byte_start = text.len();
+            text.push(ch);
+            let byte_end = text.len();
+            if line_idx == point.line.0 && point.column.0 >= col && point.column.0 < col + width {
+                hovered_idx = Some(cells.len());
+            }
+            cells.push(LogicalCell {
+                byte_start,
+                byte_end,
+                grid_line: line_idx,
+                col,
+                width,
+            });
+        }
+    }
+
+    let hovered_idx = hovered_idx?;
+    let display_offset = grid.display_offset() as i32;
+
+    // Priority 1: explicit OSC 8 hyperlink attached to the hovered cell.
+    let hovered_cell_info = &cells[hovered_idx];
+    if let Some(hyperlink) = grid[Line(hovered_cell_info.grid_line)][Column(hovered_cell_info.col)].hyperlink()
+        && let Some(url) = validate_web_url(hyperlink.uri())
+    {
+        let mut lo = hovered_idx;
+        while lo > 0 {
+            let prev = &cells[lo - 1];
+            if grid[Line(prev.grid_line)][Column(prev.col)]
+                .hyperlink()
+                .is_some_and(|h| h == hyperlink)
+            {
+                lo -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut hi = hovered_idx + 1;
+        while hi < cells.len() {
+            let next = &cells[hi];
+            if grid[Line(next.grid_line)][Column(next.col)]
+                .hyperlink()
+                .is_some_and(|h| h == hyperlink)
+            {
+                hi += 1;
+            } else {
+                break;
+            }
+        }
+        let spans = spans_from_cells(&cells[lo..hi], display_offset, size.lines);
+        if !spans.is_empty() {
+            return Some(TerminalLinkMatch { url, spans });
+        }
+    }
+
+    // Priority 2: URL text detected on the logical line.
+    let target_byte = cells[hovered_idx].byte_start;
+    let (url_start, url_end, url) = find_url_at_byte(&text, target_byte)?;
+    let matched: Vec<LogicalCell> = cells
+        .into_iter()
+        .filter(|c| c.byte_start < url_end && c.byte_end > url_start)
+        .collect();
+    let spans = spans_from_cells(&matched, display_offset, size.lines);
+    if spans.is_empty() {
+        return None;
+    }
+    Some(TerminalLinkMatch { url, spans })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ScrollAction {
@@ -2886,6 +3504,7 @@ mod shell_command_tests {
     use alacritty_terminal::{
         Term,
         event::VoidListener,
+        index::{Column, Line, Point as GridPoint},
         term::{self, TermMode},
         vte::ansi::{NamedColor, Processor, Rgb},
     };
@@ -2893,9 +3512,9 @@ mod shell_command_tests {
 
     use super::{
         RemoteMsg, ScrollAction, TermSize, TermThemeColors, accumulate_scroll_steps, default_rgb,
-        encode_mouse_report, format_pasted_paths, keystroke_to_bytes, line_height,
-        resolve_scroll_action, shell_command_for, terminal_font_size, utf16_to_utf8_offset,
-        utf8_to_utf16_offset, wait_initial_resize,
+        detect_link_in_term, encode_mouse_report, find_url_at_byte, format_pasted_paths,
+        keystroke_to_bytes, line_height, resolve_scroll_action, shell_command_for,
+        terminal_font_size, utf16_to_utf8_offset, utf8_to_utf16_offset, wait_initial_resize,
     };
 
     #[cfg(not(windows))]
@@ -3179,5 +3798,65 @@ mod shell_command_tests {
         // Flipping scroll direction clears stale opposite-sign remainder immediately.
         assert_eq!(accumulate_scroll_steps(&mut rem, -1.2), -1);
         assert!((rem + 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn detects_plain_and_scheme_less_urls_with_clean_punctuation_trimming() {
+        let line = "→ FastClaw dev: http://localhost:18955  (ctrl+c to stop)";
+        let idx = line.find("localhost").unwrap();
+        let (_, _, url) = find_url_at_byte(line, idx).unwrap();
+        assert_eq!(url, "http://localhost:18955");
+        assert!(find_url_at_byte(line, 0).is_none());
+
+        let parens = "Preview at (http://127.0.0.1:5173/dashboard?tab=1).";
+        let idx = parens.find("127.0.0.1").unwrap();
+        let (_, _, url) = find_url_at_byte(parens, idx).unwrap();
+        assert_eq!(url, "http://127.0.0.1:5173/dashboard?tab=1");
+
+        let wiki = "See https://en.wikipedia.org/wiki/Rust_(programming_language).";
+        let idx = wiki.find("Rust_").unwrap();
+        let (_, _, url) = find_url_at_byte(wiki, idx).unwrap();
+        assert_eq!(url, "https://en.wikipedia.org/wiki/Rust_(programming_language)");
+
+        let ipv6 = "Listening on http://[::1]:3000/api";
+        let idx = ipv6.find("::1").unwrap();
+        let (_, _, url) = find_url_at_byte(ipv6, idx).unwrap();
+        assert_eq!(url, "http://[::1]:3000/api");
+
+        let bare = "Server listening on localhost:18955/app, ready!";
+        let idx = bare.find("18955").unwrap();
+        let (_, _, url) = find_url_at_byte(bare, idx).unwrap();
+        assert_eq!(url, "http://localhost:18955/app");
+
+        let bare_zero = "Bind 0.0.0.0:8000";
+        let idx = bare_zero.find("8000").unwrap();
+        let (_, _, url) = find_url_at_byte(bare_zero, idx).unwrap();
+        assert_eq!(url, "http://0.0.0.0:8000");
+
+        let not_url = "user@localhost:3000 or /tmp/localhost:3000";
+        assert!(find_url_at_byte(not_url, not_url.find("3000").unwrap()).is_none());
+        assert!(find_url_at_byte(not_url, not_url.rfind("3000").unwrap()).is_none());
+    }
+
+    #[test]
+    fn detects_wrapped_urls_and_osc8_hyperlinks_in_terminal_grid() {
+        let size = TermSize { columns: 30, lines: 10, cell_width: px(8.), cell_height: px(16.) };
+        let mut term = Term::new(term::Config::default(), &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+
+        // Line wraps inside the URL across row 0 and row 1.
+        parser.advance(&mut term, b"dev: http://localhost:18955/very/long/path/page\r\n");
+        let m0 = detect_link_in_term(&term, size, GridPoint::new(Line(0), Column(10))).unwrap();
+        assert_eq!(m0.url, "http://localhost:18955/very/long/path/page");
+        assert_eq!(m0.spans, vec![(0, 5, 30), (1, 0, 17)]);
+
+        let m1 = detect_link_in_term(&term, size, GridPoint::new(Line(1), Column(5))).unwrap();
+        assert_eq!(m1, m0);
+
+        // OSC 8 explicit hyperlink on row 2.
+        parser.advance(&mut term, b"\x1b]8;;http://localhost:18955\x1b\\Open FastClaw\x1b]8;;\x1b\\\r\n");
+        let m2 = detect_link_in_term(&term, size, GridPoint::new(Line(2), Column(3))).unwrap();
+        assert_eq!(m2.url, "http://localhost:18955");
+        assert_eq!(m2.spans, vec![(2, 0, 13)]);
     }
 }

@@ -1043,8 +1043,8 @@ impl TerminalWorkspace {
                             .text_size(header_font_size)
                             .child(
                                 div()
-                                    .flex_none()
-                                    .max_w(px(260.))
+                                    .when(path_suffix.is_some(), |d| d.flex_none().max_w(px(260.)))
+                                    .when(path_suffix.is_none(), |d| d.flex_1().min_w_0())
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
@@ -1280,8 +1280,8 @@ impl TerminalWorkspace {
                             .text_size(header_font_size)
                             .child(
                                 div()
-                                    .flex_none()
-                                    .max_w(px(220.))
+                                    .when(path_suffix.is_some(), |d| d.flex_none().max_w(px(220.)))
+                                    .when(path_suffix.is_none(), |d| d.flex_1().min_w_0())
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()

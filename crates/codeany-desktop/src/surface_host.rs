@@ -337,6 +337,11 @@ impl SurfaceHost {
         cx: &mut Context<Self>,
     ) {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "terminal").cloned() else { return };
+        let weak = cx.entity().downgrade();
+        let host = Host::new(move |request, window, cx| {
+            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+        });
+        terminal.update(cx, |surface, cx| surface.set_host(host, window, cx));
         self.open.push(OpenSurface { extension, surface: Box::new(terminal), title: Some(title), preview: None });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
@@ -662,6 +667,9 @@ impl SurfaceHost {
                         self.open[ix].surface.open_url(&url, window, cx);
                     }
                 }
+            }
+            Request::OpenUrlOn { machine, url } => {
+                self.open_url_on(machine, url, window, cx);
             }
             Request::SubmitToThread { thread_id, text } => {
                 cx.emit(SurfaceHostEvent::SubmitToThread { thread_id, text });

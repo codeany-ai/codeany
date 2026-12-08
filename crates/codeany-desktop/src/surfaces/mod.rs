@@ -57,6 +57,8 @@ pub enum Request {
     OpenInEditor { machine: Option<String>, path: PathBuf },
     /// Open a URL in the browser surface.
     OpenUrl(String),
+    /// Open a URL in the browser surface targeting `machine` (`None` = this device).
+    OpenUrlOn { machine: Option<String>, url: String },
     /// Submit an interactive Generative UI payload back to an agent thread.
     SubmitToThread { thread_id: u64, text: String },
 }

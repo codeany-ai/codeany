@@ -208,6 +208,24 @@ impl PaneNode {
         }
     }
 
+    pub fn set_leaf_cwd(&mut self, pane_id: &str, new_cwd: PathBuf) -> bool {
+        match self {
+            Self::Leaf { id, cwd, .. } if id == pane_id => {
+                if cwd.as_ref() == Some(&new_cwd) {
+                    false
+                } else {
+                    *cwd = Some(new_cwd);
+                    true
+                }
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.set_leaf_cwd(pane_id, new_cwd.clone())
+                    || second.set_leaf_cwd(pane_id, new_cwd)
+            }
+        }
+    }
+
     /// Replace `target_id` with a `Split` containing the original leaf and a
     /// fresh leaf. Returns the new leaf's id.
     pub fn split_pane(
@@ -723,6 +741,19 @@ impl TerminalTab {
         })
     }
 
+    pub fn set_pane_cwd(&mut self, pane_id: &str, new_cwd: PathBuf) -> bool {
+        if self.root.set_leaf_cwd(pane_id, new_cwd.clone()) {
+            return true;
+        }
+        if let Some(fp) = self.floating_panes.iter_mut().find(|fp| fp.id == pane_id) {
+            if fp.cwd.as_ref() != Some(&new_cwd) {
+                fp.cwd = Some(new_cwd);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn ensure_valid_focus(&mut self) {
         for fp in &mut self.floating_panes {
             fp.clamp_geometry();
@@ -741,13 +772,24 @@ impl TerminalTab {
     }
 
     pub fn split_focused(&mut self, axis: SplitAxis, fallback_cwd: Option<PathBuf>) -> Option<String> {
+        self.split_focused_in(axis, None, fallback_cwd)
+    }
+
+    pub fn split_focused_in(
+        &mut self,
+        axis: SplitAxis,
+        preferred_cwd: Option<PathBuf>,
+        fallback_cwd: Option<PathBuf>,
+    ) -> Option<String> {
         self.ensure_valid_focus();
         let target = if self.root.contains_pane(&self.focused_pane) {
             self.focused_pane.clone()
         } else {
             self.root.first_leaf_id()
         };
-        let cwd = self.root.leaf_cwd(&target).or(fallback_cwd);
+        let cwd = preferred_cwd
+            .or_else(|| self.root.leaf_cwd(&target))
+            .or(fallback_cwd);
         let new_pane_id = self.root.split_pane(&target, axis, cwd)?;
         self.focused_pane = new_pane_id.clone();
         self.zoomed_pane = None;
@@ -760,7 +802,19 @@ impl TerminalTab {
         axis: SplitAxis,
         fallback_cwd: Option<PathBuf>,
     ) -> Option<String> {
-        let cwd = self.root.leaf_cwd(pane_id).or(fallback_cwd);
+        self.split_pane_in(pane_id, axis, None, fallback_cwd)
+    }
+
+    pub fn split_pane_in(
+        &mut self,
+        pane_id: &str,
+        axis: SplitAxis,
+        preferred_cwd: Option<PathBuf>,
+        fallback_cwd: Option<PathBuf>,
+    ) -> Option<String> {
+        let cwd = preferred_cwd
+            .or_else(|| self.root.leaf_cwd(pane_id))
+            .or(fallback_cwd);
         let new_pane_id = self.root.split_pane(pane_id, axis, cwd)?;
         self.focused_pane = new_pane_id.clone();
         self.zoomed_pane = None;
@@ -1061,7 +1115,11 @@ impl TerminalPage {
     }
 
     pub fn add_tab(&mut self) -> usize {
-        let tab = TerminalTab::new(self.cwd.clone());
+        self.add_tab_with_cwd(None)
+    }
+
+    pub fn add_tab_with_cwd(&mut self, cwd: Option<PathBuf>) -> usize {
+        let tab = TerminalTab::new(cwd.or_else(|| self.cwd.clone()));
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.active_tab
@@ -1541,6 +1599,17 @@ impl WorkspaceTerminals {
         self.find_page_mut(&id)
     }
 
+    pub fn set_pane_cwd(&mut self, pane_id: &str, cwd: PathBuf) -> bool {
+        for page in &mut self.pages {
+            for tab in &mut page.tabs {
+                if tab.set_pane_cwd(pane_id, cwd.clone()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Every page as `(id, name, cwd)` for search palette.
     pub fn all_pages(&self) -> Vec<(String, String, Option<PathBuf>)> {
         self.pages
@@ -1936,5 +2005,66 @@ mod tests {
         assert!(ws.move_tab_to_page(&p1, &t0, &p2));
         assert!(ws.find_page(&p2).unwrap().tabs.iter().any(|t| t.id == t0));
         assert!(!ws.find_page(&p1).unwrap().tabs.iter().any(|t| t.id == t0));
+    }
+
+    #[test]
+    fn live_cwd_sync_and_inheritance_for_splits_and_new_tabs() {
+        let mut ws = WorkspaceTerminals::default();
+        let page_id = ws.create_page(None, None, Some(PathBuf::from("/Users/test")));
+        let p1 = ws
+            .find_page(&page_id)
+            .unwrap()
+            .active_tab()
+            .unwrap()
+            .focused_pane
+            .clone();
+
+        // Preferred live cwd overrides stale static leaf_cwd on split.
+        let live_dir = PathBuf::from("/Users/test/code/app");
+        let p2 = ws
+            .find_page_mut(&page_id)
+            .unwrap()
+            .active_tab_mut()
+            .unwrap()
+            .split_focused_in(
+                SplitAxis::Vertical,
+                Some(live_dir.clone()),
+                Some(PathBuf::from("/Users/test")),
+            )
+            .unwrap();
+        assert_eq!(
+            ws.find_page(&page_id).unwrap().active_tab().unwrap().pane_cwd(&p2),
+            Some(live_dir.clone())
+        );
+
+        // set_pane_cwd updates the leaf cwd and is idempotent on repeat.
+        let sub_dir = PathBuf::from("/Users/test/code/app/sub");
+        assert!(ws.set_pane_cwd(&p1, sub_dir.clone()));
+        assert!(!ws.set_pane_cwd(&p1, sub_dir.clone()));
+        assert_eq!(
+            ws.find_page(&page_id).unwrap().active_tab().unwrap().pane_cwd(&p1),
+            Some(sub_dir.clone())
+        );
+
+        // split_pane_in inherits preferred_cwd when provided, or updated leaf_cwd otherwise.
+        let p3 = ws
+            .find_page_mut(&page_id)
+            .unwrap()
+            .active_tab_mut()
+            .unwrap()
+            .split_pane_in(&p1, SplitAxis::Horizontal, None, Some(PathBuf::from("/Users/test")))
+            .unwrap();
+        assert_eq!(
+            ws.find_page(&page_id).unwrap().active_tab().unwrap().pane_cwd(&p3),
+            Some(sub_dir.clone())
+        );
+
+        // add_tab_with_cwd starts the new tab in the provided live cwd instead of page.cwd.
+        let tab_ix = ws
+            .find_page_mut(&page_id)
+            .unwrap()
+            .add_tab_with_cwd(Some(sub_dir.clone()));
+        let new_tab = &ws.find_page(&page_id).unwrap().tabs[tab_ix];
+        assert_eq!(new_tab.pane_cwd(&new_tab.focused_pane), Some(sub_dir));
     }
 }

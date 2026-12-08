@@ -64,6 +64,29 @@ impl Extension for Browser {
     }
 }
 
+/// Rewrite unspecified bind addresses (`0.0.0.0`, `[::]`) to connectable local
+/// loopback hosts so local WKWebView / WebView2 can load dev servers printed as
+/// e.g. `http://0.0.0.0:8000` or `http://[::]:3000`.
+fn normalize_local_webview_url(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw.trim()) else {
+        return raw.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return raw.to_string();
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) if ip.is_unspecified() => {
+            let _ = parsed.set_host(Some("127.0.0.1"));
+            parsed.into()
+        }
+        Some(url::Host::Ipv6(ip)) if ip.is_unspecified() => {
+            let _ = parsed.set_host(Some("localhost"));
+            parsed.into()
+        }
+        _ => raw.to_string(),
+    }
+}
+
 /// Make what was typed into a URL: add a scheme, or search for it.
 fn to_url(input: &str) -> String {
     let input = input.trim();
@@ -586,6 +609,7 @@ impl BrowserSurface {
                 this.tunnel_connecting = false;
                 match res {
                     Ok(Ok(Some(fwd))) => {
+                        this.reset_remote(cx);
                         this.tunnel_route = Some(TunnelRoute {
                             remote_port: fwd.remote_port,
                             local_port: fwd.local_port,
@@ -642,7 +666,8 @@ impl BrowserSurface {
             }
             return;
         }
-        self.open_in_webview(url, window, cx);
+        let local_url = normalize_local_webview_url(url);
+        self.open_in_webview(&local_url, window, cx);
     }
 
     fn navigate(&mut self, back: bool, cx: &mut Context<Self>) {
@@ -1234,7 +1259,23 @@ impl Render for BrowserSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_frame_to_bgra, to_url};
+    use super::{decode_frame_to_bgra, normalize_local_webview_url, to_url};
+
+    #[test]
+    fn normalizes_unspecified_bind_addresses_for_local_webview() {
+        assert_eq!(
+            normalize_local_webview_url("http://0.0.0.0:8000/api?x=1"),
+            "http://127.0.0.1:8000/api?x=1"
+        );
+        assert_eq!(
+            normalize_local_webview_url("http://[::]:18955/"),
+            "http://localhost:18955/"
+        );
+        assert_eq!(
+            normalize_local_webview_url("http://localhost:18955"),
+            "http://localhost:18955"
+        );
+    }
 
     #[test]
     fn typed_addresses_become_urls() {

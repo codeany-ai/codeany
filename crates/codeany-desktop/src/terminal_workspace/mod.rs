@@ -25,7 +25,7 @@ use crate::{
     i18n::tf,
     pty_host::{MuxMeta, detect_agent_from_text, kill_mux_session_async},
     style::{layout, size::TEXT},
-    terminal::{TerminalExited, TerminalMetaChanged, TerminalTitleChanged, TerminalView},
+    terminal::{TerminalExited, TerminalMetaChanged, TerminalOpenUrl, TerminalTitleChanged, TerminalView},
 };
 
 pub use super::model::{FocusDirection, PaneDropZone, SplitAxis};
@@ -54,6 +54,7 @@ actions!(
 pub(crate) struct LivePane {
     pub(crate) terminal: Result<Entity<TerminalView>, String>,
     pub(crate) title: SharedString,
+    pub(crate) cwd: Option<PathBuf>,
     pub(crate) agent: Option<String>,
     pub(crate) status: Option<String>,
     pub(crate) status_kind: Option<String>,
@@ -193,8 +194,8 @@ impl Render for DraggedPane {
             .child(glyph)
             .child(
                 div()
-                    .flex_none()
-                    .max_w(px(130.))
+                    .when(self.path_suffix.is_some(), |d| d.flex_none().max_w(px(130.)))
+                    .when(self.path_suffix.is_none(), |d| d.flex_1().min_w_0())
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
@@ -280,9 +281,10 @@ pub struct TerminalWorkspace {
     focus_handle: FocusHandle,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum TerminalWorkspaceEvent {
     Activated,
+    OpenUrl { machine: Option<String>, url: String },
 }
 
 impl EventEmitter<TerminalWorkspaceEvent> for TerminalWorkspace {}
@@ -388,7 +390,11 @@ impl TerminalWorkspace {
                                     .is_none_or(|old| !mux_meta_visibly_equal(old, meta))
                             });
                         if visibly_changed {
-                            // Propagate fresh status/agent metadata to attached panes too.
+                            // Propagate fresh status/agent/cwd metadata to attached panes too.
+                            let cwd_updates: Vec<(String, Option<String>)> = next_meta
+                                .iter()
+                                .map(|(id, meta)| (id.clone(), meta.cwd.clone()))
+                                .collect();
                             for (id, meta) in &next_meta {
                                 if let Some(live) = this.panes.get_mut(id) {
                                     if let Some(t) = meta.title.as_deref().filter(|s| !s.is_empty()) {
@@ -403,6 +409,9 @@ impl TerminalWorkspace {
                                 }
                             }
                             this.pane_meta = next_meta;
+                            for (id, cwd) in cwd_updates {
+                                this.sync_pane_cwd(&id, cwd.as_deref(), cx);
+                            }
                             changed = true;
                         } else {
                             this.pane_meta = next_meta;
@@ -621,7 +630,7 @@ impl TerminalWorkspace {
             .and_then(WorkspaceTerminals::active_page)
             .and_then(|page| {
                 page.active_tab()
-                    .and_then(|tab| tab.pane_cwd(&tab.focused_pane))
+                    .and_then(|tab| self.live_pane_cwd(&tab.focused_pane))
                     .or_else(|| page.cwd.clone())
             })
             .or_else(|| self.resolved_default_cwd());
@@ -724,7 +733,7 @@ impl TerminalWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self.find_pane_cwd(pane_id);
+        let cwd = self.live_pane_cwd(pane_id);
         self.panes.remove(pane_id);
         self.spawn_pane(pane_id.to_string(), cwd, true, cx);
         self.focus_pane_by_id(pane_id, window, cx);
@@ -742,7 +751,7 @@ impl TerminalWorkspace {
         let result = TerminalView::mux(
             self.machine.clone(),
             pane_id.clone(),
-            effective_cwd,
+            effective_cwd.clone(),
             restart,
             cx,
         )
@@ -772,8 +781,9 @@ impl TerminalWorkspace {
                     term,
                     move |this, _, event: &TerminalMetaChanged, cx| {
                         let meta: &MuxMeta = &event.0;
+                        this.pane_meta.insert(id_for_meta.clone(), meta.clone());
+                        let mut changed = this.sync_pane_cwd(&id_for_meta, meta.cwd.as_deref(), cx);
                         if let Some(live) = this.panes.get_mut(&id_for_meta) {
-                            let mut changed = false;
                             if let Some(t) = meta.title.as_deref().filter(|s| !s.is_empty()) {
                                 if live.title.as_ref() != t {
                                     live.title = t.to_string().into();
@@ -796,9 +806,9 @@ impl TerminalWorkspace {
                                 live.exited = meta.exited;
                                 changed = true;
                             }
-                            if changed {
-                                cx.notify();
-                            }
+                        }
+                        if changed {
+                            cx.notify();
                         }
                     },
                 );
@@ -811,17 +821,34 @@ impl TerminalWorkspace {
                         }
                     },
                 );
-                (title, vec![sub_title, sub_meta, sub_exit])
+                let sub_link = cx.subscribe(
+                    term,
+                    move |_, _, event: &TerminalOpenUrl, cx| {
+                        cx.emit(TerminalWorkspaceEvent::OpenUrl {
+                            machine: event.machine.clone(),
+                            url: event.url.clone(),
+                        });
+                    },
+                );
+                (title, vec![sub_title, sub_meta, sub_exit, sub_link])
             }
             Err(_) => (SharedString::from("Terminal"), Vec::new()),
         };
 
         let detected = detect_agent_from_text(&title).map(str::to_string);
+        let initial_cwd = self
+            .pane_meta
+            .get(&pane_id)
+            .and_then(|m| m.cwd.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or(effective_cwd);
         self.panes.insert(
             pane_id,
             LivePane {
                 terminal: result,
                 title,
+                cwd: initial_cwd,
                 agent: detected,
                 status: None,
                 status_kind: None,
@@ -829,6 +856,44 @@ impl TerminalWorkspace {
                 _subscriptions: subscriptions,
             },
         );
+    }
+
+    fn sync_pane_cwd(
+        &mut self,
+        pane_id: &str,
+        raw_cwd: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let path = PathBuf::from(raw);
+        let mut changed = false;
+        if let Some(live) = self.panes.get_mut(pane_id) {
+            if live.cwd.as_ref() != Some(&path) {
+                live.cwd = Some(path.clone());
+                changed = true;
+            }
+        }
+        if self.current_workspace_mut().set_pane_cwd(pane_id, path) {
+            self.schedule_save(cx);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn live_pane_cwd(&self, pane_id: &str) -> Option<PathBuf> {
+        self.panes
+            .get(pane_id)
+            .and_then(|live| live.cwd.clone())
+            .or_else(|| {
+                self.pane_meta
+                    .get(pane_id)
+                    .and_then(|m| m.cwd.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| self.find_pane_cwd(pane_id))
     }
 
     fn find_pane_cwd(&self, pane_id: &str) -> Option<PathBuf> {
@@ -893,54 +958,36 @@ impl TerminalWorkspace {
             .unwrap_or_else(|| SharedString::from(fallback.to_string()))
     }
 
-    /// Rex-style two-tone header label for a pane: `(primary_title, muted_cwd)`.
-    /// Condenses noisy CLI launch flags (e.g. `agy --dangerously-skip-permissions`)
-    /// into the clean agent name (`Antigravity`) paired with the abbreviated `cwd`.
+    /// Pane header label: shows only the pane's live abbreviated working directory
+    /// (since the left glyph already identifies any running agent or plain shell).
     pub(crate) fn pane_header_label(
         &self,
         pane_id: &str,
     ) -> (SharedString, Option<SharedString>) {
-        let fallback = super::model::default_shell_name();
-        let raw_title = self.raw_pane_title(pane_id);
-        let meta_cwd = self
-            .pane_meta
+        let live_cwd = self
+            .panes
             .get(pane_id)
-            .and_then(|m| m.cwd.as_deref())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let fallback_cwd = meta_cwd
-            .or_else(|| self.find_pane_cwd(pane_id))
-            .or_else(|| self.resolved_home_cwd());
-        let path_suffix = super::model::extract_terminal_path(raw_title, fallback_cwd.as_deref());
-
-        if let Some(agent) = self.pane_agent(pane_id) {
-            let display = agent_display_name(&agent);
-            let title = raw_title
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && !is_noisy_agent_command(t, &agent))
-                .map(|t| SharedString::from(super::model::shorten_terminal_title(t)))
-                .unwrap_or_else(|| SharedString::from(display));
-            let suffix = path_suffix
-                .filter(|p| !title.contains(p.as_str()))
-                .map(SharedString::from);
-            return (title, suffix);
+            .and_then(|live| live.cwd.clone())
+            .or_else(|| {
+                self.pane_meta
+                    .get(pane_id)
+                    .and_then(|m| m.cwd.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        if let Some(cwd) = live_cwd {
+            return (
+                SharedString::from(super::model::abbreviate_home_path(&cwd)),
+                None,
+            );
         }
-
-        let live = self.live_pane_title(pane_id);
-        let primary = match (live, &path_suffix) {
-            (Some(short), Some(path))
-                if path.rsplit('/').next().is_some_and(|base| base == short.as_ref())
-                    || short.as_ref() == path.as_str() =>
-            {
-                SharedString::from(fallback)
-            }
-            (Some(short), _) => short,
-            (None, _) => SharedString::from(fallback),
-        };
-        let suffix = path_suffix
-            .filter(|p| primary.as_ref() != p.as_str())
-            .map(SharedString::from);
-        (primary, suffix)
+        let raw_title = self.raw_pane_title(pane_id);
+        let fallback_cwd = self
+            .find_pane_cwd(pane_id)
+            .or_else(|| self.resolved_home_cwd());
+        let path = super::model::extract_terminal_path(raw_title, fallback_cwd.as_deref())
+            .unwrap_or_else(super::model::default_shell_name);
+        (SharedString::from(path), None)
     }
 
     pub(crate) fn tab_display_title(&self, tab: &TerminalTab) -> SharedString {
@@ -973,12 +1020,18 @@ impl TerminalWorkspace {
             return (title, None);
         }
         let raw_title = focused_pane.and_then(|pid| self.raw_pane_title(pid));
+        let live_cwd = focused_pane.and_then(|pid| self.live_pane_cwd(pid));
         let home_fallback = self.resolved_home_cwd();
-        let path_suffix = super::model::extract_terminal_path(
-            raw_title,
-            page.cwd.as_deref().or(home_fallback.as_deref()),
-        )
-        .map(SharedString::from);
+        let path_suffix = live_cwd
+            .as_deref()
+            .map(super::model::abbreviate_home_path)
+            .or_else(|| {
+                super::model::extract_terminal_path(
+                    raw_title,
+                    page.cwd.as_deref().or(home_fallback.as_deref()),
+                )
+            })
+            .map(SharedString::from);
         (
             SharedString::from(super::model::default_shell_name()),
             path_suffix,
@@ -1237,9 +1290,18 @@ impl TerminalWorkspace {
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home_cwd = self.resolved_home_cwd();
-        self.current_workspace_mut().ensure_initial_page(home_cwd);
+        self.current_workspace_mut().ensure_initial_page(home_cwd.clone());
+        let active_cwd = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .and_then(|page| {
+                page.active_tab()
+                    .and_then(|tab| self.live_pane_cwd(&tab.focused_pane))
+                    .or_else(|| page.cwd.clone())
+            })
+            .or(home_cwd);
         if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            page.add_tab();
+            page.add_tab_with_cwd(active_cwd);
         }
         self.ensure_active_tab_panes_spawned(cx);
         self.focus_active_pane(window, cx);
@@ -1446,6 +1508,20 @@ impl TerminalWorkspace {
     ) {
         let home_cwd = self.resolved_home_cwd();
         self.current_workspace_mut().ensure_initial_page(home_cwd.clone());
+        let target_pane_id = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .and_then(TerminalPage::active_tab)
+            .map(|tab| {
+                if tab.root.contains_pane(&tab.focused_pane) {
+                    tab.focused_pane.clone()
+                } else {
+                    tab.root.first_leaf_id()
+                }
+            });
+        let preferred_cwd = target_pane_id
+            .as_deref()
+            .and_then(|id| self.live_pane_cwd(id));
         let spawned = {
             let Some(page) = self.current_workspace_mut().active_page_mut() else {
                 return;
@@ -1454,7 +1530,7 @@ impl TerminalWorkspace {
             let Some(tab) = page.active_tab_mut() else {
                 return;
             };
-            let new_id = tab.split_focused(axis, page_cwd.clone());
+            let new_id = tab.split_focused_in(axis, preferred_cwd, page_cwd.clone());
             new_id.map(|id| {
                 let cwd = tab.root.leaf_cwd(&id).or(page_cwd);
                 (id, cwd)
@@ -1476,6 +1552,7 @@ impl TerminalWorkspace {
         cx: &mut Context<Self>,
     ) {
         let home_cwd = self.resolved_home_cwd();
+        let preferred_cwd = self.live_pane_cwd(pane_id);
         let spawned = {
             let Some(page) = self.current_workspace_mut().active_page_mut() else {
                 return;
@@ -1484,7 +1561,7 @@ impl TerminalWorkspace {
             let Some(tab) = page.active_tab_mut() else {
                 return;
             };
-            let new_id = tab.split_pane(pane_id, axis, page_cwd.clone());
+            let new_id = tab.split_pane_in(pane_id, axis, preferred_cwd, page_cwd.clone());
             new_id.map(|id| {
                 let cwd = tab.root.leaf_cwd(&id).or(page_cwd);
                 (id, cwd)
@@ -2038,41 +2115,6 @@ fn mux_meta_visibly_equal(a: &MuxMeta, b: &MuxMeta) -> bool {
         && a.status == b.status
         && a.status_kind == b.status_kind
         && a.exited == b.exited
-}
-
-fn agent_display_name(agent: &str) -> &'static str {
-    match agent {
-        "antigravity" => "Antigravity",
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "gemini" => "Gemini",
-        "cursor" => "Cursor",
-        "opencode" => "OpenCode",
-        "hermes" => "Hermes",
-        "kimi" => "Kimi",
-        "grok" => "Grok",
-        "droid" => "Droid",
-        "kilocode" => "Kilo Code",
-        "openclaw" => "OpenClaw",
-        _ => "Agent",
-    }
-}
-
-/// True when `raw_title` is just the raw CLI command line (e.g. `agy --dangerously-skip-permissions`)
-/// or bare binary name, where showing the clean agent name + cwd looks much cleaner.
-fn is_noisy_agent_command(raw_title: &str, agent: &str) -> bool {
-    let lower = raw_title.trim().to_ascii_lowercase();
-    let first = lower.split_whitespace().next().unwrap_or("");
-    let bin = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    let matches_bin = match agent {
-        "antigravity" => matches!(bin, "agy" | "antigravity"),
-        "claude" => matches!(bin, "claude" | "claude-code"),
-        "codex" => bin == "codex",
-        "gemini" => bin == "gemini",
-        "cursor" => matches!(bin, "cursor" | "cursor-agent"),
-        other => bin == other,
-    };
-    matches_bin && (lower == first || lower.contains(" --") || lower.contains(" -"))
 }
 
 fn collect_leaf_specs(node: &PaneNode, fallback_cwd: &Option<PathBuf>) -> Vec<(String, Option<PathBuf>)> {

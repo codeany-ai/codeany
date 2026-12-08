@@ -394,6 +394,14 @@ impl Workspace {
                         this.enter_terminal_mode(window, cx);
                     }
                 }
+                TerminalWorkspaceEvent::OpenUrl { machine, url } => {
+                    if this.overview_open {
+                        this.set_overview_open(false, cx);
+                    }
+                    this.surfaces.update(cx, |surfaces, cx| {
+                        surfaces.open_url_on(machine.clone(), url.clone(), window, cx);
+                    });
+                }
             }),
             cx.observe_in(&terminal_workspace, window, |this, _, window, cx| {
                 if this.is_terminal_mode(cx) {

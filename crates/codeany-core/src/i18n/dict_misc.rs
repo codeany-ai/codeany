@@ -37,6 +37,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     // Terminal.
     ("Failed to start a shell: {err}", "无法启动 Shell：{err}"),
     ("[process exited]", "[进程已退出]"),
+    ("⌘ + Click to open in Browser", "⌘ + 点击在右侧浏览器打开"),
+    ("Ctrl + Click to open in Browser", "Ctrl + 点击在右侧浏览器打开"),
     ("Could not open a terminal on {device}: {err}", "无法在 {device} 上打开终端：{err}"),
     ("Update CodeAny on that device to use its terminal here.", "请更新那台设备上的 CodeAny，才能在这里使用它的终端。"),
     ("that device did not answer", "那台设备没有响应"),
@@ -156,6 +158,8 @@ pub const ZH_TW: &[(&str, &str)] = &[
     // Terminal.
     ("Failed to start a shell: {err}", "無法啟動 Shell：{err}"),
     ("[process exited]", "[程序已結束]"),
+    ("⌘ + Click to open in Browser", "⌘ + 點擊在右側瀏覽器開啟"),
+    ("Ctrl + Click to open in Browser", "Ctrl + 點擊在右側瀏覽器開啟"),
     ("Could not open a terminal on {device}: {err}", "無法在 {device} 上開啟終端機：{err}"),
     ("Update CodeAny on that device to use its terminal here.", "請更新那台裝置上的 CodeAny，才能在這裡使用它的終端機。"),
     ("that device did not answer", "那台裝置沒有回應"),
@@ -275,6 +279,8 @@ pub const JA: &[(&str, &str)] = &[
     // Terminal.
     ("Failed to start a shell: {err}", "シェルを起動できませんでした: {err}"),
     ("[process exited]", "[プロセスが終了しました]"),
+    ("⌘ + Click to open in Browser", "⌘ + クリックで右側のブラウザで開く"),
+    ("Ctrl + Click to open in Browser", "Ctrl + クリックで右側のブラウザで開く"),
     ("Could not open a terminal on {device}: {err}", "{device} でターミナルを開けませんでした: {err}"),
     ("Update CodeAny on that device to use its terminal here.", "ここでそのデバイスのターミナルを使うには、そのデバイスの CodeAny を更新してください。"),
     ("that device did not answer", "そのデバイスが応答しませんでした"),
@@ -394,6 +400,8 @@ pub const KO: &[(&str, &str)] = &[
     // Terminal.
     ("Failed to start a shell: {err}", "셸을 시작할 수 없습니다: {err}"),
     ("[process exited]", "[프로세스 종료됨]"),
+    ("⌘ + Click to open in Browser", "⌘ + 클릭하여 오른쪽 브라우저에서 열기"),
+    ("Ctrl + Click to open in Browser", "Ctrl + 클릭하여 오른쪽 브라우저에서 열기"),
     ("Could not open a terminal on {device}: {err}", "{device}에서 터미널을 열 수 없습니다: {err}"),
     ("Update CodeAny on that device to use its terminal here.", "여기에서 그 기기의 터미널을 사용하려면 그 기기의 CodeAny를 업데이트하세요."),
     ("that device did not answer", "그 기기가 응답하지 않았습니다"),

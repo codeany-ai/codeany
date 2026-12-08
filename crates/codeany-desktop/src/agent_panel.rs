@@ -8281,10 +8281,7 @@ fn is_web_url(url: &str) -> bool {
 }
 
 fn is_loopback_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url.trim()) else {
-        return false;
-    };
-    matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+    crate::browser_host::is_loopback_url(url)
 }
 
 pub(super) fn contains_file_path(list: &[PathBuf], candidate: &std::path::Path, remote: bool) -> bool {
