@@ -143,7 +143,7 @@ package() {
         "$SDK/bin/generate_appcast" "${sparkle_args[@]}" --maximum-deltas 0 \
             --download-url-prefix "$CDN/releases/$VERSION/" --link "$CDN/releases/$VERSION/$DMG" \
             "$work/dist"
-        if [ "$APPCAST" != appcast.xml ]; then
+        if [ ! -f "$work/dist/$APPCAST" ] && [ -f "$work/dist/appcast.xml" ]; then
             mv "$work/dist/appcast.xml" "$work/dist/$APPCAST"
         fi
         "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$work/dist/$APPCAST"
