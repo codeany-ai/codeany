@@ -302,7 +302,6 @@ pub struct Settings {
     ssh_form: Option<ssh_pane::SshForm>,
     /// Why a server could not be removed.
     ssh_error: Option<String>,
-    ssh_shares: HashMap<String, ssh_pane::Share>,
     script_platform: crate::script_connect::Platform,
     script_copy: Option<script_pane::CopyState>,
     /// Enter in each input does what its button does.
@@ -428,7 +427,6 @@ impl Settings {
             auth_input: None,
             ssh_form: None,
             ssh_error: None,
-            ssh_shares: HashMap::new(),
             script_platform: crate::script_connect::Platform::Unix,
             script_copy: None,
             latest_server_version: None,
@@ -3749,12 +3747,6 @@ impl Settings {
         self.start_pairing(device_call("devices.pair", json!({ "code": code })), cx);
     }
 
-    /// Turn on end-to-end encryption with one of the account's devices.
-    fn connect_device(&mut self, nex_id: String, cx: &mut Context<Self>) {
-        self.close_link(cx);
-        self.start_pairing(device_call("devices.pair_account", json!({ "id": nex_id })), cx);
-    }
-
     fn start_pairing(
         &mut self,
         pairing: impl std::future::Future<Output = anyhow::Result<peer::Offer>> + 'static,
@@ -4263,46 +4255,14 @@ impl Settings {
             notes = notes.child(Self::error_banner(tf("Not reachable through the account: {err}", &[("err", err.to_string())]), cx));
         }
 
-        let sharing = state.hosting;
-        card = card.child(Self::row(
-            "Share this machine",
-            Some(if sharing {
-                t("Your other devices can run agents and see threads here while the CodeAny background service is running.").into()
-            } else {
-                t("Your other devices cannot run agents here or see its threads.").into()
-            }),
-            Switch::new("share-agents")
-                .checked(sharing)
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    this.device_action(device_call("devices.set_hosting", json!({ "enabled": on })), cx);
-                }))
-                .into_any_element(),
-            cx,
-        ));
-
-        let verified = state.verified;
-        if ACCOUNTS && status.is_some() && verified > 0 {
-            card = card.child(Self::row(
-                "Only end-to-end encrypted devices",
-                Some(t("Devices in the account that are not connected by code can no longer reach this one. Encrypted ones keep working, directly or through the cloud.").into()),
-                Switch::new("strict")
-                    .checked(state.strict)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        this.device_action(device_call("devices.set_strict", json!({ "enabled": on })), cx);
-                    }))
-                    .into_any_element(),
-                cx,
-            ));
-        }
-
-        // The authorization code another device pastes to connect.
-        // A fresh code on every copy, good for ten minutes.
+        // The authorization code another device scans or pastes to connect
+        // directly without signing in. A fresh code on every copy, good for ten minutes.
         let hint = match state.invite_left {
             Some(left) => tf(
                 "Copied. Paste it into “Connect a device” on your other machine within {minutes} min.",
                 &[("minutes", left.as_secs().div_ceil(60).max(1).to_string())],
             ),
-            None => t("Copy a code and paste it into “Connect a device” on your other machine; it works for 10 minutes.").to_string(),
+            None => t("Scan the QR code or copy the code into “Connect a device” on another machine to pair without signing in; valid for 10 minutes.").to_string(),
         };
         card = card.child(Self::row(
             "Authorization code",
@@ -4638,37 +4598,6 @@ impl Settings {
             .filter(|d| paired && d.rtt_ms.is_none())
             .and_then(|d| d.note.clone());
 
-        // End-to-end encryption, as one switch.
-        let e2e: Option<AnyElement> = if pending {
-            None
-        } else if paired {
-            let key = device.peer.as_ref().map(|p| p.public_key.clone()).unwrap_or_default();
-            Some(
-                Button::new(("e2e-on", ix))
-                    .ghost()
-                    .app_icon(IconName::Lock)
-                    .app_label(t("End-to-end encrypted"))
-                    .disabled(!device.via_account)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm = Some(Confirm::Unpair(key.clone()));
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            )
-        } else if device.via_account && (device.account_online || device.requires_pairing) && device.app.as_deref() == Some("codeany") {
-            let id = device.id.clone();
-            Some(
-                Button::new(("e2e-off", ix))
-                    .outline()
-                    .app_icon(IconName::LockOpen)
-                    .app_label(t("Turn on end-to-end encryption"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.connect_device(id.clone(), cx)))
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
         let confirm = self.confirm.clone();
         let peer_key = device.peer.as_ref().map(|p| p.public_key.clone());
         let (actions, confirmation) = match (&confirm, &peer_key) {
@@ -4855,7 +4784,6 @@ impl Settings {
                             }),
                     )
                     .when_some(remote_update, |this, btn| this.child(btn))
-                    .when_some(e2e, |this, e2e| this.child(e2e))
                     .when_some(actions, |this, actions| this.child(actions)),
             )
             .when_some(confirmation, |this, confirmation| this.child(confirmation))

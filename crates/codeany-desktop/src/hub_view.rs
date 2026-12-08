@@ -536,6 +536,15 @@ impl Hub {
     pub fn answer(&mut self, id: u64, request: String, decision: &str, cx: &mut Context<Self>) {
         self.ask(Action::Answer(id, request, decision.into()), cx);
     }
+    pub fn answer_question(
+        &mut self,
+        id: u64,
+        request: String,
+        answers: Option<std::collections::HashMap<String, Vec<String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask(Action::AnswerQuestion(id, request, answers), cx);
+    }
     pub fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
         self.ask(Action::DeleteWorkspace(id.into()), cx);
     }

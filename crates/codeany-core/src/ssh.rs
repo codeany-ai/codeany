@@ -5,7 +5,7 @@
 //! Existing conversations move to their owner after a durable acknowledgement.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -263,6 +263,7 @@ pub fn save(mut server: Server) -> Result<Server> {
         ENDPOINTS.lock().unwrap().remove(&server.id);
         PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
         CORE_TRIED.lock().unwrap().remove(&server.id);
+        AUTO_SHARED.lock().unwrap().retain(|(sid, _)| sid != &server.id);
         crate::agl_bridge::forget(&server.machine());
     }
     Ok(server)
@@ -286,12 +287,16 @@ pub fn remove(id: &str) -> Result<()> {
     ENDPOINTS.lock().unwrap().remove(id);
     PTY_UNSUPPORTED.lock().unwrap().remove(id);
     CORE_TRIED.lock().unwrap().remove(id);
+    AUTO_SHARED.lock().unwrap().retain(|(sid, _)| sid != id);
     crate::agl_bridge::forget(&format!("{PREFIX}{id}"));
     Ok(())
 }
 
 /// When each server was last asked whether CodeAny runs there, by id.
 static CORE_TRIED: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(Default::default);
+/// `(server_id, account_device_id)` pairs already submitted for automatic
+/// relay enrollment during this process lifetime.
+static AUTO_SHARED: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
 
 /// Whether to ask server `id` again whether CodeAny runs there (it sets
 /// up over SSH: not every few seconds).
@@ -972,7 +977,11 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
     let mut had_pty_unsupported = false;
     if let Some(known) = cached {
         match tunnel(&server, &known, target).await {
-            Ok(ws) => return Ok(ws),
+            Ok(ws) => {
+                drop(_guard);
+                spawn_auto_share(server);
+                return Ok(ws);
+            }
             Err(err) if err.is::<PtyUnsupported>() => {
                 if PTY_UNSUPPORTED.lock().unwrap().get(&server.id) == Some(&known) {
                     return Err(err);
@@ -1006,6 +1015,8 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
             if target == TunnelTarget::Pty {
                 PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
             }
+            drop(_guard);
+            spawn_auto_share(server);
             Ok(ws)
         }
         Err(err) => {
@@ -1017,9 +1028,46 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
     }
 }
 
-/// Enroll this particular SSH server when its owner explicitly selects
-/// sharing. Only a single-use invitation crosses SSH, on stdin. The
-/// account's device credential always stays with its issuing device.
+async fn enroll_connected_server(server: &Server) -> Result<String> {
+    let invitation = remote::enrollment_invite().await?;
+    let command = r#"export CODEANY_HOME="$HOME/.codeany"
+bin="$CODEANY_HOME/remote/codeany"
+if [ ! -x "$bin" ]; then bin=$(command -v codeany || echo /Applications/CodeAny.app/Contents/MacOS/codeany); fi
+exec "$bin" service enroll-ssh"#;
+    run(server, command, serde_json::to_vec(&invitation)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
+}
+
+/// Best-effort background enrollment of a connected SSH server into the
+/// signed-in CodeAny account so other devices can reach it automatically.
+fn spawn_auto_share(server: Server) {
+    let Some((_, account_device_id)) = remote::account() else { return };
+    if !AUTO_SHARED.lock().unwrap().insert((server.id.clone(), account_device_id)) {
+        return;
+    }
+    crate::agl_bridge::runtime().spawn(async move {
+        let machine = server.machine();
+        if server_of(&machine).is_none_or(|s| !s.same_connection(&server)) {
+            return;
+        }
+        if let Err(err) = enroll_connected_server(&server).await {
+            eprintln!("codeany: automatic account enrollment for SSH server '{}' failed: {err:#}", server.name);
+        }
+    });
+}
+
+/// Enroll all currently connected SSH servers into the signed-in account.
+pub fn auto_share_connected() {
+    let connected_ids: Vec<String> = ENDPOINTS.lock().unwrap().keys().cloned().collect();
+    for id in connected_ids {
+        if let Some(server) = server_of(&format!("{PREFIX}{id}")) {
+            spawn_auto_share(server);
+        }
+    }
+}
+
+/// Enroll this particular SSH server into the signed-in account. Only a
+/// single-use invitation crosses SSH, on stdin. The account's device
+/// credential always stays with its issuing device.
 pub async fn share_with_account(id: &str) -> Result<String> {
     let machine = format!("{PREFIX}{id}");
     let server = server_of(&machine).ok_or_else(removed)?;
@@ -1027,12 +1075,7 @@ pub async fn share_with_account(id: &str) -> Result<String> {
     if server_of(&machine).is_none_or(|s| !s.same_connection(&server)) {
         bail!("the SSH server changed during setup");
     }
-    let invitation = remote::enrollment_invite().await?;
-    let command = r#"export CODEANY_HOME="$HOME/.codeany"
-bin="$CODEANY_HOME/remote/codeany"
-if [ ! -x "$bin" ]; then bin=$(command -v codeany || echo /Applications/CodeAny.app/Contents/MacOS/codeany); fi
-exec "$bin" service enroll-ssh"#;
-    run(&server, command, serde_json::to_vec(&invitation)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
+    enroll_connected_server(&server).await
 }
 
 // ---- What CodeAny on a device would do --------------------------------------

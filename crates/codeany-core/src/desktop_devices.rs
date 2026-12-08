@@ -131,6 +131,7 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
             if peer::accept(arg("key")?).is_none() {
                 bail!("this pairing request is no longer pending");
             }
+            let _ = remote::set_hosting(true);
         }
         "devices.decline" => peer::decline(arg("key")?),
         "devices.unpair" => peer::remove(arg("key")?),

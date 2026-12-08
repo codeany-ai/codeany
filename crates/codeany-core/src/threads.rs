@@ -236,6 +236,18 @@ pub enum ChatItem {
         /// allow | allow_session | deny, once answered.
         decision: Option<String>,
     },
+    /// Native structured question asked by an agent (Claude `AskUserQuestion`,
+    /// Codex `item/tool/requestUserInput`, etc.).
+    Question {
+        request_id: String,
+        questions: Vec<agl::protocol::QuestionItem>,
+        /// Map of question id/prompt -> selected labels or custom reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<HashMap<String, Vec<String>>>,
+        /// `client` | `timeout` | `cancelled`, once resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
+    },
     Plan(Vec<PlanEntry>),
     /// The end of a turn: how long the agent worked, and when (unix secs).
     TurnEnd {
@@ -848,12 +860,14 @@ impl Thread {
         was_settled
     }
 
-    /// Whether the thread is waiting on an unanswered permission approval.
+    /// Whether the thread is waiting on an unanswered permission approval or question.
     pub fn has_pending_approval(&self) -> bool {
-        self.items
-            .iter()
-            .rev()
-            .any(|item| matches!(item, ChatItem::Approval { decision: None, .. }))
+        self.items.iter().rev().any(|item| {
+            matches!(
+                item,
+                ChatItem::Approval { decision: None, .. } | ChatItem::Question { resolved_by: None, .. }
+            )
+        })
     }
 
     /// Whether this thread's agent supports `/compact` idle compaction (Claude).
@@ -1159,6 +1173,58 @@ impl Thread {
                             *decision = Some(answer);
                             break;
                         }
+                    }
+                }
+            }
+            AgentEvent::QuestionRequest {
+                request_id,
+                questions,
+                ..
+            } => {
+                self.items.push(ChatItem::Question {
+                    request_id,
+                    questions,
+                    answers: None,
+                    resolved_by: None,
+                });
+            }
+            AgentEvent::QuestionResolved {
+                request_id: resolved,
+                answers: raw_answers,
+                by,
+            } => {
+                let parsed: HashMap<String, Vec<String>> = raw_answers
+                    .as_object()
+                    .map(|obj| {
+                        obj.iter()
+                            .map(|(k, v)| {
+                                let vals = match v {
+                                    serde_json::Value::String(s) => vec![s.clone()],
+                                    serde_json::Value::Array(arr) => arr
+                                        .iter()
+                                        .filter_map(|x| x.as_str().map(String::from))
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                (k.clone(), vals)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for item in self.items.iter_mut().rev() {
+                    if let ChatItem::Question {
+                        request_id,
+                        answers,
+                        resolved_by,
+                        ..
+                    } = item
+                        && *request_id == resolved
+                    {
+                        if !parsed.is_empty() {
+                            *answers = Some(parsed);
+                        }
+                        *resolved_by = Some(by);
+                        break;
                     }
                 }
             }
@@ -2386,6 +2452,12 @@ pub fn item_weight(item: &ChatItem) -> usize {
         }
         ChatItem::Approval { title, detail, options, decision, .. } => {
             title.len() + text(detail) + options.len() + text(decision) * 7 + usize::from(decision.is_some())
+        }
+        ChatItem::Question { questions, answers, resolved_by, .. } => {
+            questions.len() * 13
+                + answers.as_ref().map_or(0, HashMap::len) * 7
+                + text(resolved_by)
+                + usize::from(resolved_by.is_some())
         }
         ChatItem::Plan(entries) => entries.len() + format!("{entries:?}").len(),
         ChatItem::TurnEnd { ms, at, .. } => ms.unwrap_or(0) as usize ^ at.unwrap_or(0) as usize,

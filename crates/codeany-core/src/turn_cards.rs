@@ -5,6 +5,9 @@
 //! requires user action) and the desktop UI (to render those cards), so both
 //! always agree on when user action is required.
 
+use std::collections::HashMap;
+
+use agl::protocol::QuestionItem;
 use serde_json::Value;
 
 use crate::threads::{ChatItem, ToolStatus};
@@ -15,12 +18,21 @@ pub struct ChoiceOption {
     pub key: String,
     /// Display text with leading key and `(Recommended)` markers stripped.
     pub text: String,
+    /// Optional verbatim option label (used when replying to native agent
+    /// `QuestionRequest` RPCs such as Claude `AskUserQuestion` or Codex `requestUserInput`).
+    pub raw_label: Option<String>,
+    /// Optional subtitle/explanation for this option.
+    pub description: Option<String>,
     /// Whether this option was marked recommended.
     pub recommended: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChoiceQuestion {
+    /// Optional native question id/key (for `session.answer` replies).
+    pub id: Option<String>,
+    /// Optional short section chip (e.g. Claude `header` / Codex `header`).
+    pub header: Option<String>,
     pub prompt: String,
     pub options: Vec<ChoiceOption>,
     pub multi_select: bool,
@@ -524,19 +536,9 @@ const MAX_CHOICE_OPTIONS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OptionKeyStyle {
-    /// `[1]`, `- [1]`, `* [A]` (e.g. Antigravity `ask_question` output).
+    /// `[1]`, `- [1]`, `* [A]` (Antigravity `ask_question` headless fallback).
     BracketedNumber,
     BracketedLetter,
-    /// `1.`, `1)`, `1、`
-    Numbered,
-    /// `A.`, `A)`, `A、`
-    Lettered,
-}
-
-impl OptionKeyStyle {
-    fn is_bracketed(self) -> bool {
-        matches!(self, Self::BracketedNumber | Self::BracketedLetter)
-    }
 }
 
 struct ParsedOptionLine {
@@ -661,7 +663,7 @@ fn parse_option_line(line: &str) -> Option<ParsedOptionLine> {
         .unwrap_or(trimmed);
 
     // Unwrap bold key prefix like `**[1]** foo` or `**1.** foo`
-    let (candidate, had_bold_key) = if let Some(rest) = after_bullet.strip_prefix("**") {
+    let (candidate, _) = if let Some(rest) = after_bullet.strip_prefix("**") {
         if let Some(close) = rest.find("**") {
             let key_part = &rest[..close];
             let tail = rest[close + 2..].trim_start();
@@ -678,7 +680,8 @@ fn parse_option_line(line: &str) -> Option<ParsedOptionLine> {
     };
     let s = candidate.as_str();
 
-    // 1. Bracketed `[1] ...` or `[A] ...` (avoid markdown links `[1](url)` and checkboxes `[x]`).
+    // Only match explicit bracketed `[1] ...` or `[A] ...` options (avoid markdown links `[1](url)` and checkboxes `[x]`).
+    // Plain `1. ...` / `A. ...` Markdown lists are intentionally NOT heuristically converted to choice cards.
     if let Some(rest) = s.strip_prefix('[')
         && let Some(close) = rest.find(']')
     {
@@ -715,88 +718,7 @@ fn parse_option_line(line: &str) -> Option<ParsedOptionLine> {
         }
     }
 
-    // 2. Numbered `1. ...`, `1) ...`, `1、...`
-    let mut chars = s.chars();
-    let first = chars.next()?;
-    let rest_after_first = chars.as_str();
-    if ('1'..='8').contains(&first) {
-        let after = rest_after_first
-            .strip_prefix(". ")
-            .or_else(|| rest_after_first.strip_prefix(") "))
-            .or_else(|| rest_after_first.strip_prefix('、'))
-            .or_else(|| had_bold_key.then(|| rest_after_first.strip_prefix('.').or_else(|| rest_after_first.strip_prefix(')'))).flatten())
-            .map(str::trim_start);
-        if let Some(after_trimmed) = after {
-            let (text, recommended) = strip_recommended_marker(after_trimmed);
-            if !text.is_empty() {
-                return Some(ParsedOptionLine {
-                    style: OptionKeyStyle::Numbered,
-                    ordinal: (first as u8 - b'0') as usize,
-                    key: first.to_string(),
-                    text,
-                    recommended,
-                });
-            }
-        }
-    }
-
-    // 3. Lettered `A. ...`, `A) ...`, `A、...`
-    if ('A'..='H').contains(&first) {
-        let after = rest_after_first
-            .strip_prefix(". ")
-            .or_else(|| rest_after_first.strip_prefix(") "))
-            .or_else(|| rest_after_first.strip_prefix('、'))
-            .or_else(|| rest_after_first.strip_prefix(": "))
-            .or_else(|| rest_after_first.strip_prefix('：'))
-            .or_else(|| had_bold_key.then(|| rest_after_first.strip_prefix('.').or_else(|| rest_after_first.strip_prefix(')'))).flatten())
-            .map(str::trim_start);
-        if let Some(after_trimmed) = after {
-            let (text, recommended) = strip_recommended_marker(after_trimmed);
-            if !text.is_empty() {
-                return Some(ParsedOptionLine {
-                    style: OptionKeyStyle::Lettered,
-                    ordinal: (first as u8 - b'A' + 1) as usize,
-                    key: first.to_string(),
-                    text,
-                    recommended,
-                });
-            }
-        }
-    }
-
     None
-}
-
-fn prompt_looks_like_question(prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.ends_with('?') || trimmed.ends_with('？') {
-        return true;
-    }
-    let lower = trimmed.to_lowercase();
-    const CUES: &[&str] = &[
-        "请选择",
-        "选哪",
-        "选一个",
-        "希望",
-        "偏好",
-        "倾向",
-        "哪种",
-        "哪个",
-        "哪些",
-        "怎么走",
-        "如何处理",
-        "choose",
-        "select",
-        "prefer",
-        "which",
-        "pick one",
-        "pick an option",
-        "would you like",
-    ];
-    CUES.iter().any(|cue| lower.contains(cue))
 }
 
 fn prompt_is_multi_select(prompt: &str) -> bool {
@@ -816,13 +738,20 @@ fn prompt_is_multi_select(prompt: &str) -> bool {
     CUES.iter().any(|cue| lower.contains(cue))
 }
 
-/// Parse an assistant message that asks the user one or more structured
-/// multiple-choice questions (e.g. Antigravity's `- [1] (Recommended) ...`
-/// fallback output or explicit `Question?\n1. ... 2. ...` prompts) into an
-/// interactive [`ChoiceCardData`].
+fn option_looks_like_question(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '*' | '_' | '"' | '\'' | '”' | '’' | '」' | '』')
+    });
+    trimmed.ends_with('?') || trimmed.ends_with('？')
+}
+
+/// Parse an assistant message that uses Antigravity's explicit bracketed
+/// `ask_question` headless fallback (`- [1] (Recommended) ...` / `- [2] ...`)
+/// into an interactive [`ChoiceCardData`].
 ///
-/// Returns `None` for ordinary numbered lists, step-by-step summaries, or
-/// lists inside code blocks to avoid false positives.
+/// Ordinary numbered/lettered Markdown lists (`1. ...`, `A. ...`) are never
+/// converted into choice cards; structured questions come from native agent
+/// [`AgentEvent::QuestionRequest`] events or explicit ```` ```codeany-ui ```` blocks.
 pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() < 2 {
@@ -876,6 +805,8 @@ pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
         let mut options = vec![ChoiceOption {
             key: first_opt.key,
             text: first_opt.text,
+            raw_label: None,
+            description: None,
             recommended: first_opt.recommended,
         }];
         let mut expected_ord = 2usize;
@@ -914,6 +845,8 @@ pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
                 options.push(ChoiceOption {
                     key: next_opt.key,
                     text: next_opt.text,
+                    raw_label: None,
+                    description: None,
                     recommended: next_opt.recommended,
                 });
                 expected_ord += 1;
@@ -964,12 +897,8 @@ pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
             let prompt = prompt_line
                 .map(|idx| clean_question_prompt(lines[idx]))
                 .unwrap_or_default();
-            let has_recommended = options.iter().any(|o| o.recommended);
-            let strong_signal = style.is_bracketed()
-                || has_recommended
-                || prompt_looks_like_question(&prompt);
-
-            if strong_signal {
+            let all_options_are_questions = options.iter().all(|o| option_looks_like_question(&o.text));
+            if !all_options_are_questions {
                 let block_start = prompt_line.unwrap_or(opts_start);
                 let multi_select = prompt_is_multi_select(&prompt);
                 blocks.push(RawBlock {
@@ -977,6 +906,8 @@ pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
                     start_line: block_start,
                     end_line: last_opt_line,
                     question: ChoiceQuestion {
+                        id: None,
+                        header: None,
                         prompt,
                         options,
                         multi_select,
@@ -1011,18 +942,6 @@ pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
     let first_line = selected_blocks.first()?.start_line;
     let last_line = selected_blocks.last()?.end_line;
 
-    // If there are multiple questions, every question should have a prompt or
-    // use explicit bracketed/recommended style.
-    let any_prompt = selected_blocks.iter().any(|b| b.prompt_line.is_some());
-    let any_bracketed_or_rec = selected_blocks.iter().any(|b| {
-        b.question.options.iter().any(|o| o.recommended)
-            || parse_option_line(lines[b.start_line.max(b.prompt_line.map_or(b.start_line, |p| p + 1))])
-                .is_some_and(|o| o.style.is_bracketed())
-    });
-    if !any_prompt && !any_bracketed_or_rec {
-        return None;
-    }
-
     let prefix_markdown = lines[..first_line].join("\n").trim().to_string();
     let suffix_markdown = lines[last_line + 1..].join("\n").trim().to_string();
     let questions = selected_blocks.iter().map(|b| b.question.clone()).collect();
@@ -1032,6 +951,112 @@ pub fn extract_choice_card_from_text(text: &str) -> Option<ChoiceCardData> {
         suffix_markdown,
         questions,
     })
+}
+
+/// Build a [`ChoiceCardData`] from native protocol [`QuestionItem`]s
+/// (Claude `AskUserQuestion`, Codex `item/tool/requestUserInput`, etc.).
+pub fn choice_card_from_questions(items: &[QuestionItem]) -> ChoiceCardData {
+    let questions = items
+        .iter()
+        .map(|q| {
+            let options = q
+                .options
+                .iter()
+                .enumerate()
+                .map(|(ix, opt)| {
+                    let (clean_text, rec_in_label) = strip_recommended_marker(&opt.label);
+                    let display = if clean_text.is_empty() {
+                        opt.label.trim().to_string()
+                    } else {
+                        clean_text
+                    };
+                    ChoiceOption {
+                        key: (ix + 1).to_string(),
+                        text: display,
+                        raw_label: Some(opt.label.clone()),
+                        description: opt.description.clone(),
+                        recommended: opt.recommended || rec_in_label,
+                    }
+                })
+                .collect();
+            ChoiceQuestion {
+                id: (!q.id.is_empty()).then(|| q.id.clone()),
+                header: q.header.clone(),
+                prompt: q.prompt.clone(),
+                options,
+                multi_select: q.multi_select,
+            }
+        })
+        .collect();
+    ChoiceCardData {
+        prefix_markdown: String::new(),
+        suffix_markdown: String::new(),
+        questions,
+    }
+}
+
+/// Convert the user's [`ChoiceAnswer`]s on a native [`ChoiceCardData`] into the
+/// `{ question_key -> Vec<String> }` map expected by `agl`'s `session.answer`.
+pub fn question_answers_to_map(
+    card: &ChoiceCardData,
+    answers: &[ChoiceAnswer],
+) -> Option<HashMap<String, Vec<String>>> {
+    if card.questions.is_empty() || answers.len() < card.questions.len() {
+        return None;
+    }
+    let mut out = HashMap::with_capacity(card.questions.len());
+    for (q, ans) in card.questions.iter().zip(answers.iter()) {
+        let mut vals: Vec<String> = ans
+            .selected
+            .iter()
+            .filter_map(|&opt_ix| q.options.get(opt_ix))
+            .map(|opt| opt.raw_label.clone().unwrap_or_else(|| opt.text.clone()))
+            .collect();
+        let custom = ans.custom.trim();
+        if !custom.is_empty() {
+            vals.push(custom.to_string());
+        }
+        if vals.is_empty() {
+            return None;
+        }
+        let key = q.id.clone().unwrap_or_else(|| q.prompt.clone());
+        out.insert(key, vals);
+    }
+    Some(out)
+}
+
+/// Reconstruct [`ChoiceAnswer`]s for a previously resolved native `ChatItem::Question`.
+pub fn choice_answers_from_question_map(
+    card: &ChoiceCardData,
+    map: &HashMap<String, Vec<String>>,
+) -> Vec<ChoiceAnswer> {
+    card.questions
+        .iter()
+        .map(|q| {
+            let key = q.id.as_deref().unwrap_or(q.prompt.as_str());
+            let Some(vals) = map.get(key).or_else(|| map.get(q.prompt.as_str())) else {
+                return ChoiceAnswer::default();
+            };
+            let mut selected = Vec::new();
+            let mut custom_parts = Vec::new();
+            for val in vals {
+                let matched = q.options.iter().position(|opt| {
+                    opt.raw_label.as_deref() == Some(val.as_str()) || opt.text == *val
+                });
+                if let Some(ix) = matched {
+                    if !selected.contains(&ix) {
+                        selected.push(ix);
+                    }
+                } else if !val.trim().is_empty() {
+                    custom_parts.push(val.trim().to_string());
+                }
+            }
+            ChoiceAnswer {
+                selected,
+                custom: custom_parts.join(", "),
+            }
+        })
+        .collect()
 }
 
 /// Format the user's selections on a [`ChoiceCardData`] into a clear, readable
@@ -1379,9 +1404,9 @@ Webhook 请求和回调的链路希望怎么走?
 开始前先确认一下需求：
 
 你需要启用哪些组件？（可多选）
-1. (推荐) 选择卡片
-2. 密钥输入框
-3. 横向滑动卡片
+- [1] (推荐) 选择卡片
+- [2] 密钥输入框
+- [3] 横向滑动卡片
 
 选完我立刻开始实现。";
         let card = extract_choice_card_from_text(text).expect("should parse");
@@ -1406,6 +1431,12 @@ Webhook 请求和回调的链路希望怎么走?
 3. 更新了文档";
         assert!(extract_choice_card_from_text(summary).is_none());
 
+        let plain_numbered_question = "\
+你需要启用哪些组件？
+1. (推荐) 选择卡片
+2. 密钥输入框";
+        assert!(extract_choice_card_from_text(plain_numbered_question).is_none());
+
         let fenced = "\
 示例格式如下：
 ```markdown
@@ -1420,6 +1451,51 @@ Webhook 请求和回调的链路希望怎么走?
 - [1](https://example.com/1)
 - [2](https://example.com/2)";
         assert!(extract_choice_card_from_text(links).is_none());
+
+        let followup_questions = "\
+你想把**这两件事**按什么顺序/方案推进?
+1. **自动归档**(前面那版方案): 默认是 **7 天** 还是 **默认关闭**?
+2. **缓存过期提示改造**: 直接**删掉大黄框,改成 T3 Code 风格的输入框 `Compact` 小芯片**(一期先做 `onReturn`, 或者顺带把后台 `beforeCacheExpires` 也做了)?";
+        assert!(extract_choice_card_from_text(followup_questions).is_none());
+
+        let clarification_questions = "\
+开始前我想确认两个问题：
+1. 数据库选 PostgreSQL 还是 SQLite？
+2. 是否需要支持多租户？";
+        assert!(extract_choice_card_from_text(clarification_questions).is_none());
+    }
+
+    #[test]
+    fn native_question_items_round_trip_answers() {
+        let items = vec![QuestionItem {
+            id: "db".into(),
+            header: Some("Database".into()),
+            prompt: "Which database?".into(),
+            options: vec![
+                agl::protocol::QuestionOption {
+                    label: "PostgreSQL (Recommended)".into(),
+                    description: Some("Best for production".into()),
+                    recommended: true,
+                },
+                agl::protocol::QuestionOption {
+                    label: "SQLite".into(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            multi_select: false,
+        }];
+        let card = choice_card_from_questions(&items);
+        assert_eq!(card.questions.len(), 1);
+        assert_eq!(card.questions[0].header.as_deref(), Some("Database"));
+        assert_eq!(card.questions[0].options[0].text, "PostgreSQL");
+        assert_eq!(card.questions[0].options[0].raw_label.as_deref(), Some("PostgreSQL (Recommended)"));
+        assert!(card.questions[0].options[0].recommended);
+
+        let picked = vec![ChoiceAnswer { selected: vec![0], custom: String::new() }];
+        let map = question_answers_to_map(&card, &picked).expect("map");
+        assert_eq!(map.get("db").unwrap(), &vec!["PostgreSQL (Recommended)".to_string()]);
+        assert_eq!(choice_answers_from_question_map(&card, &map), picked);
     }
 
     trait OutputHelper {

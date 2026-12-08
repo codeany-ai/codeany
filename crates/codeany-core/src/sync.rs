@@ -111,6 +111,7 @@ pub(crate) fn content_hash(items: &[ChatItem]) -> u64 {
             ChatItem::Error(_) => (4, crate::threads::item_weight(item)),
             ChatItem::Tool { .. } => (5, crate::threads::item_weight(item)),
             ChatItem::Approval { .. } => (6, crate::threads::item_weight(item)),
+            ChatItem::Question { .. } => (9, crate::threads::item_weight(item)),
             ChatItem::Plan(_) => (7, crate::threads::item_weight(item)),
             ChatItem::Handoff { .. } => (8, crate::threads::item_weight(item)),
         };

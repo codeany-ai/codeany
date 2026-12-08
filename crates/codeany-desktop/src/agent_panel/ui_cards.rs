@@ -943,7 +943,7 @@ impl AgentPanel {
                     .text_size(TEXT)
                     .line_height(relative(1.55))
                     .text_color(theme.foreground)
-                    .child(item.body.clone()),
+                    .child(crate::style::markdown(("carousel-body", tile_id), item.body.clone(), cx).selectable(true)),
             );
         }
         if let Some(ref url) = item.url
@@ -1065,7 +1065,7 @@ impl AgentPanel {
                             .text_size(TEXT)
                             .line_height(relative(1.55))
                             .text_color(theme.foreground)
-                            .child(reply.body.clone()),
+                            .child(crate::style::markdown(("carousel-reply", tile_id), reply.body.clone(), cx).selectable(true)),
                     ),
             );
         }

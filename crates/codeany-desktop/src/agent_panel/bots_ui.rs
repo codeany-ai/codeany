@@ -1419,7 +1419,10 @@ impl AgentPanel {
             }
             if let Some(slice) = member.items.get(range.clone()) {
                 for (offset, item) in slice.iter().enumerate() {
-                    if matches!(item, ChatItem::Approval { decision: None, .. }) {
+                    if matches!(
+                        item,
+                        ChatItem::Approval { decision: None, .. } | ChatItem::Question { resolved_by: None, .. }
+                    ) {
                         approvals.push(self.render_item(member.id, range.start + offset, item, false, cx));
                     }
                     for img in super::generated_tool_images(item) {
@@ -2889,7 +2892,7 @@ fn turn_bubbles(items: &[ChatItem]) -> Vec<String> {
                     chunk.push(text.as_str());
                 }
             }
-            ChatItem::Tool { .. } | ChatItem::Approval { .. } => {
+            ChatItem::Tool { .. } | ChatItem::Approval { .. } | ChatItem::Question { .. } => {
                 flush(&mut chunk, &mut bubbles);
             }
             _ => {}
@@ -3090,7 +3093,7 @@ fn render_markdown_bubble(
     let theme = cx.theme();
     let wide = needs_wide_bubble(segment);
     let md = super::bind_markdown_links(
-        crate::style::markdown(id, super::normalize_message_bold(segment).into_owned(), cx).selectable(true),
+        crate::style::markdown(id, segment.to_string(), cx).selectable(true),
         panel,
         machine,
         workspace.map(Path::to_path_buf),
@@ -3295,7 +3298,7 @@ fn markdown_preview_text(text: &str) -> String {
         {
             return hit.clone();
         }
-        let normalized = super::normalize_message_bold(slice);
+        let normalized = crate::style::normalize_markdown_bold(slice);
         let plain = match to_mdast(&normalized, &ParseOptions::gfm()) {
             Ok(root) => {
                 let mut out = String::with_capacity(normalized.len());
@@ -3616,7 +3619,7 @@ mod tests {
         );
         assert_eq!(
             markdown_preview_text("**这台 Mac 上，当前的慢。**主要来自后台任务。"),
-            "这台 Mac 上，当前的慢。主要来自后台任务。"
+            "这台 Mac 上，当前的慢。 主要来自后台任务。"
         );
         assert_eq!(
             markdown_preview_text("### 排查结论\n\n- 查看 [日志](https://example.com) 和 `Cargo.toml`\n- ~~旧方案~~ *新方案*"),

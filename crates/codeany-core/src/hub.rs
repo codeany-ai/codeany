@@ -177,6 +177,21 @@ fn estimate_items_bytes(items: &[crate::threads::ChatItem]) -> usize {
                         + options.iter().map(String::len).sum::<usize>()
                         + decision.as_ref().map_or(0, String::len)
                 }
+                ChatItem::Question { request_id, questions, answers, resolved_by } => {
+                    request_id.len()
+                        + questions
+                            .iter()
+                            .map(|q| {
+                                q.id.len()
+                                    + q.prompt.len()
+                                    + q.options.iter().map(|o| o.label.len()).sum::<usize>()
+                            })
+                            .sum::<usize>()
+                        + answers
+                            .as_ref()
+                            .map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.iter().map(String::len).sum::<usize>()).sum())
+                        + resolved_by.as_ref().map_or(0, String::len)
+                }
                 ChatItem::Plan(entries) => {
                     entries.iter().map(|e| e.content.len() + e.status.len() + 16).sum()
                 }
@@ -2426,6 +2441,17 @@ impl Engine {
             "threads.retry" => self.retry_pending_prompt(id, &text("turn_id")?, cx),
             "threads.stop" => self.stop(id, cx),
             "threads.answer" => self.answer(id, text("request_id")?, &text("decision")?, cx),
+            "threads.answer_question" => {
+                let answers = if params.get("answers").is_none_or(serde_json::Value::is_null) {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_value::<HashMap<String, Vec<String>>>(params["answers"].clone())
+                            .map_err(|e| format!("invalid answers: {e}"))?,
+                    )
+                };
+                self.answer_question(id, text("request_id")?, answers, cx);
+            }
             "threads.patch" => self.patch(id, &params, cx)?,
             other => return Err(format!("unknown method '{other}'")),
         }
@@ -2988,6 +3014,29 @@ impl Engine {
         }
         if let Some(session) = self.s().sessions.get(&id) {
             agl_bridge::backend(session.machine.as_deref()).approve(session.id.clone(), request_id, decision.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn answer_question(
+        &mut self,
+        id: u64,
+        request_id: String,
+        answers: Option<HashMap<String, Vec<String>>>,
+        cx: &mut Cx<Self>,
+    ) {
+        let owner = self.s().remote_owner(id);
+        if let Some(machine) = owner {
+            ask_owner(
+                machine,
+                "threads.answer_question",
+                serde_json::json!({ "id": id, "request_id": request_id, "answers": answers }),
+            );
+            return;
+        }
+        if let Some(session) = self.s().sessions.get(&id) {
+            agl_bridge::backend(session.machine.as_deref())
+                .answer_question(session.id.clone(), request_id, answers);
         }
         cx.notify();
     }
@@ -5404,6 +5453,7 @@ impl Engine {
                 | AgentEvent::Plan { .. }
                 | AgentEvent::Error { .. }
                 | AgentEvent::PermissionRequest { .. }
+                | AgentEvent::QuestionRequest { .. }
                 | AgentEvent::Retrying { .. }
                 | AgentEvent::Heartbeat { .. } => {
                     // Suppress any in-flight output after an interactive card paused the turn.

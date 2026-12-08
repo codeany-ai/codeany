@@ -320,10 +320,11 @@ fn link(server: String, credential: DeviceCredential, account: Option<String>, h
     save(&account)?;
     STATE.lock().unwrap().account = Some(account);
     peer::reset_tickets();
-    if host && peer::share().is_none() {
+    if host {
         peer::set_share(true);
     }
     start_host();
+    crate::ssh::auto_share_connected();
     Ok(())
 }
 
@@ -541,7 +542,7 @@ pub async fn revoke(device_id: String) -> Result<()> {
 
 /// Whether this machine lets its other devices run agents and read threads.
 pub fn hosting() -> bool {
-    peer::share().unwrap_or(false)
+    peer::share().unwrap_or(true)
 }
 
 /// Turn sharing this machine's agents on or off, and remember it.

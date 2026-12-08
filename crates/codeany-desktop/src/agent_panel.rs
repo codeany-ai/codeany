@@ -3093,7 +3093,14 @@ impl AgentPanel {
             .rposition(|item| matches!(item, ChatItem::TurnEnd { .. }) )
             .map_or(0, |ix| ix + 1);
         let recent = &thread.items[last_turn.min(thread.items.len())..];
-        if running && recent.iter().any(|item| matches!(item, ChatItem::Approval { decision: None, .. })) {
+        if running
+            && recent.iter().any(|item| {
+                matches!(
+                    item,
+                    ChatItem::Approval { decision: None, .. } | ChatItem::Question { resolved_by: None, .. }
+                )
+            })
+        {
             return ThreadStatus::NeedsYou;
         }
         if running {
@@ -4544,7 +4551,7 @@ impl AgentPanel {
                                         .overflow_hidden()
                                         .child(crate::style::markdown(
                                             ("rail-answer", row),
-                                            normalize_message_bold(&answer).into_owned(),
+                                            answer.clone(),
                                             cx,
                                         )),
                                 )
@@ -4874,7 +4881,7 @@ impl AgentPanel {
                             let md = bind_markdown_links(
                                 crate::style::markdown(
                                     ("uimd", ix * 64 + seg_ix),
-                                    normalize_message_bold(md_text).into_owned(),
+                                    md_text.clone(),
                                     cx,
                                 )
                                 .selectable(true),
@@ -4916,7 +4923,7 @@ impl AgentPanel {
                 let md = bind_markdown_links(
                     crate::style::markdown(
                         (id_prefix, ix),
-                        normalize_message_bold(md_text).into_owned(),
+                        md_text.to_string(),
                         cx,
                     )
                     .selectable(true),
@@ -6308,7 +6315,7 @@ impl AgentPanel {
                 let md = bind_markdown_links(
                     crate::style::markdown(
                         ("msg", ix),
-                        normalize_message_bold(&text).into_owned(),
+                        text.clone(),
                         cx,
                     )
                     .selectable(true),
@@ -6576,6 +6583,20 @@ impl AgentPanel {
                     .into_any_element()
             }
             ChatItem::TurnEnd { .. } => div().into_any_element(),
+            ChatItem::Question {
+                request_id,
+                questions,
+                answers,
+                resolved_by,
+            } => self.render_native_question_card(
+                thread_id,
+                ix,
+                request_id,
+                questions,
+                answers.as_ref(),
+                resolved_by.as_deref(),
+                cx,
+            ),
             ChatItem::Approval {
                 request_id,
                 title,
@@ -8345,7 +8366,7 @@ impl Turn {
             let stays = Some(pos) == final_message
                 || matches!(
                     items[ix],
-                    ChatItem::Error(_) | ChatItem::Plan(_) | ChatItem::Handoff { .. }
+                    ChatItem::Error(_) | ChatItem::Plan(_) | ChatItem::Handoff { .. } | ChatItem::Question { .. }
                 )
                 || matches!(items[ix], ChatItem::Approval { decision: None, .. })
                 || is_generated_image(&items[ix]);
@@ -9985,18 +10006,18 @@ mod group_tests {
 
     #[test]
     fn message_bold_before_chinese_prose() {
-        use super::normalize_message_bold;
+        use crate::style::normalize_markdown_bold;
 
         let source = "- **已暂停：**每天检查\n- **周一 09:00 可能有两个任务：**10 月 26 日创建";
         let expected = "- **已暂停：** 每天检查\n- **周一 09:00 可能有两个任务：** 10 月 26 日创建";
-        assert_eq!(normalize_message_bold(source), expected);
+        assert_eq!(normalize_markdown_bold(source), expected);
         for source in [
             "`**已暂停：**每天`",
             "```text\n**已暂停：**每天\n```",
             r"\**已暂停：**每天",
             "**已暂停：** 每天",
         ] {
-            assert_eq!(normalize_message_bold(source), source);
+            assert_eq!(normalize_markdown_bold(source), source);
         }
     }
 
@@ -10629,61 +10650,6 @@ fn first_paragraph(text: &str) -> Option<String> {
         Some((cut, _)) => format!("{}…", &paragraph[..cut]),
         None => paragraph.to_string(),
     })
-}
-
-/// Let the Markdown parser close bold after a colon when Chinese prose
-/// or a number immediately follows. Only repair literal markers.
-fn normalize_message_bold(text: &str) -> std::borrow::Cow<'_, str> {
-    use markdown::{ParseOptions, mdast::Node, to_mdast};
-    use std::sync::LazyLock;
-
-    static BOLD: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\*\*[^\s*\\][^*\\\r\n]*[:：]\*\*([\p{Han}0-9])").unwrap()
-    });
-
-    fn collect_insertions(node: &Node, text: &str, insertions: &mut Vec<usize>) {
-        if let Node::Text(node) = node {
-            let Some(position) = &node.position else {
-                return;
-            };
-            let start = position.start.offset;
-            let source = &text[start..position.end.offset];
-            for captures in BOLD.captures_iter(source) {
-                let opening = start + captures.get(0).unwrap().start();
-                let preceding = &text[..opening];
-                let backslashes = preceding.bytes().rev().take_while(|&byte| byte == b'\\').count();
-                if !preceding.ends_with('*') && backslashes % 2 == 0 {
-                    insertions.push(start + captures.get(1).unwrap().start());
-                }
-            }
-        } else if let Some(children) = node.children() {
-            for child in children {
-                collect_insertions(child, text, insertions);
-            }
-        }
-    }
-
-    if !BOLD.is_match(text) {
-        return text.into();
-    }
-    let Ok(root) = to_mdast(text, &ParseOptions::gfm()) else {
-        return text.into();
-    };
-    let mut insertions = Vec::new();
-    collect_insertions(&root, text, &mut insertions);
-    if insertions.is_empty() {
-        return text.into();
-    }
-
-    let mut normalized = String::with_capacity(text.len() + insertions.len());
-    let mut start = 0;
-    for end in insertions {
-        normalized.push_str(&text[start..end]);
-        normalized.push(' ');
-        start = end;
-    }
-    normalized.push_str(&text[start..]);
-    normalized.into()
 }
 
 /// In place of a thread's time while a background task of its agent runs

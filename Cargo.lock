@@ -150,8 +150,8 @@ dependencies = [
 
 [[package]]
 name = "agl"
-version = "0.3.28"
-source = "git+https://github.com/thinkany-ai/agl?tag=v0.3.28#9f89bc1993e2ba1d384773c9e548bf4d2eda393a"
+version = "0.3.30"
+source = "git+https://github.com/thinkany-ai/agl?tag=v0.3.30#1903f7583119a358d06556e00d30325c16e93588"
 dependencies = [
  "anyhow",
  "axum",

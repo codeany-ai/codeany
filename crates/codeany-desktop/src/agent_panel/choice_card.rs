@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 
 use codeany_core::turn_cards::{
-    ChoiceAnswer, ChoiceCardData, ChoiceQuestion, format_choice_answer, match_answered_choices,
+    ChoiceAnswer, ChoiceCardData, ChoiceQuestion, choice_answers_from_question_map,
+    choice_card_from_questions, format_choice_answer, match_answered_choices,
+    question_answers_to_map,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -70,11 +72,13 @@ impl AgentPanel {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toggle_choice_option(
         &mut self,
         thread_id: u64,
         item_ix: usize,
         card: &ChoiceCardData,
+        native_request_id: Option<&str>,
         q_ix: usize,
         opt_ix: usize,
         cx: &mut Context<Self>,
@@ -106,17 +110,19 @@ impl AgentPanel {
         }
 
         if instant_submit {
-            self.submit_choice_card(thread_id, item_ix, card, cx);
+            self.submit_choice_card(thread_id, item_ix, card, native_request_id, cx);
         } else {
             self.bump_choice_card_rev(cx);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toggle_choice_custom(
         &mut self,
         thread_id: u64,
         item_ix: usize,
         card: ChoiceCardData,
+        native_request_id: Option<String>,
         q_ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -150,6 +156,7 @@ impl AgentPanel {
                         InputState::new(window, cx).placeholder(t("Type your answer…"))
                     });
                     let card_for_enter = card.clone();
+                    let req_for_enter = native_request_id.clone();
                     let mut had_text = false;
                     let sub = cx.subscribe(&input, move |this: &mut Self, input, event: &InputEvent, cx| {
                         match event {
@@ -161,7 +168,13 @@ impl AgentPanel {
                                 }
                             }
                             InputEvent::PressEnter { .. } => {
-                                this.submit_choice_card(thread_id, item_ix, &card_for_enter, cx);
+                                this.submit_choice_card(
+                                    thread_id,
+                                    item_ix,
+                                    &card_for_enter,
+                                    req_for_enter.as_deref(),
+                                    cx,
+                                );
                             }
                             _ => {}
                         }
@@ -213,6 +226,7 @@ impl AgentPanel {
         thread_id: u64,
         item_ix: usize,
         card: &ChoiceCardData,
+        native_request_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let key = (thread_id, item_ix);
@@ -220,6 +234,19 @@ impl AgentPanel {
             Some(draft) if draft.submitted.is_none() => draft.answers_for(card, cx),
             _ => return,
         };
+        if let Some(request_id) = native_request_id {
+            let Some(map) = question_answers_to_map(card, &answers) else {
+                return;
+            };
+            if let Some(draft) = self.choice_card_drafts.get_mut(&key) {
+                draft.submitted = Some(answers);
+            }
+            self.choice_card_rev = self.choice_card_rev.wrapping_add(1);
+            let req_id = request_id.to_string();
+            self.hub.update(cx, |hub, cx| hub.answer_question(thread_id, req_id, Some(map), cx));
+            cx.notify();
+            return;
+        }
         let Some(reply) = format_choice_answer(card, &answers) else {
             return;
         };
@@ -228,6 +255,34 @@ impl AgentPanel {
         }
         self.choice_card_rev = self.choice_card_rev.wrapping_add(1);
         self.resume_thread_after_card(thread_id, reply, cx);
+    }
+
+    /// Render a native protocol question card (`ChatItem::Question`, e.g. Claude
+    /// `AskUserQuestion` or Codex `item/tool/requestUserInput`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_native_question_card(
+        &self,
+        thread_id: u64,
+        item_ix: usize,
+        request_id: &str,
+        questions: &[agl::protocol::QuestionItem],
+        resolved_answers: Option<&HashMap<String, Vec<String>>>,
+        resolved_by: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card = choice_card_from_questions(questions);
+        let answered = resolved_answers.map(|m| choice_answers_from_question_map(&card, m));
+        let can_interact = resolved_by.is_none();
+        self.render_choice_card_inner(
+            thread_id,
+            item_ix,
+            &card,
+            Some(request_id),
+            can_interact,
+            answered,
+            resolved_by,
+            cx,
+        )
     }
 
     /// Render an inline interactive multiple-choice card for an assistant turn.
@@ -240,15 +295,31 @@ impl AgentPanel {
         next_user_text: Option<&str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let answered = next_user_text.and_then(|text| match_answered_choices(card, text));
+        self.render_choice_card_inner(thread_id, item_ix, card, None, can_interact, answered, None, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_choice_card_inner(
+        &self,
+        thread_id: u64,
+        item_ix: usize,
+        card: &ChoiceCardData,
+        native_request_id: Option<&str>,
+        can_interact: bool,
+        resolved_answers: Option<Vec<ChoiceAnswer>>,
+        resolved_by: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = (thread_id, item_ix);
         let draft = self.choice_card_drafts.get(&key);
 
         // Resolve answered state from either the local draft submission or the
-        // following user turn in the persisted transcript.
+        // persisted resolution / following user turn.
         let answered = draft
             .and_then(|d| d.submitted.clone())
-            .or_else(|| next_user_text.and_then(|text| match_answered_choices(card, text)));
+            .or(resolved_answers);
         let interactive = can_interact && answered.is_none();
 
         let current_answers: Vec<ChoiceAnswer> = if let Some(ref ans) = answered {
@@ -297,6 +368,7 @@ impl AgentPanel {
                 thread_id,
                 item_ix,
                 card,
+                native_request_id,
                 q_ix,
                 total_questions,
                 question,
@@ -315,6 +387,7 @@ impl AgentPanel {
             if show_submit_bar {
                 let card_rec = card.clone();
                 let card_submit = card.clone();
+                let req_submit = native_request_id.map(str::to_string);
                 body = body.child(
                     div()
                         .pt(layout::SPACE_2)
@@ -372,6 +445,7 @@ impl AgentPanel {
                                                 thread_id,
                                                 item_ix,
                                                 &card_submit,
+                                                req_submit.as_deref(),
                                                 cx,
                                             );
                                         })),
@@ -386,7 +460,12 @@ impl AgentPanel {
                         .child(t("Click an option to reply")),
                 );
             }
-        } else if answered.is_some() {
+        } else if answered.is_some() || resolved_by.is_some() {
+            let status_label = match resolved_by {
+                Some("timeout") => t("Timed out"),
+                Some("cancelled") => t("Cancelled"),
+                _ => t("Answered"),
+            };
             body = body.child(
                 div()
                     .pt(layout::SPACE_1)
@@ -400,7 +479,7 @@ impl AgentPanel {
                             .size(px(13.))
                             .text_color(theme.primary),
                     )
-                    .child(t("Answered")),
+                    .child(status_label),
             );
         }
 
@@ -413,6 +492,7 @@ impl AgentPanel {
         thread_id: u64,
         item_ix: usize,
         card: &ChoiceCardData,
+        native_request_id: Option<&str>,
         q_ix: usize,
         total_questions: usize,
         question: &ChoiceQuestion,
@@ -425,7 +505,7 @@ impl AgentPanel {
     ) -> AnyElement {
         let mut section = div().w_full().min_w_0().flex().flex_col().gap(layout::SPACE_2);
 
-        if !question.prompt.is_empty() || total_questions > 1 {
+        if !question.prompt.is_empty() || question.header.is_some() || total_questions > 1 {
             let mut header = div()
                 .w_full()
                 .min_w_0()
@@ -447,6 +527,23 @@ impl AgentPanel {
                         .child(format!("{}/{}", q_ix + 1, total_questions)),
                 );
             }
+            if let Some(ref chip) = question.header
+                && !chip.is_empty()
+            {
+                header = header.child(
+                    div()
+                        .flex_none()
+                        .mt(px(2.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_md()
+                        .bg(theme.primary.opacity(0.10))
+                        .text_size(SMALL)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary)
+                        .child(chip.clone()),
+                );
+            }
             if !question.prompt.is_empty() {
                 header = header.child(
                     div()
@@ -456,7 +553,11 @@ impl AgentPanel {
                         .font_weight(FontWeight::MEDIUM)
                         .line_height(relative(1.5))
                         .text_color(theme.foreground)
-                        .child(question.prompt.clone()),
+                        .child(crate::style::markdown(
+                            ("choice-prompt", item_ix * 64 + q_ix),
+                            question.prompt.clone(),
+                            cx,
+                        )),
                 );
             }
             if question.multi_select {
@@ -481,6 +582,7 @@ impl AgentPanel {
             let is_selected = answer.is_some_and(|a| a.selected.contains(&opt_ix));
             let row_id = item_ix * 1024 + q_ix * 32 + opt_ix;
             let card_click = card.clone();
+            let req_click = native_request_id.map(str::to_string);
 
             let indicator = if question.multi_select {
                 div()
@@ -561,6 +663,7 @@ impl AgentPanel {
                                 thread_id,
                                 item_ix,
                                 &card_click,
+                                req_click.as_deref(),
                                 q_ix,
                                 opt_ix,
                                 cx,
@@ -596,8 +699,27 @@ impl AgentPanel {
                                 .text_size(TEXT)
                                 .line_height(relative(1.5))
                                 .text_color(theme.foreground)
-                                .child(opt.text.clone()),
+                                .child(crate::style::markdown(
+                                    ("choice-opt-md", row_id),
+                                    opt.text.clone(),
+                                    cx,
+                                )),
                         )
+                        .when_some(opt.description.clone(), |col, desc| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(SMALL)
+                                    .line_height(relative(1.45))
+                                    .text_color(theme.muted_foreground)
+                                    .child(crate::style::markdown(
+                                        ("choice-opt-desc", row_id),
+                                        desc,
+                                        cx,
+                                    )),
+                            )
+                        })
                         .when(opt.recommended, |col| {
                             col.child(
                                 div().flex().child(
@@ -622,6 +744,7 @@ impl AgentPanel {
         if interactive {
             let custom_id = item_ix * 1024 + q_ix * 32 + 30;
             let card_custom = card.clone();
+            let req_custom = native_request_id.map(str::to_string);
             let other_row = div()
                 .id(("choice-other", custom_id))
                 .w_full()
@@ -653,6 +776,7 @@ impl AgentPanel {
                         thread_id,
                         item_ix,
                         card_custom.clone(),
+                        req_custom.clone(),
                         q_ix,
                         window,
                         cx,

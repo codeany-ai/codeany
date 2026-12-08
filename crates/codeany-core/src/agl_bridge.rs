@@ -2415,6 +2415,18 @@ impl Backend {
         );
     }
 
+    pub fn answer_question(
+        &self,
+        session_id: String,
+        request_id: String,
+        answers: Option<HashMap<String, Vec<String>>>,
+    ) {
+        self.send(
+            "session.answer",
+            json!({ "session_id": session_id, "request_id": request_id, "answers": answers }),
+        );
+    }
+
     /// Change access, model or effort; agl keeps the conversation.
     pub fn configure(&self, session_id: &str, access: Option<String>, model: Option<String>, effort: Option<String>) {
         let mut params = json!({ "session_id": session_id });

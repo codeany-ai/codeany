@@ -49,6 +49,8 @@ pub struct ChoiceUiCard {
 pub struct ChoiceUiQuestion {
     #[serde(alias = "question")]
     pub prompt: String,
+    #[serde(default)]
+    pub header: Option<String>,
     pub options: Vec<ChoiceUiOption>,
     #[serde(default, alias = "is_multi_select")]
     pub multi_select: bool,
@@ -64,6 +66,8 @@ pub enum ChoiceUiOption {
         #[serde(alias = "label")]
         text: String,
         #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
         recommended: bool,
     },
 }
@@ -75,11 +79,12 @@ impl ChoiceUiCard {
             let mut options = Vec::with_capacity(q.options.len());
             for (idx, opt) in q.options.iter().enumerate() {
                 let default_key = (idx + 1).to_string();
-                let (key, raw_text, mut recommended) = match opt {
-                    ChoiceUiOption::Text(s) => (default_key, s.trim().to_string(), false),
+                let (key, raw_text, description, mut recommended) = match opt {
+                    ChoiceUiOption::Text(s) => (default_key, s.trim().to_string(), None, false),
                     ChoiceUiOption::Detailed {
                         key,
                         text,
+                        description,
                         recommended,
                     } => (
                         if key.trim().is_empty() {
@@ -88,6 +93,11 @@ impl ChoiceUiCard {
                             key.trim().to_string()
                         },
                         text.trim().to_string(),
+                        description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
                         *recommended,
                     ),
                 };
@@ -99,11 +109,20 @@ impl ChoiceUiCard {
                 options.push(ChoiceOption {
                     key,
                     text,
+                    raw_label: None,
+                    description,
                     recommended,
                 });
             }
             if options.len() >= 2 {
                 questions.push(ChoiceQuestion {
+                    id: None,
+                    header: q
+                        .header
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
                     prompt: q.prompt.trim().to_string(),
                     options,
                     multi_select: q.multi_select,

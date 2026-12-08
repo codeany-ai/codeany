@@ -458,9 +458,258 @@ fn render_code_block_card(
         .into_any_element()
 }
 
+/// Repair CommonMark `**bold**` runs that fail flanking rules when CJK/word
+/// characters directly touch punctuation at bold boundaries (e.g.
+/// `这是**（推荐）**方案`, `**已暂停：**每天`, `` 调用**`Compact`**小芯片 ``).
+///
+/// Code blocks, inline code, raw HTML, and link/image URLs are left untouched.
+pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
+    use markdown::{ParseOptions, mdast::Node, to_mdast};
+    use std::sync::LazyLock;
+
+    if !text.contains("**") {
+        return text.into();
+    }
+
+    static UNICODE_PUNCT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^[\p{P}\p{S}]$").unwrap());
+
+    fn is_markdown_punctuation(c: char) -> bool {
+        if c.is_ascii() {
+            c.is_ascii_punctuation()
+        } else {
+            let mut buf = [0u8; 4];
+            UNICODE_PUNCT.is_match(c.encode_utf8(&mut buf))
+        }
+    }
+
+    fn is_word_char(c: char) -> bool {
+        !c.is_whitespace() && !is_markdown_punctuation(c)
+    }
+
+    fn collect_protected(node: &Node, text: &str, out: &mut Vec<(usize, usize)>) {
+        match node {
+            Node::InlineCode(n) => {
+                if let Some(pos) = &n.position {
+                    out.push((pos.start.offset, pos.end.offset));
+                }
+            }
+            Node::Html(n) => {
+                if let Some(pos) = &n.position {
+                    out.push((pos.start.offset, pos.end.offset));
+                }
+            }
+            Node::Image(n) => {
+                if let Some(pos) = &n.position {
+                    out.push((pos.start.offset, pos.end.offset));
+                }
+            }
+            Node::ImageReference(n) => {
+                if let Some(pos) = &n.position {
+                    out.push((pos.start.offset, pos.end.offset));
+                }
+            }
+            Node::Link(n) => {
+                if let Some(pos) = &n.position {
+                    let slice = text.get(pos.start.offset..pos.end.offset).unwrap_or("");
+                    if !slice.starts_with('[') {
+                        // Autolink (`<url>` or GFM bare URL): protect the entire URL.
+                        out.push((pos.start.offset, pos.end.offset));
+                        return;
+                    }
+                    for child in &n.children {
+                        collect_protected(child, text, out);
+                    }
+                    let tail_start = n
+                        .children
+                        .last()
+                        .and_then(|c| c.position())
+                        .map(|p| p.end.offset)
+                        .unwrap_or(pos.start.offset);
+                    if tail_start < pos.end.offset {
+                        out.push((tail_start, pos.end.offset));
+                    }
+                }
+            }
+            Node::LinkReference(n) => {
+                if let Some(pos) = &n.position {
+                    for child in &n.children {
+                        collect_protected(child, text, out);
+                    }
+                    let tail_start = n
+                        .children
+                        .last()
+                        .and_then(|c| c.position())
+                        .map(|p| p.end.offset)
+                        .unwrap_or(pos.start.offset);
+                    if tail_start < pos.end.offset {
+                        out.push((tail_start, pos.end.offset));
+                    }
+                }
+            }
+            _ => {
+                if let Some(children) = node.children() {
+                    for child in children {
+                        collect_protected(child, text, out);
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct StarRun {
+        start: usize,
+        end: usize,
+        can_open: bool,
+        can_close: bool,
+        needs_space_before_open: bool,
+        needs_space_after_close: bool,
+    }
+
+    fn scan_block(text: &str, block_start: usize, block_end: usize, protected: &[(usize, usize)], insertions: &mut Vec<usize>) {
+        let bytes = text.as_bytes();
+        let mut i = block_start;
+        let mut prot_ix = 0;
+        let mut open: Option<StarRun> = None;
+
+        while i < block_end {
+            while prot_ix < protected.len() && protected[prot_ix].1 <= i {
+                prot_ix += 1;
+            }
+            if let Some(&(p_start, p_end)) = protected.get(prot_ix)
+                && i >= p_start
+                && i < p_end
+            {
+                i = p_end;
+                continue;
+            }
+            if bytes[i] != b'*' {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            let limit = protected
+                .get(prot_ix)
+                .map_or(block_end, |&(p_start, _)| p_start.min(block_end));
+            while i < limit && bytes[i] == b'*' {
+                i += 1;
+            }
+            let run_end = i;
+            if run_end - run_start != 2 {
+                continue;
+            }
+            let backslashes = bytes[block_start..run_start]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if backslashes % 2 == 1 {
+                continue;
+            }
+
+            let prev_char = text[block_start..run_start].chars().next_back();
+            let next_char = text[run_end..block_end].chars().next();
+            let run = StarRun {
+                start: run_start,
+                end: run_end,
+                can_open: next_char.is_some_and(|c| !c.is_whitespace()),
+                can_close: prev_char.is_some_and(|c| !c.is_whitespace()),
+                needs_space_before_open: prev_char.is_some_and(is_word_char)
+                    && next_char.is_some_and(is_markdown_punctuation),
+                needs_space_after_close: prev_char.is_some_and(is_markdown_punctuation)
+                    && next_char.is_some_and(is_word_char),
+            };
+
+            if let Some(opener) = open {
+                if run.can_close {
+                    if opener.needs_space_before_open {
+                        insertions.push(opener.start);
+                    }
+                    if run.needs_space_after_close {
+                        insertions.push(run.end);
+                    }
+                    open = None;
+                } else if run.can_open {
+                    open = Some(run);
+                }
+            } else if run.can_open {
+                open = Some(run);
+            }
+        }
+    }
+
+    fn walk(node: &Node, text: &str, insertions: &mut Vec<usize>) {
+        match node {
+            Node::Paragraph(_) | Node::Heading(_) | Node::TableCell(_) => {
+                let Some(pos) = node.position() else {
+                    return;
+                };
+                let start = pos.start.offset.min(text.len());
+                let end = pos.end.offset.min(text.len());
+                if start >= end || !text[start..end].contains("**") {
+                    return;
+                }
+                let mut protected = Vec::new();
+                if let Some(children) = node.children() {
+                    for child in children {
+                        collect_protected(child, text, &mut protected);
+                    }
+                }
+                protected.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(protected.len());
+                for (s, e) in protected {
+                    if let Some(last) = merged.last_mut()
+                        && s <= last.1
+                    {
+                        last.1 = last.1.max(e);
+                    } else {
+                        merged.push((s, e));
+                    }
+                }
+                scan_block(text, start, end, &merged, insertions);
+            }
+            Node::Code(_) | Node::Html(_) | Node::Definition(_) => {}
+            _ => {
+                if let Some(children) = node.children() {
+                    for child in children {
+                        walk(child, text, insertions);
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok(root) = to_mdast(text, &ParseOptions::gfm()) else {
+        return text.into();
+    };
+    let mut insertions = Vec::new();
+    walk(&root, text, &mut insertions);
+    if insertions.is_empty() {
+        return text.into();
+    }
+    insertions.sort_unstable();
+    insertions.dedup();
+
+    let mut normalized = String::with_capacity(text.len() + insertions.len());
+    let mut start = 0;
+    for end in insertions {
+        normalized.push_str(&text[start..end]);
+        normalized.push(' ');
+        start = end;
+    }
+    normalized.push_str(&text[start..]);
+    normalized.into()
+}
+
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> TextView {
     let id: ElementId = id.into();
     let owner_hash = element_id_hash(&id);
+    let text: SharedString = text.into();
+    let text: SharedString = match normalize_markdown_bold(text.as_ref()) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(normalized) => SharedString::from(normalized),
+    };
     let font_size = cx.theme().font_size;
     let text_style = StyleRefinement::default().text_size(size::TEXT);
     TextView::markdown(id, text)
@@ -986,11 +1235,78 @@ fn apply_palette(p: &Palette, window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod code_block_tests {
-    use super::fenced_markdown;
+    use super::{fenced_markdown, normalize_markdown_bold};
 
     #[test]
     fn fences_grow_past_backticks_inside_code() {
         assert_eq!(fenced_markdown(Some("rust"), "let x = 1;"), "```rust\nlet x = 1;\n```");
         assert_eq!(fenced_markdown(None, "echo ```hi```"), "````\necho ```hi```\n````");
+    }
+
+    #[test]
+    fn normalizes_cjk_bold_with_adjacent_punctuation_without_breaking_code() {
+        use markdown::{ParseOptions, mdast::Node, to_mdast};
+
+        fn collect_text_nodes(node: &Node, out: &mut Vec<String>) {
+            match node {
+                Node::Text(t) => out.push(t.value.clone()),
+                Node::Code(_) | Node::InlineCode(_) => {}
+                _ => {
+                    if let Some(children) = node.children() {
+                        for child in children {
+                            collect_text_nodes(child, out);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn count_strong(node: &Node) -> usize {
+            let self_count = usize::from(matches!(node, Node::Strong(_)));
+            self_count
+                + node
+                    .children()
+                    .map(|kids| kids.iter().map(count_strong).sum())
+                    .unwrap_or(0)
+        }
+
+        for (source, expected_strongs) in [
+            ("- **已暂停：**每天检查\n- **周一 09:00 可能有两个任务：**10 月 26 日创建", 2),
+            ("这是**（推荐）**方案", 1),
+            ("我看了**《设计文档》**里的**“自动归档”**和**99%**指标", 3),
+            ("这是**（方案A）**和**（方案B）**区别", 2),
+            ("调用**`Compact`**小芯片", 1),
+            ("在**~/.codeany**目录下", 1),
+            ("确认**自动归档（7天）**生效", 1),
+            ("点击[**（这里）**查看](https://example.com/**raw**)", 1),
+            ("**自动归档**(前面那版方案): 默认是 **7 天** 还是 **默认关闭**?", 3),
+        ] {
+            let normalized = normalize_markdown_bold(source);
+            let root = to_mdast(&normalized, &ParseOptions::gfm()).expect("valid markdown");
+            let mut texts = Vec::new();
+            collect_text_nodes(&root, &mut texts);
+            assert!(
+                texts.iter().all(|t| !t.contains("**")),
+                "leftover literal ** in {source:?} -> {normalized:?}: {texts:?}"
+            );
+            assert_eq!(
+                count_strong(&root),
+                expected_strongs,
+                "strong count mismatch for {source:?} -> {normalized:?}"
+            );
+        }
+
+        // Code, escaped markers, link URLs, and already-valid bold stay untouched.
+        for untouched in [
+            "`**已暂停：**每天`",
+            "```text\n**已暂停：**每天\n```",
+            r"\**已暂停：**每天",
+            "**已暂停：** 每天",
+            "**自动归档**(前面那版方案)",
+            "https://example.com/**foo**bar",
+            "a ** b ** c",
+        ] {
+            assert_eq!(normalize_markdown_bold(untouched), untouched);
+        }
     }
 }
