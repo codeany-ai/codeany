@@ -91,6 +91,9 @@ pub struct SurfaceHost {
     /// Active popup/context menu token used to temporarily hide native webviews.
     menu_id: usize,
     menu_open: bool,
+    /// Whether an external GPUI overlay (e.g. model picker, overview popover)
+    /// is open and could overlap a native webview in this panel.
+    overlay_covered: bool,
 }
 
 impl EventEmitter<SurfaceHostEvent> for SurfaceHost {}
@@ -114,6 +117,7 @@ impl SurfaceHost {
             chrome: Chrome::default(),
             menu_id: 0,
             menu_open: false,
+            overlay_covered: false,
         }
     }
 
@@ -215,6 +219,7 @@ impl SurfaceHost {
             let next = self.open.iter().position(|o| self.extension_allowed(o.extension.manifest().id));
             self.active = next;
             if let Some(next_ix) = next.filter(|_| self.visible && !self.launcher) {
+                self.open[next_ix].surface.set_occluded(self.is_occluded(), window, cx);
                 self.open[next_ix].surface.set_active(true, window, cx);
             }
         }
@@ -489,6 +494,7 @@ impl SurfaceHost {
         }
         let launcher = self.showing_launcher();
         if let Some(open) = self.active.and_then(|ix| self.open.get(ix)) {
+            open.surface.set_occluded(self.is_occluded(), window, cx);
             open.surface.set_active(visible && !launcher, window, cx);
         }
         if visible && launcher {
@@ -514,6 +520,7 @@ impl SurfaceHost {
         }
         self.active = Some(ix);
         if let Some(open) = self.open.get(ix) {
+            open.surface.set_occluded(self.is_occluded(), window, cx);
             open.surface.set_active(true, window, cx);
         }
         cx.notify();
@@ -526,26 +533,35 @@ impl SurfaceHost {
         }
     }
 
-    fn sync_active_webview(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active.and_then(|ix| self.open.get(ix))
-            && matches!(tab.extension.manifest().id, "browser" | "preview")
-        {
-            tab.surface
-                .set_active(self.visible && !self.showing_launcher() && !self.menu_open, window, cx);
+    fn is_occluded(&self) -> bool {
+        self.menu_open || self.overlay_covered
+    }
+
+    fn sync_occluded(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let occluded = self.is_occluded();
+        for open in &self.open {
+            open.surface.set_occluded(occluded, window, cx);
+        }
+    }
+
+    pub fn set_overlay_covered(&mut self, covered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_covered != covered {
+            self.overlay_covered = covered;
+            self.sync_occluded(window, cx);
         }
     }
 
     fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
         self.menu_id = self.menu_id.wrapping_add(1);
         self.menu_open = true;
-        self.sync_active_webview(window, cx);
+        self.sync_occluded(window, cx);
         self.menu_id
     }
 
     fn close_menu(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_id == id {
             self.menu_open = false;
-            self.sync_active_webview(window, cx);
+            self.sync_occluded(window, cx);
         }
     }
 

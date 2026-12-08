@@ -206,6 +206,9 @@ pub struct Workspace {
     overview_access_picker: bool,
     overview_git: Option<((Option<String>, PathBuf), Option<RepoSnapshot>)>,
     overview_poll: Option<Task<()>>,
+    /// Active chat-tab context menu token used to temporarily hide native webviews.
+    chat_tab_menu_id: usize,
+    chat_tab_menu_open: bool,
     show_sidebar: bool,
     sidebar_width: Pixels,
     surfaces_width: Pixels,
@@ -424,6 +427,7 @@ impl Workspace {
                 this.sync_agent_surface_location(window, cx);
                 this.sync_terminal_workspace_context(cx);
                 this.sync_chrome(cx);
+                this.sync_surface_overlay(window, cx);
                 cx.notify();
             }));
         }
@@ -458,6 +462,8 @@ impl Workspace {
             overview_access_picker: false,
             overview_git: None,
             overview_poll: None,
+            chat_tab_menu_id: 0,
+            chat_tab_menu_open: false,
             show_sidebar: true,
             sidebar_width: SIDEBAR_DEFAULT,
             surfaces_width: SURFACES_DEFAULT,
@@ -2716,7 +2722,19 @@ impl Workspace {
                     .context_menu({
                         let workspace = cx.entity().downgrade();
                         let editable = tab_editable;
-                        move |menu, _, _| {
+                        move |menu, window, cx| {
+                            let menu_id = workspace
+                                .update(cx, |this, cx| this.open_chat_tab_menu(window, cx))
+                                .ok();
+                            if let Some(menu_id) = menu_id {
+                                let menu_entity = cx.entity();
+                                let workspace_dismiss = workspace.clone();
+                                cx.subscribe_in(&menu_entity, window, move |_, _, _: &DismissEvent, window, cx| {
+                                    let _ = workspace_dismiss
+                                        .update(cx, |this, cx| this.close_chat_tab_menu(menu_id, window, cx));
+                                })
+                                .detach();
+                            }
                             let (rename, close, others, right, reopen) =
                                 (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
                             let edit_tab = edit_tab.clone();
@@ -2769,6 +2787,29 @@ impl Workspace {
             )
             // The strip past the tabs drags the window.
             .child(Self::drag_region("chat-tabs-drag"))
+    }
+
+    fn open_chat_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.chat_tab_menu_id = self.chat_tab_menu_id.wrapping_add(1);
+        self.chat_tab_menu_open = true;
+        self.sync_surface_overlay(window, cx);
+        self.chat_tab_menu_id
+    }
+
+    fn close_chat_tab_menu(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_tab_menu_id == id {
+            self.chat_tab_menu_open = false;
+            self.sync_surface_overlay(window, cx);
+        }
+    }
+
+    fn sync_surface_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let expanded = self.surfaces.read(cx).is_expanded();
+        let agent_visible = !expanded && !self.is_terminal_mode(cx) && self.mode == Mode::Agent;
+        let covered = (!expanded && (self.overview_open || self.chat_tab_menu_open))
+            || (agent_visible && self.agent_panel.read(cx).has_webview_overlay(cx));
+        self.surfaces
+            .update(cx, |surfaces, cx| surfaces.set_overlay_covered(covered, window, cx));
     }
 
     fn set_overview_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -3843,6 +3884,7 @@ impl Render for Workspace {
         let choice = self.agent_panel.read(cx).theme_choice();
         crate::style::use_theme(&choice, window, cx);
         let theme = cx.theme().clone();
+        self.sync_surface_overlay(window, cx);
 
         let reserve_window_buttons = !cfg!(target_os = "macos") || !window.is_fullscreen();
         let terminal_mode = self.is_terminal_mode(cx);

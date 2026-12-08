@@ -190,6 +190,7 @@ pub struct BrowserSurface {
     open_local_error: Option<SharedString>,
     _open_local_error_task: Option<Task<()>>,
     active: bool,
+    occluded: bool,
     dev_ports: Vec<u16>,
     _subscriptions: Vec<Subscription>,
 }
@@ -232,6 +233,7 @@ impl BrowserSurface {
             open_local_error: None,
             _open_local_error_task: None,
             active: true,
+            occluded: false,
             dev_ports: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -500,15 +502,26 @@ impl BrowserSurface {
         }
     }
 
-    fn open_in_webview(&mut self, local_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn update_webview_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(webview) = &self.webview {
-            let show = self.active && !window.has_active_dialog(cx);
+            let using_webview = self.machine.is_none() || self.tunnel_route.is_some();
+            // The native view draws above everything; keep it out of dialogs and popovers.
+            let covered = self.occluded || window.has_active_dialog(cx);
+            let show = self.active && !covered && using_webview;
             webview.update(cx, |webview, _| {
-                webview.load_url(local_url);
-                if show && !webview.visible() {
-                    webview.show();
+                if show != webview.visible() {
+                    if show { webview.show() } else { webview.hide() }
                 }
             });
+        }
+    }
+
+    fn open_in_webview(&mut self, local_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(webview) = &self.webview {
+            webview.update(cx, |webview, _| {
+                webview.load_url(local_url);
+            });
+            self.update_webview_visibility(window, cx);
             self.error = None;
             cx.notify();
             return;
@@ -523,6 +536,7 @@ impl BrowserSurface {
         match WebView::build(builder, window, cx) {
             Ok(webview) => {
                 self.webview = Some(cx.new(|_| webview));
+                self.update_webview_visibility(window, cx);
                 self.error = None;
                 self._url_updates = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(url) = rx.next().await {
@@ -1101,12 +1115,14 @@ impl SurfaceView for BrowserSurface {
         cx.notify();
     }
 
-    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
-        if let Some(webview) = &self.webview {
-            let show = active && (self.machine.is_none() || self.tunnel_route.is_some());
-            webview.update(cx, |webview, _| if show { webview.show() } else { webview.hide() });
-        }
+        self.update_webview_visibility(window, cx);
+    }
+
+    fn set_occluded(&mut self, occluded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.occluded = occluded;
+        self.update_webview_visibility(window, cx);
     }
 
     fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1119,16 +1135,7 @@ impl Render for BrowserSurface {
         let theme = cx.theme().clone();
         let is_remote = self.machine.is_some();
         let using_webview = !is_remote || self.tunnel_route.is_some();
-        // The native view draws above everything; keep it out of a dialog's way.
-        let covered = window.has_active_dialog(cx);
-        if let Some(webview) = &self.webview {
-            let show = self.active && !covered && using_webview;
-            webview.update(cx, |webview, _| {
-                if show != webview.visible() {
-                    if show { webview.show() } else { webview.hide() }
-                }
-            });
-        }
+        self.update_webview_visibility(window, cx);
         let placeholder = t("Search or enter a URL");
         if self.placeholder != placeholder {
             self.placeholder = placeholder;

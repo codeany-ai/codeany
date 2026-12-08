@@ -117,6 +117,10 @@ pub trait SurfaceView: Render {
     /// as the browser hide themselves, since they draw above the app.
     fn set_active(&mut self, _active: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Covered by a GPUI popover, menu, or overlay in the window. Native views
+    /// hide themselves while occluded since OS subviews draw above GPUI layers.
+    fn set_occluded(&mut self, _occluded: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// Something on disk may have changed, e.g. after an agent's turn.
     fn refresh(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
@@ -149,6 +153,7 @@ pub trait Surface {
     fn view(&self) -> AnyView;
     fn set_context(&self, ctx: &SurfaceContext, window: &mut Window, cx: &mut App);
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
+    fn set_occluded(&self, occluded: bool, window: &mut Window, cx: &mut App);
     fn refresh(&self, window: &mut Window, cx: &mut App);
     fn open_url(&self, url: &str, window: &mut Window, cx: &mut App);
     fn open_directory(&self, machine: Option<String>, dir: &std::path::Path, window: &mut Window, cx: &mut App);
@@ -167,6 +172,10 @@ impl<V: SurfaceView> Surface for Entity<V> {
 
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.set_active(active, window, cx));
+    }
+
+    fn set_occluded(&self, occluded: bool, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.set_occluded(occluded, window, cx));
     }
 
     fn refresh(&self, window: &mut Window, cx: &mut App) {

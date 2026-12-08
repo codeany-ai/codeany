@@ -83,6 +83,7 @@ pub(crate) struct GenerativeUiSurface {
     card: UiCard,
     host: Host,
     active: bool,
+    occluded: bool,
     dark_rendered: bool,
     html_source: String,
     html_file: Option<PathBuf>,
@@ -109,6 +110,7 @@ impl GenerativeUiSurface {
             card,
             host,
             active: true,
+            occluded: false,
             dark_rendered: dark,
             html_source: String::new(),
             html_file: None,
@@ -162,7 +164,7 @@ impl GenerativeUiSurface {
         match WebView::build(builder, window, cx) {
             Ok(webview) => {
                 let entity = cx.new(|_| webview);
-                if !self.active || window.has_active_dialog(cx) {
+                if !self.active || self.occluded || window.has_active_dialog(cx) {
                     entity.update(cx, |w, _| w.hide());
                 }
                 self.webview = Some(entity);
@@ -244,7 +246,7 @@ impl GenerativeUiSurface {
 
     fn update_webview_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(webview) = &self.webview {
-            let show = self.active && !window.has_active_dialog(cx);
+            let show = self.active && !self.occluded && !window.has_active_dialog(cx);
             webview.update(cx, |w, _| {
                 if show != w.visible() {
                     if show { w.show() } else { w.hide() }
@@ -259,6 +261,11 @@ impl SurfaceView for GenerativeUiSurface {
         self.active = active;
         self.update_webview_visibility(window, cx);
         cx.notify();
+    }
+
+    fn set_occluded(&mut self, occluded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.occluded = occluded;
+        self.update_webview_visibility(window, cx);
     }
 }
 

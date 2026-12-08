@@ -208,6 +208,7 @@ pub struct PreviewSurface {
     webview_url: Option<String>,
     webview_error: Option<String>,
     active: bool,
+    occluded: bool,
     menu_open: bool,
     dirty: bool,
     saving: bool,
@@ -241,6 +242,7 @@ impl PreviewSurface {
             webview_url: None,
             webview_error: None,
             active: true,
+            occluded: false,
             menu_open: false,
             dirty: false,
             saving: false,
@@ -402,7 +404,7 @@ impl PreviewSurface {
                 self.webview_url = Some(url);
                 self.webview_error = None;
                 let entity = cx.new(|_| webview);
-                if !self.active || self.menu_open || window.has_active_dialog(cx) {
+                if !self.active || self.occluded || self.menu_open || window.has_active_dialog(cx) {
                     entity.update(cx, |w, _| w.hide());
                 }
                 self.webview = Some(entity);
@@ -967,6 +969,7 @@ impl PreviewSurface {
     fn update_webview_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(webview) = &self.webview {
             let show = self.active
+                && !self.occluded
                 && !self.menu_open
                 && !window.has_active_dialog(cx)
                 && self.kind.uses_webview()
@@ -1220,6 +1223,11 @@ impl PreviewSurface {
 impl SurfaceView for PreviewSurface {
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
+        self.update_webview_visibility(window, cx);
+    }
+
+    fn set_occluded(&mut self, occluded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.occluded = occluded;
         self.update_webview_visibility(window, cx);
     }
 

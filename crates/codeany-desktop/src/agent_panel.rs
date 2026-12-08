@@ -298,6 +298,8 @@ pub struct AgentPanel {
     picker: Entity<ModelPicker>,
     picker_open: bool,
     overview_picker_open: bool,
+    /// Open composer popovers/dropdowns that could overlap a side-panel native WebView.
+    open_composer_menus: HashSet<&'static str>,
     /// Threads of closed tabs, most recent last, for reopening.
     closed_tabs: Vec<u64>,
     /// Threads whose expired-cache warning was set aside.
@@ -665,6 +667,7 @@ impl AgentPanel {
             picker,
             picker_open: false,
             overview_picker_open: false,
+            open_composer_menus: HashSet::new(),
             closed_tabs: Vec::new(),
             stale_dismissed: HashSet::new(),
             sidebar_tab,
@@ -2382,6 +2385,44 @@ impl AgentPanel {
             self.focus_composer(window, cx);
         }
         cx.notify();
+    }
+
+    fn set_composer_menu_open(&mut self, id: &'static str, open: bool, cx: &mut Context<Self>) {
+        let changed = if open {
+            self.open_composer_menus.insert(id)
+        } else {
+            self.open_composer_menus.remove(id)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Whether a floating popover or dropdown in the conversation pane is open
+    /// and could overlap a native WebView in the side panel.
+    pub(crate) fn has_webview_overlay(&self, cx: &App) -> bool {
+        let thread = self.active_thread();
+        let group = thread.as_deref().filter(|t| t.is_group_chat());
+        let picked_bot = thread.is_none().then(|| self.active_picked_bot()).flatten();
+        let is_bot_composer = thread.as_deref().is_some_and(|t| t.is_bot_chat() || t.is_group_chat());
+        let show_agent_controls = !is_bot_composer && picked_bot.is_none();
+        let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
+        let running = group_busy || thread.as_deref().is_some_and(|t| self.s().running.contains(&t.id));
+        let choosing = thread.is_none();
+        let (agent, _, _) = self.composer_selection(thread.as_deref());
+        let model_picker_open = self.picker_open
+            && show_agent_controls
+            && !running
+            && matches!(&self.agents, Some(Ok(_)))
+            && agent.is_some();
+        let project_picker_open = self.project_picker_open && choosing;
+        let menu_open = self.open_composer_menus.iter().any(|&id| match id {
+            "agents-error" => show_agent_controls && matches!(&self.agents, Some(Err(_))),
+            "access-picker" => show_agent_controls,
+            "workspace-picker" | "branch-picker" => choosing && picked_bot.is_none() && self.project_target(None).is_some(),
+            _ => true,
+        });
+        model_picker_open || project_picker_open || menu_open
     }
 
     pub(crate) fn active_bot_access(&self) -> Option<String> {
@@ -6996,6 +7037,9 @@ impl AgentPanel {
                 }
                 menu
             })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("workspace-picker", *open, cx);
+            }))
             .into_any_element()
     }
 
@@ -7084,6 +7128,9 @@ impl AgentPanel {
                 }
                 menu
             })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("branch-picker", *open, cx);
+            }))
             .into_any_element())
     }
 
@@ -7191,6 +7238,9 @@ impl AgentPanel {
                 let retry = entity.clone();
                 Popover::new("agents-error")
                     .anchor(Anchor::BottomLeft)
+                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                        this.set_composer_menu_open("agents-error", *open, cx);
+                    }))
                     .trigger(
                         Button::new("agents-error-button")
                             .ghost()
@@ -7354,7 +7404,10 @@ impl AgentPanel {
                     ));
                 }
                 menu
-            });
+            })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("access-picker", *open, cx);
+            }));
 
         let action_size = if is_bot_composer { px(32.) } else { layout::CONTROL };
         let action = div()
@@ -7527,6 +7580,9 @@ impl AgentPanel {
                                             }),
                                     )
                                 })
+                                .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                    this.set_composer_menu_open("composer-add", *open, cx);
+                                }))
                         })
                         .when(show_agent_controls, |this| this.child(access_picker))
                         .child(div().flex_1())
@@ -7827,7 +7883,10 @@ impl AgentPanel {
                             panel.update(cx, |this, cx| this.attach_images(window, cx)).ok();
                         }),
                 )
-            });
+            })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("composer-add", *open, cx);
+            }));
 
         let panel = cx.entity().downgrade();
         let textarea = Textarea::new(&self.composer)
