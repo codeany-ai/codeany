@@ -1850,39 +1850,62 @@ async fn run_remote(
     let mut cols = size.columns as u16;
     let mut rows = size.lines as u16;
     let mut pending_input: Vec<Vec<u8>> = Vec::new();
-    if !wait_initial_resize(&mut from_view, &mut cols, &mut rows, &mut pending_input, 120).await {
-        return;
-    }
+    let mut measured = match wait_initial_resize(&mut from_view, &mut cols, &mut rows, &mut pending_input, 250).await {
+        InitialResize::Closed => return,
+        InitialResize::Ready { measured } => measured,
+    };
 
     let one_shot_cmd = command.as_ref().filter(|(_, keep_open)| !*keep_open).map(|(c, _)| c.clone());
-    let opened = async {
+    let (mut sink, mut stream) = match tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let cwd = resolve_cwd.await?;
         let ws = connect.await?;
-        let (mut sink, mut stream) = ws.split();
-        let mut open_obj = json!({ "cwd": cwd, "bot": bot, "cols": cols, "rows": rows });
-        if let Some(cmd) = &one_shot_cmd {
-            open_obj["command"] = json!(cmd);
+        anyhow::Ok((cwd, ws))
+    })
+    .await
+    {
+        Ok(Ok((cwd, ws))) => {
+            if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input, &mut measured) {
+                return;
+            }
+            let (mut sink, stream) = ws.split();
+            let mut open_obj = json!({ "cwd": cwd, "bot": bot, "cols": cols, "rows": rows });
+            if let Some(cmd) = &one_shot_cmd {
+                open_obj["command"] = json!(cmd);
+            }
+            let open = json!({ "open": open_obj });
+            if let Err(err) = sink.send(Message::Text(open.to_string().into())).await {
+                print(&term, refused(format!("{err:#}")).as_bytes());
+                emit_exit(Some(false));
+                return;
+            }
+            (sink, stream)
         }
-        let open = json!({ "open": open_obj });
-        sink.send(Message::Text(open.to_string().into())).await?;
-        anyhow::Ok((sink, stream.next().await, stream))
+        other => {
+            let err = match other {
+                Ok(Err(err)) => format!("{err:#}"),
+                Err(_) => t("that device did not answer").to_string(),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            print(&term, refused(err).as_bytes());
+            emit_exit(Some(false));
+            return;
+        }
     };
-    let (mut sink, mut stream, server_ran_command) = match tokio::time::timeout(std::time::Duration::from_secs(20), opened).await {
-        Ok(Ok((sink, Some(Ok(Message::Text(reply))), stream))) => {
+    let server_ran_command = match tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await {
+        Ok(Some(Ok(Message::Text(reply)))) => {
             let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
             if let Some(err) = reply["error"].as_str() {
                 print(&term, refused(err.to_string()).as_bytes());
                 emit_exit(Some(false));
                 return;
             }
-            let ran = reply["command"].as_bool().unwrap_or(false);
-            (sink, stream, ran)
+            reply["command"].as_bool().unwrap_or(false)
         }
         other => {
             let err = match other {
-                Ok(Err(err)) => format!("{err:#}"),
+                Ok(Some(Err(err))) => format!("{err:#}"),
                 Err(_) => t("that device did not answer").to_string(),
-                Ok(Ok(_)) => t("the connection closed").to_string(),
+                _ => t("the connection closed").to_string(),
             };
             print(&term, refused(err).as_bytes());
             emit_exit(Some(false));
@@ -1891,7 +1914,7 @@ async fn run_remote(
     };
 
     let (prev_cols, prev_rows) = (cols, rows);
-    if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
+    if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input, &mut measured) {
         let _ = sink.close().await;
         return;
     }
@@ -2121,9 +2144,10 @@ async fn run_mux_with_connector<F, Fut>(
 {
     use crate::i18n::{t, tf};
     use serde_json::{Value, json};
+    use std::time::Duration;
 
     let mut parser: Processor = Processor::new();
-    let mut print = |term: &FairMutex<Term<Listener>>, bytes: &[u8]| {
+    let print = |parser: &mut Processor, term: &FairMutex<Term<Listener>>, bytes: &[u8]| {
         if parser.sync_timeout().sync_timeout().is_some_and(|at| at <= std::time::Instant::now()) {
             parser.stop_sync(&mut *term.lock());
         }
@@ -2158,76 +2182,23 @@ async fn run_mux_with_connector<F, Fut>(
     let mut legacy_open = false;
     let mut backoff_ms: u64 = 400;
 
-    // Wait briefly for the view's first real layout bounds so the PTY starts
-    // (or reattaches) at the full pane width instead of hardcoded 80x24.
-    if !wait_initial_resize(&mut from_view, &mut cols, &mut rows, &mut pending_input, 150).await {
-        return;
-    }
+    // Wait for the view's first settled layout bounds so the PTY starts
+    // (or reattaches) at the real pane width instead of hardcoded 80x24.
+    let mut measured = match wait_initial_resize(&mut from_view, &mut cols, &mut rows, &mut pending_input, 500).await {
+        InitialResize::Closed => return,
+        InitialResize::Ready { measured } => measured,
+    };
 
     loop {
-        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
+        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input, &mut measured) {
             return;
         }
-        let attach_cols = cols;
-        let attach_rows = rows;
-        let opened = async {
-            let ws = connect_ws().await?;
-            let (mut sink, mut stream) = ws.split();
-            let req = if legacy_open {
-                json!({ "open": { "cwd": cwd, "cols": attach_cols, "rows": attach_rows } })
-            } else {
-                json!({
-                    "attach": {
-                        "id": session_id,
-                        "cwd": cwd,
-                        "cols": attach_cols,
-                        "rows": attach_rows,
-                        "restart": restart,
-                    }
-                })
-            };
-            sink.send(Message::Text(req.to_string().into())).await?;
-            anyhow::Ok((sink, stream.next().await, stream))
-        };
 
-        let (mut sink, mut stream) = match tokio::time::timeout(keepalive.connect_timeout, opened).await {
-            Ok(Ok((sink, Some(Ok(Message::Text(reply))), stream))) => {
-                let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
-                if let Some(err) = reply["error"].as_str() {
-                    // Older remote `codeany serve` only knows `open`, not `attach`:
-                    // fall back transparently once.
-                    if !legacy_open && err.contains("unknown request") {
-                        legacy_open = true;
-                        continue;
-                    }
-                    if !attached_once {
-                        print(&term, refused(err.to_string()).as_bytes());
-                        listener.send_event(TermEvent::Exit);
-                        return;
-                    }
-                    // Transient error during reconnect: retry with backoff.
-                    set_reconnecting(true);
-                    let Some(woke_on_input) =
-                        wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
-                    else {
-                        return;
-                    };
-                    backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
-                    continue;
-                }
-                if attached_once && !legacy_open {
-                    // Clear the screen cleanly before the daemon replays its scrollback.
-                    print(&term, b"\x1bc");
-                }
-                if let Ok(meta) = serde_json::from_value::<crate::pty_host::MuxMeta>(reply["meta"].clone()) {
-                    let _ = meta_tx.unbounded_send(meta);
-                }
-                attached_once = true;
-                restart = false;
-                backoff_ms = 400;
-                set_reconnecting(false);
-                (sink, stream)
-            }
+        // Connect first (which may spawn `pty-daemon` on the very first pane)
+        // and drain any layout resizes that arrived while connecting before
+        // sending `attach` with the freshest dimensions.
+        let ws = match tokio::time::timeout(keepalive.connect_timeout, connect_ws()).await {
+            Ok(Ok(ws)) => ws,
             other => {
                 if !attached_once {
                     if let (Some(ssh_machine), Ok(Err(err))) = (machine.as_deref(), &other) {
@@ -2251,15 +2222,15 @@ async fn run_mux_with_connector<F, Fut>(
                     let err = match other {
                         Ok(Err(err)) => format!("{err:#}"),
                         Err(_) => t("that device did not answer").to_string(),
-                        Ok(Ok(_)) => t("the connection closed").to_string(),
+                        Ok(Ok(_)) => unreachable!(),
                     };
-                    print(&term, refused(err).as_bytes());
+                    print(&mut parser, &term, refused(err).as_bytes());
                     listener.send_event(TermEvent::Exit);
                     return;
                 }
                 set_reconnecting(true);
                 let Some(woke_on_input) =
-                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
                 else {
                     return;
                 };
@@ -2268,16 +2239,181 @@ async fn run_mux_with_connector<F, Fut>(
             }
         };
 
-        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
+        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input, &mut measured) {
+            let (mut sink, _) = ws.split();
             ws_close(&mut sink).await;
             return;
         }
-        if (cols, rows) != (attach_cols, attach_rows) {
+        let attach_cols = cols;
+        let attach_rows = rows;
+        let sent_attach_size = measured;
+
+        let (mut sink, mut stream) = ws.split();
+        let req = if legacy_open {
+            json!({ "open": { "cwd": cwd, "cols": attach_cols, "rows": attach_rows } })
+        } else {
+            let mut attach = json!({
+                "id": session_id,
+                "cwd": cwd,
+                "restart": restart,
+            });
+            if sent_attach_size {
+                attach["cols"] = json!(attach_cols);
+                attach["rows"] = json!(attach_rows);
+            }
+            json!({ "attach": attach })
+        };
+
+        let handshake = async {
+            sink.send(Message::Text(req.to_string().into())).await?;
+            anyhow::Ok(stream.next().await)
+        };
+        let replay_plan = match tokio::time::timeout(keepalive.connect_timeout, handshake).await {
+            Ok(Ok(Some(Ok(Message::Text(reply))))) => {
+                let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
+                if let Some(err) = reply["error"].as_str() {
+                    // Older remote `codeany serve` only knows `open`, not `attach`:
+                    // fall back transparently once.
+                    if !legacy_open && err.contains("unknown request") {
+                        legacy_open = true;
+                        continue;
+                    }
+                    if !attached_once {
+                        print(&mut parser, &term, refused(err.to_string()).as_bytes());
+                        listener.send_event(TermEvent::Exit);
+                        return;
+                    }
+                    // Transient error during reconnect: retry with backoff.
+                    set_reconnecting(true);
+                    let Some(woke_on_input) =
+                        wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
+                    else {
+                        return;
+                    };
+                    backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
+                    continue;
+                }
+                if attached_once && !legacy_open {
+                    // Reset parser and screen cleanly before the daemon replays its scrollback.
+                    parser = Processor::new();
+                    print(&mut parser, &term, b"\x1bc");
+                }
+                if let Ok(meta) = serde_json::from_value::<crate::pty_host::MuxMeta>(reply["meta"].clone()) {
+                    let _ = meta_tx.unbounded_send(meta);
+                }
+                attached_once = true;
+                restart = false;
+                backoff_ms = 400;
+                set_reconnecting(false);
+                parse_replay_plan(&reply)
+            }
+            other => {
+                if !attached_once {
+                    let err = match other {
+                        Ok(Err(err)) => format!("{err:#}"),
+                        Ok(Ok(Some(Err(err)))) => format!("{err:#}"),
+                        Err(_) => t("that device did not answer").to_string(),
+                        _ => t("the connection closed").to_string(),
+                    };
+                    print(&mut parser, &term, refused(err).as_bytes());
+                    listener.send_event(TermEvent::Exit);
+                    return;
+                }
+                set_reconnecting(true);
+                let Some(woke_on_input) =
+                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
+                else {
+                    return;
+                };
+                backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
+                continue;
+            }
+        };
+
+        let mut shell_exited = false;
+        let mut replay_disconnected = false;
+        if let Some(plan) = replay_plan {
+            let mut replay_buf: Vec<u8> = Vec::with_capacity(plan.total_bytes);
+            let read_replay = tokio::time::timeout(Duration::from_secs(10), async {
+                while replay_buf.len() < plan.total_bytes {
+                    match stream.next().await {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            replay_buf.extend_from_slice(&bytes);
+                        }
+                        Some(Ok(Message::Text(text))) => {
+                            let msg: Value = serde_json::from_str(&text).unwrap_or_default();
+                            if msg["exit"].as_bool() == Some(true) {
+                                shell_exited = true;
+                                break;
+                            }
+                            if msg["meta"].is_object() {
+                                if let Ok(meta) = serde_json::from_value::<crate::pty_host::MuxMeta>(msg["meta"].clone()) {
+                                    let _ = meta_tx.unbounded_send(meta);
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            if !ws_send(&mut sink, Message::Pong(data), keepalive.write_timeout).await {
+                                replay_disconnected = true;
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            replay_disconnected = true;
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+            })
+            .await;
+
+            if read_replay.is_err() {
+                replay_disconnected = true;
+            }
+            if !replay_buf.is_empty() {
+                let split = plan.total_bytes.min(replay_buf.len());
+                apply_replay(
+                    &mut parser,
+                    &term,
+                    &replay_buf[..split],
+                    plan.initial_size,
+                    &plan.resizes,
+                    size.cell_width,
+                    size.cell_height,
+                );
+                listener.send_event(TermEvent::Wakeup);
+                if split < replay_buf.len() {
+                    print(&mut parser, &term, &replay_buf[split..]);
+                }
+            }
+            if shell_exited {
+                set_reconnecting(false);
+                listener.send_event(TermEvent::Exit);
+                return;
+            }
+            if replay_disconnected {
+                set_reconnecting(true);
+                let Some(woke_on_input) =
+                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
+                else {
+                    return;
+                };
+                backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
+                continue;
+            }
+        }
+
+        if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input, &mut measured) {
+            ws_close(&mut sink).await;
+            return;
+        }
+        if measured && (!sent_attach_size || (cols, rows) != (attach_cols, attach_rows)) {
             let msg = json!({ "resize": { "cols": cols, "rows": rows } }).to_string();
             if !ws_send(&mut sink, Message::Text(msg.into()), keepalive.write_timeout).await {
                 set_reconnecting(true);
                 let Some(woke_on_input) =
-                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
                 else {
                     return;
                 };
@@ -2295,7 +2431,7 @@ async fn run_mux_with_connector<F, Fut>(
         if send_failed {
             set_reconnecting(true);
             let Some(woke_on_input) =
-                wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+                wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
             else {
                 return;
             };
@@ -2310,7 +2446,6 @@ async fn run_mux_with_connector<F, Fut>(
         let mut last_seen_wall = std::time::SystemTime::now();
         let mut pending_probe_since: Option<Instant> = None;
 
-        let mut shell_exited = false;
         let mut batch_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         loop {
             tokio::select! {
@@ -2354,7 +2489,7 @@ async fn run_mux_with_connector<F, Fut>(
                                 None => break,
                             }
                         }
-                        print(&term, &batch_buf);
+                        print(&mut parser, &term, &batch_buf);
                         if disconnected {
                             break;
                         }
@@ -2454,6 +2589,7 @@ async fn run_mux_with_connector<F, Fut>(
                             }
                             cols = c;
                             rows = r;
+                            measured = true;
                             if !ws_send(
                                 &mut sink,
                                 Message::Text(json!({ "resize": { "cols": c, "rows": r } }).to_string().into()),
@@ -2506,7 +2642,7 @@ async fn run_mux_with_connector<F, Fut>(
         ws_close(&mut sink).await;
         set_reconnecting(true);
         let Some(woke_on_input) =
-            wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+            wait_for_reconnect(&mut from_view, &mut cols, &mut rows, &mut measured, backoff_ms).await
         else {
             return;
         };
@@ -2595,6 +2731,100 @@ async fn run_ssh_fallback(
     true
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplayPlan {
+    total_bytes: usize,
+    initial_size: (u16, u16),
+    resizes: Vec<(usize, u16, u16)>,
+}
+
+fn parse_replay_plan(reply: &serde_json::Value) -> Option<ReplayPlan> {
+    let total_bytes = reply.get("replay_bytes")?.as_u64()? as usize;
+    if total_bytes == 0 {
+        return None;
+    }
+    let replay_cols = reply.get("replay_cols")?.as_u64()?.clamp(2, 1000) as u16;
+    let replay_rows = reply.get("replay_rows")?.as_u64()?.clamp(1, 1000) as u16;
+    let mut resizes: Vec<(usize, u16, u16)> = reply
+        .get("replay_resizes")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let tuple = entry.as_array()?;
+                    if tuple.len() < 3 {
+                        return None;
+                    }
+                    let offset = tuple[0].as_u64()? as usize;
+                    let cols = tuple[1].as_u64()?.clamp(2, 1000) as u16;
+                    let rows = tuple[2].as_u64()?.clamp(1, 1000) as u16;
+                    Some((offset.min(total_bytes), cols, rows))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    resizes.sort_by_key(|&(offset, _, _)| offset);
+    Some(ReplayPlan {
+        total_bytes,
+        initial_size: (replay_cols, replay_rows),
+        resizes,
+    })
+}
+
+/// Replay a historical PTY scrollback snapshot at the exact `(cols, rows)`
+/// dimensions that were active when each segment was emitted, then restore the
+/// terminal grid to the view's live dimensions — all under a single `term` lock
+/// so `render` never sees an intermediate size and zsh `PROMPT_SP` / Ink inline
+/// TUIs never corrupt or leave ghost lines across width changes.
+fn apply_replay<T: EventListener>(
+    parser: &mut Processor,
+    term: &FairMutex<Term<T>>,
+    replay_bytes: &[u8],
+    initial_size: (u16, u16),
+    resizes: &[(usize, u16, u16)],
+    cell_width: Pixels,
+    cell_height: Pixels,
+) {
+    let mut t = term.lock();
+    let live_cols = (t.columns() as u16).max(2);
+    let live_rows = (t.screen_lines() as u16).max(1);
+    let mut cur = (live_cols, live_rows);
+
+    let resize_to = |t: &mut Term<T>, cur: &mut (u16, u16), target: (u16, u16)| {
+        let target = (target.0.max(2), target.1.max(1));
+        if *cur != target {
+            t.resize(TermSize {
+                columns: target.0 as usize,
+                lines: target.1 as usize,
+                cell_width,
+                cell_height,
+            });
+            *cur = target;
+        }
+    };
+
+    resize_to(&mut t, &mut cur, initial_size);
+    let mut pos = 0usize;
+    for &(offset, cols, rows) in resizes {
+        let end = offset.min(replay_bytes.len());
+        if end > pos {
+            parser.advance(&mut *t, &replay_bytes[pos..end]);
+            pos = end;
+        }
+        resize_to(&mut t, &mut cur, (cols, rows));
+    }
+    if pos < replay_bytes.len() {
+        parser.advance(&mut *t, &replay_bytes[pos..]);
+    }
+    resize_to(&mut t, &mut cur, (live_cols, live_rows));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialResize {
+    Closed,
+    Ready { measured: bool },
+}
+
 /// Drain any already-queued view messages, keeping the latest resize dimensions
 /// and buffering any early user input. Returns `false` if the view closed.
 fn drain_pending_view_msgs(
@@ -2602,12 +2832,14 @@ fn drain_pending_view_msgs(
     cols: &mut u16,
     rows: &mut u16,
     pending_input: &mut Vec<Vec<u8>>,
+    measured: &mut bool,
 ) -> bool {
     loop {
         match from_view.try_recv() {
             Ok(RemoteMsg::Resize { cols: c, rows: r }) => {
                 *cols = c;
                 *rows = r;
+                *measured = true;
             }
             Ok(RemoteMsg::Input(bytes)) => pending_input.push(bytes),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return true,
@@ -2617,28 +2849,49 @@ fn drain_pending_view_msgs(
 }
 
 /// Wait briefly (up to `max_wait_ms`) for the first layout-measured resize from
-/// `TerminalView::set_bounds` so the initial PTY open/attach uses the true pane
-/// dimensions instead of a hardcoded 80x24 fallback.
+/// `TerminalView::set_bounds`, then allow a short settle window (25ms) so
+/// multi-frame layout shifts coalesce before the initial PTY open/attach.
 async fn wait_initial_resize(
     from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
     cols: &mut u16,
     rows: &mut u16,
     pending_input: &mut Vec<Vec<u8>>,
     max_wait_ms: u64,
-) -> bool {
-    let deadline = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
-    tokio::pin!(deadline);
+) -> InitialResize {
+    const SETTLE_MS: u64 = 25;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    let max_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(max_sleep);
+
+    let mut measured = false;
+    let settle = tokio::time::sleep(std::time::Duration::from_secs(3600));
+    tokio::pin!(settle);
+
     loop {
         tokio::select! {
-            _ = &mut deadline => return true,
+            _ = &mut max_sleep => {
+                if !drain_pending_view_msgs(from_view, cols, rows, pending_input, &mut measured) {
+                    return InitialResize::Closed;
+                }
+                return InitialResize::Ready { measured };
+            }
+            _ = &mut settle, if measured => {
+                if !drain_pending_view_msgs(from_view, cols, rows, pending_input, &mut measured) {
+                    return InitialResize::Closed;
+                }
+                return InitialResize::Ready { measured };
+            }
             msg = from_view.recv() => match msg {
                 Some(RemoteMsg::Resize { cols: c, rows: r }) => {
                     *cols = c;
                     *rows = r;
-                    return drain_pending_view_msgs(from_view, cols, rows, pending_input);
+                    measured = true;
+                    let next = (tokio::time::Instant::now() + std::time::Duration::from_millis(SETTLE_MS))
+                        .min(deadline);
+                    settle.as_mut().reset(next);
                 }
                 Some(RemoteMsg::Input(bytes)) => pending_input.push(bytes),
-                None => return false,
+                None => return InitialResize::Closed,
             }
         }
     }
@@ -2652,6 +2905,7 @@ async fn wait_for_reconnect(
     from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
     cols: &mut u16,
     rows: &mut u16,
+    measured: &mut bool,
     delay_ms: u64,
 ) -> Option<bool> {
     let started = Instant::now();
@@ -2665,6 +2919,7 @@ async fn wait_for_reconnect(
                 Some(RemoteMsg::Resize { cols: c, rows: r }) => {
                     *cols = c;
                     *rows = r;
+                    *measured = true;
                 }
                 Some(RemoteMsg::Input(_)) => {
                     if started.elapsed() >= min_retry_gap {
@@ -3954,12 +4209,13 @@ mod remote_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cols = 80;
         let mut rows = 24;
+        let mut measured = true;
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(450)).await;
             let _ = tx.send(RemoteMsg::Input(b"x".to_vec()));
         });
         let started = Instant::now();
-        let woke = wait_for_reconnect(&mut rx, &mut cols, &mut rows, 5_000).await;
+        let woke = wait_for_reconnect(&mut rx, &mut cols, &mut rows, &mut measured, 5_000).await;
         assert_eq!(woke, Some(true));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -3972,6 +4228,7 @@ mod shell_command_tests {
     use alacritty_terminal::{
         Term,
         event::VoidListener,
+        grid::Dimensions as _,
         index::{Column, Line, Point as GridPoint},
         term::{self, TermMode},
         vte::ansi::{NamedColor, Processor, Rgb},
@@ -3979,9 +4236,10 @@ mod shell_command_tests {
     use gpui_kit::{Keystroke, Modifiers, px, rgb};
 
     use super::{
-        RemoteMsg, ScrollAction, TermSize, TermThemeColors, accumulate_scroll_steps, default_rgb,
-        detect_link_in_term, encode_mouse_report, find_url_at_byte, format_pasted_paths,
-        keystroke_to_bytes, line_height, resolve_scroll_action, shell_command_for,
+        InitialResize, RemoteMsg, ReplayPlan, ScrollAction, TermSize, TermThemeColors,
+        accumulate_scroll_steps, apply_replay, default_rgb, detect_link_in_term,
+        encode_mouse_report, find_url_at_byte, format_pasted_paths, keystroke_to_bytes,
+        line_height, parse_replay_plan, resolve_scroll_action, shell_command_for,
         terminal_font_size, utf16_to_utf8_offset, utf8_to_utf16_offset, wait_initial_resize,
     };
 
@@ -4112,9 +4370,112 @@ mod shell_command_tests {
         let mut cols = 80;
         let mut rows = 24;
         let mut pending = Vec::new();
-        assert!(wait_initial_resize(&mut rx, &mut cols, &mut rows, &mut pending, 150).await);
+        assert_eq!(
+            wait_initial_resize(&mut rx, &mut cols, &mut rows, &mut pending, 150).await,
+            InitialResize::Ready { measured: true }
+        );
         assert_eq!((cols, rows), (132, 42));
         assert_eq!(pending, vec![b"hi".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn wait_initial_resize_settles_transient_frames_and_reports_unmeasured_timeout() {
+        // Multi-frame startup: first frame sends 129x45, second frame 10ms later settles to 81x27.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(RemoteMsg::Resize { cols: 129, rows: 45 }).unwrap();
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = tx2.send(RemoteMsg::Resize { cols: 81, rows: 27 });
+        });
+
+        let mut cols = 80;
+        let mut rows = 24;
+        let mut pending = Vec::new();
+        assert_eq!(
+            wait_initial_resize(&mut rx, &mut cols, &mut rows, &mut pending, 200).await,
+            InitialResize::Ready { measured: true }
+        );
+        assert_eq!((cols, rows), (81, 27));
+
+        // No layout measurement before timeout -> reports measured: false so reattach won't clobber PTY size.
+        let (_tx_idle, mut rx_idle) = tokio::sync::mpsc::unbounded_channel();
+        let mut cols = 80;
+        let mut rows = 24;
+        assert_eq!(
+            wait_initial_resize(&mut rx_idle, &mut cols, &mut rows, &mut pending, 20).await,
+            InitialResize::Ready { measured: false }
+        );
+        assert_eq!((cols, rows), (80, 24));
+    }
+
+    #[test]
+    fn parse_replay_plan_handles_new_metadata_and_legacy_replies() {
+        let legacy = serde_json::json!({ "ok": true, "reattached": true });
+        assert_eq!(parse_replay_plan(&legacy), None);
+
+        let empty = serde_json::json!({ "ok": true, "replay_bytes": 0, "replay_cols": 129, "replay_rows": 45 });
+        assert_eq!(parse_replay_plan(&empty), None);
+
+        let reply = serde_json::json!({
+            "ok": true,
+            "replay_bytes": 400,
+            "replay_cols": 129,
+            "replay_rows": 45,
+            "replay_resizes": [[300, 81, 27], [120, 100, 30]]
+        });
+        assert_eq!(
+            parse_replay_plan(&reply),
+            Some(ReplayPlan {
+                total_bytes: 400,
+                initial_size: (129, 45),
+                resizes: vec![(120, 100, 30), (300, 81, 27)],
+            })
+        );
+    }
+
+    #[test]
+    fn apply_replay_prevents_zsh_prompt_sp_and_inline_tui_corruption_across_width_change() {
+        use alacritty_terminal::sync::FairMutex;
+
+        // Live pane is 81x27, while the persisted scrollback was emitted at 129x45.
+        let live_size = TermSize { columns: 81, lines: 27, cell_width: px(7.5), cell_height: px(17.) };
+        let term = FairMutex::new(Term::new(term::Config::default(), &live_size, VoidListener));
+        let mut parser: Processor = Processor::new();
+
+        // Reproduce zsh PROMPT_SP (inverse `%` + 128 spaces + `\r\x1b[J`) followed by an
+        // inline TUI (like `agy`) drawing a 129-col box and erasing it via cursor-up (`\x1b[2A\r\x1b[J`).
+        let mut replay = Vec::new();
+        replay.extend_from_slice(b"\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m");
+        replay.extend(std::iter::repeat_n(b' ', 128));
+        replay.extend_from_slice(b"\r\x1b[J# prompt\r\n");
+        let rule_129: String = std::iter::repeat_n('─', 129).collect();
+        replay.extend_from_slice(format!("{rule_129}\r\n> OLD_GHOST\r\n{rule_129}").as_bytes());
+        replay.extend_from_slice(b"\x1b[2A\r\x1b[JNEW_CLEAN_FRAME");
+
+        apply_replay(
+            &mut parser,
+            &term,
+            &replay,
+            (129, 45),
+            &[],
+            px(7.5),
+            px(17.),
+        );
+
+        let t = term.lock();
+        assert_eq!(t.columns(), 81);
+        assert_eq!(t.screen_lines(), 27);
+        let mut screen = String::new();
+        for indexed in t.renderable_content().display_iter {
+            if indexed.point.column.0 == 0 {
+                screen.push('\n');
+            }
+            screen.push(indexed.cell.c);
+        }
+        assert!(!screen.contains('%'), "zsh PROMPT_SP `%` leaked onto screen:\n{screen}");
+        assert!(!screen.contains("OLD_GHOST"), "inline TUI ghost frame leaked:\n{screen}");
+        assert!(screen.contains("NEW_CLEAN_FRAME"), "final TUI frame missing:\n{screen}");
     }
 
     #[test]

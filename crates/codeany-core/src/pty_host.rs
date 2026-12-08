@@ -317,27 +317,143 @@ fn push_mux_scrollback(
     evicted_modes: &mut EvictedDecModes,
     chunk: &[u8],
     limit: usize,
-) {
+) -> usize {
     if chunk.len() >= limit {
+        let prev_len = scrollback.len();
         for b in scrollback.drain(..) {
             evicted_modes.advance(b);
         }
         let split = chunk.len() - limit;
         evicted_modes.advance_slice(&chunk[..split]);
         scrollback.extend(&chunk[split..]);
-        return;
+        return prev_len.saturating_add(split);
     }
     let overflow = scrollback
         .len()
         .saturating_add(chunk.len())
         .saturating_sub(limit);
+    let mut evicted = 0;
     if overflow > 0 {
         let drain = overflow.min(scrollback.len());
         for b in scrollback.drain(..drain) {
             evicted_modes.advance(b);
         }
+        evicted = drain;
     }
     scrollback.extend(chunk);
+    evicted
+}
+
+#[cfg(any(unix, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplaySnapshot {
+    bytes: Vec<u8>,
+    initial_size: (u16, u16),
+    current_size: (u16, u16),
+    /// Byte offsets into `bytes` where the PTY dimensions changed to `(cols, rows)`.
+    resizes: Vec<(usize, u16, u16)>,
+}
+
+/// Bounded raw PTY scrollback ring buffer that preserves:
+/// 1. DEC private modes evicted from the front (`EvictedDecModes`), and
+/// 2. The PTY `(cols, rows)` timeline (`start_size` at the start of the
+///    retained buffer plus `(byte_offset, cols, rows)` resize checkpoints),
+/// so reattaching clients replay historical bytes at the exact dimensions they
+/// were produced under before resizing to the live pane size.
+#[cfg(any(unix, test))]
+struct MuxScrollback {
+    bytes: VecDeque<u8>,
+    evicted_modes: EvictedDecModes,
+    start_offset: u64,
+    start_size: (u16, u16),
+    current_size: (u16, u16),
+    resizes: VecDeque<(u64, u16, u16)>,
+}
+
+#[cfg(any(unix, test))]
+impl MuxScrollback {
+    fn new(initial_size: (u16, u16)) -> Self {
+        Self {
+            bytes: VecDeque::with_capacity(64 * 1024),
+            evicted_modes: EvictedDecModes::default(),
+            start_offset: 0,
+            start_size: initial_size,
+            current_size: initial_size,
+            resizes: VecDeque::new(),
+        }
+    }
+
+    fn end_offset(&self) -> u64 {
+        self.start_offset.saturating_add(self.bytes.len() as u64)
+    }
+
+    fn push(&mut self, chunk: &[u8], limit: usize) {
+        let evicted = push_mux_scrollback(&mut self.bytes, &mut self.evicted_modes, chunk, limit);
+        if evicted > 0 {
+            self.start_offset = self.start_offset.saturating_add(evicted as u64);
+            while let Some(&(off, cols, rows)) = self.resizes.front() {
+                if off <= self.start_offset {
+                    self.start_size = (cols, rows);
+                    self.resizes.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn record_resize(&mut self, size: (u16, u16)) {
+        if self.current_size == size {
+            return;
+        }
+        self.current_size = size;
+        let offset = self.end_offset();
+        if offset == self.start_offset {
+            self.start_size = size;
+            self.resizes.clear();
+            return;
+        }
+        if let Some(last) = self.resizes.back_mut() {
+            if last.0 == offset {
+                last.1 = size.0;
+                last.2 = size.1;
+                return;
+            }
+        }
+        self.resizes.push_back((offset, size.0, size.1));
+    }
+
+    fn tail_bytes(&self, max_len: usize) -> Vec<u8> {
+        let take = self.bytes.len().min(max_len);
+        self.bytes
+            .iter()
+            .skip(self.bytes.len() - take)
+            .copied()
+            .collect()
+    }
+
+    fn snapshot(&self) -> ReplaySnapshot {
+        let prefix = self.evicted_modes.prefix_bytes();
+        let prefix_len = prefix.len();
+        let mut bytes = prefix;
+        bytes.reserve(self.bytes.len());
+        bytes.extend(self.bytes.iter().copied());
+        let resizes = self
+            .resizes
+            .iter()
+            .filter_map(|&(off, cols, rows)| {
+                let rel = usize::try_from(off.checked_sub(self.start_offset)?).ok()?;
+                let pos = prefix_len.checked_add(rel)?;
+                (pos <= bytes.len()).then_some((pos, cols, rows))
+            })
+            .collect();
+        ReplaySnapshot {
+            bytes,
+            initial_size: self.start_size,
+            current_size: self.current_size,
+            resizes,
+        }
+    }
 }
 
 /// Strip ANSI CSI/OSC escape sequences and carriage-return overwrites to yield
@@ -1917,8 +2033,7 @@ mod shell {
     }
 
     struct MuxState {
-        scrollback: VecDeque<u8>,
-        evicted_modes: EvictedDecModes,
+        scrollback: MuxScrollback,
         meta: MuxMeta,
         pinned_agent: bool,
         pinned_status: bool,
@@ -1974,8 +2089,7 @@ mod shell {
                 pty: Mutex::new(Some(pty)),
                 in_tx,
                 state: Mutex::new(MuxState {
-                    scrollback: VecDeque::with_capacity(64 * 1024),
-                    evicted_modes: EvictedDecModes::default(),
+                    scrollback: MuxScrollback::new(size),
                     meta,
                     pinned_agent: false,
                     pinned_status: false,
@@ -2010,13 +2124,7 @@ mod shell {
                             && state.meta.status_kind.as_deref() == Some("working")
                             && quiet_secs >= 3
                         {
-                            let tail_len = state.scrollback.len().min(4096);
-                            let tail_bytes: Vec<u8> = state
-                                .scrollback
-                                .iter()
-                                .skip(state.scrollback.len() - tail_len)
-                                .copied()
-                                .collect();
+                            let tail_bytes = state.scrollback.tail_bytes(4096);
                             let tail = strip_ansi(&tail_bytes);
                             if looks_like_approval_prompt(&tail) {
                                 state.meta.status_kind = Some("waiting".into());
@@ -2089,21 +2197,10 @@ mod shell {
                                     (None, false, false, false, 0)
                                 };
 
-                            let mut meta_changed = None;
                             {
                                 let mut state = sess.state.lock().unwrap();
                                 state.meta.last_output_at = now_epoch_secs();
-                                let MuxState {
-                                    scrollback,
-                                    evicted_modes,
-                                    ..
-                                } = &mut *state;
-                                push_mux_scrollback(
-                                    scrollback,
-                                    evicted_modes,
-                                    &chunk,
-                                    MUX_SCROLLBACK_BYTES,
-                                );
+                                state.scrollback.push(&chunk, MUX_SCROLLBACK_BYTES);
 
                                 let mut changed = false;
                                 if let Some(cwd) = osc_cwd.or(probed_cwd) {
@@ -2157,13 +2254,12 @@ mod shell {
                                         }
                                     }
                                 }
+                                // Broadcast while holding `state` so `snapshot_and_subscribe`
+                                // never duplicates or drops bytes around attach boundaries.
+                                let _ = sess.events.send(MuxEvent::Output(chunk));
                                 if changed {
-                                    meta_changed = Some(state.meta.clone());
+                                    let _ = sess.events.send(MuxEvent::Meta(state.meta.clone()));
                                 }
-                            }
-                            let _ = sess.events.send(MuxEvent::Output(chunk));
-                            if let Some(meta) = meta_changed {
-                                let _ = sess.events.send(MuxEvent::Meta(meta));
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -2217,9 +2313,28 @@ mod shell {
         }
 
         fn resize(&self, size: (u16, u16)) {
+            {
+                let mut state = self.state.lock().unwrap();
+                state.scrollback.record_resize(size);
+            }
             if let Some(pty) = self.pty.lock().unwrap().as_ref() {
                 pty.resize(size);
             }
+        }
+
+        fn snapshot_and_subscribe(
+            &self,
+        ) -> (tokio::sync::broadcast::Receiver<MuxEvent>, ReplaySnapshot, MuxMeta) {
+            let probed_cwd = self.probe_live_cwd();
+            let mut state = self.state.lock().unwrap();
+            if !state.meta.exited {
+                if let Some(cwd) = probed_cwd {
+                    state.meta.cwd = Some(cwd);
+                }
+            }
+            let rx = self.events.subscribe();
+            let replay = state.scrollback.snapshot();
+            (rx, replay, state.meta.clone())
         }
 
         fn snapshot(&self) -> (Vec<u8>, MuxMeta) {
@@ -2230,10 +2345,7 @@ mod shell {
                     state.meta.cwd = Some(cwd);
                 }
             }
-            let mut buf = state.evicted_modes.prefix_bytes();
-            buf.reserve(state.scrollback.len());
-            buf.extend(state.scrollback.iter().copied());
-            (buf, state.meta.clone())
+            (state.scrollback.snapshot().bytes, state.meta.clone())
         }
 
         fn meta(&self) -> MuxMeta {
@@ -2320,20 +2432,30 @@ mod shell {
             }
         };
 
-        // Subscribe BEFORE taking scrollback snapshot so no live bytes are lost.
-        let mut rx = session.events.subscribe();
-        let (replay, meta) = session.snapshot();
+        // Subscribe atomically with the scrollback snapshot so no live bytes are lost or duplicated.
+        let (mut rx, replay, meta) = session.snapshot_and_subscribe();
         let exited = meta.exited;
+        let replay_resizes: Vec<[usize; 3]> = replay
+            .resizes
+            .iter()
+            .map(|&(offset, c, r)| [offset, c as usize, r as usize])
+            .collect();
         let ok = json!({
             "ok": true,
             "reattached": reattached,
             "exited": exited,
             "meta": meta,
+            "cols": replay.current_size.0,
+            "rows": replay.current_size.1,
+            "replay_bytes": replay.bytes.len(),
+            "replay_cols": replay.initial_size.0,
+            "replay_rows": replay.initial_size.1,
+            "replay_resizes": replay_resizes,
         });
         if !ws_send(&mut sink, Message::Text(ok.to_string().into())).await {
             return;
         }
-        if !replay.is_empty() && !ws_send(&mut sink, Message::Binary(replay.into())).await {
+        if !replay.bytes.is_empty() && !ws_send(&mut sink, Message::Binary(replay.bytes.into())).await {
             return;
         }
         if exited {
@@ -2632,6 +2754,84 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn mux_reattach_reports_replay_dimensions_and_resize_checkpoints() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let session_id = format!("test-replay-dim-{}", uuid::Uuid::new_v4().simple());
+        let url = server_url().await.unwrap();
+
+        let (mut ws1, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach1 = json!({
+            "attach": {
+                "id": session_id,
+                "cwd": dir,
+                "cols": 129,
+                "rows": 45
+            }
+        });
+        ws1.send(Message::Text(attach1.to_string().into())).await.unwrap();
+
+        let flow = async {
+            assert!(read_until(&mut ws1, r#""ok":true"#).await.contains(r#""ok":true"#));
+            ws1.send(Message::Binary(b"echo STEP_ONE_$((20+22))\r".to_vec().into())).await.unwrap();
+            read_until(&mut ws1, "STEP_ONE_42").await;
+
+            ws1.send(Message::Text(json!({ "resize": { "cols": 81, "rows": 27 } }).to_string().into())).await.unwrap();
+            ws1.send(Message::Binary(b"stty size; echo STEP_TWO_$((10+11))\r".to_vec().into())).await.unwrap();
+            let out2 = read_until(&mut ws1, "STEP_TWO_21").await;
+            assert!(out2.contains("27 81"), "expected resized stty size in output: {out2}");
+            let _ = ws1.close(None).await;
+
+            // Reattach with a new client and verify the daemon sends exact replay dimension metadata.
+            let (mut ws2, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+            let attach2 = json!({
+                "attach": {
+                    "id": session_id,
+                    "cwd": dir,
+                    "cols": 81,
+                    "rows": 27
+                }
+            });
+            ws2.send(Message::Text(attach2.to_string().into())).await.unwrap();
+
+            let reply_text = match ws2.next().await {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                other => panic!("expected attach ok reply, got {other:?}"),
+            };
+            let reply: Value = serde_json::from_str(&reply_text).unwrap();
+            assert_eq!(reply["ok"].as_bool(), Some(true));
+            assert_eq!(reply["reattached"].as_bool(), Some(true));
+            assert_eq!(reply["replay_cols"].as_u64(), Some(129));
+            assert_eq!(reply["replay_rows"].as_u64(), Some(45));
+            assert_eq!(reply["cols"].as_u64(), Some(81));
+            assert_eq!(reply["rows"].as_u64(), Some(27));
+            let replay_bytes = reply["replay_bytes"].as_u64().unwrap_or(0) as usize;
+            assert!(replay_bytes > 0, "expected non-empty replay_bytes: {reply}");
+            let resizes = reply["replay_resizes"].as_array().expect("replay_resizes array");
+            assert!(
+                resizes.iter().any(|r| {
+                    r.as_array().is_some_and(|a| {
+                        a.len() == 3
+                            && a[0].as_u64().is_some_and(|off| (off as usize) > 0 && (off as usize) < replay_bytes)
+                            && a[1].as_u64() == Some(81)
+                            && a[2].as_u64() == Some(27)
+                    })
+                }),
+                "expected (offset, 81, 27) checkpoint in replay_resizes: {reply}"
+            );
+
+            let replay_frame = match ws2.next().await {
+                Some(Ok(Message::Binary(b))) => b,
+                other => panic!("expected replay binary frame, got {other:?}"),
+            };
+            assert_eq!(replay_frame.len(), replay_bytes);
+            let _ = ws2.close(None).await;
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(20), flow).await;
+        kill_mux_session(&session_id);
+        res.expect("mux reattach reports replay dimensions in time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn mux_attach_replies_pong_to_ping() {
         let session_id = format!("test-ping-{}", uuid::Uuid::new_v4());
         let url = server_url().await.unwrap();
@@ -2803,5 +3003,45 @@ mod resolve_tests {
         push_mux_scrollback(&mut scrollback, &mut evicted, b"\x1b[?1049h\x1b[?1000h\x1bc", 8);
         push_mux_scrollback(&mut scrollback, &mut evicted, &[b'a'; 8], 8);
         assert!(evicted.prefix_bytes().is_empty());
+    }
+
+    #[test]
+    fn mux_scrollback_tracks_resize_timeline_across_eviction_and_dec_prefix() {
+        let mut sb = MuxScrollback::new((129, 45));
+        // Resizes before any bytes simply update start_size without emitting checkpoints.
+        sb.record_resize((120, 40));
+        assert_eq!(sb.snapshot().initial_size, (120, 40));
+        assert!(sb.snapshot().resizes.is_empty());
+
+        sb.push(b"\x1b[?1049hhello", 32);
+        // Consecutive resizes with no bytes between coalesce to the latest size.
+        sb.record_resize((100, 30));
+        sb.record_resize((81, 27));
+        sb.push(b"world", 32);
+
+        let snap = sb.snapshot();
+        assert_eq!(snap.initial_size, (120, 40));
+        assert_eq!(snap.current_size, (81, 27));
+        assert_eq!(snap.resizes, vec![(b"\x1b[?1049hhello".len(), 81, 27)]);
+
+        // Evict the leading DECSET + "hello", keeping only post-resize bytes + a second resize.
+        sb.push(&[b'x'; 27], 32);
+        let snap2 = sb.snapshot();
+        // `\x1b[?1049h` (8 bytes) was evicted -> prefix is `\x1b[?1049h` (8 bytes).
+        assert!(snap2.bytes.starts_with(b"\x1b[?1049h"));
+        // Checkpoint at offset 13 is now past start_offset (13 > 13? Wait: total written = 13 + 5 + 27 = 45, limit 32 -> start_offset = 13).
+        // Because start_offset == 13 == checkpoint offset, start_size advanced to (81, 27) and resizes is empty!
+        assert_eq!(snap2.initial_size, (81, 27));
+        assert_eq!(snap2.current_size, (81, 27));
+        assert!(snap2.resizes.is_empty());
+
+        // A resize after eviction shifts its reported offset by the evicted DEC prefix length.
+        sb.record_resize((90, 30));
+        sb.push(b"ok", 32);
+        let snap3 = sb.snapshot();
+        let prefix_len = b"\x1b[?1049h".len();
+        assert_eq!(snap3.initial_size, (81, 27));
+        assert_eq!(snap3.current_size, (90, 30));
+        assert_eq!(snap3.resizes, vec![(prefix_len + 30, 90, 30)]);
     }
 }

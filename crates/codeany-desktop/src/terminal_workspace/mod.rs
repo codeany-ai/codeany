@@ -425,7 +425,9 @@ impl TerminalWorkspace {
                         {
                             this.store = loaded;
                             this.last_store_json = raw;
-                            this.ensure_active_tab_panes_spawned(cx);
+                            // Defer pane spawning to `render_canvas` / `activate` so hidden
+                            // workspaces (Chats mode or Editor windows) never attach invisible
+                            // 80x24 views to live PTY sessions.
                             changed = true;
                         }
                     }
@@ -441,7 +443,6 @@ impl TerminalWorkspace {
                             this.last_remote_layout_json.insert(key.clone(), raw);
                             this.store.workspaces.insert(key, layout);
                             this.last_store_json = serde_json::to_string(&this.store).unwrap_or_default();
-                            this.ensure_active_tab_panes_spawned(cx);
                             changed = true;
                         }
                     }
