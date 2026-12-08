@@ -33,6 +33,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("{name} is not running", "{name} 未运行"),
     ("Boot", "启动"),
     ("Connecting…", "正在连接…"),
+    ("Reconnecting…", "正在重连…"),
     ("Open in Simulator", "在模拟器中打开"),
     // Terminal.
     ("Failed to start a shell: {err}", "无法启动 Shell：{err}"),
@@ -154,6 +155,7 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("{name} is not running", "{name} 未在執行"),
     ("Boot", "啟動"),
     ("Connecting…", "正在連線…"),
+    ("Reconnecting…", "正在重新連線…"),
     ("Open in Simulator", "在模擬器中開啟"),
     // Terminal.
     ("Failed to start a shell: {err}", "無法啟動 Shell：{err}"),
@@ -275,6 +277,7 @@ pub const JA: &[(&str, &str)] = &[
     ("{name} is not running", "{name} は実行されていません"),
     ("Boot", "起動"),
     ("Connecting…", "接続中…"),
+    ("Reconnecting…", "再接続中…"),
     ("Open in Simulator", "シミュレータで開く"),
     // Terminal.
     ("Failed to start a shell: {err}", "シェルを起動できませんでした: {err}"),
@@ -396,6 +399,7 @@ pub const KO: &[(&str, &str)] = &[
     ("{name} is not running", "{name}이(가) 실행 중이 아닙니다"),
     ("Boot", "부팅"),
     ("Connecting…", "연결 중…"),
+    ("Reconnecting…", "다시 연결 중…"),
     ("Open in Simulator", "시뮬레이터에서 열기"),
     // Terminal.
     ("Failed to start a shell: {err}", "셸을 시작할 수 없습니다: {err}"),

@@ -209,6 +209,7 @@ pub struct TerminalView {
     theme_colors: TermThemeColors,
     title: SharedString,
     exited: bool,
+    reconnecting: bool,
     selecting: bool,
     /// Mouse button currently pressed and forwarded to the PTY under `TermMode::MOUSE_MODE`.
     mouse_reported_button: Option<MouseButton>,
@@ -485,7 +486,7 @@ impl TerminalView {
             Some(exit_tx),
             from_view,
         ));
-        Self::build_with_channels(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, None, Some(exit_rx), cx)
+        Self::build_with_channels(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, None, Some(exit_rx), None, cx)
     }
 
     /// Attach to (or create) a persistent multiplexer session on this device
@@ -512,6 +513,7 @@ impl TerminalView {
         };
         let (tx, rx) = mpsc::unbounded();
         let (meta_tx, meta_rx) = mpsc::unbounded();
+        let (reconnecting_tx, reconnecting_rx) = mpsc::unbounded();
         let listener = Listener::new(tx);
         let wakeup_pending = listener.wakeup_pending.clone();
         let config = term::Config {
@@ -535,9 +537,21 @@ impl TerminalView {
             term.clone(),
             listener,
             meta_tx,
+            reconnecting_tx,
             from_view,
         ));
-        Ok(Self::build_with_meta(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, Some(meta_rx), cx))
+        Ok(Self::build_with_channels(
+            term,
+            Link::Remote(to_remote),
+            view_machine,
+            size,
+            rx,
+            wakeup_pending,
+            Some(meta_rx),
+            None,
+            Some(reconnecting_rx),
+            cx,
+        ))
     }
 
     fn build(
@@ -549,20 +563,7 @@ impl TerminalView {
         wakeup_pending: Arc<AtomicBool>,
         cx: &mut App,
     ) -> Entity<Self> {
-        Self::build_with_meta(term, link, machine, size, rx, wakeup_pending, None, cx)
-    }
-
-    fn build_with_meta(
-        term: Arc<FairMutex<Term<Listener>>>,
-        link: Link,
-        machine: Option<String>,
-        size: TermSize,
-        rx: mpsc::UnboundedReceiver<TermEvent>,
-        wakeup_pending: Arc<AtomicBool>,
-        meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
-        cx: &mut App,
-    ) -> Entity<Self> {
-        Self::build_with_channels(term, link, machine, size, rx, wakeup_pending, meta_rx, None, cx)
+        Self::build_with_channels(term, link, machine, size, rx, wakeup_pending, None, None, None, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,6 +576,7 @@ impl TerminalView {
         wakeup_pending: Arc<AtomicBool>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
         remote_exit_rx: Option<mpsc::UnboundedReceiver<Option<bool>>>,
+        reconnecting_rx: Option<mpsc::UnboundedReceiver<bool>>,
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
@@ -584,10 +586,32 @@ impl TerminalView {
                         let _ = this.update(cx, |this: &mut Self, cx| {
                             if !this.exited {
                                 this.exited = true;
+                                this.reconnecting = false;
                                 cx.emit(TerminalExited { success });
                                 cx.notify();
                             }
                         });
+                    }
+                })
+                .detach();
+            }
+            if let Some(mut reconnecting_rx) = reconnecting_rx {
+                cx.spawn(async move |this, cx| {
+                    while let Some(mut reconnecting) = reconnecting_rx.next().await {
+                        while let Ok(newer) = reconnecting_rx.try_recv() {
+                            reconnecting = newer;
+                        }
+                        if this
+                            .update(cx, |this: &mut Self, cx| {
+                                if this.reconnecting != reconnecting {
+                                    this.reconnecting = reconnecting;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 })
                 .detach();
@@ -669,6 +693,7 @@ impl TerminalView {
                 theme_colors: TermThemeColors::from_theme(cx.theme()),
                 title: shell_name().into(),
                 exited: false,
+                reconnecting: false,
                 selecting: false,
                 mouse_reported_button: None,
                 last_mouse_cell: None,
@@ -732,10 +757,12 @@ impl TerminalView {
             // The child's status comes before `Exit`.
             TermEvent::ChildExit(status) if !self.exited => {
                 self.exited = true;
+                self.reconnecting = false;
                 cx.emit(TerminalExited { success: Some(status.success()) });
             }
             TermEvent::Exit if !self.exited => {
                 self.exited = true;
+                self.reconnecting = false;
                 cx.emit(TerminalExited { success: None });
             }
             _ => {}
@@ -1888,38 +1915,150 @@ async fn run_remote(
     }
 
     let mut exit_success: Option<bool> = None;
+    let keepalive = REMOTE_KEEPALIVE;
+    let tick_period = keepalive.tick_period();
+    let mut keepalive_tick = tokio::time::interval(tick_period);
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_tick.tick().await;
+    let mut last_seen = Instant::now();
+    let mut last_seen_wall = std::time::SystemTime::now();
+    let mut pending_probe_since: Option<Instant> = None;
+
     loop {
         tokio::select! {
             message = stream.next() => match message {
-                Some(Ok(Message::Binary(bytes))) => print(&term, &bytes),
+                Some(Ok(Message::Binary(bytes))) => {
+                    last_seen = Instant::now();
+                    last_seen_wall = std::time::SystemTime::now();
+                    pending_probe_since = None;
+                    print(&term, &bytes);
+                }
                 // `{"exit":true,"success":...}`: the shell or command ended.
                 Some(Ok(Message::Text(text))) => {
                     let msg: Value = serde_json::from_str(&text).unwrap_or_default();
                     exit_success = msg["success"].as_bool();
                     break;
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
-            message = from_view.recv() => {
-                let message = match message {
-                    Some(RemoteMsg::Input(bytes)) => Message::Binary(bytes.into()),
-                    Some(RemoteMsg::Resize { cols, rows }) => {
-                        Message::Text(json!({ "resize": { "cols": cols, "rows": rows } }).to_string().into())
+                Some(Ok(Message::Ping(data))) => {
+                    last_seen = Instant::now();
+                    last_seen_wall = std::time::SystemTime::now();
+                    pending_probe_since = None;
+                    if !ws_send(&mut sink, Message::Pong(data), keepalive.write_timeout).await {
+                        break;
                     }
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    last_seen = Instant::now();
+                    last_seen_wall = std::time::SystemTime::now();
+                    pending_probe_since = None;
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {
+                    last_seen = Instant::now();
+                    last_seen_wall = std::time::SystemTime::now();
+                    pending_probe_since = None;
+                }
+            },
+            _ = keepalive_tick.tick() => {
+                if last_seen.elapsed() >= keepalive.idle_timeout
+                    || pending_probe_since.is_some_and(|at| at.elapsed() >= keepalive.pong_timeout)
+                {
+                    break;
+                }
+                let wall_stale = last_seen_wall
+                    .elapsed()
+                    .is_ok_and(|d| d >= keepalive.ping_interval);
+                if pending_probe_since.is_none()
+                    && (last_seen.elapsed() >= keepalive.ping_interval || wall_stale)
+                {
+                    if !ws_send(&mut sink, Message::Ping(Vec::new().into()), keepalive.write_timeout).await {
+                        break;
+                    }
+                    pending_probe_since = Some(Instant::now());
+                }
+            }
+            message = from_view.recv() => {
+                let (is_input, message) = match message {
+                    Some(RemoteMsg::Input(bytes)) => (true, Message::Binary(bytes.into())),
+                    Some(RemoteMsg::Resize { cols, rows }) => (
+                        false,
+                        Message::Text(json!({ "resize": { "cols": cols, "rows": rows } }).to_string().into()),
+                    ),
                     // The view closed: so does the shell.
                     None => {
-                        let _ = sink.close().await;
+                        ws_close(&mut sink).await;
                         return;
                     }
                 };
-                if sink.send(message).await.is_err() {
+                if !ws_send(&mut sink, message, keepalive.write_timeout).await {
                     break;
+                }
+                if is_input && pending_probe_since.is_none() {
+                    let silent = last_seen.elapsed() >= keepalive.input_probe_after
+                        || last_seen_wall
+                            .elapsed()
+                            .is_ok_and(|d| d >= keepalive.input_probe_after);
+                    if silent {
+                        if !ws_send(&mut sink, Message::Ping(Vec::new().into()), keepalive.write_timeout).await {
+                            break;
+                        }
+                        pending_probe_since = Some(Instant::now());
+                    }
                 }
             }
         }
     }
     emit_exit(exit_success);
+}
+
+#[derive(Clone, Copy)]
+struct RemoteKeepalive {
+    /// How often to probe an idle remote PTY WebSocket with a Ping frame.
+    ping_interval: Duration,
+    /// When the user types after this much silence from the server, immediately
+    /// piggyback a Ping so half-open links are detected quickly instead of
+    /// silently swallowing keystrokes.
+    input_probe_after: Duration,
+    /// How long to wait for any frame after sending a Ping before reconnecting.
+    pong_timeout: Duration,
+    /// Hard idle deadline with zero frames received from the peer.
+    idle_timeout: Duration,
+    /// Max time a single `sink.send(...)` may block before declaring the link stalled.
+    write_timeout: Duration,
+    /// Timeout for establishing a connection / completing the attach handshake.
+    connect_timeout: Duration,
+}
+
+impl RemoteKeepalive {
+    fn tick_period(self) -> Duration {
+        let half_pong = self.pong_timeout / 2;
+        self.ping_interval
+            .min(half_pong)
+            .max(Duration::from_millis(20))
+    }
+}
+
+const REMOTE_KEEPALIVE: RemoteKeepalive = RemoteKeepalive {
+    ping_interval: Duration::from_secs(20),
+    input_probe_after: Duration::from_secs(5),
+    pong_timeout: Duration::from_secs(12),
+    idle_timeout: Duration::from_secs(60),
+    write_timeout: Duration::from_secs(15),
+    connect_timeout: Duration::from_secs(20),
+};
+
+async fn ws_send<S>(sink: &mut S, msg: Message, timeout: Duration) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    matches!(tokio::time::timeout(timeout, sink.send(msg)).await, Ok(Ok(())))
+}
+
+async fn ws_close<S>(sink: &mut S)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
 }
 
 /// Attach to a persistent multiplexer session on `codeany.pty`, replaying its
@@ -1931,16 +2070,57 @@ async fn run_mux(
     device: String,
     session_id: String,
     cwd: Option<PathBuf>,
+    restart: bool,
+    size: TermSize,
+    term: Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    meta_tx: mpsc::UnboundedSender<crate::pty_host::MuxMeta>,
+    reconnecting_tx: mpsc::UnboundedSender<bool>,
+    from_view: tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
+) {
+    let connect_machine = machine.clone();
+    run_mux_with_connector(
+        machine,
+        device,
+        session_id,
+        cwd,
+        restart,
+        size,
+        term,
+        listener,
+        meta_tx,
+        reconnecting_tx,
+        from_view,
+        REMOTE_KEEPALIVE,
+        move || {
+            let m = connect_machine.clone();
+            async move { crate::agl_bridge::open(m.as_deref(), crate::pty_host::SERVICE).await }
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mux_with_connector<F, Fut>(
+    machine: Option<String>,
+    device: String,
+    session_id: String,
+    cwd: Option<PathBuf>,
     mut restart: bool,
     size: TermSize,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     meta_tx: mpsc::UnboundedSender<crate::pty_host::MuxMeta>,
+    reconnecting_tx: mpsc::UnboundedSender<bool>,
     mut from_view: tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
-) {
+    keepalive: RemoteKeepalive,
+    mut connect_ws: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<crate::remote::Ws>>,
+{
     use crate::i18n::{t, tf};
     use serde_json::{Value, json};
-    use std::time::Duration;
 
     let mut parser: Processor = Processor::new();
     let mut print = |term: &FairMutex<Term<Listener>>, bytes: &[u8]| {
@@ -1960,6 +2140,15 @@ async fn run_mux(
             text.push_str(t("Update CodeAny on that device to use its terminal here."));
         }
         text.replace('\n', "\r\n").replace("\r\r\n", "\r\n")
+    };
+
+    let is_remote = machine.is_some();
+    let mut reconnecting_state = false;
+    let mut set_reconnecting = |next: bool| {
+        if reconnecting_state != next {
+            reconnecting_state = next;
+            let _ = reconnecting_tx.unbounded_send(next);
+        }
     };
 
     let mut cols = size.columns as u16;
@@ -1982,7 +2171,7 @@ async fn run_mux(
         let attach_cols = cols;
         let attach_rows = rows;
         let opened = async {
-            let ws = crate::agl_bridge::open(machine.as_deref(), crate::pty_host::SERVICE).await?;
+            let ws = connect_ws().await?;
             let (mut sink, mut stream) = ws.split();
             let req = if legacy_open {
                 json!({ "open": { "cwd": cwd, "cols": attach_cols, "rows": attach_rows } })
@@ -2001,7 +2190,7 @@ async fn run_mux(
             anyhow::Ok((sink, stream.next().await, stream))
         };
 
-        let (mut sink, mut stream) = match tokio::time::timeout(Duration::from_secs(20), opened).await {
+        let (mut sink, mut stream) = match tokio::time::timeout(keepalive.connect_timeout, opened).await {
             Ok(Ok((sink, Some(Ok(Message::Text(reply))), stream))) => {
                 let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
                 if let Some(err) = reply["error"].as_str() {
@@ -2017,10 +2206,13 @@ async fn run_mux(
                         return;
                     }
                     // Transient error during reconnect: retry with backoff.
-                    if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+                    set_reconnecting(true);
+                    let Some(woke_on_input) =
+                        wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+                    else {
                         return;
-                    }
-                    backoff_ms = (backoff_ms * 2).min(5_000);
+                    };
+                    backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
                     continue;
                 }
                 if attached_once && !legacy_open {
@@ -2033,6 +2225,7 @@ async fn run_mux(
                 attached_once = true;
                 restart = false;
                 backoff_ms = 400;
+                set_reconnecting(false);
                 (sink, stream)
             }
             other => {
@@ -2064,42 +2257,58 @@ async fn run_mux(
                     listener.send_event(TermEvent::Exit);
                     return;
                 }
-                if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+                set_reconnecting(true);
+                let Some(woke_on_input) =
+                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+                else {
                     return;
-                }
-                backoff_ms = (backoff_ms * 2).min(5_000);
+                };
+                backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
                 continue;
             }
         };
 
         if !drain_pending_view_msgs(&mut from_view, &mut cols, &mut rows, &mut pending_input) {
-            let _ = sink.close().await;
+            ws_close(&mut sink).await;
             return;
         }
         if (cols, rows) != (attach_cols, attach_rows) {
             let msg = json!({ "resize": { "cols": cols, "rows": rows } }).to_string();
-            if sink.send(Message::Text(msg.into())).await.is_err() {
-                if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+            if !ws_send(&mut sink, Message::Text(msg.into()), keepalive.write_timeout).await {
+                set_reconnecting(true);
+                let Some(woke_on_input) =
+                    wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+                else {
                     return;
-                }
-                backoff_ms = (backoff_ms * 2).min(5_000);
+                };
+                backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
                 continue;
             }
         }
         let mut send_failed = false;
         for bytes in pending_input.drain(..) {
-            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+            if !ws_send(&mut sink, Message::Binary(bytes.into()), keepalive.write_timeout).await {
                 send_failed = true;
                 break;
             }
         }
         if send_failed {
-            if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+            set_reconnecting(true);
+            let Some(woke_on_input) =
+                wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+            else {
                 return;
-            }
-            backoff_ms = (backoff_ms * 2).min(5_000);
+            };
+            backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
             continue;
         }
+
+        let mut keepalive_tick = tokio::time::interval(keepalive.tick_period());
+        keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive_tick.tick().await;
+        let mut last_seen = Instant::now();
+        let mut last_seen_wall = std::time::SystemTime::now();
+        let mut pending_probe_since: Option<Instant> = None;
 
         let mut shell_exited = false;
         let mut batch_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -2107,9 +2316,13 @@ async fn run_mux(
             tokio::select! {
                 message = stream.next() => match message {
                     Some(Ok(Message::Binary(bytes))) => {
+                        last_seen = Instant::now();
+                        last_seen_wall = std::time::SystemTime::now();
+                        pending_probe_since = None;
                         batch_buf.clear();
                         batch_buf.extend_from_slice(&bytes);
                         let mut disconnected = false;
+                        let mut pending_pong = None;
                         // Drain immediately-ready frames before locking `term` so heavy
                         // agent streaming / build output parses in one batched lock.
                         while batch_buf.len() < 64 * 1024 {
@@ -2130,6 +2343,9 @@ async fn run_mux(
                                         }
                                     }
                                 }
+                                Some(Some(Ok(Message::Ping(data)))) => {
+                                    pending_pong = Some(data);
+                                }
                                 Some(Some(Ok(Message::Close(_)))) | Some(Some(Err(_))) | Some(None) => {
                                     disconnected = true;
                                     break;
@@ -2142,8 +2358,16 @@ async fn run_mux(
                         if disconnected {
                             break;
                         }
+                        if let Some(data) = pending_pong {
+                            if !ws_send(&mut sink, Message::Pong(data), keepalive.write_timeout).await {
+                                break;
+                            }
+                        }
                     }
                     Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
+                        last_seen_wall = std::time::SystemTime::now();
+                        pending_probe_since = None;
                         let msg: Value = serde_json::from_str(&text).unwrap_or_default();
                         if msg["exit"].as_bool() == Some(true) {
                             shell_exited = true;
@@ -2155,13 +2379,56 @@ async fn run_mux(
                             }
                         }
                     }
+                    Some(Ok(Message::Ping(data))) => {
+                        last_seen = Instant::now();
+                        last_seen_wall = std::time::SystemTime::now();
+                        pending_probe_since = None;
+                        if !ws_send(&mut sink, Message::Pong(data), keepalive.write_timeout).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_seen = Instant::now();
+                        last_seen_wall = std::time::SystemTime::now();
+                        pending_probe_since = None;
+                    }
                     // Transport drop: break inner loop to auto-reconnect!
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_seen = Instant::now();
+                        last_seen_wall = std::time::SystemTime::now();
+                        pending_probe_since = None;
+                    }
                 },
+                _ = keepalive_tick.tick(), if is_remote => {
+                    if last_seen.elapsed() >= keepalive.idle_timeout
+                        || pending_probe_since.is_some_and(|at| at.elapsed() >= keepalive.pong_timeout)
+                    {
+                        break;
+                    }
+                    // Also check wall-clock elapsed so waking from macOS sleep
+                    // (where monotonic `Instant` pauses) triggers an immediate probe.
+                    let wall_stale = last_seen_wall
+                        .elapsed()
+                        .is_ok_and(|d| d >= keepalive.ping_interval);
+                    if pending_probe_since.is_none()
+                        && (last_seen.elapsed() >= keepalive.ping_interval || wall_stale)
+                    {
+                        if !ws_send(&mut sink, Message::Ping(Vec::new().into()), keepalive.write_timeout).await {
+                            break;
+                        }
+                        pending_probe_since = Some(Instant::now());
+                    }
+                }
                 message = from_view.recv() => {
-                    let message = match message {
-                        Some(RemoteMsg::Input(bytes)) => Message::Binary(bytes.into()),
+                    let mut sent_input = false;
+                    match message {
+                        Some(RemoteMsg::Input(bytes)) => {
+                            if !ws_send(&mut sink, Message::Binary(bytes.into()), keepalive.write_timeout).await {
+                                break;
+                            }
+                            sent_input = true;
+                        }
                         Some(RemoteMsg::Resize { cols: mut c, rows: mut r }) => {
                             // Coalesce queued divider-drag resizes so we don't flood
                             // running TUI agents with redundant SIGWINCH storms.
@@ -2182,52 +2449,68 @@ async fn run_mux(
                                 }
                             }
                             if closed {
-                                let _ = sink.close().await;
+                                ws_close(&mut sink).await;
                                 return;
                             }
                             cols = c;
                             rows = r;
-                            if sink
-                                .send(Message::Text(json!({ "resize": { "cols": c, "rows": r } }).to_string().into()))
-                                .await
-                                .is_err()
+                            if !ws_send(
+                                &mut sink,
+                                Message::Text(json!({ "resize": { "cols": c, "rows": r } }).to_string().into()),
+                                keepalive.write_timeout,
+                            )
+                            .await
                             {
                                 break;
                             }
                             let mut failed = false;
                             for input in queued_inputs {
-                                if sink.send(Message::Binary(input.into())).await.is_err() {
+                                if !ws_send(&mut sink, Message::Binary(input.into()), keepalive.write_timeout).await {
                                     failed = true;
                                     break;
                                 }
+                                sent_input = true;
                             }
                             if failed {
                                 break;
                             }
-                            continue;
                         }
                         // The view closed: detach cleanly while the daemon keeps the session alive.
                         None => {
-                            let _ = sink.close().await;
+                            ws_close(&mut sink).await;
                             return;
                         }
-                    };
-                    if sink.send(message).await.is_err() {
-                        break;
+                    }
+                    if is_remote && sent_input && pending_probe_since.is_none() {
+                        let silent = last_seen.elapsed() >= keepalive.input_probe_after
+                            || last_seen_wall
+                                .elapsed()
+                                .is_ok_and(|d| d >= keepalive.input_probe_after);
+                        if silent {
+                            if !ws_send(&mut sink, Message::Ping(Vec::new().into()), keepalive.write_timeout).await {
+                                break;
+                            }
+                            pending_probe_since = Some(Instant::now());
+                        }
                     }
                 }
             }
         }
 
         if shell_exited || legacy_open {
+            set_reconnecting(false);
             listener.send_event(TermEvent::Exit);
             return;
         }
-        // Connection dropped while shell is still alive on daemon/VPS: auto-reconnect!
-        if !wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await {
+        // Connection dropped (or went half-open) while shell is still alive on daemon/VPS: auto-reconnect!
+        ws_close(&mut sink).await;
+        set_reconnecting(true);
+        let Some(woke_on_input) =
+            wait_for_reconnect(&mut from_view, &mut cols, &mut rows, backoff_ms).await
+        else {
             return;
-        }
-        backoff_ms = (backoff_ms * 2).min(5_000);
+        };
+        backoff_ms = if woke_on_input { 400 } else { (backoff_ms * 2).min(5_000) };
     }
 }
 
@@ -2361,26 +2644,34 @@ async fn wait_initial_resize(
     }
 }
 
-/// Sleep `delay_ms` before re-attaching while still tracking resize events and
-/// exiting immediately if the view is closed.
+/// Sleep up to `delay_ms` before re-attaching while still tracking resize events
+/// and exiting immediately if the view is closed. If the user types while waiting
+/// on a backoff timer, wake up early (after a small floor) so reconnect retries
+/// promptly. Returns `None` if the view closed, or `Some(woke_on_input)`.
 async fn wait_for_reconnect(
     from_view: &mut tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
     cols: &mut u16,
     rows: &mut u16,
     delay_ms: u64,
-) -> bool {
+) -> Option<bool> {
+    let started = Instant::now();
+    let min_retry_gap = Duration::from_millis(delay_ms.min(400));
     let sleep = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return true,
+            _ = &mut sleep => return Some(false),
             msg = from_view.recv() => match msg {
                 Some(RemoteMsg::Resize { cols: c, rows: r }) => {
                     *cols = c;
                     *rows = r;
                 }
-                Some(RemoteMsg::Input(_)) => {}
-                None => return false,
+                Some(RemoteMsg::Input(_)) => {
+                    if started.elapsed() >= min_retry_gap {
+                        return Some(true);
+                    }
+                }
+                None => return None,
             }
         }
     }
@@ -2639,6 +2930,25 @@ impl Render for TerminalView {
                                         .text_color(theme.muted_foreground)
                                         .child(url),
                                 ),
+                        )
+                    })
+                    .when(self.reconnecting && !self.exited, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .bottom_1()
+                                .right_2()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(theme.popover.opacity(0.92))
+                                .border_1()
+                                .border_color(theme.warning.opacity(0.45))
+                                .font_family(theme.font_family.clone())
+                                .text_size(px(11.))
+                                .line_height(px(15.))
+                                .text_color(theme.warning)
+                                .child(crate::i18n::t("Reconnecting…")),
                         )
                     })
                     .when(self.exited, |this| {
@@ -3494,6 +3804,164 @@ mod remote_tests {
         let text = screen(&term);
         assert!(text.contains("mini") && text.contains("unknown service"), "{text}");
         assert!(text.contains("Update CodeAny"), "{text}");
+    }
+
+    /// When a remote mux WebSocket goes half-open (stops replying without
+    /// closing), keepalive probing tears it down, signals `reconnecting`,
+    /// auto-reconnects, and resumes delivering input.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mux_reconnects_automatically_when_remote_socket_goes_half_open() {
+        use std::sync::atomic::AtomicUsize;
+
+        let size = TermSize { columns: 80, lines: 24, cell_width: px(8.), cell_height: px(16.) };
+        let (tx, mut events) = mpsc::unbounded();
+        let (meta_tx, _meta_rx) = mpsc::unbounded();
+        let (reconnecting_tx, mut reconnecting_rx) = mpsc::unbounded();
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
+        let term = Arc::new(FairMutex::new(Term::new(term::Config::default(), &size, listener.clone())));
+        let (to_remote, from_view) = tokio::sync::mpsc::unbounded_channel();
+
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hold_dead_server = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let keepalive = RemoteKeepalive {
+            ping_interval: Duration::from_millis(60),
+            input_probe_after: Duration::from_millis(30),
+            pong_timeout: Duration::from_millis(80),
+            idle_timeout: Duration::from_millis(250),
+            write_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(2),
+        };
+
+        let attempts_c = attempts.clone();
+        let hold_c = hold_dead_server.clone();
+        let input_tx_c = input_tx.clone();
+        let task = tokio::spawn(run_mux_with_connector(
+            Some("mini".into()),
+            "mini".into(),
+            "sess-half-open".into(),
+            None,
+            false,
+            size,
+            term.clone(),
+            listener,
+            meta_tx,
+            reconnecting_tx,
+            from_view,
+            keepalive,
+            move || {
+                let attempt = attempts_c.fetch_add(1, Ordering::SeqCst);
+                let hold = hold_c.clone();
+                let input_tx = input_tx_c.clone();
+                async move {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    let (server_res, client_res) = tokio::join!(
+                        tokio_tungstenite::accept_async(server_io),
+                        tokio_tungstenite::client_async("ws://mini/codeany.pty", client_io),
+                    );
+                    let mut server_ws = server_res?;
+                    let (client_ws, _) = client_res?;
+
+                    if attempt == 0 {
+                        // First leg: answer attach + initial output, then go completely silent
+                        // without closing (simulating a half-open NAT/relay socket).
+                        tokio::spawn(async move {
+                            let _ = server_ws.next().await;
+                            let _ = server_ws
+                                .send(Message::Text(r#"{"ok":true,"reattached":false,"exited":false}"#.into()))
+                                .await;
+                            let _ = server_ws
+                                .send(Message::Binary(b"before-freeze\r\n".to_vec().into()))
+                                .await;
+                            // Keep server handle alive without polling so no Close or Pong is ever sent.
+                            hold.lock().await.push(server_ws);
+                        });
+                    } else {
+                        // Second leg: healthy server that replies Pong to Ping and echoes binary input.
+                        tokio::spawn(async move {
+                            let _ = server_ws.next().await;
+                            let _ = server_ws
+                                .send(Message::Text(r#"{"ok":true,"reattached":true,"exited":false}"#.into()))
+                                .await;
+                            let _ = server_ws
+                                .send(Message::Binary(b"after-reconnect\r\n".to_vec().into()))
+                                .await;
+                            while let Some(Ok(msg)) = server_ws.next().await {
+                                match msg {
+                                    Message::Binary(bytes) => {
+                                        let _ = input_tx.send(bytes.to_vec());
+                                        let _ = server_ws.send(Message::Binary(bytes)).await;
+                                    }
+                                    Message::Ping(data) => {
+                                        let _ = server_ws.send(Message::Pong(data)).await;
+                                    }
+                                    Message::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+
+                    Ok(Box::new(client_ws) as crate::remote::Ws)
+                }
+            },
+        ));
+
+        to_remote.send(RemoteMsg::Resize { cols: 80, rows: 24 }).unwrap();
+
+        let flow = async {
+            while !screen(&term).contains("before-freeze") {
+                events.next().await.expect("initial output arrives");
+                wakeup_pending.store(false, Ordering::Release);
+            }
+            // Wait for keepalive to detect the half-open socket and reconnect.
+            let mut saw_reconnecting_true = false;
+            let mut saw_reconnecting_false = false;
+            while !saw_reconnecting_false {
+                if let Some(state) = reconnecting_rx.next().await {
+                    if state {
+                        saw_reconnecting_true = true;
+                    } else if saw_reconnecting_true {
+                        saw_reconnecting_false = true;
+                    }
+                }
+            }
+            while !screen(&term).contains("after-reconnect") {
+                wakeup_pending.store(false, Ordering::Release);
+                if screen(&term).contains("after-reconnect") {
+                    break;
+                }
+                events.next().await.expect("reconnected output arrives");
+            }
+            // Input after reconnect must reach the remote PTY immediately.
+            to_remote.send(RemoteMsg::Input(b"alive-input".to_vec())).unwrap();
+            let got = input_rx.recv().await.expect("remote receives post-reconnect input");
+            assert_eq!(got, b"alive-input");
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), flow)
+            .await
+            .expect("half-open remote mux socket recovers automatically");
+
+        drop(to_remote);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wait_for_reconnect_wakes_early_on_user_input() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cols = 80;
+        let mut rows = 24;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = tx.send(RemoteMsg::Input(b"x".to_vec()));
+        });
+        let started = Instant::now();
+        let woke = wait_for_reconnect(&mut rx, &mut cols, &mut rows, 5_000).await;
+        assert_eq!(woke, Some(true));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
 

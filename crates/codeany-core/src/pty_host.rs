@@ -1003,6 +1003,27 @@ pub fn stop_daemon() -> Result<bool> {
     Ok(false)
 }
 
+/// Maximum time a single WebSocket write may block before treating the client as stalled.
+const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const WS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn ws_send<S>(sink: &mut S, msg: Message) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn ws_close<S>(sink: &mut S)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
+}
+
 /// Proxy an incoming `/pty` WebSocket (e.g. from `sync`'s SSH/remote route) to
 /// the standalone `pty-daemon`, or serve it directly when running in-process.
 pub async fn proxy_or_serve(ws: WebSocketStream<TcpStream>) {
@@ -1024,7 +1045,7 @@ pub async fn proxy_or_serve(ws: WebSocketStream<TcpStream>) {
         tokio::select! {
             msg = client_rx.next() => match msg {
                 Some(Ok(m)) => {
-                    if up_tx.send(m).await.is_err() {
+                    if !ws_send(&mut up_tx, m).await {
                         break;
                     }
                 }
@@ -1032,7 +1053,7 @@ pub async fn proxy_or_serve(ws: WebSocketStream<TcpStream>) {
             },
             msg = up_rx.next() => match msg {
                 Some(Ok(m)) => {
-                    if client_tx.send(m).await.is_err() {
+                    if !ws_send(&mut client_tx, m).await {
                         break;
                     }
                 }
@@ -1040,8 +1061,8 @@ pub async fn proxy_or_serve(ws: WebSocketStream<TcpStream>) {
             },
         }
     }
-    let _ = client_tx.close().await;
-    let _ = up_tx.close().await;
+    ws_close(&mut client_tx).await;
+    ws_close(&mut up_tx).await;
 }
 
 /// Single JSON request/response against a running PTY WebSocket server.
@@ -1837,7 +1858,7 @@ mod shell {
             tokio::select! {
                 chunk = out_rx.recv() => match chunk {
                     Some(bytes) => {
-                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        if !ws_send(&mut sink, Message::Binary(bytes.into())).await {
                             break;
                         }
                     }
@@ -1859,6 +1880,11 @@ mod shell {
                             pty.resize((cells(&resize["cols"], 80), cells(&resize["rows"], 24)));
                         }
                     }
+                    Some(Ok(Message::Ping(data))) => {
+                        if !ws_send(&mut sink, Message::Pong(data)).await {
+                            break;
+                        }
+                    }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 },
@@ -1873,10 +1899,8 @@ mod shell {
             .await
             .ok()
             .flatten();
-            let _ = sink
-                .send(Message::Text(json!({ "exit": true, "success": success }).to_string().into()))
-                .await;
-            let _ = sink.close().await;
+            let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true, "success": success }).to_string().into())).await;
+            ws_close(&mut sink).await;
         } else {
             // Hangs the shell up and waits for it: off the runtime's threads.
             tokio::task::spawn_blocking(move || drop(pty));
@@ -2306,14 +2330,14 @@ mod shell {
             "exited": exited,
             "meta": meta,
         });
-        if sink.send(Message::Text(ok.to_string().into())).await.is_err() {
+        if !ws_send(&mut sink, Message::Text(ok.to_string().into())).await {
             return;
         }
-        if !replay.is_empty() && sink.send(Message::Binary(replay.into())).await.is_err() {
+        if !replay.is_empty() && !ws_send(&mut sink, Message::Binary(replay.into())).await {
             return;
         }
         if exited {
-            let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
+            let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
             return;
         }
         if reattached && explicit_size {
@@ -2343,30 +2367,30 @@ mod shell {
                                 Err(_) => break,
                             }
                         }
-                        if sink.send(Message::Binary(out_batch.clone().into())).await.is_err() {
+                        if !ws_send(&mut sink, Message::Binary(out_batch.clone().into())).await {
                             break;
                         }
                         if let Some(meta) = pending_meta {
                             let msg = json!({ "meta": meta }).to_string();
-                            if sink.send(Message::Text(msg.into())).await.is_err() {
+                            if !ws_send(&mut sink, Message::Text(msg.into())).await {
                                 break;
                             }
                         }
                         if saw_exit {
-                            let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
-                            let _ = sink.close().await;
+                            let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
+                            ws_close(&mut sink).await;
                             break;
                         }
                     }
                     Ok(MuxEvent::Meta(meta)) => {
                         let msg = json!({ "meta": meta }).to_string();
-                        if sink.send(Message::Text(msg.into())).await.is_err() {
+                        if !ws_send(&mut sink, Message::Text(msg.into())).await {
                             break;
                         }
                     }
                     Ok(MuxEvent::Exit) => {
-                        let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
-                        let _ = sink.close().await;
+                        let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
+                        ws_close(&mut sink).await;
                         break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2384,6 +2408,11 @@ mod shell {
                         let resize = &request["resize"];
                         if resize.is_object() {
                             session.resize((cells(&resize["cols"], 80), cells(&resize["rows"], 24)));
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if !ws_send(&mut sink, Message::Pong(data)).await {
+                            break;
                         }
                     }
                     // Detach cleanly: the background MuxSession stays alive!
@@ -2600,6 +2629,41 @@ mod tests {
         kill_mux_session(&session_id);
         let _ = std::fs::remove_dir_all(&base);
         res.expect("mux session tracks live cwd in time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mux_attach_replies_pong_to_ping() {
+        let session_id = format!("test-ping-{}", uuid::Uuid::new_v4());
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach = json!({
+            "attach": {
+                "id": session_id,
+                "cols": 80,
+                "rows": 24,
+            }
+        });
+        ws.send(Message::Text(attach.to_string().into())).await.unwrap();
+
+        let flow = async {
+            assert!(read_until(&mut ws, r#""ok":true"#).await.contains(r#""ok":true"#));
+            let payload = b"ka-ping".to_vec();
+            ws.send(Message::Ping(payload.clone().into())).await.unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Pong(got))) => {
+                        assert_eq!(got.as_ref(), payload.as_slice());
+                        break;
+                    }
+                    Some(Ok(Message::Binary(_))) | Some(Ok(Message::Text(_))) => continue,
+                    other => panic!("expected Pong before stream ended, got {other:?}"),
+                }
+            }
+            let _ = ws.close(None).await;
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), flow).await;
+        kill_mux_session(&session_id);
+        res.expect("mux attach replies to Ping with Pong");
     }
 
     #[test]
