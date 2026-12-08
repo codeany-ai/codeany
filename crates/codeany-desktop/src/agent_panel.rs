@@ -302,8 +302,9 @@ pub struct AgentPanel {
     open_composer_menus: HashSet<&'static str>,
     /// Threads of closed tabs, most recent last, for reopening.
     closed_tabs: Vec<u64>,
-    /// Threads whose expired-cache warning was set aside.
-    stale_dismissed: HashSet<u64>,
+    /// Threads where the user opted to keep full history instead of compacting
+    /// before the next send after prompt cache expiry.
+    keep_full_history: HashSet<u64>,
     sidebar_tab: SidebarTab,
     /// Sidebar sections collapsed while using the unified List layout.
     collapsed_sections: HashSet<SidebarTab>,
@@ -669,7 +670,7 @@ impl AgentPanel {
             overview_picker_open: false,
             open_composer_menus: HashSet::new(),
             closed_tabs: Vec::new(),
-            stale_dismissed: HashSet::new(),
+            keep_full_history: HashSet::new(),
             sidebar_tab,
             collapsed_sections: HashSet::new(),
             archived_expanded: false,
@@ -1510,10 +1511,16 @@ impl AgentPanel {
             .iter()
             .filter_map(|p| self.remote_attachments.get(p).map(|m| (p.clone(), m.clone())))
             .collect();
+        let compact_first = !text.trim().eq_ignore_ascii_case("/compact")
+            && !self.keep_full_history.contains(&id)
+            && self.s().thread(id).is_some_and(|t| {
+                self.resume_compaction_tokens(t, self.s().is_busy(id)).is_some()
+            });
         let message = UserMessage {
             text,
             images: self.attachments.clone(),
             attachment_machines,
+            compact_first,
             ..Default::default()
         };
         let group = self.s().thread(id).is_some_and(|t| t.group.is_some());
@@ -1523,6 +1530,10 @@ impl AgentPanel {
             self.hub.update(cx, |hub, cx| hub.enqueue(id, message, cx))
         };
         if !sent { return; }
+        self.keep_full_history.remove(&id);
+        if let Some(mut thread) = self.thread_mut(id) {
+            thread.resume_from_message();
+        }
         self.attachments.clear();
         self.remote_attachments.clear();
         self.composer
@@ -2765,7 +2776,7 @@ impl AgentPanel {
 
     fn set_settled(&mut self, id: u64, settled: bool, cx: &mut Context<Self>) {
         if let Some(mut thread) = self.thread_mut(id) {
-            thread.settled = settled;
+            thread.mark_settled(settled, now_secs());
         }
         if settled {
             for set in &mut self.sm().store.tabs {
@@ -2781,7 +2792,40 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Context tokens of an idle Claude thread whose prompt cache has expired
+    /// and that should offer Compact-before-send, if idle compaction is on.
+    fn resume_compaction_tokens(&self, thread: &Thread, running: bool) -> Option<u64> {
+        if running
+            || thread.is_bot_space()
+            || self.s().store.idle_compaction == crate::threads::IdleCompaction::Off
+            || !thread.supports_compaction()
+        {
+            return None;
+        }
+        thread.stale_large_context(now_secs())
+    }
+
     // ---- Settings -------------------------------------------------------------
+
+    pub fn auto_archive_days(&self) -> Option<u16> {
+        self.s().store.auto_archive_days
+    }
+
+    pub fn set_auto_archive_days(&mut self, days: Option<u16>, cx: &mut Context<Self>) {
+        self.sm().store.auto_archive_days = days;
+        self.s().store.save();
+        cx.notify();
+    }
+
+    pub fn idle_compaction(&self) -> crate::threads::IdleCompaction {
+        self.s().store.idle_compaction
+    }
+
+    pub fn set_idle_compaction(&mut self, mode: crate::threads::IdleCompaction, cx: &mut Context<Self>) {
+        self.sm().store.idle_compaction = mode;
+        self.s().store.save();
+        cx.notify();
+    }
 
     /// Installed and known agents, once detected.
     pub fn agents(&self) -> Option<&[AgentInfo]> {
@@ -7440,72 +7484,46 @@ impl AgentPanel {
                 }
             });
 
-        // Back at a large conversation after its cache expired: the next
-        // message pays for all of it again, which a new thread avoids.
-        let stale_notice = thread
-            .filter(|t| !running && !self.stale_dismissed.contains(&t.id))
-            .and_then(|t| Some((t.id, t.stale_large_context(now_secs())?)))
+        // Back at a large Claude thread after its prompt cache expired: offer a
+        // lightweight Compact toggle chip right beside Send (like T3 Code) so
+        // the next message compacts first unless the user opts to keep full history.
+        let compact_chip = thread
+            .filter(|_| !is_bot_composer)
+            .and_then(|t| Some((t.id, self.resume_compaction_tokens(t, running)?)))
             .map(|(id, tokens)| {
-                let button = |key: &'static str, label: &'static str, primary: bool| {
-                    div()
-                        .id(key)
-                        .h(layout::CONTROL)
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .rounded(layout::RADIUS)
-                        .text_size(TEXT)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .map(|this| {
-                            if primary {
-                                this.bg(theme.primary)
-                                    .text_color(theme.primary_foreground)
-                                    .hover(|this| this.bg(theme.primary_hover))
-                            } else {
-                                this.bg(theme.secondary).hover(|this| this.bg(theme.secondary_hover))
-                            }
-                        })
-                        .child(t(label))
+                let keep = self.keep_full_history.contains(&id);
+                let tok = format_tokens(tokens);
+                let label = if keep {
+                    tf("Keep {tokens}", &[("tokens", tok.clone())])
+                } else {
+                    tf("Compact {tokens}", &[("tokens", tok.clone())])
                 };
-                div()
-                    .mb(layout::SPACE_2)
-                    .p(layout::SPACE_3)
-                    .flex()
-                    .flex_col()
-                    .gap(layout::SPACE_2)
-                    .rounded(layout::RADIUS)
-                    .border_1()
-                    .border_color(theme.warning.opacity(0.35))
-                    .bg(theme.warning.opacity(0.06))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(layout::SPACE_2)
-                            .text_size(TEXT)
-                            .child(Icon::new(IconName::CircleAlert).size(ICON).text_color(theme.warning))
-                            .child(div().flex_1().min_w_0().child(tf(
-                                "Over an hour since the last reply, so the agent's cache has expired: your next message sends all {tokens} tokens of this conversation again, using much more of your quota. For a new task, a new thread is far cheaper.",
-                                &[("tokens", format_tokens(tokens))],
-                            ))),
+                let tip = if keep {
+                    tf(
+                        "Next send keeps all {tokens} tokens. Click to compact first.",
+                        &[("tokens", tok)],
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(layout::SPACE_2)
-                            .child(
-                                button("stale-new-thread", "Start a new thread", true)
-                                    .on_click(cx.listener(|this, _, window, cx| this.new_thread(window, cx))),
-                            )
-                            .child(button("stale-continue", "Continue here", false).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.stale_dismissed.insert(id);
-                                    this.focus_composer(window, cx);
-                                    cx.notify();
-                                },
-                            ))),
+                } else {
+                    tf(
+                        "Cache expired: next send compacts {tokens} tokens first. Click to keep full history.",
+                        &[("tokens", tok)],
                     )
+                };
+                Button::new("composer-compact-toggle")
+                    .ghost()
+                    .small()
+                    .h(layout::CONTROL)
+                    .when(!keep, |this| this.bg(theme.accent.opacity(0.6)))
+                    .text_color(if keep { theme.muted_foreground } else { theme.foreground })
+                    .app_icon(IconName::Minimize)
+                    .child(div().text_size(TEXT).child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.keep_full_history.remove(&id) {
+                            this.keep_full_history.insert(id);
+                        }
+                        cx.notify();
+                    }))
+                    .app_tooltip(tip)
             });
 
         let attachments_view = (!self.attachments.is_empty()).then(|| self.render_composer_attachments(&theme, cx));
@@ -7598,6 +7616,9 @@ impl AgentPanel {
                         .when(show_model_picker, |this| {
                             this.child(agent_picker).child(div().w(layout::SPACE_1))
                         })
+                        .when_some(compact_chip, |this, chip| {
+                            this.child(chip).child(div().w(layout::SPACE_1))
+                        })
                         .child(action),
                 )
                 .into_any_element()
@@ -7635,7 +7656,6 @@ impl AgentPanel {
             .flex_col()
             .when_some(thread.and_then(|t| self.render_background_tasks(t.id, cx)), |this, tasks| this.child(tasks))
             .when_some(thread.and_then(|t| self.render_pending_prompts(t.id, cx)), |this, queue| this.child(queue))
-            .children(stale_notice)
             .child(self.with_mention_menu(thread, input_box, window, cx))
             .when(!bar_empty, |this| this.child(context_bar))
             .into_any_element()

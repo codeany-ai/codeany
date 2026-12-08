@@ -124,6 +124,10 @@ pub struct UserMessage {
     /// Present when this message originated from an external IM channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub im_source: Option<ImSource>,
+    /// Compact the conversation (`/compact`) immediately before sending this
+    /// message; consumed atomically by the engine on enqueue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_first: bool,
 }
 
 impl From<String> for UserMessage {
@@ -456,6 +460,13 @@ pub struct Thread {
     /// Done with: kept, but listed apart.
     #[serde(default)]
     pub settled: bool,
+    /// When the thread was archived (Unix seconds), for ordering and future cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<u64>,
+    /// Set when the user manually unarchives a thread so auto-archive will not
+    /// immediately re-archive it; cleared on the next message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_archive_exempt: bool,
     /// The scheduled task that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
@@ -483,6 +494,24 @@ pub struct ContextUsage {
     pub tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u64>,
+    /// Prompt cache TTL in seconds as reported by the provider (e.g. Claude's
+    /// 3600s for 1h ephemeral cache or 300s for 5m ephemeral cache).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u64>,
+}
+
+fn claude_cache_ttl_secs(usage: &serde_json::Value, last: &serde_json::Value) -> Option<u64> {
+    let from = |node: &serde_json::Value| {
+        let cc = &node["cache_creation"];
+        if cc["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0 {
+            Some(60 * 60)
+        } else if cc["ephemeral_5m_input_tokens"].as_u64().unwrap_or(0) > 0 {
+            Some(5 * 60)
+        } else {
+            None
+        }
+    };
+    from(last).or_else(|| from(&usage["usage"]))
 }
 
 impl ContextUsage {
@@ -501,7 +530,8 @@ impl ContextUsage {
             let window = usage["model_usage"]
                 .as_object()
                 .and_then(|models| models.values().filter_map(|m| m["contextWindow"].as_u64()).max());
-            return (tokens > 0).then_some(Self { tokens, window });
+            let cache_ttl_secs = claude_cache_ttl_secs(usage, last);
+            return (tokens > 0).then_some(Self { tokens, window, cache_ttl_secs });
         }
         // Codex: input already counts the cached part.
         if let Some(last) = usage.get("last").filter(|l| l.is_object()) {
@@ -509,11 +539,15 @@ impl ContextUsage {
                 .as_u64()
                 .unwrap_or_else(|| n(last, "inputTokens") + n(last, "outputTokens"));
             let window = usage["modelContextWindow"].as_u64();
-            return (tokens > 0).then_some(Self { tokens, window });
+            return (tokens > 0).then_some(Self { tokens, window, cache_ttl_secs: None });
         }
         // ACP `usage_update`
         if let Some(used) = usage["used"].as_u64() {
-            return (used > 0).then_some(Self { tokens: used, window: usage["size"].as_u64() });
+            return (used > 0).then_some(Self {
+                tokens: used,
+                window: usage["size"].as_u64(),
+                cache_ttl_secs: None,
+            });
         }
         None
     }
@@ -662,11 +696,45 @@ pub fn format_tokens(n: u64) -> String {
 }
 
 /// After this long without a turn an agent's prompt cache has expired (Claude
-/// Code keeps it for an hour), so the next message pays for the whole
-/// context again.
+/// Code keeps it for an hour on subscriptions, 5m on API keys), so the next
+/// message pays for the whole context again.
 pub const CACHE_TTL_SECS: u64 = 60 * 60;
-/// A context worth warning about before it is sent again uncached.
-pub const LARGE_CONTEXT_TOKENS: u64 = 100_000;
+/// Context size above which idle compaction applies (matches Claude Code / T3 Code 200k).
+pub const LARGE_CONTEXT_TOKENS: u64 = 200_000;
+/// How early before prompt cache expiry proactive background compaction runs.
+pub const IDLE_COMPACTION_LEAD_SECS: u64 = 120;
+/// Default number of inactive days before a sidebar thread auto-archives (matches T3 Code).
+pub const DEFAULT_AUTO_ARCHIVE_DAYS: Option<u16> = Some(3);
+/// Preset choices offered in Settings → General for auto-archiving inactive threads.
+pub const AUTO_ARCHIVE_PRESETS: &[Option<u16>] = &[None, Some(3), Some(7), Some(14), Some(30)];
+
+/// When to compact an idle Claude thread over 200k tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleCompaction {
+    /// When returning to a thread whose prompt cache has expired, pre-select a
+    /// Compact chip beside Send so the next message runs `/compact` first.
+    #[default]
+    OnReturn,
+    /// Proactively run `/compact` ~2 minutes before the prompt cache expires,
+    /// while the context is still warm in cache. Falls back to `OnReturn` if
+    /// the cache already expired while the app was closed.
+    BeforeCacheExpires,
+    /// Never suggest or run automatic idle compaction.
+    Off,
+}
+
+impl IdleCompaction {
+    pub const ALL: [Self; 3] = [Self::OnReturn, Self::BeforeCacheExpires, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OnReturn => "When you return",
+            Self::BeforeCacheExpires => "Before cache expires",
+            Self::Off => "Never",
+        }
+    }
+}
 
 /// Transcripts handed to another agent keep at most this many characters.
 const MAX_HANDOFF_CHARS: usize = 60_000;
@@ -694,6 +762,8 @@ impl Thread {
             worktree: None,
             start_branch: None,
             settled: false,
+            settled_at: None,
+            auto_archive_exempt: false,
             task: None,
             context: None,
             bot: None,
@@ -754,12 +824,86 @@ impl Thread {
         })?
     }
 
+    /// Most recent recorded activity timestamp (Unix seconds).
+    pub fn last_activity_at(&self) -> u64 {
+        self.updated_at.max(self.last_turn_at().unwrap_or(0))
+    }
+
+    /// Manually archive or unarchive this thread. Unarchiving marks it exempt
+    /// from auto-archive until its next message so it is not immediately swept
+    /// back into Archived.
+    pub fn mark_settled(&mut self, settled: bool, now: u64) {
+        self.settled = settled;
+        self.settled_at = settled.then_some(now);
+        self.auto_archive_exempt = !settled;
+    }
+
+    /// Bring an archived or exempt thread back into normal active lifecycle
+    /// when a new message is sent; returns `true` if it was archived.
+    pub fn resume_from_message(&mut self) -> bool {
+        let was_settled = self.settled;
+        self.settled = false;
+        self.settled_at = None;
+        self.auto_archive_exempt = false;
+        was_settled
+    }
+
+    /// Whether the thread is waiting on an unanswered permission approval.
+    pub fn has_pending_approval(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .any(|item| matches!(item, ChatItem::Approval { decision: None, .. }))
+    }
+
+    /// Whether this thread's agent supports `/compact` idle compaction (Claude).
+    pub fn supports_compaction(&self) -> bool {
+        crate::agl_bridge::agent_protocol(&self.agent) == Some(agl::agents::Protocol::Claude)
+            || self.agent == "claude"
+    }
+
+    /// Whether the latest user message in this thread was already `/compact`.
+    pub fn last_user_was_compact(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ChatItem::User(msg) => Some(msg.text.trim().eq_ignore_ascii_case("/compact")),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Unix timestamp (seconds) when the current prompt cache expires.
+    pub fn cache_expires_at(&self) -> Option<u64> {
+        let context = self.context?;
+        let ttl = context.cache_ttl_secs.unwrap_or(CACHE_TTL_SECS);
+        Some(self.last_turn_at()?.saturating_add(ttl))
+    }
+
     /// The context the next message would send uncached, when it is large:
     /// the agent last answered longer ago than its cache lasts.
     pub fn stale_large_context(&self, now: u64) -> Option<u64> {
         let context = self.context?;
-        let idle = now.saturating_sub(self.last_turn_at()?);
-        (context.tokens >= LARGE_CONTEXT_TOKENS && idle >= CACHE_TTL_SECS).then_some(context.tokens)
+        if context.tokens < LARGE_CONTEXT_TOKENS || self.last_user_was_compact() {
+            return None;
+        }
+        (now >= self.cache_expires_at()?).then_some(context.tokens)
+    }
+
+    /// Whether a warm large Claude thread is inside its proactive compaction
+    /// window (`[expires_at - IDLE_COMPACTION_LEAD_SECS, expires_at)`).
+    pub fn idle_compaction_due(&self, now: u64) -> bool {
+        if !self.supports_compaction() || self.last_user_was_compact() {
+            return false;
+        }
+        let Some(context) = self.context else { return false };
+        if context.tokens < LARGE_CONTEXT_TOKENS {
+            return false;
+        }
+        let Some(expires_at) = self.cache_expires_at() else { return false };
+        let start = expires_at.saturating_sub(IDLE_COMPACTION_LEAD_SECS);
+        now >= start && now < expires_at
     }
 
     /// Where the agent works: its worktree, the project, or for a local thread without
@@ -811,6 +955,8 @@ impl Thread {
             worktree: self.worktree.clone(),
             start_branch: self.start_branch.clone(),
             settled: self.settled,
+            settled_at: self.settled_at,
+            auto_archive_exempt: self.auto_archive_exempt,
             task: self.task.clone(),
             context: self.context,
             bot: self.bot.clone(),
@@ -1533,6 +1679,12 @@ pub struct Store {
     /// The interface language's tag, or `None` to follow the system.
     #[serde(default)]
     pub language: Option<String>,
+    /// Auto-archive inactive threads after this many days (`None` disables).
+    #[serde(default = "default_auto_archive_days")]
+    pub auto_archive_days: Option<u16>,
+    /// When to compact idle Claude threads over 200k tokens.
+    #[serde(default)]
+    pub idle_compaction: IdleCompaction,
     #[serde(default)]
     pub flat_project_threads: bool,
     #[serde(default)]
@@ -1787,6 +1939,10 @@ fn default_access() -> String {
     "full".into()
 }
 
+fn default_auto_archive_days() -> Option<u16> {
+    DEFAULT_AUTO_ARCHIVE_DAYS
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -1807,6 +1963,8 @@ impl Default for Store {
             sidebar_layout: SidebarLayout::default(),
             sidebar_usage: true,
             language: None,
+            auto_archive_days: DEFAULT_AUTO_ARCHIVE_DAYS,
+            idle_compaction: IdleCompaction::default(),
             flat_project_threads: false,
             project_sort: ProjectSort::default(),
             agent_args: HashMap::new(),
@@ -1921,6 +2079,8 @@ impl Store {
                 machine: db.setting("machine").flatten(),
                 tabs: db.setting("tabs").unwrap_or_default(),
                 language: db.setting("language").flatten(),
+                auto_archive_days: db.setting::<Option<u16>>("auto_archive_days").unwrap_or(DEFAULT_AUTO_ARCHIVE_DAYS),
+                idle_compaction: db.setting("idle_compaction").unwrap_or_default(),
                 flat_project_threads: db.setting("flat_project_threads").unwrap_or_default(),
                 project_sort: db.setting("project_sort").unwrap_or_default(),
                 agent_args: db.setting("agent_args").unwrap_or_default(),
@@ -2109,6 +2269,8 @@ impl Store {
         db.set_setting("machine", &self.machine);
         db.set_setting("tabs", &self.tabs);
         db.set_setting("language", &self.language);
+        db.set_setting("auto_archive_days", &self.auto_archive_days);
+        db.set_setting("idle_compaction", &self.idle_compaction);
         db.set_setting("flat_project_threads", &self.flat_project_threads);
         db.set_setting("project_sort", &self.project_sort);
         db.set_setting("agent_args", &self.agent_args);
@@ -2880,8 +3042,31 @@ mod context_tests {
         });
         assert_eq!(
             ContextUsage::from_turn(&usage),
-            Some(ContextUsage { tokens: 2 + 27673 + 3867 + 218, window: Some(1_000_000) })
+            Some(ContextUsage { tokens: 2 + 27673 + 3867 + 218, window: Some(1_000_000), cache_ttl_secs: None })
         );
+    }
+
+    #[test]
+    fn claude_cache_ttl_detected_from_ephemeral_fields() {
+        let one_hour = json!({
+            "usage": {
+                "iterations": [{
+                    "cache_read_input_tokens": 210_000,
+                    "cache_creation": { "ephemeral_1h_input_tokens": 500 }
+                }]
+            }
+        });
+        assert_eq!(ContextUsage::from_turn(&one_hour).and_then(|c| c.cache_ttl_secs), Some(3600));
+
+        let five_min = json!({
+            "usage": {
+                "iterations": [{
+                    "cache_read_input_tokens": 210_000,
+                    "cache_creation": { "ephemeral_5m_input_tokens": 500 }
+                }]
+            }
+        });
+        assert_eq!(ContextUsage::from_turn(&five_min).and_then(|c| c.cache_ttl_secs), Some(300));
     }
 
     #[test]
@@ -2897,32 +3082,78 @@ mod context_tests {
     #[test]
     fn codex_and_acp_contexts() {
         let codex = json!({"total": {"totalTokens": 900_000}, "last": {"totalTokens": 52_000}, "modelContextWindow": 272_000});
-        assert_eq!(ContextUsage::from_turn(&codex), Some(ContextUsage { tokens: 52_000, window: Some(272_000) }));
+        assert_eq!(ContextUsage::from_turn(&codex), Some(ContextUsage { tokens: 52_000, window: Some(272_000), cache_ttl_secs: None }));
         let acp = json!({"sessionUpdate": "usage_update", "used": 8000, "size": 200_000});
-        assert_eq!(ContextUsage::from_turn(&acp), Some(ContextUsage { tokens: 8000, window: Some(200_000) }));
+        assert_eq!(ContextUsage::from_turn(&acp), Some(ContextUsage { tokens: 8000, window: Some(200_000), cache_ttl_secs: None }));
         assert_eq!(ContextUsage::from_turn(&json!({"usage": {"input_tokens": 5}})), None);
     }
 
     #[test]
     fn a_large_context_is_stale_once_the_cache_has_expired() {
         let mut thread = Thread::new(None, "claude".into(), "full".into());
-        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 250_000}]}}));
         let ended_at = thread.last_turn_at().unwrap();
         assert_eq!(thread.stale_large_context(ended_at + 60), None);
-        assert_eq!(thread.stale_large_context(ended_at + CACHE_TTL_SECS), Some(150_000));
+        assert_eq!(thread.stale_large_context(ended_at + CACHE_TTL_SECS), Some(250_000));
+
+        // Proactive compaction window is [expires - IDLE_COMPACTION_LEAD_SECS, expires).
+        let expires = ended_at + CACHE_TTL_SECS;
+        assert!(!thread.idle_compaction_due(expires - IDLE_COMPACTION_LEAD_SECS - 1));
+        assert!(thread.idle_compaction_due(expires - IDLE_COMPACTION_LEAD_SECS));
+        assert!(thread.idle_compaction_due(expires - 1));
+        assert!(!thread.idle_compaction_due(expires));
+
+        // 5-minute API key cache TTL is respected dynamically.
+        ended(&mut thread, json!({"usage": {"iterations": [{
+            "cache_read_input_tokens": 250_000,
+            "cache_creation": { "ephemeral_5m_input_tokens": 100 }
+        }]}}));
+        let ended_5m = thread.last_turn_at().unwrap();
+        assert_eq!(thread.stale_large_context(ended_5m + 299), None);
+        assert_eq!(thread.stale_large_context(ended_5m + 300), Some(250_000));
+        assert!(thread.idle_compaction_due(ended_5m + 180));
+
+        // Already compacted threads do not re-trigger compaction.
+        thread.items.push(ChatItem::User("/compact".into()));
+        assert_eq!(thread.stale_large_context(ended_5m + 400), None);
+        assert!(!thread.idle_compaction_due(ended_5m + 180));
+        thread.items.push(ChatItem::User("next question".into()));
 
         // A turn without usage keeps the last known size.
         ended(&mut thread, json!({}));
-        assert_eq!(thread.context.map(|c| c.tokens), Some(150_000));
+        assert_eq!(thread.context.map(|c| c.tokens), Some(250_000));
 
-        // Small contexts are not worth a warning.
-        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 20_000}]}}));
+        // Below 200k tokens is not compacted.
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
         assert_eq!(thread.stale_large_context(ended_at + 10 * CACHE_TTL_SECS), None);
 
         // Another agent's context is not this one's.
-        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 250_000}]}}));
         thread.switch("codex".into(), None, "Claude".into(), "Codex".into());
         assert_eq!(thread.context, None);
+    }
+
+    #[test]
+    fn manual_unarchive_exempts_until_next_message() {
+        let mut thread = Thread::new(None, "claude".into(), "full".into());
+        thread.mark_settled(true, 1000);
+        assert!(thread.settled);
+        assert_eq!(thread.settled_at, Some(1000));
+        assert!(!thread.auto_archive_exempt);
+
+        thread.mark_settled(false, 2000);
+        assert!(!thread.settled);
+        assert_eq!(thread.settled_at, None);
+        assert!(thread.auto_archive_exempt);
+
+        assert!(!thread.resume_from_message());
+        assert!(!thread.auto_archive_exempt);
+
+        thread.mark_settled(true, 3000);
+        assert!(thread.resume_from_message());
+        assert!(!thread.settled);
+        assert_eq!(thread.settled_at, None);
+        assert!(!thread.auto_archive_exempt);
     }
 }
 

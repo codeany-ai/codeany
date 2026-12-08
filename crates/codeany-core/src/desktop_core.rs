@@ -955,6 +955,8 @@ macro_rules! preference_fields {
             remote_enabled_agents,
             agent_args,
             language,
+            auto_archive_days,
+            idle_compaction,
             flat_project_threads,
             project_sort,
             tabs,
@@ -1066,6 +1068,12 @@ fn apply_edits(e: &mut Engine, cx: &mut Cx<Engine>, edits: Edits) -> Result<()> 
     }
     if prefs.get("enabled_agents").is_some() {
         e.configure_pending_bots(cx);
+    }
+    if prefs.get("auto_archive_days").is_some() {
+        e.sweep_auto_archive(cx);
+    }
+    if prefs.get("idle_compaction").is_some() {
+        e.sweep_idle_compaction(cx);
     }
     shared.borrow().store.save();
     if prefs.get("language").is_some() {

@@ -1171,6 +1171,72 @@ impl Settings {
                 }),
             cx,
         );
+        let auto_archive_days = panel.read(cx).auto_archive_days();
+        let archive_label = |days: Option<u16>| match days {
+            None => t("Off").to_string(),
+            Some(d) => tf("{days} days", &[("days", d.to_string())]),
+        };
+        let auto_archive_menu = Button::new("auto-archive-days")
+            .outline()
+            .app_label(archive_label(auto_archive_days))
+            .dropdown_caret(true)
+            .dropdown_menu({
+                let weak = panel.downgrade();
+                move |mut menu, _, _| {
+                    for &choice in crate::threads::AUTO_ARCHIVE_PRESETS {
+                        let weak = weak.clone();
+                        let label = match choice {
+                            None => t("Off").to_string(),
+                            Some(d) => tf("{days} days", &[("days", d.to_string())]),
+                        };
+                        menu = menu.item(
+                            crate::style::menu_item(label)
+                                .checked(auto_archive_days == choice)
+                                .on_click(move |_, _, cx| {
+                                    weak.update(cx, |panel, cx| panel.set_auto_archive_days(choice, cx)).ok();
+                                }),
+                        );
+                    }
+                    menu
+                }
+            });
+        let idle_compaction = panel.read(cx).idle_compaction();
+        let idle_compaction_menu = Button::new("idle-compaction")
+            .outline()
+            .app_label(t(idle_compaction.label()))
+            .dropdown_caret(true)
+            .dropdown_menu({
+                let weak = panel.downgrade();
+                move |mut menu, _, _| {
+                    for choice in crate::threads::IdleCompaction::ALL {
+                        let weak = weak.clone();
+                        menu = menu.item(
+                            crate::style::menu_item(t(choice.label()))
+                                .checked(idle_compaction == choice)
+                                .on_click(move |_, _, cx| {
+                                    weak.update(cx, |panel, cx| panel.set_idle_compaction(choice, cx)).ok();
+                                }),
+                        );
+                    }
+                    menu
+                }
+            });
+        let conversations = Self::card(
+            div()
+                .child(Self::row(
+                    "Auto-archive inactive threads",
+                    Some(t("Archive threads with no activity after this long. Sending a message unarchives them.").into()),
+                    auto_archive_menu.into_any_element(),
+                    cx,
+                ))
+                .child(Self::row(
+                    "Compact idle threads",
+                    Some(t("When to compact an idle Claude thread over 200k tokens to avoid re-reading an expired cache.").into()),
+                    idle_compaction_menu.into_any_element(),
+                    cx,
+                )),
+            cx,
+        );
         let startup = self.render_startup(window, cx);
         let language = Self::row(
             "Language",
@@ -1181,6 +1247,8 @@ impl Settings {
         div()
             .child(Self::heading("General", cx))
             .child(Self::card(language, cx))
+            .child(div().mt_6().child(Self::heading("Conversations", cx)))
+            .child(conversations)
             .child(div().mt_6().child(Self::heading("Toolbar", cx)))
             .child(sidebar)
             .child(startup)

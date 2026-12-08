@@ -41,6 +41,10 @@ fn ask_owner(machine: String, method: &'static str, params: serde_json::Value) {
 
 /// How often scheduled tasks are checked for one that is due.
 const TASKS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often background thread housekeeping (auto-archive & idle compaction) runs.
+const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Brief startup delay before the first housekeeping pass runs.
+const HOUSEKEEPING_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
 /// A run with no end after this long is given up on, so its task runs again.
 const TASK_RUN_TIMEOUT_SECS: i64 = 24 * 60 * 60;
 
@@ -270,6 +274,9 @@ pub struct Shared {
     lru_tick: u64,
     /// The remote thread most recently opened/requested by a desktop view.
     last_requested_remote: Option<u64>,
+    /// Last turn timestamp (`TurnEnd.at`) for which proactive `BeforeCacheExpires`
+    /// idle compaction was already dispatched, keyed by thread id.
+    idle_compacted_turn: HashMap<u64, u64>,
 }
 
 impl Shared {
@@ -313,6 +320,7 @@ impl Shared {
             remote_lru: HashMap::new(),
             lru_tick: 0,
             last_requested_remote: None,
+            idle_compacted_turn: HashMap::new(),
         }
     }
 
@@ -937,6 +945,24 @@ impl Engine {
         })
         .detach();
 
+        // Auto-archive inactive threads and proactively compact idle Claude threads.
+        cx.spawn(async move |this, cx| {
+            rt::sleep(HOUSEKEEPING_INITIAL_DELAY).await;
+            loop {
+                if this
+                    .update(cx, |this, cx| {
+                        this.sweep_auto_archive(cx);
+                        this.sweep_idle_compaction(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                rt::sleep(HOUSEKEEPING_INTERVAL).await;
+            }
+        })
+        .detach();
+
         // The account's other machines come online and go.
         cx.spawn(async move |this, cx| {
             loop {
@@ -1076,19 +1102,153 @@ impl Engine {
 
     /// Queue `message` on thread `id` and send it when the agent can take
     /// it; the id of the turn it will be.
-    pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Cx<Self>) -> String {
+    pub fn enqueue(&mut self, id: u64, mut message: UserMessage, cx: &mut Cx<Self>) -> String {
         // Tasks that ended before this message have been seen.
         self.sm().tasks_seen_at.insert(id, agl::protocol::now_ms());
         let owner = self.s().remote_owner(id);
         if let Some(machine) = owner {
             return self.enqueue_remote(id, machine, message, cx);
         }
+        let unarchived = {
+            let mut s = self.sm();
+            s.thread_mut(id).is_some_and(Thread::resume_from_message)
+        };
+        if message.compact_first {
+            message.compact_first = false;
+            if !message.text.trim().eq_ignore_ascii_case("/compact") {
+                let compact = PendingPrompt::new(UserMessage::from("/compact"));
+                self.sm().pending_prompts.entry(id).or_default().push_back(compact);
+            }
+        }
         let pending = PendingPrompt::new(message);
         let turn_id = pending.turn_id.clone();
         self.sm().pending_prompts.entry(id).or_default().push_back(pending);
         self.dispatch_prompt(id, false, cx);
         self.s().store.save();
+        if unarchived {
+            cx.emit(HubEvent::ThreadChanged(id));
+            cx.notify();
+        }
         turn_id
+    }
+
+    /// Archive local threads that have been inactive longer than
+    /// `store.auto_archive_days`, skipping anything busy, viewed, exempt, or
+    /// bound to an enabled scheduled task.
+    pub(crate) fn sweep_auto_archive(&mut self, cx: &mut Cx<Self>) -> Vec<u64> {
+        self.sweep_auto_archive_at(crate::threads::now_secs(), cx)
+    }
+
+    pub(crate) fn sweep_auto_archive_at(&mut self, now: u64, cx: &mut Cx<Self>) -> Vec<u64> {
+        let archived: Vec<u64> = {
+            let mut s = self.sm();
+            let Some(days) = s.store.auto_archive_days.filter(|&d| d > 0) else {
+                return Vec::new();
+            };
+            let cutoff_secs = u64::from(days).saturating_mul(24 * 60 * 60);
+            let task_threads: HashSet<u64> = s
+                .store
+                .tasks
+                .iter()
+                .filter(|task| task.enabled)
+                .filter_map(|task| match task.target {
+                    Target::Thread(tid) => Some(tid),
+                    _ => None,
+                })
+                .collect();
+            let candidates: Vec<(u64, u64)> = s
+                .store
+                .threads
+                .iter()
+                .filter(|t| {
+                    crate::threads::kept_here(t.machine.as_deref())
+                        && !t.settled
+                        && !t.auto_archive_exempt
+                        && !t.is_bot_space()
+                        && !t.items.is_empty()
+                        && !s.running.contains(&t.id)
+                        && !s.pending_prompts.contains_key(&t.id)
+                        && !s.client_cloud_running.contains(&t.id)
+                        && !s.cloud_cancels.contains_key(&t.id)
+                        && !s.has_running_task(t.id)
+                        && !t.has_pending_approval()
+                        && !task_threads.contains(&t.id)
+                        && !s.is_shown(t.id)
+                        && now.saturating_sub(t.last_activity_at()) >= cutoff_secs
+                })
+                .map(|t| (t.id, t.last_activity_at()))
+                .collect();
+            if candidates.is_empty() {
+                return Vec::new();
+            }
+            let ids: HashSet<u64> = candidates.iter().map(|&(id, _)| id).collect();
+            for (id, activity_at) in &candidates {
+                if let Some(thread) = s.thread_mut(*id) {
+                    thread.settled = true;
+                    thread.settled_at = Some(*activity_at);
+                }
+                if let Some(session) = s.sessions.remove(id) {
+                    agl_bridge::backend(session.machine.as_deref()).close(session.id);
+                }
+            }
+            for set in &mut s.store.tabs {
+                set.retain_threads(|tid| !ids.contains(&tid));
+            }
+            s.store.save();
+            candidates.into_iter().map(|(id, _)| id).collect()
+        };
+        for &id in &archived {
+            cx.emit(HubEvent::ThreadChanged(id));
+        }
+        cx.notify();
+        archived
+    }
+
+    /// When `IdleCompaction::BeforeCacheExpires` is active, proactively run
+    /// `/compact` on warm, idle Claude threads over 200k tokens ~2 minutes
+    /// before their prompt cache expires.
+    pub(crate) fn sweep_idle_compaction(&mut self, cx: &mut Cx<Self>) -> Vec<u64> {
+        self.sweep_idle_compaction_at(crate::threads::now_secs(), cx)
+    }
+
+    pub(crate) fn sweep_idle_compaction_at(&mut self, now: u64, cx: &mut Cx<Self>) -> Vec<u64> {
+        let targets: Vec<(u64, u64)> = {
+            let s = self.s();
+            if s.store.idle_compaction != crate::threads::IdleCompaction::BeforeCacheExpires {
+                return Vec::new();
+            }
+            s.store
+                .threads
+                .iter()
+                .filter_map(|t| {
+                    if !crate::threads::kept_here(t.machine.as_deref())
+                        || t.settled
+                        || t.is_bot_space()
+                        || s.running.contains(&t.id)
+                        || s.pending_prompts.contains_key(&t.id)
+                        || s.client_cloud_running.contains(&t.id)
+                        || s.cloud_cancels.contains_key(&t.id)
+                        || s.has_running_task(t.id)
+                        || t.has_pending_approval()
+                        || !t.idle_compaction_due(now)
+                    {
+                        return None;
+                    }
+                    let last_turn_at = t.last_turn_at()?;
+                    if s.idle_compacted_turn.get(&t.id).copied() == Some(last_turn_at) {
+                        return None;
+                    }
+                    Some((t.id, last_turn_at))
+                })
+                .collect()
+        };
+        let mut compacted = Vec::with_capacity(targets.len());
+        for (id, last_turn_at) in targets {
+            self.sm().idle_compacted_turn.insert(id, last_turn_at);
+            self.enqueue(id, UserMessage::from("/compact"), cx);
+            compacted.push(id);
+        }
+        compacted
     }
 
     /// Open the thread's agl session and subscribe to it; the session id.
@@ -2321,9 +2481,22 @@ impl Engine {
             configure.0 = Some(patch.access.clone());
         }
         thread.title = patch.title;
-        thread.settled = patch.settled;
+        let newly_settled = patch.settled && !thread.settled;
+        if patch.settled != thread.settled {
+            thread.mark_settled(patch.settled, crate::threads::now_secs());
+        }
         if workspace_here {
             thread.workspace = patch.workspace;
+        }
+        if newly_settled {
+            for set in &mut s.store.tabs {
+                set.retain_threads(|t| t != id);
+            }
+            if !s.is_busy(id) && !s.has_running_task(id) {
+                if let Some(live_session) = s.sessions.remove(&id) {
+                    agl_bridge::backend(live_session.machine.as_deref()).close(live_session.id);
+                }
+            }
         }
         s.store.save();
         drop(s);
@@ -7450,5 +7623,174 @@ mod bot_tests {
         assert_eq!(updated.chat_workspace(), Some(target));
 
         let _ = std::fs::remove_dir_all(crate::paths::group_dir(&group.id));
+    }
+
+    #[test]
+    fn auto_archive_sweep_respects_all_guards_and_unarchives_on_enqueue() {
+        use std::{cell::RefCell, collections::HashSet, rc::Rc};
+        use super::{ChatItem, Engine, Shared, Store, Target, Thread, UserMessage, View, rt};
+        use crate::tasks::{Kind, RunContext, Schedule, ScheduledTask};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let now: u64 = 1_800_000_000;
+            let four_days_ago = now - 4 * 86_400;
+            let one_day_ago = now - 86_400;
+
+            let make_thread = |updated_at: u64| {
+                let mut t = Thread::new(None, "claude".into(), "full".into());
+                t.updated_at = updated_at;
+                t.items.push(ChatItem::User("hello".into()));
+                t.items.push(ChatItem::TurnEnd { at: Some(updated_at), ms: None, usage: None });
+                t
+            };
+
+            let old_idle = make_thread(four_days_ago);
+            let old_idle_id = old_idle.id;
+
+            let recent = make_thread(one_day_ago);
+            let recent_id = recent.id;
+
+            let mut exempt = make_thread(four_days_ago);
+            exempt.auto_archive_exempt = true;
+            let exempt_id = exempt.id;
+
+            let running = make_thread(four_days_ago);
+            let running_id = running.id;
+
+            let shown = make_thread(four_days_ago);
+            let shown_id = shown.id;
+
+            let mut approval = make_thread(four_days_ago);
+            approval.items.push(ChatItem::Approval {
+                request_id: "req-1".into(),
+                title: "Approve".into(),
+                detail: None,
+                options: Vec::new(),
+                decision: None,
+            });
+            let approval_id = approval.id;
+
+            let task_bound = make_thread(four_days_ago);
+            let task_bound_id = task_bound.id;
+
+            let mut store = Store::default();
+            store.auto_archive_days = Some(3);
+            store.threads = vec![old_idle, recent, exempt, running, shown, approval, task_bound];
+            store.tasks.push(ScheduledTask::new(
+                "keep alive".into(),
+                "ping".into(),
+                Schedule { kind: Kind::Every, expr: "1h".into(), timezone: String::new() },
+                Target::Thread(task_bound_id),
+                RunContext::default(),
+            ));
+
+            let mut shared = Shared::new(store);
+            shared.running.insert(running_id);
+            let mut view = View::new(Rc::new(()), None);
+            view.active = Some(shown_id);
+            shared.views.insert(1, view);
+
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(shared)),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            let archived = engine.update(|e, cx| e.sweep_auto_archive_at(now, cx));
+            assert_eq!(archived, vec![old_idle_id]);
+
+            engine.update(|e, _| {
+                let s = e.s();
+                let t = s.thread(old_idle_id).unwrap();
+                assert!(t.settled);
+                assert_eq!(t.settled_at, Some(four_days_ago));
+                for id in [recent_id, exempt_id, running_id, shown_id, approval_id, task_bound_id] {
+                    assert!(!s.thread(id).unwrap().settled, "thread {id} should not be auto-archived");
+                }
+            });
+
+            // Sending a message with `compact_first: true` to an archived thread
+            // unarchives it and queues `/compact` atomically before the message.
+            engine.update(|e, cx| {
+                // Keep thread marked running so dispatch_prompt doesn't spawn an external agl process.
+                e.sm().running.insert(old_idle_id);
+                let msg = UserMessage {
+                    text: "continue work".into(),
+                    compact_first: true,
+                    ..Default::default()
+                };
+                e.enqueue(old_idle_id, msg, cx);
+                let s = e.s();
+                let t = s.thread(old_idle_id).unwrap();
+                assert!(!t.settled);
+                assert_eq!(t.settled_at, None);
+                assert!(!t.auto_archive_exempt);
+                let queue = s.pending_prompts.get(&old_idle_id).unwrap();
+                assert_eq!(queue.len(), 2);
+                assert_eq!(queue[0].message.text, "/compact");
+                assert_eq!(queue[1].message.text, "continue work");
+                assert!(!queue[1].message.compact_first);
+            });
+        });
+    }
+
+    #[test]
+    fn proactive_idle_compaction_triggers_once_in_pre_expiry_window() {
+        use std::{cell::RefCell, collections::HashSet, rc::Rc};
+        use super::{ChatItem, Engine, Shared, Store, Thread, rt};
+        use crate::threads::{ContextUsage, IdleCompaction};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let ended_at: u64 = 1_800_000_000;
+            let expires_at = ended_at + 3600;
+
+            let mut claude = Thread::new(None, "claude".into(), "full".into());
+            claude.updated_at = ended_at;
+            claude.context = Some(ContextUsage { tokens: 260_000, window: Some(1_000_000), cache_ttl_secs: Some(3600) });
+            claude.items.push(ChatItem::User("big task".into()));
+            claude.items.push(ChatItem::TurnEnd { at: Some(ended_at), ms: None, usage: None });
+            let claude_id = claude.id;
+
+            let mut codex = Thread::new(None, "codex".into(), "full".into());
+            codex.updated_at = ended_at;
+            codex.context = Some(ContextUsage { tokens: 260_000, window: Some(1_000_000), cache_ttl_secs: Some(3600) });
+            codex.items.push(ChatItem::User("big task".into()));
+            codex.items.push(ChatItem::TurnEnd { at: Some(ended_at), ms: None, usage: None });
+
+            let mut store = Store::default();
+            store.idle_compaction = IdleCompaction::BeforeCacheExpires;
+            store.threads = vec![claude, codex];
+
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(Shared::new(store))),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            // Before the 2-minute lead window: nothing runs.
+            assert!(engine.update(|e, cx| e.sweep_idle_compaction_at(expires_at - 180, cx)).is_empty());
+
+            // Inside the window: only Claude compacts, and only once per turn.
+            let compacted = engine.update(|e, cx| e.sweep_idle_compaction_at(expires_at - 60, cx));
+            assert_eq!(compacted, vec![claude_id]);
+            assert!(engine.update(|e, cx| e.sweep_idle_compaction_at(expires_at - 30, cx)).is_empty());
+
+            engine.update(|e, _| {
+                let s = e.s();
+                let queue = s.pending_prompts.get(&claude_id).unwrap();
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].message.text, "/compact");
+            });
+        });
     }
 }
