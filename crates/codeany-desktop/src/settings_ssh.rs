@@ -37,6 +37,7 @@ pub(super) struct SshForm {
     /// Tells a test's answer apart from one for what the form said before.
     edits: u64,
     saving: bool,
+    last_ready: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -109,7 +110,7 @@ impl Settings {
             })
             .collect();
         name.update(cx, |input, cx| input.focus(window, cx));
-        self.ssh_form = Some(SshForm {
+        let mut form = SshForm {
             id: server.map(|s| s.id),
             name,
             host,
@@ -120,19 +121,28 @@ impl Settings {
             test: Test::None,
             edits: 0,
             saving: false,
+            last_ready: false,
             error: None,
             _subscriptions: subscriptions,
-        });
+        };
+        form.last_ready = form.server(cx).is_some();
+        self.ssh_form = Some(form);
         self.ssh_error = None;
         cx.notify();
     }
 
     fn ssh_form_edited(&mut self, cx: &mut Context<Self>) {
+        let ready = self.ssh_form.as_ref().is_some_and(|form| form.server(cx).is_some());
         if let Some(form) = &mut self.ssh_form {
             form.edits += 1;
+            let had_test = !matches!(form.test, Test::None);
             form.test = Test::None;
-            form.error = None;
-            cx.notify();
+            let had_error = form.error.take().is_some();
+            let ready_changed = ready != form.last_ready;
+            form.last_ready = ready;
+            if had_test || had_error || ready_changed {
+                cx.notify();
+            }
         }
     }
 

@@ -150,9 +150,16 @@ impl AgentPanel {
                         InputState::new(window, cx).placeholder(t("Type your answer…"))
                     });
                     let card_for_enter = card.clone();
-                    let sub = cx.subscribe(&input, move |this: &mut Self, _, event: &InputEvent, cx| {
+                    let mut had_text = false;
+                    let sub = cx.subscribe(&input, move |this: &mut Self, input, event: &InputEvent, cx| {
                         match event {
-                            InputEvent::Change => this.bump_choice_card_rev(cx),
+                            InputEvent::Change => {
+                                let has_text = !input.read(cx).value().trim().is_empty();
+                                if has_text != had_text {
+                                    had_text = has_text;
+                                    this.bump_choice_card_rev(cx);
+                                }
+                            }
                             InputEvent::PressEnter { .. } => {
                                 this.submit_choice_card(thread_id, item_ix, &card_for_enter, cx);
                             }

@@ -8,14 +8,17 @@ use crate::{
     threads::{Store, UserMessage},
 };
 use anyhow::Context as _;
+use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub struct Hub {
     shared: Rc<RefCell<Shared>>,
     instance: String,
     revision: u64,
+    async_actions: mpsc::UnboundedSender<Value>,
+    _async_worker: Task<()>,
     _updates: Task<()>,
 }
 
@@ -158,10 +161,32 @@ impl Hub {
                 let _ = cx.update(sync_service_upgrade_status);
             }
         });
+        let (async_actions, mut async_rx) = mpsc::unbounded::<Value>();
+        let async_worker = cx.spawn(async move |this, cx| {
+            while let Some(payload) = async_rx.next().await {
+                let reply = crate::rt::blocking(move || {
+                    crate::device_cli::desktop_call("act", payload)
+                })
+                .await;
+                let ok = this
+                    .update(cx, |_, cx| {
+                        let result = reply.and_then(|ack| client::record_ack(&ack).map(drop));
+                        if let Err(err) = result {
+                            Self::report::<()>(Err(err), cx);
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
         let mut hub = Self {
             shared: Rc::new(RefCell::new(Shared::new(Store::default()))),
             instance: String::new(),
             revision: 0,
+            async_actions,
+            _async_worker: async_worker,
             _updates: updates,
         };
         hub.apply(initial, cx);
@@ -337,6 +362,21 @@ impl Hub {
         Self::report(self.request(act), cx).is_some()
     }
 
+    /// Flush any local store edits and run `act` off the UI thread in FIFO order
+    /// so sending messages (especially to remote devices) never freezes input.
+    fn ask_async(&mut self, act: Action, cx: &mut Context<Self>) -> bool {
+        let result = client::save(&self.shared.borrow().store)
+            .and_then(|()| serde_json::to_value(act).map_err(anyhow::Error::from));
+        let Some(payload) = Self::report(result, cx) else {
+            return false;
+        };
+        if self.async_actions.unbounded_send(payload).is_err() {
+            Self::report::<()>(Err(anyhow::anyhow!("CodeAny action queue closed")), cx);
+            return false;
+        }
+        true
+    }
+
     /// Selection consults the view immediately. Read back a newly created
     /// thread before the caller tries to navigate to it.
     fn ask_chat(&mut self, act: Action, cx: &mut Context<Self>) -> Option<u64> {
@@ -460,7 +500,7 @@ impl Hub {
         self.ask_chat(Action::SaveGroup { group, workspace }, cx)
     }
     pub fn send_to_group(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> bool {
-        self.ask(Action::SendToGroup(id, message), cx)
+        self.ask_async(Action::SendToGroup(id, message), cx)
     }
     pub fn stop_group(&mut self, id: u64, cx: &mut Context<Self>) {
         self.ask(Action::StopGroup(id), cx);
@@ -470,7 +510,7 @@ impl Hub {
     }
 
     pub fn enqueue(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> bool {
-        self.ask(Action::Enqueue(id, message), cx)
+        self.ask_async(Action::Enqueue(id, message), cx)
     }
     pub fn announce(&mut self, event: HubEvent, cx: &mut Context<Self>) {
         self.ask(Action::Announce(event), cx);

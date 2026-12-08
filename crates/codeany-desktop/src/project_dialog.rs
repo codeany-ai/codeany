@@ -66,10 +66,17 @@ impl ProjectDialog {
             }
             input
         });
-        let _subscription = cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| match event {
+        let mut was_empty = name.read(cx).value().trim().is_empty();
+        let _subscription = cx.subscribe(&name, move |this: &mut Self, input, event: &InputEvent, cx| match event {
             InputEvent::PressEnter { .. } => this.submit(cx),
-            // The button follows whether there is a name.
-            InputEvent::Change => cx.notify(),
+            // The button and folder-name suggestion only depend on empty vs non-empty.
+            InputEvent::Change => {
+                let is_empty = input.read(cx).value().trim().is_empty();
+                if is_empty != was_empty {
+                    was_empty = is_empty;
+                    cx.notify();
+                }
+            }
             _ => {}
         });
         Self {

@@ -3737,7 +3737,9 @@ impl Engine {
             (targets, dispatch_order)
         };
         let turns = self.dispatch_group_targets(id, targets, dispatch_order, true, cx);
-        self.s().store.save();
+        if turns.is_empty() {
+            self.s().store.save();
+        }
         cx.emit(HubEvent::ThreadChanged(id));
         cx.notify();
         turns

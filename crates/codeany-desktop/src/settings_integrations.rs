@@ -1487,18 +1487,30 @@ impl Settings {
                 .placeholder(api_placeholder)
                 .masked(true)
         });
-        let sub_url = cx.subscribe(&base_url_input, |this, _, event: &InputEvent, cx| match event {
+        let mut had_url = !base_url_input.read(cx).value().trim().is_empty();
+        let sub_url = cx.subscribe(&base_url_input, move |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
-                this.fastclaw.error = None;
-                cx.notify();
+                let cleared = this.fastclaw.error.take().is_some();
+                let has_url = !input.read(cx).value().trim().is_empty();
+                let changed = has_url != had_url;
+                had_url = has_url;
+                if cleared || changed {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => this.save_fastclaw_config(cx),
             _ => {}
         });
-        let sub_key = cx.subscribe(&api_key_input, |this, _, event: &InputEvent, cx| match event {
+        let mut had_key = !api_key_input.read(cx).value().trim().is_empty();
+        let sub_key = cx.subscribe(&api_key_input, move |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
-                this.fastclaw.error = None;
-                cx.notify();
+                let cleared = this.fastclaw.error.take().is_some();
+                let has_key = !input.read(cx).value().trim().is_empty();
+                let changed = has_key != had_key;
+                had_key = has_key;
+                if cleared || changed {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => this.save_fastclaw_config(cx),
             _ => {}
@@ -2614,40 +2626,62 @@ impl Settings {
                 .masked(true)
         });
 
-        let sub_name = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| match event {
+        let mut had_name = !name_input.read(cx).value().trim().is_empty();
+        let sub_name = cx.subscribe(&name_input, move |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
-                this.grok_bot.error = None;
-                cx.notify();
+                let cleared = this.grok_bot.error.take().is_some();
+                let has_name = !input.read(cx).value().trim().is_empty();
+                let changed = has_name != had_name;
+                had_name = has_name;
+                if cleared || changed {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
             _ => {}
         });
         let sub_desc = cx.subscribe(&desc_input, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Change => {
-                this.grok_bot.error = None;
-                cx.notify();
+                if this.grok_bot.error.take().is_some() {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
             _ => {}
         });
-        let sub_url = cx.subscribe(&url_input, |this, _, event: &InputEvent, cx| match event {
+        let mut had_url = !url_input.read(cx).value().trim().is_empty();
+        let sub_url = cx.subscribe(&url_input, move |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
-                this.grok_bot.error = None;
-                cx.notify();
+                let cleared = this.grok_bot.error.take().is_some();
+                let has_url = !input.read(cx).value().trim().is_empty();
+                let changed = has_url != had_url;
+                had_url = has_url;
+                if cleared || changed {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
             _ => {}
         });
-        let sub_secret = cx.subscribe(&secret_input, |this, input, event: &InputEvent, cx| match event {
+        let mut had_secret = !secret_input.read(cx).value().trim().is_empty();
+        let sub_secret = cx.subscribe(&secret_input, move |this, input, event: &InputEvent, cx| match event {
             InputEvent::Change => {
-                this.grok_bot.error = None;
+                let cleared = this.grok_bot.error.take().is_some();
                 let val = input.read(cx).value();
-                if val.trim().starts_with("whsec_")
+                let trimmed = val.trim();
+                let has_secret = !trimmed.is_empty();
+                let changed = has_secret != had_secret;
+                had_secret = has_secret;
+                let mut mode_changed = false;
+                if trimmed.starts_with("whsec_")
                     && this.grok_bot.auth_mode != GrokAuthMode::StandardWebhooks
                 {
                     this.grok_bot.auth_mode = GrokAuthMode::StandardWebhooks;
+                    mode_changed = true;
                 }
-                cx.notify();
+                if cleared || changed || mode_changed {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { .. } => this.save_grok_bot_form(cx),
             _ => {}

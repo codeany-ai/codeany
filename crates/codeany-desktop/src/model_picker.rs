@@ -103,6 +103,7 @@ pub struct ModelPicker {
     /// pointer crosses other rows on the way there.
     locked: bool,
     show_more: bool,
+    models_rev: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -148,8 +149,13 @@ impl ModelPicker {
             highlighted: 0,
             locked: false,
             show_more: false,
+            models_rev: 0,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn models_rev(&self) -> u64 {
+        self.models_rev
     }
 
     /// Installed agents, from agl's detection.
@@ -230,6 +236,7 @@ impl ModelPicker {
                     Err(err) => Models::Failed(format!("{err:#}")),
                 };
                 this.models.insert(id, models);
+                this.models_rev = this.models_rev.wrapping_add(1);
                 cx.notify();
             })
             .ok();

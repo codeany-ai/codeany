@@ -1182,16 +1182,23 @@ pub mod client {
     pub fn action(act: Action) -> Result<()> {
         action_result(act).map(drop)
     }
+    pub fn record_ack(ack: &Value) -> Result<Value> {
+        let instance = ack["instance"]
+            .as_str()
+            .context("missing core instance")?
+            .to_string();
+        let revision = ack["revision"].as_u64().context("missing core revision")?;
+        ACK.with_borrow_mut(|(cur_instance, cur_rev)| {
+            if *cur_instance != instance || revision > *cur_rev {
+                *cur_instance = instance;
+                *cur_rev = revision;
+            }
+        });
+        Ok(ack.get("result").cloned().unwrap_or(Value::Null))
+    }
     pub fn action_result(act: Action) -> Result<Value> {
         let ack = crate::device_cli::desktop_call("act", serde_json::to_value(act)?)?;
-        ACK.replace((
-            ack["instance"]
-                .as_str()
-                .context("missing core instance")?
-                .into(),
-            ack["revision"].as_u64().context("missing core revision")?,
-        ));
-        Ok(ack.get("result").cloned().unwrap_or(Value::Null))
+        record_ack(&ack)
     }
     pub fn current(s: &Snapshot) -> bool {
         ACK.with_borrow(|(instance, rev)| instance != &s.instance || *rev <= s.revision)

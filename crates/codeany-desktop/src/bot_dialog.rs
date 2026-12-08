@@ -173,14 +173,30 @@ impl BotDialog {
             picker.set_machine(machine.clone(), cx);
             picker
         });
+        let mut had_name = !name.read(cx).value().trim().is_empty();
         let _subscriptions = vec![
-            cx.subscribe(&name, |this: &mut Self, _, event: &InputEvent, cx| match event {
-                InputEvent::Change => cx.notify(),
+            cx.subscribe(&name, move |this: &mut Self, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let has_name = !input.read(cx).value().trim().is_empty();
+                    if has_name != had_name {
+                        had_name = has_name;
+                        cx.notify();
+                    }
+                }
                 InputEvent::PressEnter { .. } => this.submit(cx),
                 _ => {}
             }),
             cx.subscribe(&picker, Self::on_picker),
-            cx.observe(&picker, |_, _, cx| cx.notify()),
+            cx.observe(&picker, {
+                let mut last_rev = 0u64;
+                move |_, picker, cx| {
+                    let rev = picker.read(cx).models_rev();
+                    if rev != last_rev {
+                        last_rev = rev;
+                        cx.notify();
+                    }
+                }
+            }),
         ];
         let mut dialog = Self {
             bot_id,

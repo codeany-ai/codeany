@@ -307,8 +307,7 @@ impl ImChannelDialog {
             InputState::new(window, cx).placeholder("123456789:ABCdef… (@BotFather token)")
         });
         let sub = cx.subscribe(&input, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.error = None;
+            if matches!(event, InputEvent::Change) && this.error.take().is_some() {
                 cx.notify();
             }
         });

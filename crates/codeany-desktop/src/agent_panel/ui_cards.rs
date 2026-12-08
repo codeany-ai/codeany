@@ -180,10 +180,16 @@ impl AgentPanel {
             });
             let sub = cx.subscribe(&input, move |this: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if let Some(st) = this.ui_cards_state.borrow_mut().secrets.get_mut(&key) {
-                        st.error = None;
+                    let cleared_error = this
+                        .ui_cards_state
+                        .borrow_mut()
+                        .secrets
+                        .get_mut(&key)
+                        .and_then(|st| st.error.take())
+                        .is_some();
+                    if cleared_error {
+                        this.bump_ui_card_rev(cx);
                     }
-                    this.bump_ui_card_rev(cx);
                 }
             });
             entry.inputs.insert(field.key.clone(), input);
@@ -1157,10 +1163,16 @@ impl AgentPanel {
                     let sub = cx.subscribe(&input, move |this: &mut Self, _, event: &InputEvent, cx| {
                         match event {
                             InputEvent::Change => {
-                                if let Some(st) = this.ui_cards_state.borrow_mut().forms.get_mut(&key) {
-                                    st.error = None;
+                                let cleared_error = this
+                                    .ui_cards_state
+                                    .borrow_mut()
+                                    .forms
+                                    .get_mut(&key)
+                                    .and_then(|st| st.error.take())
+                                    .is_some();
+                                if cleared_error {
+                                    this.bump_ui_card_rev(cx);
                                 }
-                                this.bump_ui_card_rev(cx);
                             }
                             InputEvent::PressEnter { .. } => {
                                 this.submit_form_card(key, &form_for_enter, cx);

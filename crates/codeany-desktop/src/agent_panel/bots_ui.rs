@@ -23,6 +23,22 @@ use crate::style::layout;
 use crate::style::size::{ICON, TEXT};
 use crate::threads::{ChatItem, Thread, ToolStatus, UserMessage, clock_time, display_title};
 
+/// One virtualized row in a bot or group chat transcript.
+pub(super) enum GroupChatRow {
+    Intro,
+    Message {
+        ix: usize,
+        next_reply_ix: Option<usize>,
+        divider: Option<String>,
+        gap_px: f32,
+        show_sender: bool,
+    },
+    Working {
+        bot_id: String,
+    },
+    BottomSpacer,
+}
+
 /// A row of the Bots section: a bot (and its conversations, the latest
 /// first) or a group chat.
 enum BotEntry {
@@ -468,6 +484,7 @@ impl AgentPanel {
         let sent = self.hub.update(cx, |hub, cx| hub.send_to_group(id, message, cx));
         if sent {
             self.group_follow = true;
+            self.group_list.set_follow_mode(FollowMode::Tail);
         }
         sent
     }
@@ -867,79 +884,57 @@ impl AgentPanel {
         stacked_avatars(members, size, cx)
     }
 
-    /// A bot or group chat: what was said, who is answering, and the composer.
-    pub(crate) fn render_group_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let Some(thread) = self.s().thread(id).cloned() else { return div().into_any_element() };
-        let Some(group) = thread.group.as_ref() else { return div().into_any_element() };
-        let members: Vec<Bot> = {
-            let s = self.s();
-            group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect()
-        };
+    fn sync_group_rows(&mut self, id: u64, cx: &Context<Self>) {
+        let Some((rows, sigs)) = self.group_chat_rows(id, cx) else { return };
+        if self.group_thread != Some(id) {
+            self.group_thread = Some(id);
+            self.group_follow = true;
+            self.group_list.reset(sigs.len());
+            self.group_list.set_follow_mode(FollowMode::Tail);
+        } else {
+            let old = self.group_sigs.len();
+            let shared = old.min(sigs.len());
+            for ix in (0..shared).filter(|&ix| self.group_sigs[ix] != sigs[ix]) {
+                self.group_list.splice(ix..ix + 1, 1);
+            }
+            if old != sigs.len() {
+                self.group_list.splice(shared..old, sigs.len() - shared);
+            }
+        }
+        self.group_rows = rows;
+        self.group_sigs = sigs;
+    }
+
+    fn group_chat_rows(&self, id: u64, cx: &Context<Self>) -> Option<(Vec<GroupChatRow>, Vec<u64>)> {
+        use std::hash::{Hash as _, Hasher as _};
+
+        let s = self.s();
+        let thread = s.thread(id)?;
+        let group = thread.group.as_ref()?;
+        let is_group = thread.is_group_chat();
+        let remote = thread.machine.is_some();
+        let probe_rev = if remote { self.remote_probe_rev } else { 0 };
+        let members: Vec<&Bot> = group.bots.iter().filter_map(|b| s.store.bot(b)).collect();
+        let private_bot_avatar = (!is_group)
+            .then(|| members.first().map(|b| b.avatar.as_str()))
+            .flatten();
         let busy = self.hub.read(cx).group_busy(id);
 
-        // Keep to the newest message or live streaming bubble, unless scrolled up.
-        let live_progress: usize = {
-            let s = self.s();
-            busy.iter()
-                .filter_map(|b| s.bot_active_turn(id, b))
-                .filter_map(|(member_id, range)| s.thread(member_id)?.items.get(range))
-                .map(|slice| {
-                    slice.len() * 1024
-                        + slice
-                            .iter()
-                            .map(|item| match item {
-                                ChatItem::Assistant(text) => text.len(),
-                                ChatItem::Tool { title, .. } => title.len(),
-                                _ => 0,
-                            })
-                            .sum::<usize>()
-                })
-                .sum()
-        };
-        let shape = (id, group.messages.len(), busy.len().wrapping_mul(1_000_003).wrapping_add(live_progress));
-        if self.group_shown != Some(shape) {
-            if self.group_shown.is_none_or(|(shown, _, _)| shown != id) {
-                self.group_follow = true;
-            }
-            self.group_shown = Some(shape);
-            if self.group_follow {
-                // Applied at the next layout, with the new message in it.
-                self.group_scroll.scroll_to_bottom();
-            }
-        }
+        let mut rows = Vec::with_capacity(group.messages.len() + busy.len() + 2);
+        let mut sigs = Vec::with_capacity(group.messages.len() + busy.len() + 2);
 
-        let is_group = thread.is_group_chat();
-        let chat_machine = thread.machine.clone();
-        let chat_workspace = if chat_machine.is_none() {
-            thread.chat_workspace()
-        } else {
-            thread
-                .group
-                .as_ref()
-                .and_then(|g| g.folder.clone())
-                .or_else(|| thread.project.clone())
-                .or_else(|| {
-                    let device = chat_machine.as_deref()?;
-                    let bot_id = thread.bot.as_deref()?;
-                    self.resolve_remote_bot_workspace(device, bot_id, cx)
-                })
-        };
-        let private_bot = (!is_group).then(|| members.first()).flatten();
-        let (user_bg, user_fg) = user_bubble_palette(private_bot, theme.is_dark());
-
-        let mut messages = div()
-            .w_full()
-            .max_w(layout::CONTENT_MAX)
-            .mx_auto()
-            .px(layout::SPACE_6)
-            .py(layout::SPACE_6)
-            .flex()
-            .flex_col();
         if group.messages.is_empty() && is_group {
-            let description = self.s().store.group_of(&thread).map(|g| g.description.clone()).unwrap_or_default();
-            messages = messages.child(self.render_group_intro(&thread.title, &description, &members, cx));
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            0u8.hash(&mut h);
+            thread.title.hash(&mut h);
+            s.store.group_of(thread).map(|g| g.description.as_str()).hash(&mut h);
+            for bot in &members {
+                (&bot.id, &bot.name, &bot.avatar, &bot.description).hash(&mut h);
+            }
+            rows.push(GroupChatRow::Intro);
+            sigs.push(h.finish());
         }
+
         let mut previous: Option<&GroupMessage> = None;
         let mut skip_next = false;
         for (ix, message) in group.messages.iter().enumerate() {
@@ -947,72 +942,348 @@ impl AgentPanel {
                 skip_next = false;
                 continue;
             }
-            // Where a private chat's next topic or a scheduled task run starts.
             let is_new_topic = ix > 0 && group.topics.iter().skip(1).any(|topic| topic.from == ix);
             let is_task_run = message.from.is_none() && message.task.is_some();
-            if let Some(label) = chat_divider_label(is_new_topic, is_task_run, message.at) {
-                messages = messages.child(
-                    div()
-                        .when(ix > 0, |this| this.mt(px(22.)))
-                        .when(ix == 0, |this| this.mb(px(18.)))
-                        .flex()
-                        .items_center()
-                        .gap(layout::SPACE_3)
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(div().flex_1().h(px(1.)).bg(theme.border))
-                        .child(label)
-                        .child(div().flex_1().h(px(1.)).bg(theme.border)),
-                );
+            let divider = chat_divider_label(is_new_topic, is_task_run, message.at);
+            if divider.is_some() {
                 previous = None;
             }
             let follows = previous.is_some_and(|p| p.from == message.from && message.at.saturating_sub(p.at) < 300);
-            let gap = if follows { px(8.) } else { px(18.) };
-            let element = match &message.from {
+            let gap_px: f32 = if follows { 8. } else { 18. };
+
+            let mut next_reply_ix = None;
+            let show_sender;
+            match &message.from {
                 None if message.peer_from.is_some() => {
-                    let peer = message.peer_from.as_ref().unwrap();
-                    let next_reply = group.messages.get(ix + 1).filter(|next| {
+                    show_sender = false;
+                    if group.messages.get(ix + 1).is_some_and(|next| {
                         next.from.is_some()
                             && next.direct_messages.is_empty()
                             && next.images.is_empty()
-                    });
-                    if next_reply.is_some() {
+                    }) {
+                        next_reply_ix = Some(ix + 1);
                         skip_next = true;
                     }
-                    let responder_name = next_reply
-                        .and_then(|r| r.from.as_deref())
-                        .and_then(|bid| members.iter().find(|b| b.id == bid).map(|b| b.name.as_str()))
-                        .or_else(|| members.first().map(|b| b.name.as_str()))
-                        .unwrap_or("Bot");
-                    Some(self.render_incoming_peer_card(id, ix, peer, message, next_reply, responder_name, cx))
                 }
-                None if message.text.trim().is_empty() && message.images.is_empty() => None,
-                None => Some(self.render_bot_user_message(id, ix, message, user_bg, user_fg, cx)),
-                Some(bot) => self.render_bot_message(
-                    id,
-                    ix,
-                    message,
-                    members.iter().find(|b| &b.id == bot),
-                    is_group && !follows,
-                    chat_machine.as_deref(),
-                    chat_workspace.as_deref(),
-                    cx,
-                ),
-            };
-            let Some(element) = element else { continue };
-            messages = messages.child(div().when(ix > 0, |this| this.mt(gap)).child(element));
+                None if message.text.trim().is_empty() && message.images.is_empty() => continue,
+                None => {
+                    show_sender = false;
+                }
+                Some(_) => {
+                    show_sender = is_group && !follows;
+                }
+            }
+
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (1u8, ix, next_reply_ix, &divider, gap_px.to_bits(), show_sender).hash(&mut h);
+            (
+                &message.from,
+                message.at,
+                message.error,
+                message.text.len(),
+                message.images.len(),
+                &message.task,
+                message.im_source.as_ref().map(|src| (&src.channel, &src.sender_name)),
+            )
+                .hash(&mut h);
+
+            match &message.from {
+                None if message.peer_from.is_some() => {
+                    if let Some(peer) = message.peer_from.as_ref() {
+                        (&peer.name, &peer.avatar, &peer.bot_id).hash(&mut h);
+                    }
+                    self.collapsed_peer_cards
+                        .contains(&format!("incoming-{id}-{ix}"))
+                        .hash(&mut h);
+                    if let Some(rep) = next_reply_ix.and_then(|r_ix| group.messages.get(r_ix)) {
+                        (&rep.from, rep.error, rep.text.len()).hash(&mut h);
+                    }
+                }
+                None => {
+                    (self.copied == Some((id, ix))).hash(&mut h);
+                    private_bot_avatar.hash(&mut h);
+                    if remote && !message.images.is_empty() {
+                        probe_rev.hash(&mut h);
+                    }
+                }
+                Some(bot_id) => {
+                    if let Some(bot) = members.iter().find(|b| &b.id == bot_id) {
+                        (&bot.name, &bot.avatar, bot.cloud_provider()).hash(&mut h);
+                    }
+                    let copied_in_row = self.copied.filter(|&(cid, k)| {
+                        cid == id
+                            && ((k >= 100_000 + ix * 64 && k < 100_000 + (ix + 1) * 64)
+                                || (k >= 200_000 + ix * 64 && k < 200_000 + (ix + 1) * 64))
+                    });
+                    copied_in_row.hash(&mut h);
+                    if let Some((member_id, range)) = s.bot_reply_turn(id, message)
+                        && let Some(member) = s.thread(member_id)
+                        && let Some(slice) = member.items.get(range.clone())
+                    {
+                        (member_id, range.start, range.end, slice.len()).hash(&mut h);
+                        if let Some(first_work) = slice.iter().position(|item| {
+                            !matches!(item, ChatItem::User(_) | ChatItem::Assistant(_) | ChatItem::TurnEnd { .. })
+                        }) {
+                            let key = (member_id, range.start + first_work);
+                            self.worked.contains(&key).hash(&mut h);
+                            if self.worked.contains(&key) {
+                                for offset in 0..slice.len() {
+                                    let item_key = (member_id, range.start + offset);
+                                    (self.expanded.contains(&item_key), self.groups.get(&item_key)).hash(&mut h);
+                                }
+                            }
+                        }
+                    }
+                    message.direct_messages.len().hash(&mut h);
+                    for ex in &message.direct_messages {
+                        (
+                            &ex.id,
+                            &ex.to_name,
+                            ex.reply.as_ref().map(String::len),
+                            ex.error.as_ref().map(String::len),
+                            self.collapsed_peer_cards.contains(&ex.id),
+                        )
+                            .hash(&mut h);
+                    }
+                    if remote {
+                        probe_rev.hash(&mut h);
+                    }
+                }
+            }
+
+            rows.push(GroupChatRow::Message {
+                ix,
+                next_reply_ix,
+                divider,
+                gap_px,
+                show_sender,
+            });
+            sigs.push(h.finish());
             previous = Some(message);
         }
+
         for bot in busy.iter().filter_map(|b| members.iter().find(|m| &m.id == b)) {
-            messages = messages.child(self.render_bot_working(
-                id,
-                bot,
-                is_group,
-                chat_machine.as_deref(),
-                chat_workspace.as_deref(),
-                cx,
-            ));
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (2u8, &bot.id, &bot.name, &bot.avatar, is_group, probe_rev).hash(&mut h);
+            if let Some((member_id, range)) = s.bot_active_turn(id, &bot.id) {
+                if let Some(exchanges) = s.active_peer_exchanges.get(&member_id) {
+                    exchanges.len().hash(&mut h);
+                    for ex in exchanges {
+                        (
+                            &ex.id,
+                            ex.reply.as_ref().map(String::len),
+                            ex.error.as_ref().map(String::len),
+                            self.collapsed_peer_cards.contains(&ex.id),
+                        )
+                            .hash(&mut h);
+                    }
+                }
+                if let Some(slice) = s.thread(member_id).and_then(|m| m.items.get(range)) {
+                    slice.len().hash(&mut h);
+                    for item in slice {
+                        (std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
+                    }
+                }
+            }
+            rows.push(GroupChatRow::Working {
+                bot_id: bot.id.clone(),
+            });
+            sigs.push(h.finish());
         }
+
+        rows.push(GroupChatRow::BottomSpacer);
+        sigs.push(u64::MAX);
+        Some((rows, sigs))
+    }
+
+    fn render_group_row(&self, chat_id: u64, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let mut container = div()
+            .w_full()
+            .min_w_0()
+            .max_w(layout::CONTENT_MAX)
+            .mx_auto()
+            .px(layout::SPACE_6)
+            .flex()
+            .flex_col();
+        if row_ix == 0 {
+            container = container.pt(layout::SPACE_6);
+        }
+
+        let Some(row) = self.group_rows.get(row_ix) else {
+            return container.h(layout::SPACE_6).into_any_element();
+        };
+
+        match row {
+            GroupChatRow::BottomSpacer => container.h(layout::SPACE_6).into_any_element(),
+            GroupChatRow::Intro => {
+                let Some((title, description, members)) = ({
+                    let s = self.s();
+                    s.thread(chat_id).and_then(|thread| {
+                        let group = thread.group.as_ref()?;
+                        let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                        let description = s.store.group_of(thread).map(|g| g.description.clone()).unwrap_or_default();
+                        Some((thread.title.clone(), description, members))
+                    })
+                }) else {
+                    return container.into_any_element();
+                };
+                container
+                    .child(self.render_group_intro(&title, &description, &members, cx))
+                    .into_any_element()
+            }
+            GroupChatRow::Message {
+                ix,
+                next_reply_ix,
+                divider,
+                gap_px,
+                show_sender,
+            } => {
+                let (ix, next_reply_ix, gap_px, show_sender) = (*ix, *next_reply_ix, *gap_px, *show_sender);
+                let Some((is_group, chat_machine, chat_workspace, members, message, next_reply)) = ({
+                    let s = self.s();
+                    s.thread(chat_id).and_then(|thread| {
+                        let group = thread.group.as_ref()?;
+                        let message = group.messages.get(ix)?.clone();
+                        let next_reply = next_reply_ix.and_then(|r_ix| group.messages.get(r_ix).cloned());
+                        let is_group = thread.is_group_chat();
+                        let chat_machine = thread.machine.clone();
+                        let chat_workspace = if chat_machine.is_none() {
+                            thread.chat_workspace()
+                        } else {
+                            group
+                                .folder
+                                .clone()
+                                .or_else(|| thread.project.clone())
+                                .or_else(|| {
+                                    let device = chat_machine.as_deref()?;
+                                    let bot_id = thread.bot.as_deref()?;
+                                    self.resolve_remote_bot_workspace(device, bot_id, cx)
+                                })
+                        };
+                        let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+                        Some((is_group, chat_machine, chat_workspace, members, message, next_reply))
+                    })
+                }) else {
+                    return container.into_any_element();
+                };
+
+                if let Some(label) = divider {
+                    container = container.child(
+                        div()
+                            .when(ix > 0, |this| this.mt(px(22.)))
+                            .when(ix == 0, |this| this.mb(px(18.)))
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_3)
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(div().flex_1().h(px(1.)).bg(theme.border))
+                            .child(label.clone())
+                            .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                    );
+                }
+
+                let private_bot = (!is_group).then(|| members.first()).flatten();
+                let (user_bg, user_fg) = user_bubble_palette(private_bot, theme.is_dark());
+
+                let element = match &message.from {
+                    None if message.peer_from.is_some() => {
+                        let peer = message.peer_from.as_ref().unwrap();
+                        let responder_name = next_reply
+                            .as_ref()
+                            .and_then(|r| r.from.as_deref())
+                            .and_then(|bid| members.iter().find(|b| b.id == bid).map(|b| b.name.as_str()))
+                            .or_else(|| members.first().map(|b| b.name.as_str()))
+                            .unwrap_or("Bot");
+                        Some(self.render_incoming_peer_card(
+                            chat_id,
+                            ix,
+                            peer,
+                            &message,
+                            next_reply.as_ref(),
+                            responder_name,
+                            cx,
+                        ))
+                    }
+                    None if message.text.trim().is_empty() && message.images.is_empty() => None,
+                    None => Some(self.render_bot_user_message(chat_id, ix, &message, user_bg, user_fg, cx)),
+                    Some(bot) => self.render_bot_message(
+                        chat_id,
+                        ix,
+                        &message,
+                        members.iter().find(|b| &b.id == bot),
+                        show_sender,
+                        chat_machine.as_deref(),
+                        chat_workspace.as_deref(),
+                        cx,
+                    ),
+                };
+                if let Some(element) = element {
+                    container = container.child(div().when(ix > 0, |this| this.mt(px(gap_px))).child(element));
+                }
+                container.into_any_element()
+            }
+            GroupChatRow::Working { bot_id } => {
+                let Some((is_group, chat_machine, chat_workspace, bot)) = ({
+                    let s = self.s();
+                    s.thread(chat_id).and_then(|thread| {
+                        let group = thread.group.as_ref()?;
+                        let bot = s.store.bot(bot_id)?.clone();
+                        let is_group = thread.is_group_chat();
+                        let chat_machine = thread.machine.clone();
+                        let chat_workspace = if chat_machine.is_none() {
+                            thread.chat_workspace()
+                        } else {
+                            group
+                                .folder
+                                .clone()
+                                .or_else(|| thread.project.clone())
+                                .or_else(|| {
+                                    let device = chat_machine.as_deref()?;
+                                    let bid = thread.bot.as_deref()?;
+                                    self.resolve_remote_bot_workspace(device, bid, cx)
+                                })
+                        };
+                        Some((is_group, chat_machine, chat_workspace, bot))
+                    })
+                }) else {
+                    return container.into_any_element();
+                };
+                container
+                    .child(self.render_bot_working(
+                        chat_id,
+                        &bot,
+                        is_group,
+                        chat_machine.as_deref(),
+                        chat_workspace.as_deref(),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// A bot or group chat: what was said, who is answering, and the composer.
+    pub(crate) fn render_group_chat(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        if self.s().thread(id).and_then(|t| t.group.as_ref()).is_none() {
+            return div().into_any_element();
+        }
+        self.sync_group_rows(id, cx);
+
+        let rows = list(
+            self.group_list.clone(),
+            cx.processor(move |this: &mut Self, row_ix: usize, _window, cx| {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(this.render_group_row(id, row_ix, cx))
+                    .into_any_element()
+            }),
+        )
+        .size_full();
 
         let scroll_to_bottom = (!self.group_follow).then(|| {
             div()
@@ -1034,7 +1305,7 @@ impl AgentPanel {
                         .child(Icon::new(IconName::ArrowDown).size(ICON).text_color(theme.foreground))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.group_follow = true;
-                            this.group_scroll.scroll_to_bottom();
+                            this.group_list.set_follow_mode(FollowMode::Tail);
                             cx.notify();
                         })),
                 )
@@ -1049,28 +1320,13 @@ impl AgentPanel {
             .bg(theme.background)
             .child(
                 div()
+                    .id("group-messages")
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .w_full()
-                    .child(
-                        div()
-                            .id("group-messages")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.group_scroll)
-                            .on_scroll(cx.listener(|this, _, _, cx| {
-                                // Reading back stops following; reaching the end resumes it.
-                                let offset = this.group_scroll.offset().y;
-                                let max = this.group_scroll.max_offset().y;
-                                let follow = -offset >= max - px(24.);
-                                if follow != this.group_follow {
-                                    this.group_follow = follow;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(messages),
-                    )
+                    .child(rows)
                     .children(scroll_to_bottom),
             )
             .child(
@@ -1082,7 +1338,7 @@ impl AgentPanel {
                     .pb(layout::SPACE_4)
                     .pt(layout::SPACE_2)
                     .flex_none()
-                    .child(self.render_composer(Some(&thread), window, cx)),
+                    .child(self.composer_view.clone()),
             )
             .into_any_element()
     }
@@ -2331,17 +2587,18 @@ impl AgentPanel {
             .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
                 cx.stop_propagation();
                 this.mention_selection = Some(selected.saturating_sub(1));
-                cx.notify();
+                this.notify_composer(cx);
             }))
             .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
                 cx.stop_propagation();
                 this.mention_selection = Some((selected + 1).min(last));
-                cx.notify();
+                this.notify_composer(cx);
             }))
             .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
                 cx.stop_propagation();
                 this.mention_selection = None;
-                cx.notify();
+                this.composer_mention_active = false;
+                this.notify_composer(cx);
             }))
             .capture_action(cx.listener(move |this, enter: &Enter, window, cx| {
                 if !enter.secondary && !enter.shift {
@@ -2360,12 +2617,17 @@ impl AgentPanel {
             range.end += 1;
         }
         self.mention_selection = None;
+        self.composer_mention_active = false;
         self.composer.update(cx, |composer, cx| {
             composer.set_selected_range(range, cx);
             composer.replace(format!("@{name} "), window, cx);
         });
-        cx.notify();
+        self.notify_composer(cx);
     }
+}
+
+pub(super) fn has_mention_query(text: &str, cursor: usize) -> bool {
+    mention_query(text, cursor).is_some()
 }
 
 /// The mention being typed before the caret, with its range in UTF-8 bytes.
@@ -3023,16 +3285,34 @@ fn markdown_preview_text(text: &str) -> String {
         return String::new();
     }
     let slice = preview_slice(trimmed);
-    let normalized = super::normalize_message_bold(slice);
-    let plain = match to_mdast(&normalized, &ParseOptions::gfm()) {
-        Ok(root) => {
-            let mut out = String::with_capacity(normalized.len());
-            collect(&root, &mut out);
-            out
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(slice)
+        {
+            return hit.clone();
         }
-        Err(_) => strip_unparsed_inline_markers(&normalized),
-    };
-    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+        let normalized = super::normalize_message_bold(slice);
+        let plain = match to_mdast(&normalized, &ParseOptions::gfm()) {
+            Ok(root) => {
+                let mut out = String::with_capacity(normalized.len());
+                collect(&root, &mut out);
+                out
+            }
+            Err(_) => strip_unparsed_inline_markers(&normalized),
+        };
+        let result = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(slice.to_string(), result.clone());
+        }
+        result
+    }
 }
 
 /// One-line snippet of the latest visible message in a bot or group chat.

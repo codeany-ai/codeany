@@ -66,6 +66,36 @@ impl Render for SidebarView {
     }
 }
 
+/// The chat composer as a view of its own so keystrokes that update composer
+/// chrome (send button state, bot pill expansion, group `@mention` menu) only
+/// redraw the composer instead of the transcript, sidebar, and workspace.
+pub struct ComposerView {
+    panel: WeakEntity<AgentPanel>,
+    _observe: [Subscription; 2],
+}
+
+impl ComposerView {
+    pub fn new(panel: &Entity<AgentPanel>, cx: &mut Context<Self>) -> Self {
+        let _observe = [
+            cx.observe(panel, |_, _, cx| cx.notify()),
+            cx.observe_global::<crate::style::ThemeEpoch>(|_, cx| cx.notify()),
+        ];
+        Self {
+            panel: panel.downgrade(),
+            _observe,
+        }
+    }
+}
+
+impl Render for ComposerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(panel) = self.panel.upgrade() else {
+            return div().into_any_element();
+        };
+        panel.update(cx, |panel, cx| panel.render_active_composer(window, cx))
+    }
+}
+
 /// A view embedded so it redraws only when it changed.
 pub fn cached(view: impl Into<AnyView>) -> impl IntoElement {
     view.into().cached(StyleRefinement::default().size_full())

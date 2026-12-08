@@ -326,6 +326,10 @@ pub struct AgentPanel {
     /// The answer last copied, to show a check.
     copied: Option<(u64, usize)>,
     composer: Entity<TextareaState>,
+    composer_view: Entity<crate::panel_views::ComposerView>,
+    composer_has_text: bool,
+    composer_is_artifacts: bool,
+    composer_mention_active: bool,
     /// The highlighted mention suggestion, if enabled for the current edit.
     mention_selection: Option<usize>,
     /// Whether `composer` is configured to start at a single row (for bot chats).
@@ -365,10 +369,12 @@ pub struct AgentPanel {
     bot_dialog: Option<(Entity<crate::bot_dialog::BotDialog>, Subscription)>,
     /// The dialog starting or editing a group chat, while it is up.
     group_dialog: Option<(Entity<crate::bot_dialog::GroupDialog>, Subscription)>,
-    /// The group chat shown: its scroll, the (group, messages, bots at
-    /// work) it last showed, and whether it keeps to the newest message.
-    group_scroll: ScrollHandle,
-    group_shown: Option<(u64, usize, usize)>,
+    /// The bot/group chat transcript, virtualized with `ListState` so only rows
+    /// in view (and a margin) are built and laid out.
+    group_list: ListState,
+    group_thread: Option<u64>,
+    group_rows: Vec<bots_ui::GroupChatRow>,
+    group_sigs: Vec<u64>,
     group_follow: bool,
     collapsed_peer_cards: HashSet<String>,
     /// Cached default workspace directory for `(machine, bot_id)` on remote devices.
@@ -413,6 +419,10 @@ impl AgentPanel {
         let project_picker = cx.new(|cx| ProjectPicker::new(window, cx));
         let project_filter = cx.new(|cx| ProjectFilter::new(window, cx));
         let workspace_menu = cx.new(|cx| WorkspaceMenu::new(window, cx));
+        let composer_view = {
+            let panel = cx.entity();
+            cx.new(|cx| crate::panel_views::ComposerView::new(&panel, cx))
+        };
         let mut subscriptions = vec![
             cx.subscribe_in(&workspace_menu, window, Self::on_workspace_menu),
             cx.subscribe(&project_filter, |this, _, event: &ProjectFilterEvent, cx| {
@@ -445,33 +455,105 @@ impl AgentPanel {
                 |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                        // Re-render so the send button follows whether there is text.
+                        // Only redraw the isolated composer view when its chrome
+                        // state actually changes (empty/non-empty send button,
+                        // bot single/multi-line expansion, or group `@mention`).
                         InputEvent::Change => {
-                            let group_chat = this.active_thread().is_some_and(|t| t.is_group_chat());
-                            this.mention_selection = group_chat.then_some(0);
-                            cx.notify();
+                            let (has_text, is_artifacts, mention_active, expand_changed) = {
+                                let input = this.composer.read(cx);
+                                let text = input.value();
+                                let has_text = !text.trim().is_empty();
+                                let is_artifacts = this.is_artifacts_command(&text);
+                                let group_chat = this.active_thread().is_some_and(|t| t.is_group_chat());
+                                let mention_active = group_chat
+                                    && input.selected_range() == (input.cursor()..input.cursor())
+                                    && bots_ui::has_mention_query(&text, input.cursor());
+                                let expand_changed = this.composer_single_line
+                                    && this.bot_composer_expanded != this.compute_bot_composer_expanded(&text, cx);
+                                (has_text, is_artifacts, mention_active, expand_changed)
+                            };
+                            let mut dirty = false;
+                            if has_text != this.composer_has_text {
+                                this.composer_has_text = has_text;
+                                dirty = true;
+                            }
+                            if is_artifacts != this.composer_is_artifacts {
+                                this.composer_is_artifacts = is_artifacts;
+                                dirty = true;
+                            }
+                            if mention_active {
+                                this.mention_selection = Some(0);
+                                this.composer_mention_active = true;
+                                dirty = true;
+                            } else if this.composer_mention_active || this.mention_selection.is_some() {
+                                this.mention_selection = None;
+                                this.composer_mention_active = false;
+                                dirty = true;
+                            }
+                            if expand_changed {
+                                dirty = true;
+                            }
+                            if dirty {
+                                this.notify_composer(cx);
+                            }
                         }
-                        InputEvent::Blur if this.mention_selection.take().is_some() => cx.notify(),
+                        InputEvent::Blur => {
+                            let had_mention = this.mention_selection.take().is_some()
+                                || std::mem::take(&mut this.composer_mention_active);
+                            if had_mention {
+                                this.notify_composer(cx);
+                            }
+                        }
                         _ => {}
                     }
                 },
             ),
             cx.observe(&composer, {
                 let mut last_selection = 0..0;
+                let mut last_wrap_rows = 1usize;
                 move |this, composer, cx| {
-                    let selection = composer.read(cx).selected_range();
+                    let (selection, wrap_rows, text_for_expand) = {
+                        let input = composer.read(cx);
+                        let selection = input.selected_range();
+                        let wrap_rows = input.display_map().wrap_row_count();
+                        let text_for_expand = (this.composer_single_line && wrap_rows != last_wrap_rows)
+                            .then(|| input.value());
+                        (selection, wrap_rows, text_for_expand)
+                    };
+                    let mut dirty = false;
                     if selection != last_selection {
                         last_selection = selection;
                         if this.mention_selection.is_some() {
-                            cx.notify();
+                            dirty = true;
                         }
+                    }
+                    if wrap_rows != last_wrap_rows {
+                        last_wrap_rows = wrap_rows;
+                        if let Some(text) = text_for_expand
+                            && this.bot_composer_expanded != this.compute_bot_composer_expanded(&text, cx)
+                        {
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        this.notify_composer(cx);
                     }
                 }
             }),
             cx.subscribe_in(&picker, window, Self::on_picker_event),
             cx.subscribe_in(&project_picker, window, Self::on_project_picker),
             // Model names and efforts arrive as the picker loads them.
-            cx.observe(&picker, |_, _, cx| cx.notify()),
+            // Ignore search/hover redraws inside the picker popup.
+            cx.observe(&picker, {
+                let mut last_rev = 0u64;
+                move |_, picker, cx| {
+                    let rev = picker.read(cx).models_rev();
+                    if rev != last_rev {
+                        last_rev = rev;
+                        cx.notify();
+                    }
+                }
+            }),
         ];
 
         // Detecting agents starts agl and probes every CLI's version.
@@ -506,6 +588,22 @@ impl AgentPanel {
         }
         // Rows well above and below the view stay laid out, so a fast
         // scroll rarely shows a row being measured.
+        let group_list = ListState::new(0, ListAlignment::Top, px(1200.));
+        group_list.set_follow_mode(FollowMode::Tail);
+        {
+            let panel = cx.weak_entity();
+            group_list.set_scroll_handler(move |event, _, cx| {
+                let following = event.is_following_tail;
+                panel
+                    .update(cx, |this, cx| {
+                        if this.group_follow != following {
+                            this.group_follow = following;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            });
+        }
         let chat_list = ListState::new(0, ListAlignment::Top, px(1200.));
         chat_list.set_follow_mode(FollowMode::Tail);
         {
@@ -588,6 +686,10 @@ impl AgentPanel {
             worked: HashSet::new(),
             copied: None,
             composer,
+            composer_view,
+            composer_has_text: false,
+            composer_is_artifacts: false,
+            composer_mention_active: false,
             mention_selection: None,
             composer_single_line: false,
             bot_composer_expanded: false,
@@ -608,8 +710,10 @@ impl AgentPanel {
             rail_fits: false,
             bot_dialog: None,
             group_dialog: None,
-            group_scroll: ScrollHandle::new(),
-            group_shown: None,
+            group_list,
+            group_thread: None,
+            group_rows: Vec::new(),
+            group_sigs: Vec::new(),
             group_follow: true,
             collapsed_peer_cards: HashSet::new(),
             remote_bot_workspaces: RefCell::new(HashMap::new()),
@@ -1069,11 +1173,59 @@ impl AgentPanel {
         if self.follow {
             self.chat_list.scroll_to_end();
         }
+        if self.group_follow {
+            self.group_list.scroll_to_end();
+        }
     }
 
     /// Measure every transcript row again (the theme or text size changed).
     pub fn remeasure_chat(&self) {
         self.chat_list.remeasure();
+        self.group_list.remeasure();
+    }
+
+    pub(super) fn notify_composer(&self, cx: &mut Context<Self>) {
+        self.composer_view.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(crate) fn render_active_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let active_id = self
+            .active_thread()
+            .filter(|t| {
+                t.group.is_some()
+                    || !t.items.is_empty()
+                    || self.s().pending_prompts.contains_key(&t.id)
+            })
+            .map(|t| t.id);
+        let (is_bot_composer, placeholder_name) = active_id
+            .and_then(|id| {
+                let s = self.s();
+                let t = s.thread(id)?;
+                let is_bot = t.is_bot_chat() || t.is_group_chat();
+                let name = is_bot
+                    .then(|| {
+                        t.bot
+                            .as_deref()
+                            .and_then(|bid| s.store.bot(bid).map(|b| b.name.clone()))
+                            .or_else(|| {
+                                let title = display_title(&t.title);
+                                (!title.is_empty()).then_some(title)
+                            })
+                    })
+                    .flatten();
+                Some((is_bot, name))
+            })
+            .unwrap_or((false, None));
+        self.sync_composer_for_mode(placeholder_name, is_bot_composer, window, cx);
+        let composer_text = self.composer.read(cx).value();
+        self.composer_has_text = !composer_text.trim().is_empty();
+        self.composer_is_artifacts = self.is_artifacts_command(&composer_text);
+        if is_bot_composer {
+            self.update_bot_composer_expanded(&composer_text, cx);
+        }
+        let s = self.s();
+        let thread = active_id.and_then(|id| s.thread(id));
+        self.render_composer(thread, window, cx)
     }
 
     fn delete_thread(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1862,7 +2014,7 @@ impl AgentPanel {
                 } else if self.group_follow
                     && self.s().thread(*id).and_then(|member| member.member_of).is_some_and(|chat| self.active == Some(chat))
                 {
-                    self.group_scroll.scroll_to_bottom();
+                    self.group_list.scroll_to_end();
                 }
             }
             HubEvent::ThreadRemoved(id) => {
@@ -4125,8 +4277,7 @@ impl AgentPanel {
         )
         .size_full();
 
-        let active_thread = self.active_thread().map(|t| t.clone());
-        let composer = self.render_composer(active_thread.as_ref(), window, cx);
+        let composer = self.composer_view.clone();
 
         div()
             .size_full()
@@ -5872,7 +6023,7 @@ impl AgentPanel {
         )
     }
 
-    fn render_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_empty(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.follow_workspace_device();
         if let Some(notice) = self.render_device_notice(false, cx) {
             return notice;
@@ -5900,7 +6051,7 @@ impl AgentPanel {
                     .mt(px(28.))
                     .w_full()
                     .max_w(layout::NEW_CHAT_COMPOSER_MAX)
-                    .child(self.render_composer(None, window, cx)),
+                    .child(self.composer_view.clone()),
             )
             .into_any_element()
     }
@@ -7001,7 +7152,7 @@ impl AgentPanel {
         }
     }
 
-    fn render_composer(&mut self, thread: Option<&Thread>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_composer(&self, thread: Option<&Thread>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         // A group chat runs no agent of its own: its bots work, each in its
         // own thread, and anything written goes to all of them.
@@ -7010,7 +7161,6 @@ impl AgentPanel {
         let is_bot_composer = thread.is_some_and(|t| t.is_bot_chat() || t.is_group_chat());
         let show_agent_controls = !is_bot_composer && picked_bot.is_none();
         let show_model_picker = show_agent_controls;
-        self.sync_composer_for_mode(thread, is_bot_composer, window, cx);
         let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
         let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
         let composer = self.composer.read(cx).value();
@@ -7307,8 +7457,7 @@ impl AgentPanel {
 
         let attachments_view = (!self.attachments.is_empty()).then(|| self.render_composer_attachments(&theme, cx));
         let input_box = if is_bot_composer {
-            let expanded = self.update_bot_composer_expanded(&composer, cx);
-            self.render_bot_composer_box(expanded, attachments_view, action, will_queue && can_send, &theme, cx)
+            self.render_bot_composer_box(self.bot_composer_expanded, attachments_view, action, will_queue && can_send, &theme, cx)
         } else {
             self.with_composer_file_drop(
                 div()
@@ -7440,7 +7589,7 @@ impl AgentPanel {
     /// it is serving a bot conversation (single-line pill) or a normal chat.
     fn sync_composer_for_mode(
         &mut self,
-        thread: Option<&Thread>,
+        placeholder_name: Option<String>,
         is_bot_composer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -7454,16 +7603,7 @@ impl AgentPanel {
             self.composer.update(cx, |composer, cx| composer.set_auto_grow(min_rows, 12, cx));
         }
         let placeholder: SharedString = if is_bot_composer {
-            let name = thread.and_then(|t| {
-                t.bot
-                    .as_deref()
-                    .and_then(|id| self.s().store.bot(id).map(|b| b.name.clone()))
-                    .or_else(|| {
-                        let title = display_title(&t.title);
-                        (!title.is_empty()).then_some(title)
-                    })
-            });
-            match name {
+            match placeholder_name {
                 Some(name) => tf("Message {name}", &[("name", name)]).into(),
                 None => t("Ask anything, or describe a change to make").into(),
             }
@@ -7475,9 +7615,7 @@ impl AgentPanel {
         }
     }
 
-    /// Track whether the bot composer should show as a single-line pill or an
-    /// expanded multi-line card.
-    fn update_bot_composer_expanded(&mut self, text: &str, cx: &App) -> bool {
+    fn compute_bot_composer_expanded(&self, text: &str, cx: &App) -> bool {
         let state = self.composer.read(cx);
         let wrap_rows = state.display_map().wrap_row_count();
         let fits_single_line = if text.is_empty() {
@@ -7492,13 +7630,19 @@ impl AgentPanel {
         } else {
             false
         };
-        self.bot_composer_expanded = next_bot_composer_expanded(
+        next_bot_composer_expanded(
             self.bot_composer_expanded,
             text,
             !self.attachments.is_empty(),
             wrap_rows,
             fits_single_line,
-        );
+        )
+    }
+
+    /// Track whether the bot composer should show as a single-line pill or an
+    /// expanded multi-line card.
+    fn update_bot_composer_expanded(&mut self, text: &str, cx: &App) -> bool {
+        self.bot_composer_expanded = self.compute_bot_composer_expanded(text, cx);
         self.bot_composer_expanded
     }
 
