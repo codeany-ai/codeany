@@ -11,6 +11,15 @@ on:
         description: Existing release tag to build and publish
         required: true
         type: string
+      arch:
+        description: Architectures to build and publish
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - arm64
+          - x86_64
 
 permissions:
   contents: read
@@ -22,7 +31,11 @@ concurrency:
 jobs:
   check:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -30,7 +43,11 @@ jobs:
 
   package:
     if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && github.ref_type == 'tag')
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.arch == 'arm64' && '[{"runner":"macos-15","arch":"arm64","goarch":"arm64"}]' || inputs.arch == 'x86_64' && '[{"runner":"macos-15-intel","arch":"x86_64","goarch":"amd64"}]' || '[{"runner":"macos-15","arch":"arm64","goarch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64","goarch":"amd64"}]') }}
+    runs-on: ${{ matrix.runner }}
     environment: macos-release
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -47,8 +64,8 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main
           git switch --detach "refs/tags/$TAG"
-          # Use the workflow revision's release script for older source tags.
-          git restore --source "$GITHUB_SHA" -- scripts/release-mac.sh
+          # Use the workflow revision's release scripts for older source tags.
+          git restore --source "$GITHUB_SHA" -- scripts/bundle.sh scripts/release-mac.sh
           version=$(cargo pkgid --locked | sed 's/.*[#@]//')
           [[ "v$version" == "$TAG" ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -61,6 +78,7 @@ jobs:
         env:
           IMC_REPO: https://github.com/thinkany-ai/imc.git
           IMC_REV: 33db792ff45dc1401c2a7d77c99be796a59802ce
+          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           imc_dir="$RUNNER_TEMP/imc-src"
@@ -68,7 +86,7 @@ jobs:
           git clone --depth 1 "$IMC_REPO" "$imc_dir"
           git -C "$imc_dir" fetch --depth 1 origin "$IMC_REV"
           git -C "$imc_dir" checkout --detach "$IMC_REV"
-          (cd "$imc_dir" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X main.version=0.1.0" -o "$RUNNER_TEMP/imc" ./cmd/imc)
+          (cd "$imc_dir" && CGO_ENABLED=0 GOOS=darwin GOARCH="$GOARCH" go build -ldflags "-s -w -X main.version=0.1.0" -o "$RUNNER_TEMP/imc" ./cmd/imc)
           "$RUNNER_TEMP/imc" version
       - name: Sign and notarize
         env:
@@ -78,6 +96,7 @@ jobs:
           THINKANY_API_KEY_ID: ${{ secrets.THINKANY_API_KEY_ID }}
           THINKANY_API_ISSUER: ${{ secrets.THINKANY_API_ISSUER }}
           CODEANY_SPARKLE_PRIVATE_KEY: ${{ secrets.CODEANY_SPARKLE_PRIVATE_KEY }}
+          CODEANY_ARCH: ${{ matrix.arch }}
         run: |
           for name in THINKANY_CERTIFICATE THINKANY_CERTIFICATE_PASSWORD THINKANY_API_KEY THINKANY_API_KEY_ID THINKANY_API_ISSUER CODEANY_SPARKLE_PRIVATE_KEY; do
             if [[ -z "${!name}" ]]; then
@@ -108,10 +127,10 @@ jobs:
           unset THINKANY_CERTIFICATE THINKANY_CERTIFICATE_PASSWORD THINKANY_API_KEY THINKANY_API_KEY_ID THINKANY_API_ISSUER CODEANY_SPARKLE_PRIVATE_KEY
 
           umask 022
-          CODEANY_IMC_BIN="$RUNNER_TEMP/imc" CODEANY_NOTARY_KEYCHAIN="$keychain" CODEANY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package
+          CODEANY_ARCH="$CODEANY_ARCH" CODEANY_IMC_BIN="$RUNNER_TEMP/imc" CODEANY_NOTARY_KEYCHAIN="$keychain" CODEANY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package
       - uses: actions/upload-artifact@v4
         with:
-          name: codeany-macos-${{ steps.version.outputs.version }}
+          name: codeany-macos-${{ matrix.arch }}-${{ steps.version.outputs.version }}
           path: target/distribution/${{ steps.version.outputs.version }}/*
           if-no-files-found: error
 
@@ -123,6 +142,7 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.package.outputs.version }}
+      INPUT_ARCH: ${{ inputs.arch || 'all' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,12 +153,13 @@ jobs:
           git restore --source FETCH_HEAD -- Cargo.toml Cargo.lock
       - uses: actions/download-artifact@v4
         with:
-          name: codeany-macos-${{ needs.package.outputs.version }}
+          pattern: codeany-macos-*-${{ needs.package.outputs.version }}
           path: target/distribution/${{ needs.package.outputs.version }}
+          merge-multiple: true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Publish signed update to R2
+      - name: Publish signed updates to R2
         env:
           CODEANY_SPARKLE_PRIVATE_KEY: ${{ secrets.CODEANY_SPARKLE_PRIVATE_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -155,8 +176,15 @@ jobs:
           trap 'rm -f "$sparkle_key"' EXIT
           printf '%s' "$CODEANY_SPARKLE_PRIVATE_KEY" > "$sparkle_key"
           unset CODEANY_SPARKLE_PRIVATE_KEY
-          CODEANY_SPARKLE_KEY_FILE="$sparkle_key" make release-publish
-      - name: Attach macOS installer to GitHub Release
+          if [[ "$INPUT_ARCH" == all ]]; then
+            arches=(arm64 x86_64)
+          else
+            arches=("$INPUT_ARCH")
+          fi
+          for arch in "${arches[@]}"; do
+            CODEANY_ARCH="$arch" CODEANY_SPARKLE_KEY_FILE="$sparkle_key" make release-publish
+          done
+      - name: Attach macOS installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -164,4 +192,13 @@ jobs:
           gh release view "$tag" >/dev/null 2>&1 || \
             gh release create "$tag" --verify-tag --draft --title "CodeAny $VERSION" --notes "" || \
             gh release view "$tag" >/dev/null
-          gh release upload "$tag" "target/distribution/$VERSION/CodeAny_${VERSION}_arm64.dmg" --clobber
+          if [[ "$INPUT_ARCH" == all ]]; then
+            arches=(arm64 x86_64)
+          else
+            arches=("$INPUT_ARCH")
+          fi
+          files=()
+          for arch in "${arches[@]}"; do
+            files+=("target/distribution/$VERSION/CodeAny_${VERSION}_${arch}.dmg")
+          done
+          gh release upload "$tag" "${files[@]}" --clobber

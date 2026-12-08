@@ -124,13 +124,15 @@ online as separate devices. Set `CODEANY_HOME` to use a custom directory.
 
 ## macOS distribution
 
-The signed release is for Apple Silicon Macs running macOS 12 or later. Install
+The signed releases are built separately for Apple Silicon (`arm64`) and Intel
+(`x86_64`) Macs running macOS 12 or later. Install
 the first updater-enabled release from its DMG. CodeAny checks for updates on
 launch and every four hours while open. When an update is available, click
 **Update to …** above the settings row at the bottom of the Chat sidebar to
 open the installer. You can also check manually from **CodeAny → Check for Updates…**.
 
-GitHub Actions builds and tests on Apple Silicon. Configure the following
+GitHub Actions builds and tests on both Apple Silicon (`macos-15`) and Intel
+(`macos-15-intel`). Configure the following
 secrets in the repository's `macos-release` environment before pushing a
 release tag:
 
@@ -145,11 +147,12 @@ release tag:
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account hosting the `codeany-desktop` R2 bucket |
 | `CLOUDFLARE_API_TOKEN` | Token authorized to write to that R2 bucket with Wrangler |
 
-The macOS workflow signs and notarizes the DMG, attaches it to the GitHub
-release, and publishes the signed Sparkle feed on the existing CDN.
-To add macOS packages to an existing release, run the **macOS** workflow
-from `main` with its tag. If the publish job fails after uploading to R2,
-rerun only failed jobs to reuse the same notarized artifacts.
+The macOS workflow signs and notarizes both DMGs (`arm64` and `x86_64`), attaches
+them to the GitHub release, and publishes the signed Sparkle feeds on the existing
+CDN. To add macOS packages (or a single architecture via the `arch` input) to an
+existing release, run the **macOS** workflow from `main` with its tag. If the
+publish job fails after uploading to R2, rerun only failed jobs to reuse the same
+notarized artifacts.
 
 To package and publish manually from a configured release Mac:
 
@@ -166,10 +169,12 @@ To package and publish manually from a configured release Mac:
    `CLOUDFLARE_ACCOUNT_ID` and an authorized `CLOUDFLARE_API_TOKEN`. The script
    verifies the files on `cdn.codeany.ai` before publishing the signed appcast.
 
-The appcast is served at `https://cdn.codeany.ai/appcast.xml`. Versioned files
-are served at `https://cdn.codeany.ai/releases/<version>/`, including the DMG
-for fresh installs and the ZIP for Sparkle updates. Keep a secure backup of
-the CodeAny Sparkle private key for future releases.
+The Apple Silicon appcast is served at `https://cdn.codeany.ai/appcast.xml` and
+the Intel appcast at `https://cdn.codeany.ai/appcast-x86_64.xml`. Versioned files
+are served at `https://cdn.codeany.ai/releases/<version>/`, including the
+per-architecture DMGs (`CodeAny_<version>_arm64.dmg` and
+`CodeAny_<version>_x86_64.dmg`) for fresh installs and ZIPs for Sparkle updates.
+Keep a secure backup of the CodeAny Sparkle private key for future releases.
 
 ## Linux and Windows
 
@@ -189,7 +194,7 @@ secrets of the `macos-release` environment). It then writes
 `releases/desktop/latest.json`, e.g.
 `{"windows":{"version":"0.2.0","files":[{"kind":"setup","url":…,"sha256":…}]},"linux":{…}}`,
 which the codeany.ai download page and the in-app updater read; macOS comes
-from `appcast.xml`.
+from `appcast.xml` (Apple Silicon) and `appcast-x86_64.xml` (Intel).
 
 ## Layout
 

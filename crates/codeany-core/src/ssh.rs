@@ -713,21 +713,49 @@ fn parse_setup(output: &str) -> Result<Setup> {
     bail!(t("the server did not start its agent service"))
 }
 
+struct CorePackage {
+    version: String,
+    source: CorePackageSource,
+}
+
+enum CorePackageSource {
+    Local(Vec<u8>),
+    Remote { url: String, sha256: String },
+}
+
+fn is_valid_server_version(version: &str) -> bool {
+    version.split('.').count() == 3
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 async fn setup(server: &Server) -> Result<Endpoints> {
     let script = include_bytes!("../../../packaging/ssh/serve.sh");
     let upload = format!("package-{}", uuid::Uuid::new_v4().simple());
-    let version = env!("CARGO_PKG_VERSION");
-    let cdn = crate::paths::server_cdn().replace('\'', "'\\''");
-    let command = format!("sh -s -- '{version}' '{cdn}' '{upload}'");
-    let start = async || parse_setup(&run(server, &command, script.to_vec(), SETUP_TIMEOUT).await?);
-    let target = match start().await? {
+    let own_version = env!("CARGO_PKG_VERSION");
+    let cdn = crate::paths::server_cdn();
+    let escaped_cdn = cdn.replace('\'', "'\\''");
+    let start = async |version: &str| {
+        let command = format!("sh -s -- '{version}' '{escaped_cdn}' '{upload}'");
+        parse_setup(&run(server, &command, script.to_vec(), SETUP_TIMEOUT).await?)
+    };
+    let target = match start(own_version).await? {
         Setup::Ready(endpoints) => return Ok(endpoints),
         Setup::NeedUpload(target) => target,
     };
-    let package = download_core(&target).await?;
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(SETUP_TIMEOUT).build()?;
+    let core = resolve_core(&client, &cdn, &target, own_version).await?;
+    // If our exact version is not on the CDN yet and we fell back to the latest
+    // published server release, let the remote server use an existing install or
+    // fetch that version directly before uploading through the desktop.
+    if core.version != own_version
+        && let Setup::Ready(endpoints) = start(&core.version).await?
+    {
+        return Ok(endpoints);
+    }
+    let package = fetch_core(&client, core.source).await?;
     let receive = format!(r#"umask 077; cd "$HOME/{REMOTE_DIR}" && cat > '{upload}'"#);
     run(server, &receive, package, SETUP_TIMEOUT).await?;
-    let result = start().await;
+    let result = start(&core.version).await;
     // If another client installed CodeAny in the meantime our upload was unused.
     let _ = run(server, &format!(r#"rm -f "$HOME/{REMOTE_DIR}/{upload}""#), Vec::new(), TEST_TIMEOUT).await;
     match result? {
@@ -736,26 +764,76 @@ async fn setup(server: &Server) -> Result<Endpoints> {
     }
 }
 
-/// CodeAny for servers for `target` (`linux_x86_64`…), of this version: the
-/// package, checked against its checksum. `CODEANY_SERVER_PACKAGE` names a
-/// package to bring instead (a build not published yet).
-async fn download_core(target: &str) -> Result<Vec<u8>> {
-    use sha2::Digest as _;
+/// Resolve the server package for `target` (`linux_x86_64`…): prefers `own_version`,
+/// falling back to `releases/server/latest.txt` when `own_version` is not published
+/// on the CDN yet (HTTP 404). `CODEANY_SERVER_PACKAGE` names a local package instead.
+async fn resolve_core(client: &reqwest::Client, cdn: &str, target: &str, own_version: &str) -> Result<CorePackage> {
     if let Ok(path) = std::env::var("CODEANY_SERVER_PACKAGE") {
-        return std::fs::read(&path).with_context(|| format!("cannot read {path}"));
+        let bytes = std::fs::read(&path).with_context(|| format!("cannot read {path}"))?;
+        return Ok(CorePackage { version: own_version.to_string(), source: CorePackageSource::Local(bytes) });
     }
-    let version = env!("CARGO_PKG_VERSION");
-    let url = format!("{}/releases/{version}/codeany-server_{version}_{target}.tar.gz", crate::paths::server_cdn());
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(SETUP_TIMEOUT).build()?;
-    let get = async |url: &str| client.get(url).send().await?.error_for_status()?.bytes().await;
-    let want = get(&format!("{url}.sha256")).await.with_context(|| format!("no CodeAny for servers at {url}"))?;
-    let want = String::from_utf8_lossy(&want).split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-    let bytes = get(&url).await.with_context(|| format!("cannot download {url}"))?.to_vec();
-    let sum = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    if sum != want {
-        bail!("checksum mismatch for {url}");
+    let cdn = cdn.trim_end_matches('/');
+    let url = format!("{cdn}/releases/{own_version}/codeany-server_{own_version}_{target}.tar.gz");
+    let sha_url = format!("{url}.sha256");
+    let resp = client.get(&sha_url).send().await.with_context(|| format!("no CodeAny for servers at {url}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND
+        && let Some(fallback) = resolve_latest_core(client, cdn, target).await?
+    {
+        return Ok(fallback);
     }
-    Ok(bytes)
+    let want = resp
+        .error_for_status()
+        .with_context(|| format!("no CodeAny for servers at {url}"))?
+        .bytes()
+        .await
+        .with_context(|| format!("no CodeAny for servers at {url}"))?;
+    let sha256 = String::from_utf8_lossy(&want).split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    Ok(CorePackage { version: own_version.to_string(), source: CorePackageSource::Remote { url, sha256 } })
+}
+
+async fn resolve_latest_core(client: &reqwest::Client, cdn: &str, target: &str) -> Result<Option<CorePackage>> {
+    let index_url = format!("{cdn}/releases/server/latest.txt");
+    let resp = match client.get(&index_url).header("Cache-Control", "no-cache").send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        _ => return Ok(None),
+    };
+    let Ok(body) = resp.text().await else { return Ok(None) };
+    let index_target = target.replacen('_', "-", 1);
+    let Some(release) = crate::server_updater::parse_server_index(&body, &index_target, cdn)? else {
+        return Ok(None);
+    };
+    if !is_valid_server_version(&release.version) {
+        bail!("invalid server version in release index: {}", release.version);
+    }
+    Ok(Some(CorePackage {
+        version: release.version,
+        source: CorePackageSource::Remote { url: release.url, sha256: release.sha256.to_ascii_lowercase() },
+    }))
+}
+
+async fn fetch_core(client: &reqwest::Client, source: CorePackageSource) -> Result<Vec<u8>> {
+    use sha2::Digest as _;
+    match source {
+        CorePackageSource::Local(bytes) => Ok(bytes),
+        CorePackageSource::Remote { url, sha256 } => {
+            let bytes = client
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("cannot download {url}"))?
+                .error_for_status()
+                .with_context(|| format!("cannot download {url}"))?
+                .bytes()
+                .await
+                .with_context(|| format!("cannot download {url}"))?
+                .to_vec();
+            let sum = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            if sum != sha256 {
+                bail!("checksum mismatch for {url}");
+            }
+            Ok(bytes)
+        }
+    }
 }
 
 // ---- Connecting -------------------------------------------------------------
@@ -1161,6 +1239,67 @@ mod tests {
         assert!(parse_setup("CODEANY_NEED_UPLOAD ../package").is_err());
         assert!(parse_setup(&format!("CODEANY_CORE {}", info.replace("sync", ""))).is_err());
         assert!(parse_setup("nothing\n").is_err());
+    }
+
+    #[test]
+    fn validates_server_versions() {
+        assert!(is_valid_server_version("0.1.44"));
+        assert!(is_valid_server_version("12.34.56"));
+        assert!(!is_valid_server_version(""));
+        assert!(!is_valid_server_version("0.1"));
+        assert!(!is_valid_server_version("v0.1.44"));
+        assert!(!is_valid_server_version("0.1.44' ; rm -rf /"));
+    }
+
+    #[test]
+    fn resolve_core_falls_back_to_latest_index_on_404() {
+        use sha2::Digest as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let payload = b"fake-server-tarball".to_vec();
+            let sha = sha2::Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cdn = format!("http://{addr}");
+            let index = format!(
+                "version 0.1.43\nlinux-x86_64 {cdn}/releases/0.1.43/codeany-server_0.1.43_linux_x86_64.tar.gz {sha}\n"
+            );
+            let payload_clone = payload.clone();
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = sock.read(&mut tmp).await else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let (status, body): (&str, Vec<u8>) = match path {
+                        "/releases/server/latest.txt" => ("200 OK", index.as_bytes().to_vec()),
+                        "/releases/0.1.43/codeany-server_0.1.43_linux_x86_64.tar.gz" => ("200 OK", payload_clone.clone()),
+                        _ => ("404 Not Found", b"not found".to_vec()),
+                    };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let core = resolve_core(&client, &cdn, "linux_x86_64", "0.1.44").await.unwrap();
+            assert_eq!(core.version, "0.1.43");
+            let fetched = fetch_core(&client, core.source).await.unwrap();
+            assert_eq!(fetched, payload);
+            let _ = server.await;
+        });
     }
 
     #[test]

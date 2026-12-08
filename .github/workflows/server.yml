@@ -117,17 +117,18 @@ jobs:
   sign-macos:
     if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
     needs: build
-    strategy:
-      matrix:
-        target: [macos_aarch64, macos_x86_64]
     runs-on: macos-15
     environment: macos-release
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: codeany-server-${{ matrix.target }}
-          path: packages
-      - name: Sign the standalone CodeAny identity
+          name: codeany-server-macos_aarch64
+          path: packages/macos_aarch64
+      - uses: actions/download-artifact@v4
+        with:
+          name: codeany-server-macos_x86_64
+          path: packages/macos_x86_64
+      - name: Sign the standalone CodeAny identities
         env:
           CERTIFICATE: ${{ secrets.THINKANY_CERTIFICATE }}
           CERTIFICATE_PASSWORD: ${{ secrets.THINKANY_CERTIFICATE_PASSWORD }}
@@ -136,7 +137,6 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.THINKANY_API_ISSUER }}
         run: |
           set -euo pipefail
-          archive=(packages/*.tar.gz)
           work=$(mktemp -d "$RUNNER_TEMP/codeany-sign.XXXXXX")
           keychain="$work/server.keychain-db"
           trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$work"' EXIT
@@ -150,31 +150,42 @@ jobs:
           security list-keychains -d user -s "$keychain"
           security import "$work/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
-          tar -xzf "${archive[0]}" -C "$work" codeany
-          tar -xzf "${archive[0]}" -C "$work" imc 2>/dev/null || true
-          codesign --force --options runtime --timestamp --identifier ai.codeany.server \
-            --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/codeany"
-          codesign --verify --strict "$work/codeany"
-          pack_files=(codeany)
-          if [ -f "$work/imc" ]; then
-            codesign --force --options runtime --timestamp --identifier ai.codeany.imc \
-              --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/imc"
-            codesign --verify --strict "$work/imc"
-            pack_files+=(imc)
-          fi
-          mkdir -p "$work/notary-dir"
-          for f in "${pack_files[@]}"; do cp -p "$work/$f" "$work/notary-dir/$f"; done
-          ditto -c -k --keepParent "$work/notary-dir" "$work/server.zip"
-          xcrun notarytool submit "$work/server.zip" --wait --output-format json \
-            --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" > "$work/notary.json"
-          test "$(plutil -extract status raw -o - "$work/notary.json")" = Accepted
-          tar -czf "${archive[0]}" -C "$work" "${pack_files[@]}"
-          (cd packages && shasum -a 256 *.tar.gz > "$(basename "${archive[0]}").sha256")
+
+          for target in macos_aarch64 macos_x86_64; do
+            pkg_dir="packages/$target"
+            archive=("$pkg_dir"/*.tar.gz)
+            stage="$work/$target"
+            mkdir -p "$stage/notary-dir"
+            tar -xzf "${archive[0]}" -C "$stage" codeany
+            tar -xzf "${archive[0]}" -C "$stage" imc 2>/dev/null || true
+            codesign --force --options runtime --timestamp --identifier ai.codeany.server \
+              --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$stage/codeany"
+            codesign --verify --strict "$stage/codeany"
+            pack_files=(codeany)
+            if [ -f "$stage/imc" ]; then
+              codesign --force --options runtime --timestamp --identifier ai.codeany.imc \
+                --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$stage/imc"
+              codesign --verify --strict "$stage/imc"
+              pack_files+=(imc)
+            fi
+            for f in "${pack_files[@]}"; do cp -p "$stage/$f" "$stage/notary-dir/$f"; done
+            ditto -c -k --keepParent "$stage/notary-dir" "$stage/server.zip"
+            xcrun notarytool submit "$stage/server.zip" --wait --output-format json \
+              --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" > "$stage/notary.json"
+            test "$(plutil -extract status raw -o - "$stage/notary.json")" = Accepted
+            tar -czf "${archive[0]}" -C "$stage" "${pack_files[@]}"
+            (cd "$pkg_dir" && shasum -a 256 *.tar.gz > "$(basename "${archive[0]}").sha256")
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: codeany-server-${{ matrix.target }}
+          name: codeany-server-macos_aarch64
           overwrite: true
-          path: packages/*
+          path: packages/macos_aarch64/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codeany-server-macos_x86_64
+          overwrite: true
+          path: packages/macos_x86_64/*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')

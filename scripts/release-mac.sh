@@ -16,10 +16,26 @@ SDK="$SDK_ROOT/$SPARKLE_VERSION"
 RELEASES="$PWD/target/distribution"
 VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
 DIST="$RELEASES/$VERSION"
-DMG="CodeAny_${VERSION}_arm64.dmg"
-ZIP="CodeAny_${VERSION}_arm64.zip"
+HOST_ARCH=$(uname -m)
+ARCH=${CODEANY_ARCH:-$HOST_ARCH}
 
 fail() { echo "release: $*" >&2; exit 1; }
+
+case "$ARCH" in
+    arm64)
+        RUST_TARGET=aarch64-apple-darwin
+        APPCAST=appcast.xml
+        ;;
+    x86_64)
+        RUST_TARGET=x86_64-apple-darwin
+        APPCAST=appcast-x86_64.xml
+        ;;
+    *)
+        fail "unsupported macOS architecture: $ARCH (expected arm64 or x86_64)"
+        ;;
+esac
+DMG="CodeAny_${VERSION}_${ARCH}.dmg"
+ZIP="CodeAny_${VERSION}_${ARCH}.zip"
 
 fetch_sparkle() {
     local download
@@ -73,8 +89,9 @@ SWIFT
 }
 
 package() {
-    [ "$(uname -sm)" = 'Darwin arm64' ] || fail 'packaging requires an Apple Silicon Mac'
-    [ ! -e "$DIST" ] || fail "package already exists at $DIST"
+    [ "$(uname -s)" = Darwin ] || fail 'packaging requires macOS'
+    [ ! -e "$DIST/$DMG" ] && [ ! -e "$DIST/$ZIP" ] && [ ! -e "$DIST/$APPCAST" ] ||
+        fail "package for $ARCH already exists in $DIST"
     local notary_profile=${CODEANY_NOTARY_PROFILE:-codeany-thinkany}
     /usr/bin/security find-identity -v -p codesigning | grep -F "\"$IDENTITY\"" >/dev/null || fail "missing $IDENTITY"
     ensure_sparkle
@@ -85,11 +102,18 @@ package() {
     (
         trap 'rm -rf "$work"' EXIT
         app="$work/image/CodeAny.app"
-        scripts/bundle.sh release "$app"
-        [ "$(/usr/bin/lipo -archs "$app/Contents/MacOS/codeany")" = arm64 ] || fail 'unexpected app architecture'
+        if [ "$ARCH" = "$HOST_ARCH" ]; then
+            scripts/bundle.sh release "$app"
+        else
+            CODEANY_TARGET="$RUST_TARGET" scripts/bundle.sh release "$app"
+        fi
+        [ "$(/usr/bin/lipo -archs "$app/Contents/MacOS/codeany")" = "$ARCH" ] ||
+            fail "unexpected app architecture (expected $ARCH)"
+        [ ! -f "$app/Contents/MacOS/imc" ] || [ "$(/usr/bin/lipo -archs "$app/Contents/MacOS/imc")" = "$ARCH" ] ||
+            fail "unexpected imc architecture (expected $ARCH)"
         plist="$app/Contents/Info.plist"
         /usr/bin/plutil -replace LSMinimumSystemVersion -string '12.0' "$plist"
-        /usr/bin/plutil -insert SUFeedURL -string "$CDN/appcast.xml" "$plist"
+        /usr/bin/plutil -insert SUFeedURL -string "$CDN/$APPCAST" "$plist"
         /usr/bin/plutil -insert SUPublicEDKey -string "$PUBLIC_KEY" "$plist"
         /usr/bin/plutil -insert SUEnableAutomaticChecks -bool NO "$plist"
         /usr/bin/plutil -insert SUAllowsAutomaticUpdates -bool NO "$plist"
@@ -119,7 +143,10 @@ package() {
         "$SDK/bin/generate_appcast" "${sparkle_args[@]}" --maximum-deltas 0 \
             --download-url-prefix "$CDN/releases/$VERSION/" --link "$CDN/releases/$VERSION/$DMG" \
             "$work/dist"
-        "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$work/dist/appcast.xml"
+        if [ "$APPCAST" != appcast.xml ]; then
+            mv "$work/dist/appcast.xml" "$work/dist/$APPCAST"
+        fi
+        "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$work/dist/$APPCAST"
 
         ln -s /Applications "$work/image/Applications"
         build_dmg "$work/image" "$work/dist/$DMG"
@@ -128,8 +155,9 @@ package() {
         /usr/bin/xcrun stapler staple "$work/dist/$DMG"
         /usr/bin/xcrun stapler validate "$work/dist/$DMG"
 
-        mv "$work/dist" "$DIST"
-        echo "Packaged $DIST"
+        mkdir -p "$DIST"
+        mv "$work/dist/$DMG" "$work/dist/$ZIP" "$work/dist/$APPCAST" "$DIST/"
+        echo "Packaged $DIST ($ARCH)"
     )
 }
 
@@ -390,11 +418,11 @@ submit_notarization() {
 }
 
 publish() {
-    [ -f "$DIST/appcast.xml" ] && [ -f "$DIST/$ZIP" ] && [ -f "$DIST/$DMG" ] || \
-        fail "run make release-package first ($DIST)"
+    [ -f "$DIST/$APPCAST" ] && [ -f "$DIST/$ZIP" ] && [ -f "$DIST/$DMG" ] || \
+        fail "run make release-package first ($DIST, $ARCH)"
     ensure_sparkle
     sparkle_credentials
-    local work status artifact type url signature lock
+    local work status live_status artifact type url signature lock
     work=$(mktemp -d "$RELEASES/.publish.XXXXXX")
     lock="$RELEASES/.publish.lock"
     (
@@ -407,14 +435,14 @@ publish() {
             wrangler=(npx --yes wrangler@4.154.0 --cwd "$work")
         fi
         # Validate the candidate and reject an older feed before touching R2.
-        status=$(curl -sS --retry 3 -H 'Cache-Control: no-cache' -o "$work/live.xml" \
-            -w '%{http_code}' "$CDN/appcast.xml")
-        case $status in
+        live_status=$(curl -sS --retry 3 -H 'Cache-Control: no-cache' -o "$work/live.xml" \
+            -w '%{http_code}' "$CDN/$APPCAST")
+        case $live_status in
             200|404) ;;
-            *) fail "cannot check the live appcast (HTTP $status)" ;;
+            *) fail "cannot check the live $APPCAST (HTTP $live_status)" ;;
         esac
         signature=$(python3 - "$VERSION" "$CDN/releases/$VERSION/$ZIP" "$DIST/$ZIP" \
-            "$DIST/appcast.xml" "$work/live.xml" "$status" <<'PY'
+            "$DIST/$APPCAST" "$work/live.xml" "$live_status" <<'PY'
 import sys
 from pathlib import Path
 from xml.etree import ElementTree
@@ -437,7 +465,7 @@ if status == '200':
 print(enclosure.get(sparkle + 'edSignature'))
 PY
         )
-        "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$DIST/appcast.xml"
+        "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$DIST/$APPCAST"
         "$SDK/bin/sign_update" --verify "${sparkle_args[@]}" "$DIST/$ZIP" "$signature"
         /usr/bin/codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$DIST/$DMG"
         /usr/bin/xcrun stapler validate "$DIST/$DMG"
@@ -460,13 +488,13 @@ PY
             esac
             cmp -s "$DIST/$artifact" "$work/artifact" || fail "CDN has different bytes for $artifact"
         done
-        if ! cmp -s "$DIST/appcast.xml" "$work/live.xml"; then
-            "${wrangler[@]}" r2 object put "$BUCKET/appcast.xml" --remote \
-                --file "$DIST/appcast.xml" --content-type 'application/rss+xml; charset=utf-8' \
+        if [ "$live_status" != 200 ] || ! cmp -s "$DIST/$APPCAST" "$work/live.xml"; then
+            "${wrangler[@]}" r2 object put "$BUCKET/$APPCAST" --remote \
+                --file "$DIST/$APPCAST" --content-type 'application/rss+xml; charset=utf-8' \
                 --cache-control 'no-cache, max-age=0, must-revalidate'
         fi
-        curl -fsS --retry 3 -H 'Cache-Control: no-cache' -o "$work/live.xml" "$CDN/appcast.xml"
-        cmp -s "$DIST/appcast.xml" "$work/live.xml" || fail 'live appcast does not match the release'
+        curl -fsS --retry 3 -H 'Cache-Control: no-cache' -o "$work/live.xml" "$CDN/$APPCAST"
+        cmp -s "$DIST/$APPCAST" "$work/live.xml" || fail "live $APPCAST does not match the release"
         echo "Published $CDN/releases/$VERSION/$DMG"
     )
 }

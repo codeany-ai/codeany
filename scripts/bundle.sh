@@ -4,14 +4,28 @@ set -e
 APP=${2:-}
 cd "$(dirname "$0")/.."
 PROFILE=${1:-debug}
+TARGET=${CODEANY_TARGET:-}
+if [ -n "$TARGET" ]; then
+    BIN_PATH="target/$TARGET/$PROFILE/codeany"
+else
+    BIN_PATH="target/$PROFILE/codeany"
+fi
 if [ "$PROFILE" = release ]; then
-    cargo build --release
+    if [ -n "$TARGET" ]; then
+        cargo build --release --target "$TARGET"
+    else
+        cargo build --release
+    fi
     ICON=codeany
     BUNDLE_ID=ai.codeany.desktop
     NAME=CodeAny
     DEFAULT_APP="target/CodeAny.app"
 else
-    cargo build
+    if [ -n "$TARGET" ]; then
+        cargo build --target "$TARGET"
+    else
+        cargo build
+    fi
     ICON=codeany-dev
     # A separate identity so macOS never mixes the dev build up with the
     # installed app (Dock, `open`, permissions).
@@ -27,7 +41,7 @@ esac
 VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "target/$PROFILE/codeany" "$APP/Contents/MacOS/codeany"
+cp "$BIN_PATH" "$APP/Contents/MacOS/codeany"
 IMC_BIN="${CODEANY_IMC_BIN:-$HOME/.codeany/bin/imc}"
 if [ -f "$IMC_BIN" ]; then
     cp "$IMC_BIN" "$APP/Contents/MacOS/imc"
