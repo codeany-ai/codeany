@@ -76,7 +76,7 @@ chrono-tz = "0.10"
 iana-time-zone = "0.1"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSURL"] }
-windows-sys = { version = "0.60", features = ["Win32_Globalization", "Win32_System_Threading", "Win32_System_Console"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [package]
 name = "codeany"

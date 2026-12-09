@@ -44,8 +44,8 @@ fn expand_path(raw: &str) -> Result<PathBuf> {
     }
     let expanded = if trimmed == "~" {
         crate::paths::user_home()
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        crate::paths::user_home().join(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        crate::paths::user_home().join(rest.trim_start_matches(['/', '\\']))
     } else {
         PathBuf::from(trimmed)
     };
@@ -74,13 +74,14 @@ fn ls(params: Value) -> Result<Value> {
     let show_hidden = params["all"].as_bool().unwrap_or(false);
     let mut entries = Vec::new();
     for entry in fs::read_dir(&path).with_context(|| format!("read directory {}", path.display()))? {
-        let entry = entry?;
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let meta = entry.metadata().ok();
-        let sym_meta = entry.path().symlink_metadata().ok();
+        let entry_path = entry.path();
+        let sym_meta = fs::symlink_metadata(&entry_path).ok();
+        let meta = fs::metadata(&entry_path).ok().or_else(|| sym_meta.clone());
         let kind = if sym_meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
             if meta.as_ref().is_some_and(|m| m.is_dir()) {
                 "symlink_dir"
@@ -94,7 +95,7 @@ fn ls(params: Value) -> Result<Value> {
         };
         entries.push(json!({
             "name": name,
-            "path": entry.path(),
+            "path": entry_path,
             "kind": kind,
             "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
             "modified_ms": meta.as_ref().and_then(mtime_ms),

@@ -813,6 +813,16 @@ pub fn restore_agent_env(cmd: &mut std::process::Command) {
     restore_agent_env_from(cmd, &orig.process);
 }
 
+/// Original process-level values of CodeAny-isolated agent env vars (or empty
+/// if isolation has not run), for callers that construct custom environment
+/// blocks directly (such as Windows ConPTY `CreateProcessW`).
+pub fn restored_agent_env_pairs() -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    ORIGINAL_AGENT_ENV
+        .get()
+        .map(|orig| orig.process.clone())
+        .unwrap_or_default()
+}
+
 fn restore_agent_env_from(
     cmd: &mut std::process::Command,
     original: &[(&'static str, Option<std::ffi::OsString>)],
@@ -2253,31 +2263,65 @@ impl Backend {
                 .filter(|h| !h.is_empty())
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow!("CodeAny there is too old to report its home folder"))?;
-            Ok(home.join(".codeany").join("bots").join(&bot).join("workspace"))
+            let workspace = crate::paths::remote_join(
+                &crate::paths::remote_join(
+                    &crate::paths::remote_join(&home, ".codeany"),
+                    "bots",
+                ),
+                &bot,
+            );
+            let workspace = crate::paths::remote_join(&workspace, "workspace");
+            let sync = backend_for(shared.machine.as_deref(), crate::sync::SERVICE);
+            let _ = sync.call("fs.mkdir", json!({ "path": &workspace })).await;
+            Ok(workspace)
         })
     }
 
     /// The folders in `dir`, by name, on the backend's machine.
     pub fn list_dirs(&self, dir: PathBuf) -> impl Future<Output = Result<Vec<String>>> + Send + 'static {
-        let call = self.call(
-            "exec",
-            json!({ "argv": ["ls", "-1Ap", dir], "timeout_ms": 10_000 }),
-        );
-        async move {
-            let out = call.await?;
-            if out["exit_code"].as_i64() != Some(0) {
-                bail!("{}", out["stderr"].as_str().unwrap_or("cannot list the folder").trim());
+        let shared = self.shared.clone();
+        spawn(async move {
+            let sync = backend_for(shared.machine.as_deref(), crate::sync::SERVICE);
+            match sync.call("fs.ls", json!({ "path": &dir, "all": true })).await {
+                Ok(reply) => {
+                    let mut dirs: Vec<String> = reply["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| matches!(e["kind"].as_str(), Some("dir" | "symlink_dir")))
+                        .filter_map(|e| e["name"].as_str().map(str::to_string))
+                        .collect();
+                    dirs.sort_by_key(|d| (d.starts_with('.'), d.to_lowercase()));
+                    return Ok(dirs);
+                }
+                Err(fs_err) => {
+                    // Real filesystem errors from `fs.ls` (missing path, permission denied)
+                    // should be surfaced directly rather than masked by a POSIX `ls` fallback.
+                    let msg = format!("{fs_err:#}");
+                    if msg.contains("read directory ") {
+                        return Err(fs_err);
+                    }
+                    // Fallback to POSIX `ls` for older remotes that do not expose `fs.ls`.
+                    match shared
+                        .call("exec", json!({ "argv": ["ls", "-1Ap", &dir], "timeout_ms": 10_000 }))
+                        .await
+                    {
+                        Ok(out) if out["exit_code"].as_i64() == Some(0) => {
+                            let mut dirs: Vec<String> = out["stdout"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .lines()
+                                .filter_map(|l| l.strip_suffix('/'))
+                                .map(str::to_string)
+                                .collect();
+                            dirs.sort_by_key(|d| (d.starts_with('.'), d.to_lowercase()));
+                            Ok(dirs)
+                        }
+                        _ => Err(fs_err),
+                    }
+                }
             }
-            let mut dirs: Vec<String> = out["stdout"]
-                .as_str()
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| l.strip_suffix('/'))
-                .map(str::to_string)
-                .collect();
-            dirs.sort_by_key(|d| (d.starts_with('.'), d.to_lowercase()));
-            Ok(dirs)
-        }
+        })
     }
 
     /// Finish closing the predecessor of a fresh session. Repeating a close

@@ -29,6 +29,12 @@ pub fn call(machine: &str, method: &str, params: Value) -> Result<Value, String>
     futures::executor::block_on(call).map_err(|err| format!("{err:#}"))
 }
 
+/// One request to `machine`'s CodeAny `sync` service (e.g. `fs.ls`, `fs.stat`, `fs.mkdir`).
+pub fn call_sync(machine: &str, method: &str, params: Value) -> Result<Value, String> {
+    let call = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE).call(method, params);
+    futures::executor::block_on(call).map_err(|err| format!("{err:#}"))
+}
+
 /// Run `argv` in `cwd` on `machine` (`None`: here). `Err` when it could not
 /// be run at all; a command that ran and failed is an [`Output`].
 pub fn run(machine: Option<&str>, cwd: &Path, argv: &[&str], env: &[(&str, &str)]) -> Result<Output, String> {

@@ -1842,7 +1842,7 @@ pub fn project_label(project: &std::path::Path) -> String {
 
 /// A folder's own name.
 pub fn folder_label(folder: &std::path::Path) -> String {
-    folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string())
+    crate::paths::remote_file_name(folder).unwrap_or_else(|| folder.display().to_string())
 }
 
 impl Workspace {

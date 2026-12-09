@@ -1547,12 +1547,17 @@ fn load_remote_file_data(
     }
 }
 
-/// Probe remote file size via `wc -c` when available (POSIX hosts). Returns
-/// `None` on Windows hosts where `wc` is absent, falling back to `fs.read`.
+/// Probe remote file size via cross-platform `fs.stat` (falling back to `wc -c`
+/// on older POSIX remotes). Returns `None` if unavailable, falling back to `fs.read`.
 fn try_remote_file_size(machine: &str, path: &Path) -> Option<u64> {
-    let dir = path.parent().unwrap_or(Path::new("/"));
+    if let Ok(stat) = crate::exec::call_sync(machine, "fs.stat", serde_json::json!({ "path": path })) {
+        if let Some(size) = stat["size"].as_u64() {
+            return Some(size);
+        }
+    }
+    let dir = crate::paths::remote_parent(path).unwrap_or_else(|| PathBuf::from("/"));
     let name = path.to_string_lossy();
-    let out = crate::exec::run(Some(machine), dir, &["wc", "-c", &name], &[]).ok()?;
+    let out = crate::exec::run(Some(machine), &dir, &["wc", "-c", &name], &[]).ok()?;
     if !out.ok() {
         return None;
     }

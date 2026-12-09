@@ -2242,10 +2242,11 @@ impl Settings {
         for (ix, agent) in agents.into_iter().enumerate() {
             let id = agent.id.clone();
             let editing = self.agent_editor.as_ref().is_some_and(|e| !e.is_draft() && e.id == id);
-            let enabled = self
-                .agent_panel
-                .upgrade()
-                .is_some_and(|p| p.read(cx).agent_enabled_on(device.as_deref(), &id));
+            let enabled = agent.available
+                && self
+                    .agent_panel
+                    .upgrade()
+                    .is_some_and(|p| p.read(cx).agent_enabled_on(device.as_deref(), &id));
             // The version says it runs; the executable is under Edit.
             let detail = match &agent.version {
                 _ if !agent.available => t("Not installed").to_string(),

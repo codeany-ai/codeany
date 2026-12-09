@@ -282,21 +282,33 @@ fn text_of(bytes: Vec<u8>) -> Result<String, SharedString> {
 /// [`load_text`] for a file on another device, through its agl. Blocks.
 fn load_remote_text(machine: &str, path: &Path) -> Result<String, SharedString> {
     use base64::Engine as _;
-    // Its size first: a big file is not worth the trip.
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    let name = path.to_string_lossy();
-    let size = crate::exec::run(Some(machine), dir, &["wc", "-c", &name], &[]).map_err(SharedString::from)?;
-    if !size.ok() {
-        return Err(size.stderr.trim().to_string().into());
-    }
-    let size: u64 = size.stdout.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    if size > MAX_FILE_BYTES {
+    // Its size first: a big file is not worth the trip. Prefer cross-platform
+    // `fs.stat`, falling back to `wc -c` on older POSIX remotes.
+    let size = if let Ok(stat) = crate::exec::call_sync(machine, "fs.stat", serde_json::json!({ "path": path })) {
+        if stat["exists"].as_bool() == Some(false) {
+            return Err(format!("{} does not exist", path.display()).into());
+        }
+        stat["size"].as_u64()
+    } else {
+        let dir = crate::paths::remote_parent(path).unwrap_or_else(|| PathBuf::from("/"));
+        let name = path.to_string_lossy();
+        crate::exec::run(Some(machine), &dir, &["wc", "-c", &name], &[])
+            .ok()
+            .filter(|out| out.ok())
+            .and_then(|out| out.stdout.split_whitespace().next()?.parse().ok())
+    };
+    if let Some(size) = size
+        && size > MAX_FILE_BYTES
+    {
         return Err(too_large(size));
     }
     let file = crate::exec::call(machine, "fs.read", serde_json::json!({ "path": path })).map_err(SharedString::from)?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(file["content_base64"].as_str().unwrap_or_default())
         .map_err(|err| SharedString::from(err.to_string()))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
     text_of(bytes)
 }
 

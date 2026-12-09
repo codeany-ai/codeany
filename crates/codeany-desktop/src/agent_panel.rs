@@ -1862,9 +1862,19 @@ impl AgentPanel {
         self.s().store.is_agent_enabled_for(machine, agent)
     }
 
-    /// Enabled agent ids for `machine` (`None` is this device).
+    /// Enabled (and installed, once detected) agent ids for `machine` (`None` is this device).
     pub(crate) fn enabled_agents_for(&self, machine: Option<&str>) -> Vec<String> {
-        self.s().store.enabled_agents_for(machine).to_vec()
+        let s = self.s();
+        let enabled = s.store.enabled_agents_for(machine);
+        let key = machine.map(str::to_owned);
+        if let Some(Ok(list)) = s.agents_cache.get(&key) {
+            return enabled
+                .iter()
+                .filter(|id| list.iter().any(|a| &a.id == *id && a.available))
+                .cloned()
+                .collect();
+        }
+        enabled.to_vec()
     }
 
     /// Display name for an agent id using detected agents if available, else

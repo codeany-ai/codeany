@@ -447,11 +447,23 @@ impl FolderPicker {
             cx.notify();
             return;
         }
+        let target = crate::paths::remote_join(&dir, &name);
         let made = cx.background_executor().spawn({
-            let (machine, dir, name) = (self.machine.clone(), dir.clone(), name.clone());
+            let (machine, dir, name, target) = (self.machine.clone(), dir.clone(), name.clone(), target.clone());
             async move {
-                let output = crate::exec::run(Some(&machine), &dir, &["mkdir", "--", &name], &[])?;
-                if output.ok() { Ok(()) } else { Err(output.stderr.trim().to_string()) }
+                match crate::exec::call_sync(&machine, "fs.mkdir", serde_json::json!({ "path": target })) {
+                    Ok(_) => Ok(()),
+                    Err(fs_err) => {
+                        if fs_err.contains("mkdir ") {
+                            return Err(fs_err);
+                        }
+                        match crate::exec::run(Some(&machine), &dir, &["mkdir", "--", &name], &[]) {
+                            Ok(output) if output.ok() => Ok(()),
+                            Ok(output) => Err(output.stderr.trim().to_string()),
+                            Err(_) => Err(fs_err),
+                        }
+                    }
+                }
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -461,7 +473,7 @@ impl FolderPicker {
                     this.naming = false;
                     this.new_error = None;
                     this.new_name.update(cx, |input, cx| input.set_value("", window, cx));
-                    this.go(dir.join(&name), window, cx);
+                    this.go(target, window, cx);
                 }
                 Err(err) => {
                     this.new_error = Some(err.into());
@@ -497,7 +509,7 @@ impl Render for FolderPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let dir = self.dir.clone();
-        let parent = dir.as_ref().and_then(|d| d.parent()).map(PathBuf::from);
+        let parent = dir.as_deref().and_then(crate::paths::remote_parent);
         let note = |text: SharedString, color: Hsla| div().p(layout::SPACE_2).text_size(TEXT).text_color(color).child(text);
         let list: AnyElement = match &self.entries {
             None => note(t("Loading…").into(), theme.muted_foreground).into_any_element(),
@@ -507,7 +519,10 @@ impl Render for FolderPicker {
                 .flex()
                 .flex_col()
                 .children(entries.iter().enumerate().map(|(ix, name)| {
-                    let target = dir.clone().unwrap_or_default().join(name);
+                    let target = dir
+                        .as_deref()
+                        .map(|d| crate::paths::remote_join(d, name))
+                        .unwrap_or_else(|| PathBuf::from(name));
                     div()
                         .id(("source-folder", ix))
                         .h(px(32.))

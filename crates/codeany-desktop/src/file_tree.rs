@@ -118,34 +118,78 @@ fn read_dir(dir: &Path) -> Vec<DirEntry> {
     entries
 }
 
-/// The entries of `dir` on another device, through its agl. Blocks.
+/// The entries of `dir` on another device, through its `sync` `fs.ls` RPC
+/// (falling back to POSIX `ls` for older remotes). Blocks.
 fn read_remote_dir(machine: &str, dir: &Path) -> Result<Vec<DirEntry>, String> {
-    // `-p` marks folders, `-L` those behind a link too.
-    let output = crate::exec::run(Some(machine), dir, &["ls", "-1ApL"], &[])?;
-    // A dangling link fails the listing without spoiling the rest of it.
-    if !output.ok() && output.stdout.is_empty() {
-        return Err(output.stderr.trim().to_string());
-    }
-    let mut entries: Vec<DirEntry> = output
-        .stdout
-        .lines()
-        .filter_map(|line| {
-            let (name, is_dir) = match line.strip_suffix('/') {
-                Some(name) => (name, true),
-                None => (line, false),
-            };
-            if name.is_empty() || HIDDEN_NAMES.contains(&name) {
-                return None;
+    match crate::exec::call_sync(machine, "fs.ls", serde_json::json!({ "path": dir, "all": true })) {
+        Ok(reply) => {
+            let mut entries: Vec<DirEntry> = reply["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e["name"].as_str()?;
+                    if name.is_empty() || HIDDEN_NAMES.contains(&name) {
+                        return None;
+                    }
+                    let is_dir = matches!(e["kind"].as_str(), Some("dir" | "symlink_dir"));
+                    let path = e["path"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| crate::paths::remote_join(dir, name));
+                    Some(DirEntry {
+                        path,
+                        name: name.to_string().into(),
+                        is_dir,
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            return Ok(entries);
+        }
+        Err(fs_err) => {
+            if fs_err.contains("read directory ") {
+                return Err(fs_err);
             }
-            Some(DirEntry { path: dir.join(name), name: name.to_string().into(), is_dir })
-        })
-        .collect();
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(entries)
+            // `-p` marks folders, `-L` those behind a link too.
+            let output = match crate::exec::run(Some(machine), dir, &["ls", "-1ApL"], &[]) {
+                Ok(out) => out,
+                Err(_) => return Err(fs_err),
+            };
+            // A dangling link fails the listing without spoiling the rest of it.
+            if !output.ok() && output.stdout.is_empty() {
+                return Err(output.stderr.trim().to_string());
+            }
+            let mut entries: Vec<DirEntry> = output
+                .stdout
+                .lines()
+                .filter_map(|line| {
+                    let (name, is_dir) = match line.strip_suffix('/') {
+                        Some(name) => (name, true),
+                        None => (line, false),
+                    };
+                    if name.is_empty() || HIDDEN_NAMES.contains(&name) {
+                        return None;
+                    }
+                    Some(DirEntry {
+                        path: crate::paths::remote_join(dir, name),
+                        name: name.to_string().into(),
+                        is_dir,
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            Ok(entries)
+        }
+    }
 }
 
 impl FileTree {

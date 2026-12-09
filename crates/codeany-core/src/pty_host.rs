@@ -344,7 +344,7 @@ fn push_mux_scrollback(
     evicted
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReplaySnapshot {
     bytes: Vec<u8>,
@@ -360,7 +360,7 @@ struct ReplaySnapshot {
 ///    retained buffer plus `(byte_offset, cols, rows)` resize checkpoints),
 /// so reattaching clients replay historical bytes at the exact dimensions they
 /// were produced under before resizing to the live pane size.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 struct MuxScrollback {
     bytes: VecDeque<u8>,
     evicted_modes: EvictedDecModes,
@@ -370,7 +370,7 @@ struct MuxScrollback {
     resizes: VecDeque<(u64, u16, u16)>,
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 impl MuxScrollback {
     fn new(initial_size: (u16, u16)) -> Self {
         Self {
@@ -573,39 +573,66 @@ fn percent_decode_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Extract the last OSC 7 working directory (`\x1b]7;file://host/path\x07`) from a raw PTY chunk.
+/// Extract the last OSC 7 (`\x1b]7;file://host/path\x07`) or Windows Terminal /
+/// ConEmu OSC 9;9 (`\x1b]9;9;C:\path\x07`) working directory from a raw PTY chunk.
 fn extract_osc_cwd(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let mut last = None;
     let mut rest = text.as_ref();
     while let Some(idx) = rest.find("\x1b]") {
         rest = &rest[idx + 2..];
-        let Some(body) = rest.strip_prefix("7;") else {
-            continue;
-        };
-        let end = body
+        let end = rest
             .find('\x07')
             .into_iter()
-            .chain(body.find("\x1b\\"))
+            .chain(rest.find("\x1b\\"))
             .min();
         let Some(end) = end else { break };
-        let uri = body[..end].trim();
-        rest = &body[end..];
-        let raw_path = if let Some(after_scheme) = uri.strip_prefix("file://") {
-            after_scheme.find('/').map(|slash| &after_scheme[slash..])
-        } else if uri.starts_with('/') {
-            Some(uri)
-        } else {
-            None
-        };
-        if let Some(raw_path) = raw_path {
-            let decoded = percent_decode_path(raw_path);
-            let normalized = if decoded.len() > 1 {
-                decoded.trim_end_matches('/').to_string()
+        let payload = &rest[..end];
+        rest = &rest[end..];
+
+        if let Some(body) = payload.strip_prefix("7;") {
+            let uri = body.trim();
+            let raw_path = if let Some(after_scheme) = uri.strip_prefix("file://") {
+                after_scheme.find('/').map(|slash| &after_scheme[slash..])
+            } else if uri.starts_with('/') {
+                Some(uri)
             } else {
-                decoded
+                None
             };
-            if normalized.starts_with('/') {
+            if let Some(raw_path) = raw_path {
+                let decoded = percent_decode_path(raw_path);
+                let decoded = if decoded.len() >= 3
+                    && decoded.as_bytes()[0] == b'/'
+                    && decoded.as_bytes()[1].is_ascii_alphabetic()
+                    && decoded.as_bytes()[2] == b':'
+                {
+                    decoded[1..].to_string()
+                } else {
+                    decoded
+                };
+                let normalized = if decoded.len() > 3 && decoded.as_bytes()[1] == b':' {
+                    decoded.trim_end_matches(['/', '\\']).to_string()
+                } else if decoded.len() > 1 && decoded.starts_with('/') {
+                    decoded.trim_end_matches('/').to_string()
+                } else {
+                    decoded
+                };
+                if normalized.starts_with('/')
+                    || (normalized.len() >= 2
+                        && normalized.as_bytes()[0].is_ascii_alphabetic()
+                        && normalized.as_bytes()[1] == b':')
+                {
+                    last = Some(normalized);
+                }
+            }
+        } else if let Some(body) = payload.strip_prefix("9;9;") {
+            let dir = body.trim().trim_matches('"').trim();
+            if !dir.is_empty() {
+                let normalized = if dir.len() > 3 && dir.as_bytes()[1] == b':' {
+                    dir.trim_end_matches(['/', '\\']).to_string()
+                } else {
+                    dir.to_string()
+                };
                 last = Some(normalized);
             }
         }
@@ -630,8 +657,8 @@ fn extract_osc_notification(bytes: &[u8]) -> Option<String> {
         rest = &rest[end..];
 
         if let Some(body) = payload.strip_prefix("9;") {
-            // Skip ConEmu progress sequences `9;4;<state>;<pct>`.
-            if !body.starts_with("4;") {
+            // Skip ConEmu progress sequences `9;4;<state>;<pct>` and CWD `9;9;<dir>`.
+            if !body.starts_with("4;") && !body.starts_with("9;") {
                 let msg = body.trim();
                 if !msg.is_empty() {
                     last = Some(msg.to_string());
@@ -1413,13 +1440,13 @@ pub async fn set_mux_status_remote(params: &Value) -> Result<MuxMeta> {
         .context("missing session metadata in pty-daemon reply")
 }
 
-/// Expand leading `~` or `~/` against this device's user home directory.
+/// Expand leading `~`, `~/`, or `~\` against this device's user home directory.
 fn expand_cwd(raw: &str) -> std::path::PathBuf {
     if raw == "~" {
         return crate::paths::user_home();
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return crate::paths::user_home().join(rest.trim_start_matches('/'));
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return crate::paths::user_home().join(rest.trim_start_matches(['/', '\\']));
     }
     std::path::PathBuf::from(raw)
 }
@@ -1445,7 +1472,91 @@ fn cells(value: &Value, default: u16) -> u16 {
     value.as_u64().map(|n| n.clamp(2, 1000) as u16).unwrap_or(default)
 }
 
-#[cfg(not(unix))]
+/// Escape a single argument for Windows `CreateProcessW` (MSVCRT argv rules).
+#[cfg(any(windows, test))]
+fn escape_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    let bytes = arg.as_bytes();
+    let quote = bytes.iter().any(|&c| c == b' ' || c == b'\t') || bytes.is_empty();
+    if quote {
+        out.push('"');
+    }
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            if ch == '"' {
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        out.push(ch);
+    }
+    if quote {
+        out.extend(std::iter::repeat_n('\\', backslashes));
+        out.push('"');
+    }
+    out
+}
+
+/// Build the Windows shell command line for `CreateProcessW`.
+#[cfg(any(windows, test))]
+fn build_windows_cmdline(command: Option<&str>) -> String {
+    match command {
+        Some(cmd) => format!("powershell.exe -NoProfile -Command {}", escape_windows_arg(cmd)),
+        None => "powershell.exe".to_string(),
+    }
+}
+
+/// Merge process environment, restored agent variables, terminal defaults, and
+/// session extras into a case-insensitively deduplicated, sorted list suitable
+/// for Windows `CREATE_UNICODE_ENVIRONMENT`.
+#[cfg(any(windows, test))]
+fn build_windows_env_entries(
+    base: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    restored: &[(&'static str, Option<std::ffi::OsString>)],
+    extra_env: &[(&str, &str)],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut map: HashMap<String, (std::ffi::OsString, std::ffi::OsString)> = HashMap::new();
+    for (k, v) in base {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper == "XDG_ACTIVATION_TOKEN" || upper == "DESKTOP_STARTUP_ID" {
+            continue;
+        }
+        map.entry(upper).or_insert((k, v));
+    }
+    for (k, v) in restored {
+        let upper = k.to_ascii_uppercase();
+        match v {
+            Some(val) => {
+                map.insert(upper, (std::ffi::OsString::from(k), val.clone()));
+            }
+            None => {
+                map.remove(&upper);
+            }
+        }
+    }
+    for (k, v) in [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "codeany"),
+    ]
+    .into_iter()
+    .chain(extra_env.iter().copied())
+    {
+        map.insert(
+            k.to_ascii_uppercase(),
+            (std::ffi::OsString::from(k), std::ffi::OsString::from(v)),
+        );
+    }
+    let mut entries: Vec<(String, (std::ffi::OsString, std::ffi::OsString))> =
+        map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.into_iter().map(|(_, kv)| kv).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
 mod shell {
     use super::*;
 
@@ -1455,12 +1566,12 @@ mod shell {
         _size: (u16, u16),
         _command: Option<String>,
     ) {
-        let error = "that device cannot share its terminal yet (Windows)";
+        let error = "that device cannot share its terminal yet";
         let _ = ws.send(Message::Text(json!({ "error": error }).to_string().into())).await;
     }
 
     pub async fn attach(mut ws: WebSocketStream<TcpStream>, _req: &Value) {
-        let error = "persistent terminal multiplexer is not available on Windows yet";
+        let error = "persistent terminal multiplexer is not available on this platform yet";
         let _ = ws.send(Message::Text(json!({ "error": error }).to_string().into())).await;
     }
 
@@ -1473,443 +1584,818 @@ mod shell {
     }
 
     pub fn send_to_session(_id: &str, _text: &str, _enter: bool) -> Result<()> {
-        anyhow::bail!("persistent terminal multiplexer is not available on Windows yet")
+        anyhow::bail!("persistent terminal multiplexer is not available on this platform yet")
     }
 
     pub fn read_session(_id: &str, _lines: usize, _raw: bool) -> Result<(String, MuxMeta)> {
-        anyhow::bail!("persistent terminal multiplexer is not available on Windows yet")
+        anyhow::bail!("persistent terminal multiplexer is not available on this platform yet")
     }
 
     pub fn set_session_status(_params: &Value) -> Result<MuxMeta> {
-        anyhow::bail!("persistent terminal multiplexer is not available on Windows yet")
+        anyhow::bail!("persistent terminal multiplexer is not available on this platform yet")
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod shell {
     use std::{
-        ffi::{CStr, CString},
-        fs::File,
         io::{Read as _, Write as _},
-        mem::MaybeUninit,
-        os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-        os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
-        path::{Path, PathBuf},
-        process::{Child, Command, Stdio},
+        path::PathBuf,
         sync::Mutex,
     };
 
     use super::*;
+    use platform::{PlatformPty, spawn_inner};
 
-    /// Serializes calls to `ptsname(3)`, which returns a static buffer on macOS.
-    static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
-
-    fn winsize((cols, rows): (u16, u16)) -> libc::winsize {
-        libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: cols.saturating_mul(8),
-            ws_ypixel: rows.saturating_mul(16),
-        }
-    }
-
-    fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
-        // SAFETY: plain fcntl calls on an owned descriptor.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    /// Open a POSIX PTY controller/user pair directly without registering any
-    /// `signal-hook` `SIGCHLD` self-pipe (which deadlocks macOS after 8192
-    /// `SIGCHLD`s when the read end is not polled).
-    fn open_pty(size: (u16, u16)) -> Result<(OwnedFd, OwnedFd)> {
-        // SAFETY: POSIX PTY allocation sequence; every fd is wrapped in OwnedFd immediately.
-        let master = unsafe {
-            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error()).context("posix_openpt");
-            }
-            OwnedFd::from_raw_fd(fd)
+    #[cfg(unix)]
+    mod platform {
+        use std::{
+            ffi::{CStr, CString},
+            fs::File,
+            mem::MaybeUninit,
+            os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+            os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
+            path::{Path, PathBuf},
+            process::{Child, Command, Stdio},
+            sync::Mutex,
         };
-        set_cloexec(master.as_raw_fd()).context("set FD_CLOEXEC on PTY master")?;
-        // SAFETY: `master` is a valid open PTY controller fd.
-        unsafe {
-            if libc::grantpt(master.as_raw_fd()) != 0 {
-                return Err(std::io::Error::last_os_error()).context("grantpt");
-            }
-            if libc::unlockpt(master.as_raw_fd()) != 0 {
-                return Err(std::io::Error::last_os_error()).context("unlockpt");
+
+        use anyhow::{Context as _, Result};
+
+        /// Serializes calls to `ptsname(3)`, which returns a static buffer on macOS.
+        static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+        fn winsize((cols, rows): (u16, u16)) -> libc::winsize {
+            libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: cols.saturating_mul(8),
+                ws_ypixel: rows.saturating_mul(16),
             }
         }
-        let slave_path = {
-            let _guard = PTSNAME_LOCK.lock().unwrap();
-            // SAFETY: serialized by `PTSNAME_LOCK` and copied immediately into a CString.
+
+        fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+            // SAFETY: plain fcntl calls on an owned descriptor.
             unsafe {
-                let ptr = libc::ptsname(master.as_raw_fd());
-                if ptr.is_null() {
-                    return Err(std::io::Error::last_os_error()).context("ptsname");
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                CStr::from_ptr(ptr).to_owned()
             }
-        };
-        // SAFETY: `slave_path` is a NUL-terminated path returned by `ptsname`.
-        let slave = unsafe {
-            let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error()).context("open PTY slave");
-            }
-            OwnedFd::from_raw_fd(fd)
-        };
-        set_cloexec(slave.as_raw_fd()).context("set FD_CLOEXEC on PTY slave")?;
-
-        let ws = winsize(size);
-        // SAFETY: `master` is a valid PTY fd and `ws` is a valid `winsize`.
-        unsafe {
-            let _ = libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+            Ok(())
         }
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        // SAFETY: `master` is a valid PTY fd; configure UTF-8 input mode.
-        unsafe {
-            let mut termios = MaybeUninit::<libc::termios>::uninit();
-            if libc::tcgetattr(master.as_raw_fd(), termios.as_mut_ptr()) == 0 {
-                let mut termios = termios.assume_init();
-                termios.c_iflag |= libc::IUTF8;
-                let _ = libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &termios);
+        /// Open a POSIX PTY controller/user pair directly without registering any
+        /// `signal-hook` `SIGCHLD` self-pipe (which deadlocks macOS after 8192
+        /// `SIGCHLD`s when the read end is not polled).
+        fn open_pty(size: (u16, u16)) -> Result<(OwnedFd, OwnedFd)> {
+            // SAFETY: POSIX PTY allocation sequence; every fd is wrapped in OwnedFd immediately.
+            let master = unsafe {
+                let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error()).context("posix_openpt");
+                }
+                OwnedFd::from_raw_fd(fd)
+            };
+            set_cloexec(master.as_raw_fd()).context("set FD_CLOEXEC on PTY master")?;
+            // SAFETY: `master` is a valid open PTY controller fd.
+            unsafe {
+                if libc::grantpt(master.as_raw_fd()) != 0 {
+                    return Err(std::io::Error::last_os_error()).context("grantpt");
+                }
+                if libc::unlockpt(master.as_raw_fd()) != 0 {
+                    return Err(std::io::Error::last_os_error()).context("unlockpt");
+                }
             }
-        }
-
-        Ok((master, slave))
-    }
-
-    struct ShellUser {
-        user: String,
-        home: String,
-        shell: String,
-    }
-
-    impl ShellUser {
-        fn from_env() -> Result<Self> {
-            let mut buf = [0u8; 4096];
-            let mut entry = MaybeUninit::<libc::passwd>::uninit();
-            let mut res: *mut libc::passwd = std::ptr::null_mut();
-            // SAFETY: `getpwuid_r` writes into our stack buffers and sets `res`.
-            let pw = unsafe {
-                let uid = libc::getuid();
-                let status = libc::getpwuid_r(
-                    uid,
-                    entry.as_mut_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    &mut res,
-                );
-                if status == 0 && !res.is_null() {
-                    let entry = entry.assume_init();
-                    Some((
-                        CStr::from_ptr(entry.pw_name).to_string_lossy().into_owned(),
-                        CStr::from_ptr(entry.pw_dir).to_string_lossy().into_owned(),
-                        CStr::from_ptr(entry.pw_shell).to_string_lossy().into_owned(),
-                    ))
-                } else {
-                    None
+            let slave_path = {
+                let _guard = PTSNAME_LOCK.lock().unwrap();
+                // SAFETY: serialized by `PTSNAME_LOCK` and copied immediately into a CString.
+                unsafe {
+                    let ptr = libc::ptsname(master.as_raw_fd());
+                    if ptr.is_null() {
+                        return Err(std::io::Error::last_os_error()).context("ptsname");
+                    }
+                    CStr::from_ptr(ptr).to_owned()
                 }
             };
+            // SAFETY: `slave_path` is a NUL-terminated path returned by `ptsname`.
+            let slave = unsafe {
+                let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error()).context("open PTY slave");
+                }
+                OwnedFd::from_raw_fd(fd)
+            };
+            set_cloexec(slave.as_raw_fd()).context("set FD_CLOEXEC on PTY slave")?;
 
-            let user = std::env::var("USER")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| pw.as_ref().map(|(u, _, _)| u.clone()))
-                .context("determine user name for shell")?;
-            let home = std::env::var("HOME")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| pw.as_ref().map(|(_, h, _)| h.clone()))
-                .context("determine home directory for shell")?;
-            let shell = std::env::var("SHELL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| pw.as_ref().map(|(_, _, s)| s.clone()))
-                .unwrap_or_else(|| "/bin/sh".to_string());
+            let ws = winsize(size);
+            // SAFETY: `master` is a valid PTY fd and `ws` is a valid `winsize`.
+            unsafe {
+                let _ = libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+            }
 
-            Ok(Self { user, home, shell })
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            // SAFETY: `master` is a valid PTY fd; configure UTF-8 input mode.
+            unsafe {
+                let mut termios = MaybeUninit::<libc::termios>::uninit();
+                if libc::tcgetattr(master.as_raw_fd(), termios.as_mut_ptr()) == 0 {
+                    let mut termios = termios.assume_init();
+                    termios.c_iflag |= libc::IUTF8;
+                    let _ = libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &termios);
+                }
+            }
+
+            Ok((master, slave))
         }
-    }
 
-    #[cfg(not(target_os = "macos"))]
-    fn default_shell_command(shell: &str, _user: &str, _home: &str) -> Command {
-        Command::new(shell)
-    }
+        struct ShellUser {
+            user: String,
+            home: String,
+            shell: String,
+        }
 
-    #[cfg(target_os = "macos")]
-    fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
-        let shell_name = shell.rsplit('/').next().unwrap_or(shell);
-        let quoted_shell = shell.replace('\'', "'\\''");
-        let quoted_name = shell_name.replace('\'', "'\\''");
-        let exec = format!("exec -a '-{quoted_name}' '{quoted_shell}'");
-        let has_home_hushlogin = Path::new(home).join(".hushlogin").exists();
-        let flags = if has_home_hushlogin { "-qflp" } else { "-flp" };
-        let mut login = Command::new("/usr/bin/login");
-        login.args([flags, user, "/bin/zsh", "-fc", &exec]);
-        login
-    }
+        impl ShellUser {
+            fn from_env() -> Result<Self> {
+                let mut buf = [0u8; 4096];
+                let mut entry = MaybeUninit::<libc::passwd>::uninit();
+                let mut res: *mut libc::passwd = std::ptr::null_mut();
+                // SAFETY: `getpwuid_r` writes into our stack buffers and sets `res`.
+                let pw = unsafe {
+                    let uid = libc::getuid();
+                    let status = libc::getpwuid_r(
+                        uid,
+                        entry.as_mut_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        &mut res,
+                    );
+                    if status == 0 && !res.is_null() {
+                        let entry = entry.assume_init();
+                        Some((
+                            CStr::from_ptr(entry.pw_name).to_string_lossy().into_owned(),
+                            CStr::from_ptr(entry.pw_dir).to_string_lossy().into_owned(),
+                            CStr::from_ptr(entry.pw_shell).to_string_lossy().into_owned(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
 
-    #[cfg(target_os = "macos")]
-    fn pid_cwd_macos(pid: libc::pid_t) -> Option<String> {
-        if pid <= 0 {
-            return None;
-        }
-        let mut vpi = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
-        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-        // SAFETY: `vpi` is a zeroed buffer matching `PROC_PIDVNODEPATHINFO`.
-        let ret = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDVNODEPATHINFO,
-                0,
-                vpi.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if ret != size {
-            return None;
-        }
-        // SAFETY: kernel succeeded and wrote a NUL-terminated path into `vip_path` (1024 bytes).
-        let vpi = unsafe { vpi.assume_init() };
-        let raw_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
-            )
-        };
-        let end = raw_bytes.iter().position(|&b| b == 0).unwrap_or(raw_bytes.len());
-        let path = String::from_utf8_lossy(&raw_bytes[..end]).trim().to_string();
-        (!path.is_empty()).then_some(path)
-    }
+                let user = std::env::var("USER")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pw.as_ref().map(|(u, _, _)| u.clone()))
+                    .context("determine user name for shell")?;
+                let home = std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pw.as_ref().map(|(_, h, _)| h.clone()))
+                    .context("determine home directory for shell")?;
+                let shell = std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pw.as_ref().map(|(_, _, s)| s.clone()))
+                    .unwrap_or_else(|| "/bin/sh".to_string());
 
-    #[cfg(target_os = "macos")]
-    fn pgrp_cwd_macos(pgrp: libc::pid_t) -> Option<String> {
-        if pgrp <= 0 {
-            return None;
+                Ok(Self { user, home, shell })
+            }
         }
-        if let Some(cwd) = pid_cwd_macos(pgrp) {
-            return Some(cwd);
+
+        #[cfg(not(target_os = "macos"))]
+        fn default_shell_command(shell: &str, _user: &str, _home: &str) -> Command {
+            Command::new(shell)
         }
-        let mut pids = [0 as libc::pid_t; 32];
-        let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-        // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
-        let ret = unsafe { libc::proc_listpgrppids(pgrp, pids.as_mut_ptr().cast(), buf_bytes) };
-        if ret > 0 {
-            let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
-            for &pid in &pids[..count.min(pids.len())] {
-                if let Some(cwd) = pid_cwd_macos(pid) {
-                    return Some(cwd);
+
+        #[cfg(target_os = "macos")]
+        fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
+            let shell_name = shell.rsplit('/').next().unwrap_or(shell);
+            let quoted_shell = shell.replace('\'', "'\\''");
+            let quoted_name = shell_name.replace('\'', "'\\''");
+            let exec = format!("exec -a '-{quoted_name}' '{quoted_shell}'");
+            let has_home_hushlogin = Path::new(home).join(".hushlogin").exists();
+            let flags = if has_home_hushlogin { "-qflp" } else { "-flp" };
+            let mut login = Command::new("/usr/bin/login");
+            login.args([flags, user, "/bin/zsh", "-fc", &exec]);
+            login
+        }
+
+        #[cfg(target_os = "macos")]
+        fn pid_cwd_macos(pid: libc::pid_t) -> Option<String> {
+            if pid <= 0 {
+                return None;
+            }
+            let mut vpi = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+            let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+            // SAFETY: `vpi` is a zeroed buffer matching `PROC_PIDVNODEPATHINFO`.
+            let ret = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDVNODEPATHINFO,
+                    0,
+                    vpi.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if ret != size {
+                return None;
+            }
+            // SAFETY: kernel succeeded and wrote a NUL-terminated path into `vip_path` (1024 bytes).
+            let vpi = unsafe { vpi.assume_init() };
+            let raw_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
+                )
+            };
+            let end = raw_bytes.iter().position(|&b| b == 0).unwrap_or(raw_bytes.len());
+            let path = String::from_utf8_lossy(&raw_bytes[..end]).trim().to_string();
+            (!path.is_empty()).then_some(path)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn pgrp_cwd_macos(pgrp: libc::pid_t) -> Option<String> {
+            if pgrp <= 0 {
+                return None;
+            }
+            if let Some(cwd) = pid_cwd_macos(pgrp) {
+                return Some(cwd);
+            }
+            let mut pids = [0 as libc::pid_t; 32];
+            let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+            // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+            let ret = unsafe { libc::proc_listpgrppids(pgrp, pids.as_mut_ptr().cast(), buf_bytes) };
+            if ret > 0 {
+                let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+                for &pid in &pids[..count.min(pids.len())] {
+                    if let Some(cwd) = pid_cwd_macos(pid) {
+                        return Some(cwd);
+                    }
+                }
+            }
+            None
+        }
+
+        #[cfg(target_os = "macos")]
+        fn child_cwd_macos(parent_pid: libc::pid_t) -> Option<String> {
+            if parent_pid <= 0 {
+                return None;
+            }
+            let mut pids = [0 as libc::pid_t; 32];
+            let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+            // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+            let ret = unsafe { libc::proc_listchildpids(parent_pid, pids.as_mut_ptr().cast(), buf_bytes) };
+            if ret > 0 {
+                let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+                for &pid in &pids[..count.min(pids.len())] {
+                    if let Some(cwd) = pid_cwd_macos(pid) {
+                        return Some(cwd);
+                    }
+                }
+            }
+            None
+        }
+
+        #[cfg(target_os = "linux")]
+        fn pid_cwd_linux(pid: libc::pid_t) -> Option<String> {
+            if pid <= 0 {
+                return None;
+            }
+            let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            let s = path.to_string_lossy().into_owned();
+            (!s.is_empty()).then_some(s)
+        }
+
+        pub(super) struct PlatformPty {
+            child: Child,
+            file: Option<File>,
+        }
+
+        impl PlatformPty {
+            pub(super) fn pid(&self) -> u32 {
+                self.child.id()
+            }
+
+            pub(super) fn resize(&self, size: (u16, u16)) {
+                if let Some(file) = self.file.as_ref() {
+                    let ws = winsize(size);
+                    // SAFETY: `file` is an open PTY master fd and `ws` is a valid `winsize`.
+                    unsafe {
+                        let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+                    }
+                }
+            }
+
+            pub(super) fn live_cwd(&self) -> Option<String> {
+                let fg_pgrp = self.file.as_ref().and_then(|file| {
+                    // SAFETY: `tcgetpgrp` on an open PTY master fd returns the foreground pgrp or -1.
+                    let pgrp = unsafe { libc::tcgetpgrp(file.as_raw_fd()) };
+                    (pgrp > 0).then_some(pgrp)
+                });
+                let child_pid = self.child.id() as libc::pid_t;
+
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(pgrp) = fg_pgrp {
+                        if let Some(cwd) = pgrp_cwd_macos(pgrp) {
+                            return Some(cwd);
+                        }
+                    }
+                    if let Some(cwd) = child_cwd_macos(child_pid) {
+                        return Some(cwd);
+                    }
+                    pid_cwd_macos(child_pid)
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(pgrp) = fg_pgrp {
+                        if let Some(cwd) = pid_cwd_linux(pgrp) {
+                            return Some(cwd);
+                        }
+                    }
+                    pid_cwd_linux(child_pid)
+                }
+
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    let _ = (fg_pgrp, child_pid);
+                    None
+                }
+            }
+
+            pub(super) fn wait_success(&mut self) -> Option<bool> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => return Some(status.success()),
+                        Ok(None) if std::time::Instant::now() >= deadline => return None,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                        Err(_) => return None,
+                    }
                 }
             }
         }
-        None
+
+        impl Drop for PlatformPty {
+            fn drop(&mut self) {
+                self.file.take();
+                let pid = self.child.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: send SIGHUP to the shell session we spawned.
+                    unsafe {
+                        let _ = libc::kill(-pid, libc::SIGHUP);
+                        let _ = libc::kill(pid, libc::SIGHUP);
+                    }
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) | Err(_) => return,
+                        Ok(None) if std::time::Instant::now() >= deadline => break,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    }
+                }
+                if pid > 0 {
+                    // SAFETY: escalate to SIGKILL if the shell ignored SIGHUP.
+                    unsafe {
+                        let _ = libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        pub(super) fn spawn_inner(
+            cwd: Option<PathBuf>,
+            size: (u16, u16),
+            extra_env: &[(&str, &str)],
+            command: Option<&str>,
+        ) -> Result<(PlatformPty, File, File)> {
+            let (master, slave) = open_pty(size)?;
+            let user = ShellUser::from_env()?;
+            let working_directory = cwd
+                .or_else(|| Some(PathBuf::from(&user.home)))
+                .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
+
+            let mut builder = match command {
+                Some(cmd) => {
+                    let mut c = Command::new("/bin/sh");
+                    c.args(["-c", cmd]);
+                    let path = agl::shellenv::path_var();
+                    if !path.is_empty() {
+                        c.env("PATH", path);
+                    }
+                    c
+                }
+                None => default_shell_command(&user.shell, &user.user, &user.home),
+            };
+            builder.stdin(Stdio::from(slave.try_clone()?));
+            builder.stderr(Stdio::from(slave.try_clone()?));
+            builder.stdout(Stdio::from(slave));
+            builder.env("USER", &user.user);
+            builder.env("HOME", &user.home);
+            builder.env("TERM", "xterm-256color");
+            builder.env("COLORTERM", "truecolor");
+            builder.env("TERM_PROGRAM", "codeany");
+            for (k, v) in extra_env {
+                builder.env(k, v);
+            }
+            builder.env_remove("XDG_ACTIVATION_TOKEN");
+            builder.env_remove("DESKTOP_STARTUP_ID");
+            crate::agl_bridge::restore_agent_env(&mut builder);
+
+            // SAFETY: only async-signal-safe syscalls are invoked in `pre_exec`.
+            unsafe {
+                builder.pre_exec(move || {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if let Some(dir) = working_directory.as_ref() {
+                        libc::chdir(dir.as_ptr());
+                    }
+                    if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+
+            let child = builder.spawn().context("spawn shell")?;
+            let master_file = File::from(master);
+            let reader = master_file.try_clone()?;
+            let writer = master_file.try_clone()?;
+            Ok((PlatformPty { child, file: Some(master_file) }, reader, writer))
+        }
     }
 
-    #[cfg(target_os = "macos")]
-    fn child_cwd_macos(parent_pid: libc::pid_t) -> Option<String> {
-        if parent_pid <= 0 {
-            return None;
+    #[cfg(windows)]
+    mod platform {
+        use std::{
+            ffi::{OsStr, OsString, c_void},
+            fs::File,
+            io::Error,
+            mem::size_of,
+            os::windows::{
+                ffi::OsStrExt as _,
+                io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+            },
+            path::PathBuf,
+            ptr,
+            sync::{Arc, Mutex},
+        };
+
+        use anyhow::{Context as _, Result};
+        use windows_sys::Win32::{
+            Foundation::{
+                DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, S_OK, STILL_ACTIVE, WAIT_OBJECT_0,
+            },
+            System::{
+                Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+                Pipes::CreatePipe,
+                Threading::{
+                    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+                    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+                    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+                    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+                },
+            },
+        };
+
+        use super::super::{build_windows_cmdline, build_windows_env_entries};
+
+        struct ConptyHandle {
+            handle: Mutex<Option<HPCON>>,
         }
-        let mut pids = [0 as libc::pid_t; 32];
-        let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-        // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
-        let ret = unsafe { libc::proc_listchildpids(parent_pid, pids.as_mut_ptr().cast(), buf_bytes) };
-        if ret > 0 {
-            let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
-            for &pid in &pids[..count.min(pids.len())] {
-                if let Some(cwd) = pid_cwd_macos(pid) {
-                    return Some(cwd);
+
+        // SAFETY: Windows HPCON pseudoconsole handles are kernel-backed handles that
+        // may be resized or closed from another thread; access is serialized via `Mutex`.
+        unsafe impl Send for ConptyHandle {}
+        unsafe impl Sync for ConptyHandle {}
+
+        impl ConptyHandle {
+            fn new(hpc: HPCON) -> Self {
+                Self {
+                    handle: Mutex::new(Some(hpc)),
+                }
+            }
+
+            fn resize(&self, size: (u16, u16)) {
+                if let Some(hpc) = *self.handle.lock().unwrap() {
+                    let coord = COORD {
+                        X: size.0.clamp(2, i16::MAX as u16) as i16,
+                        Y: size.1.clamp(2, i16::MAX as u16) as i16,
+                    };
+                    // SAFETY: `hpc` is a valid HPCON kept alive while locked.
+                    unsafe {
+                        let _ = ResizePseudoConsole(hpc, coord);
+                    }
+                }
+            }
+
+            fn close(&self) {
+                let hpc = self.handle.lock().unwrap().take();
+                if let Some(hpc) = hpc {
+                    // SAFETY: `hpc` is owned and taken at most once; called outside the lock.
+                    unsafe {
+                        ClosePseudoConsole(hpc);
+                    }
                 }
             }
         }
-        None
-    }
 
-    #[cfg(target_os = "linux")]
-    fn pid_cwd_linux(pid: libc::pid_t) -> Option<String> {
-        if pid <= 0 {
-            return None;
+        impl Drop for ConptyHandle {
+            fn drop(&mut self) {
+                self.close();
+            }
         }
-        let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-        let s = path.to_string_lossy().into_owned();
-        (!s.is_empty()).then_some(s)
-    }
 
-    struct UnixPty {
-        child: Child,
-        file: Option<File>,
-    }
+        struct AttrListGuard {
+            _storage: Vec<usize>,
+            ptr: *mut c_void,
+        }
 
-    impl UnixPty {
-        fn resize(&self, size: (u16, u16)) {
-            if let Some(file) = self.file.as_ref() {
-                let ws = winsize(size);
-                // SAFETY: `file` is an open PTY master fd and `ws` is a valid `winsize`.
+        impl AttrListGuard {
+            fn new() -> Result<Self> {
+                let mut size: usize = 0;
+                // SAFETY: querying required attribute list size with null buffer.
                 unsafe {
-                    let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+                    InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+                }
+                anyhow::ensure!(
+                    size > 0,
+                    "InitializeProcThreadAttributeList size query failed: {}",
+                    Error::last_os_error()
+                );
+                let words = size.div_ceil(size_of::<usize>());
+                let mut storage = vec![0usize; words];
+                let ptr = storage.as_mut_ptr().cast::<c_void>();
+                // SAFETY: `storage` is properly aligned and at least `size` bytes.
+                let ok = unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) };
+                anyhow::ensure!(
+                    ok != 0,
+                    "InitializeProcThreadAttributeList failed: {}",
+                    Error::last_os_error()
+                );
+                Ok(Self {
+                    _storage: storage,
+                    ptr,
+                })
+            }
+        }
+
+        impl Drop for AttrListGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr` was initialized by `InitializeProcThreadAttributeList`
+                // and `_storage` remains alive throughout `Drop::drop`.
+                unsafe {
+                    DeleteProcThreadAttributeList(self.ptr);
                 }
             }
         }
 
-        fn live_cwd(&self) -> Option<String> {
-            let fg_pgrp = self.file.as_ref().and_then(|file| {
-                // SAFETY: `tcgetpgrp` on an open PTY master fd returns the foreground pgrp or -1.
-                let pgrp = unsafe { libc::tcgetpgrp(file.as_raw_fd()) };
-                (pgrp > 0).then_some(pgrp)
-            });
-            let child_pid = self.child.id() as libc::pid_t;
+        fn create_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
+            let mut read: HANDLE = ptr::null_mut();
+            let mut write: HANDLE = ptr::null_mut();
+            // SAFETY: `CreatePipe` writes two valid handles on success.
+            let ok = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
+            anyhow::ensure!(ok != 0, "CreatePipe failed: {}", Error::last_os_error());
+            // SAFETY: both handles are freshly created and owned by us.
+            unsafe {
+                Ok((
+                    OwnedHandle::from_raw_handle(read),
+                    OwnedHandle::from_raw_handle(write),
+                ))
+            }
+        }
 
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(pgrp) = fg_pgrp {
-                    if let Some(cwd) = pgrp_cwd_macos(pgrp) {
-                        return Some(cwd);
-                    }
-                }
-                if let Some(cwd) = child_cwd_macos(child_pid) {
-                    return Some(cwd);
-                }
-                pid_cwd_macos(child_pid)
+        fn duplicate_handle(src: &OwnedHandle) -> Result<OwnedHandle> {
+            let mut dup: HANDLE = ptr::null_mut();
+            // SAFETY: duplicating a live handle within the current process.
+            let ok = unsafe {
+                let proc = GetCurrentProcess();
+                DuplicateHandle(
+                    proc,
+                    src.as_raw_handle(),
+                    proc,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            anyhow::ensure!(ok != 0, "DuplicateHandle failed: {}", Error::last_os_error());
+            // SAFETY: `dup` is a freshly duplicated handle owned by us.
+            Ok(unsafe { OwnedHandle::from_raw_handle(dup) })
+        }
+
+        fn to_wide_nul(s: &OsStr) -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        fn encode_windows_env_block(entries: &[(OsString, OsString)]) -> Vec<u16> {
+            let mut block = Vec::new();
+            for (k, v) in entries {
+                block.extend(k.encode_wide());
+                block.push(b'=' as u16);
+                block.extend(v.encode_wide());
+                block.push(0);
+            }
+            if block.is_empty() {
+                block.push(0);
+            }
+            block.push(0);
+            block
+        }
+
+        pub(super) struct PlatformPty {
+            process: OwnedHandle,
+            pid: u32,
+            conpty: Arc<ConptyHandle>,
+        }
+
+        impl PlatformPty {
+            pub(super) fn pid(&self) -> u32 {
+                self.pid
             }
 
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(pgrp) = fg_pgrp {
-                    if let Some(cwd) = pid_cwd_linux(pgrp) {
-                        return Some(cwd);
-                    }
-                }
-                pid_cwd_linux(child_pid)
+            pub(super) fn resize(&self, size: (u16, u16)) {
+                self.conpty.resize(size);
             }
 
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                let _ = (fg_pgrp, child_pid);
+            pub(super) fn live_cwd(&self) -> Option<String> {
                 None
             }
-        }
-        fn wait_success(&mut self) -> Option<bool> {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                match self.child.try_wait() {
-                    Ok(Some(status)) => return Some(status.success()),
-                    Ok(None) if std::time::Instant::now() >= deadline => return None,
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                    Err(_) => return None,
+
+            pub(super) fn wait_success(&mut self) -> Option<bool> {
+                // SAFETY: `self.process` is a valid process handle.
+                let waited = unsafe { WaitForSingleObject(self.process.as_raw_handle(), 2_000) };
+                if waited != WAIT_OBJECT_0 {
+                    return None;
                 }
+                let mut code: u32 = 0;
+                // SAFETY: `self.process` is a valid process handle.
+                let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) };
+                if ok == 0 || code == STILL_ACTIVE as u32 {
+                    return None;
+                }
+                Some(code == 0)
             }
         }
-    }
 
-    impl Drop for UnixPty {
-        fn drop(&mut self) {
-            self.file.take();
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                // SAFETY: send SIGHUP to the shell session we spawned.
+        impl Drop for PlatformPty {
+            fn drop(&mut self) {
+                // SAFETY: `self.process` is a valid process handle.
                 unsafe {
-                    let _ = libc::kill(-pid, libc::SIGHUP);
-                    let _ = libc::kill(pid, libc::SIGHUP);
+                    let mut code: u32 = 0;
+                    if GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0
+                        && code == STILL_ACTIVE as u32
+                    {
+                        let _ = TerminateProcess(self.process.as_raw_handle(), 1);
+                        let _ = WaitForSingleObject(self.process.as_raw_handle(), 500);
+                    }
                 }
+                self.conpty.close();
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-            loop {
-                match self.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) if std::time::Instant::now() >= deadline => break,
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                }
+        }
+
+        pub(super) fn spawn_inner(
+            cwd: Option<PathBuf>,
+            size: (u16, u16),
+            extra_env: &[(&str, &str)],
+            command: Option<&str>,
+        ) -> Result<(PlatformPty, File, File)> {
+            let (pty_in_read, host_in_write) = create_pipe().context("create PTY input pipe")?;
+            let (host_out_read, pty_out_write) = create_pipe().context("create PTY output pipe")?;
+
+            let coord = COORD {
+                X: size.0.clamp(2, i16::MAX as u16) as i16,
+                Y: size.1.clamp(2, i16::MAX as u16) as i16,
+            };
+            let mut hpc: HPCON = 0;
+            // SAFETY: both pipe handles are valid; `CreatePseudoConsole` duplicates them internally.
+            let hr = unsafe {
+                CreatePseudoConsole(
+                    coord,
+                    pty_in_read.as_raw_handle(),
+                    pty_out_write.as_raw_handle(),
+                    0,
+                    &mut hpc,
+                )
+            };
+            anyhow::ensure!(
+                hr == S_OK && hpc != 0,
+                "CreatePseudoConsole failed: HRESULT 0x{:08x}",
+                hr as u32
+            );
+            let conpty = Arc::new(ConptyHandle::new(hpc));
+
+            // Close our copies of the PTY-side pipe ends immediately so the host
+            // reader observes EOF once ConPTY closes after the shell exits.
+            drop(pty_in_read);
+            drop(pty_out_write);
+
+            let attr_list = AttrListGuard::new()?;
+            // SAFETY: `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` takes `hpc` directly as the pointer value.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list.ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    hpc as *const c_void,
+                    size_of::<HPCON>(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            anyhow::ensure!(
+                ok != 0,
+                "UpdateProcThreadAttribute failed: {}",
+                Error::last_os_error()
+            );
+
+            let mut startup_info = STARTUPINFOEXW::default();
+            startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup_info.lpAttributeList = attr_list.ptr;
+
+            let cmdline_str = build_windows_cmdline(command);
+            let mut cmdline = to_wide_nul(OsStr::new(&cmdline_str));
+
+            let working_dir = cwd.or_else(|| Some(crate::paths::user_home()));
+            let cwd_wide = working_dir.as_deref().map(|p| to_wide_nul(p.as_os_str()));
+
+            let env_entries = build_windows_env_entries(
+                std::env::vars_os(),
+                &crate::agl_bridge::restored_agent_env_pairs(),
+                extra_env,
+            );
+            let env_block = encode_windows_env_block(&env_entries);
+
+            let mut proc_info = PROCESS_INFORMATION::default();
+            // SAFETY: all pointers remain valid across `CreateProcessW`; `cmdline` is mutable NUL-terminated UTF-16.
+            let ok = unsafe {
+                CreateProcessW(
+                    ptr::null(),
+                    cmdline.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                    env_block.as_ptr().cast::<c_void>(),
+                    cwd_wide.as_ref().map_or(ptr::null(), |w| w.as_ptr()),
+                    &startup_info.StartupInfo as *const STARTUPINFOW,
+                    &mut proc_info,
+                )
+            };
+            anyhow::ensure!(
+                ok != 0,
+                "spawn Windows shell failed: {}",
+                Error::last_os_error()
+            );
+
+            // Close the primary thread handle; we only track the process handle.
+            if !proc_info.hThread.is_null() {
+                // SAFETY: `hThread` is an owned handle returned by `CreateProcessW`.
+                let _ = unsafe { OwnedHandle::from_raw_handle(proc_info.hThread) };
             }
-            if pid > 0 {
-                // SAFETY: escalate to SIGKILL if the shell ignored SIGHUP.
-                unsafe {
-                    let _ = libc::kill(-pid, libc::SIGKILL);
-                }
+            // SAFETY: `hProcess` is an owned handle returned by `CreateProcessW`.
+            let process = unsafe { OwnedHandle::from_raw_handle(proc_info.hProcess) };
+            let pid = proc_info.dwProcessId;
+
+            // Close the ConPTY as soon as the shell exits so the blocking reader thread
+            // drains any remaining output and observes EOF instead of hanging on conhost.
+            if let Ok(wait_proc) = duplicate_handle(&process) {
+                let wait_conpty = Arc::clone(&conpty);
+                std::thread::spawn(move || {
+                    // SAFETY: `wait_proc` is an owned process handle.
+                    unsafe {
+                        WaitForSingleObject(wait_proc.as_raw_handle(), INFINITE);
+                    }
+                    wait_conpty.close();
+                });
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+
+            let reader = File::from(host_out_read);
+            let writer = File::from(host_in_write);
+            Ok((PlatformPty { process, pid, conpty }, reader, writer))
         }
     }
 
-    /// The login shell (or one-shot command) on a new PTY, and the PTY's end to read and write.
-    fn spawn(cwd: Option<PathBuf>, size: (u16, u16), extra_env: &[(&str, &str)]) -> Result<(UnixPty, File)> {
-        spawn_inner(cwd, size, extra_env, None)
-    }
-
-    fn spawn_inner(
+    /// The default shell (or one-shot command) on a new PTY, with separate reader and writer handles.
+    fn spawn(
         cwd: Option<PathBuf>,
         size: (u16, u16),
         extra_env: &[(&str, &str)],
-        command: Option<&str>,
-    ) -> Result<(UnixPty, File)> {
-        let (master, slave) = open_pty(size)?;
-        let user = ShellUser::from_env()?;
-        let working_directory = cwd
-            .or_else(|| Some(PathBuf::from(&user.home)))
-            .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
-
-        let mut builder = match command {
-            Some(cmd) => {
-                let mut c = Command::new("/bin/sh");
-                c.args(["-c", cmd]);
-                let path = agl::shellenv::path_var();
-                if !path.is_empty() {
-                    c.env("PATH", path);
-                }
-                c
-            }
-            None => default_shell_command(&user.shell, &user.user, &user.home),
-        };
-        builder.stdin(Stdio::from(slave.try_clone()?));
-        builder.stderr(Stdio::from(slave.try_clone()?));
-        builder.stdout(Stdio::from(slave));
-        builder.env("USER", &user.user);
-        builder.env("HOME", &user.home);
-        builder.env("TERM", "xterm-256color");
-        builder.env("COLORTERM", "truecolor");
-        builder.env("TERM_PROGRAM", "codeany");
-        for (k, v) in extra_env {
-            builder.env(k, v);
-        }
-        builder.env_remove("XDG_ACTIVATION_TOKEN");
-        builder.env_remove("DESKTOP_STARTUP_ID");
-        crate::agl_bridge::restore_agent_env(&mut builder);
-
-        // SAFETY: only async-signal-safe syscalls are invoked in `pre_exec`.
-        unsafe {
-            builder.pre_exec(move || {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(dir) = working_directory.as_ref() {
-                    libc::chdir(dir.as_ptr());
-                }
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-                libc::signal(libc::SIGHUP, libc::SIG_DFL);
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                libc::signal(libc::SIGTERM, libc::SIG_DFL);
-                libc::signal(libc::SIGALRM, libc::SIG_DFL);
-                Ok(())
-            });
-        }
-
-        let child = builder.spawn().context("spawn shell")?;
-        let master_file = File::from(master);
-        let file = master_file.try_clone()?;
-        Ok((UnixPty { child, file: Some(master_file) }, file))
+    ) -> Result<(PlatformPty, std::fs::File, std::fs::File)> {
+        spawn_inner(cwd, size, extra_env, None)
     }
 
     pub async fn run(
@@ -1920,9 +2406,7 @@ mod shell {
     ) {
         let (mut sink, mut stream) = ws.split();
         let has_command = command.is_some();
-        let spawned = spawn_inner(cwd, size, &[], command.as_deref())
-            .and_then(|(pty, file)| Ok((pty, file.try_clone()?, file)));
-        let (mut pty, mut reader, mut writer) = match spawned {
+        let (mut pty, mut reader, mut writer) = match spawn_inner(cwd, size, &[], command.as_deref()) {
             Ok(spawned) => spawned,
             Err(err) => {
                 let _ = sink.send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into())).await;
@@ -1935,6 +2419,8 @@ mod shell {
             json!({ "ok": true })
         };
         if sink.send(Message::Text(ok_reply.to_string().into())).await.is_err() {
+            drop(reader);
+            drop(writer);
             tokio::task::spawn_blocking(move || drop(pty));
             return;
         }
@@ -2006,6 +2492,10 @@ mod shell {
                 },
             }
         }
+        // Release channels before dropping the PTY so any blocked reader/writer
+        // thread unblocks immediately (important for Windows ConPTY teardown).
+        drop(out_rx);
+        drop(in_tx);
         if exited_naturally {
             let success = tokio::task::spawn_blocking(move || {
                 let s = pty.wait_success();
@@ -2040,7 +2530,7 @@ mod shell {
     }
 
     struct MuxSession {
-        pty: Mutex<Option<UnixPty>>,
+        pty: Mutex<Option<PlatformPty>>,
         in_tx: std::sync::mpsc::Sender<Vec<u8>>,
         state: Mutex<MuxState>,
         events: tokio::sync::broadcast::Sender<MuxEvent>,
@@ -2054,10 +2544,8 @@ mod shell {
             initial_command: Option<String>,
         ) -> Result<Arc<Self>> {
             let extra_env = [("CODEANY_PANE_ID", id.as_str()), ("CODEANY_TERM_MUX", "1")];
-            let (pty, file) = spawn(cwd.clone(), size, &extra_env)?;
-            let pid = pty.child.id();
-            let mut reader = file.try_clone()?;
-            let mut writer = file;
+            let (pty, mut reader, mut writer) = spawn(cwd.clone(), size, &extra_env)?;
+            let pid = pty.pid();
 
             let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
             if let Some(cmd) = initial_command.filter(|c| !c.trim().is_empty()) {
@@ -2309,7 +2797,7 @@ mod shell {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .and_then(UnixPty::live_cwd)
+                .and_then(PlatformPty::live_cwd)
         }
 
         fn resize(&self, size: (u16, u16)) {
@@ -2896,6 +3384,7 @@ mod resolve_tests {
         let home = crate::paths::user_home();
         assert_eq!(expand_cwd("~"), home);
         assert_eq!(expand_cwd("~/code/app"), home.join("code/app"));
+        assert_eq!(expand_cwd(r"~\code\app"), home.join(r"code\app"));
         assert_eq!(expand_cwd("/tmp/demo"), std::path::PathBuf::from("/tmp/demo"));
 
         assert_eq!(resolve_cwd(&json!({ "cwd": "~", "bot": "another-bot" })).unwrap(), Some(home));
@@ -2925,6 +3414,18 @@ mod resolve_tests {
         assert_eq!(
             extract_osc_notification(b"\x1b]9;4;1;50\x07"),
             None
+        );
+        assert_eq!(
+            extract_osc_notification(b"\x1b]9;9;\"C:\\Users\\demo\"\x07"),
+            None
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]9;9;\"C:\\Users\\demo\\\"\x07").as_deref(),
+            Some("C:\\Users\\demo")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file:///C:/Users/my%20app/\x07").as_deref(),
+            Some("C:/Users/my app")
         );
         assert_eq!(
             extract_osc_notification(b"\x1b]777;notify;Codex;Task finished\x07").as_deref(),
@@ -3043,5 +3544,130 @@ mod resolve_tests {
         assert_eq!(snap3.initial_size, (81, 27));
         assert_eq!(snap3.current_size, (90, 30));
         assert_eq!(snap3.resizes, vec![(prefix_len + 30, 90, 30)]);
+    }
+
+    #[test]
+    fn windows_cmdline_and_env_block_formatting() {
+        assert_eq!(build_windows_cmdline(None), "powershell.exe");
+        assert_eq!(
+            build_windows_cmdline(Some("echo hello world")),
+            "powershell.exe -NoProfile -Command \"echo hello world\""
+        );
+        assert_eq!(
+            build_windows_cmdline(Some(r#"echo "a b" C:\Program Files\"#)),
+            r#"powershell.exe -NoProfile -Command "echo \"a b\" C:\Program Files\\""#
+        );
+        assert_eq!(escape_windows_arg(""), "\"\"");
+        assert_eq!(escape_windows_arg("simple"), "simple");
+
+        let base = vec![
+            (std::ffi::OsString::from("Path"), std::ffi::OsString::from(r"C:\Windows")),
+            (std::ffi::OsString::from("term"), std::ffi::OsString::from("dumb")),
+            (std::ffi::OsString::from("CODEX_HOME"), std::ffi::OsString::from(r"C:\isolated")),
+            (std::ffi::OsString::from("CLAUDE_CONFIG_DIR"), std::ffi::OsString::from(r"C:\isolated-claude")),
+            (std::ffi::OsString::from("XDG_ACTIVATION_TOKEN"), std::ffi::OsString::from("drop-me")),
+        ];
+        let restored = vec![
+            ("CODEX_HOME", Some(std::ffi::OsString::from(r"C:\Users\me\.codex"))),
+            ("CLAUDE_CONFIG_DIR", None),
+        ];
+        let entries = build_windows_env_entries(
+            base,
+            &restored,
+            &[("CODEANY_PANE_ID", "pane-1")],
+        );
+        let pairs: Vec<(String, String)> = entries
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("CODEANY_PANE_ID".into(), "pane-1".into()),
+                ("CODEX_HOME".into(), r"C:\Users\me\.codex".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+                ("Path".into(), r"C:\Windows".into()),
+                ("TERM".into(), "xterm-256color".into()),
+                ("TERM_PROGRAM".into(), "codeany".into()),
+            ]
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_pty_tests {
+    use super::*;
+
+    async fn read_until<S>(ws: &mut S, needle: &str) -> String
+    where
+        S: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let mut seen = String::new();
+        while !seen.contains(needle) {
+            match ws.next().await {
+                Some(Ok(Message::Binary(bytes))) => seen.push_str(&String::from_utf8_lossy(&bytes)),
+                Some(Ok(Message::Text(text))) => seen.push_str(&text),
+                other => panic!("the Windows shell stopped before `{needle}`: {other:?}\n{seen}"),
+            }
+        }
+        seen
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_shell_opens_runs_command_resizes_and_exits() {
+        let dir = std::env::temp_dir();
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let open = json!({
+            "open": {
+                "cwd": dir,
+                "cols": 100,
+                "rows": 30,
+                "command": "Write-Output ('pty-' + (40+2))"
+            }
+        });
+        ws.send(Message::Text(open.to_string().into())).await.unwrap();
+        let flow = async {
+            assert!(read_until(&mut ws, r#""ok":true"#).await.contains(r#""command":true"#));
+            let out = read_until(&mut ws, "pty-42").await;
+            assert!(out.contains("pty-42"), "{out}");
+            let exit = read_until(&mut ws, r#""exit":true"#).await;
+            assert!(exit.contains(r#""success":true"#), "{exit}");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), flow)
+            .await
+            .expect("Windows ConPTY one-shot command completed in time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_mux_session_attach_send_read_and_kill() {
+        let dir = std::env::temp_dir();
+        let session_id = format!("test-win-mux-{}", uuid::Uuid::new_v4().simple());
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach = json!({
+            "attach": {
+                "id": session_id,
+                "cwd": dir,
+                "cols": 100,
+                "rows": 30
+            }
+        });
+        ws.send(Message::Text(attach.to_string().into())).await.unwrap();
+        let flow = async {
+            assert!(read_until(&mut ws, r#""ok":true"#).await.contains(r#""ok":true"#));
+            ws.send(Message::Text(json!({ "resize": { "cols": 90, "rows": 25 } }).to_string().into()))
+                .await
+                .unwrap();
+            send_mux_input(&session_id, "Write-Output ('winmux-' + (20+22))", true).unwrap();
+            read_until(&mut ws, "winmux-42").await;
+            let (text, meta) = read_mux_output(&session_id, 80, false).unwrap();
+            assert!(text.contains("winmux-42"), "{text}");
+            assert_eq!(meta.id, session_id);
+            let _ = ws.close(None).await;
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(30), flow).await;
+        assert!(kill_mux_session(&session_id));
+        res.expect("Windows mux session completed in time");
     }
 }
