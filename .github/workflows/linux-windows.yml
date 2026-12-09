@@ -72,6 +72,10 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      # Statically link the MSVC C runtime so codeany.exe does not require
+      # the Visual C++ Redistributable (VCRUNTIME140.dll) on clean machines.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (rust-toolchain.toml)
@@ -105,9 +109,17 @@ jobs:
             Pop-Location
           }
       - name: Build
-        run: cargo build --release --locked
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force target/release | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/codeany.exe target/release/codeany.exe -Force
+      - name: Check Windows DLL dependencies
+        shell: pwsh
+        run: ./scripts/check-windows-deps.ps1 target/release/codeany.exe
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Package
         shell: pwsh
         run: |

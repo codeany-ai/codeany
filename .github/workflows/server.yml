@@ -37,6 +37,10 @@ jobs:
           - runner: windows-latest
             target: windows_x86_64
     runs-on: ${{ matrix.runner }}
+    env:
+      # Statically link the MSVC C runtime so Windows binaries do not require
+      # the Visual C++ Redistributable (VCRUNTIME140.dll) on clean machines.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,9 +95,29 @@ jobs:
           out="$PWD/target/release/imc${ext}"
           (cd "$imc_dir" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags "-s -w -X main.version=0.1.0" -o "$out" ./cmd/imc)
       - name: Build
-        run: cargo build --release --locked --no-default-features
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc
+            mkdir -p target/release
+            cp target/x86_64-pc-windows-msvc/release/codeany.exe target/release/codeany.exe
+          else
+            cargo build --release --locked --no-default-features
+          fi
+      - name: Check Windows DLL dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check-windows-deps.ps1 target/release/codeany.exe
       - name: Test
-        run: cargo test --locked --no-default-features
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo test --locked --no-default-features --target x86_64-pc-windows-msvc
+          else
+            cargo test --locked --no-default-features
+          fi
       - name: Package
         shell: bash
         run: |
