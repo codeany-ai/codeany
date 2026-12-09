@@ -43,6 +43,7 @@ pub const USAGE: &str = "usage:
       --project <dir>     where it works (default: this folder)
       --workspace <id>    target workspace id
       --agent <name>      claude, codex, antigravity, pi, … (default claude)
+      --agent-device <d>  run the agent on another connected device (Split Execution)
       --model <model>     --effort <level>  --access full|edit|ask|read_only (default full)
       --wait              wait for the reply and print it
   codeany say <thread> [--wait] <message>          send a message to a thread
@@ -92,6 +93,7 @@ struct Args {
     project: Option<String>,
     workspace: Option<String>,
     agent: Option<String>,
+    agent_device: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     access: Option<String>,
@@ -111,6 +113,7 @@ fn parse(args: &[String]) -> Result<Args> {
         project: None,
         workspace: None,
         agent: None,
+        agent_device: None,
         model: None,
         effort: None,
         access: None,
@@ -126,6 +129,7 @@ fn parse(args: &[String]) -> Result<Args> {
             "--project" | "-p" => out.project = Some(value("--project")?),
             "--workspace" => out.workspace = Some(value("--workspace")?),
             "--agent" => out.agent = Some(value("--agent")?),
+            "--agent-device" => out.agent_device = Some(value("--agent-device")?),
             "--model" | "-m" => out.model = Some(value("--model")?),
             "--effort" => out.effort = Some(value("--effort")?),
             "--access" => out.access = Some(value("--access")?),
@@ -333,6 +337,7 @@ fn cli(args: &[String]) -> Result<()> {
                 project,
                 workspace: a.workspace.clone(),
                 agent: a.agent.clone(),
+                agent_device: a.agent_device.clone(),
                 model: a.model.clone(),
                 effort: a.effort.clone(),
                 access: a.access.clone(),
@@ -385,9 +390,28 @@ pub struct Start {
     pub project: Option<PathBuf>,
     pub workspace: Option<String>,
     pub agent: Option<String>,
+    pub agent_device: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub access: Option<String>,
+}
+
+fn resolve_agent_device(query: &str) -> Result<(String, String)> {
+    let q = query.trim();
+    if let Ok(list) = codeany_core::device_cli::desktop_call("devices.list", json!({}))
+        && let Some(arr) = list.as_array()
+    {
+        let q_lower = q.to_lowercase();
+        if let Some(d) = arr.iter().find(|d| {
+            d["id"].as_str() == Some(q)
+                || d["name"].as_str().is_some_and(|n| n.to_lowercase() == q_lower)
+        }) {
+            let id = d["id"].as_str().unwrap_or(q).to_string();
+            let name = d["name"].as_str().unwrap_or(q).to_string();
+            return Ok((id, name));
+        }
+    }
+    Ok((q.to_string(), q.to_string()))
 }
 
 /// Start a thread on `device` with `prompt`; its id and the turn's.
@@ -397,6 +421,11 @@ pub fn start_thread(device: Option<&str>, prompt: &str, start: Start) -> Result<
     anyhow::ensure!(matches!(access.as_str(),"full"|"edit"|"ask"|"read_only"), "unknown access level {access}");
     let mut thread = Thread::new(start.project, agent, access);
     thread.workspace = start.workspace;
+    if let Some(runner) = start.agent_device.filter(|s| !s.trim().is_empty()) {
+        let (id, name) = resolve_agent_device(&runner)?;
+        thread.agent_machine = Some(id);
+        thread.agent_machine_name = Some(name);
+    }
     thread.model = start.model;
     thread.effort = start.effort;
     thread.title = prompt.lines().next().unwrap_or("").chars().take(60).collect();

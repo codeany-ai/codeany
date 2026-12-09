@@ -110,6 +110,24 @@ pub fn is_windows_path(path: &std::path::Path) -> bool {
         || (!s.starts_with('/') && s.contains('\\'))
 }
 
+/// Whether `path` is absolute on either POSIX (`/foo`) or Windows (`C:\foo`, `C:/foo`, `\\server\share`),
+/// even when evaluated on a different host OS.
+pub fn is_any_absolute(path: &std::path::Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    s.starts_with(r"\\") || s.starts_with('/')
+}
+
 /// Join `child` onto a remote path `dir` while preserving Windows vs POSIX separators.
 pub fn remote_join(dir: &std::path::Path, child: &str) -> PathBuf {
     if is_windows_path(dir) {
@@ -119,9 +137,18 @@ pub fn remote_join(dir: &std::path::Path, child: &str) -> PathBuf {
         if child.is_empty() {
             return dir.to_path_buf();
         }
-        return PathBuf::from(format!("{base}\\{child}"));
+        let normalized = child.replace('/', "\\");
+        return PathBuf::from(format!("{base}\\{normalized}"));
     }
     dir.join(child)
+}
+
+/// Resolve `path` relative to `base` unless `path` is already absolute (POSIX or Windows).
+pub fn remote_resolve(base: &std::path::Path, path: &std::path::Path) -> PathBuf {
+    if is_any_absolute(path) {
+        return path.to_path_buf();
+    }
+    remote_join(base, &path.to_string_lossy())
 }
 
 /// Parent directory of a remote path `path`, handling Windows drive/UNC roots
@@ -171,6 +198,63 @@ pub fn remote_file_name(path: &std::path::Path) -> Option<String> {
         return (!name.is_empty()).then(|| name.to_string());
     }
     path.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// File extension of a local or remote path, handling Windows separators on Unix
+/// (so `D:\code.v1\README` has no extension instead of `v1\README`).
+pub fn remote_extension(path: &std::path::Path) -> Option<String> {
+    let name = remote_file_name(path)?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty()).then(|| ext.to_string())
+}
+
+/// File stem (file name without its extension) for a local or remote path.
+pub fn remote_file_stem(path: &std::path::Path) -> Option<String> {
+    let name = remote_file_name(path)?;
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => Some(stem.to_string()),
+        _ => Some(name),
+    }
+}
+
+/// Strip `base` from `path`, handling Windows separators and case-insensitive
+/// prefixes even when inspected on Unix.
+pub fn remote_strip_prefix(path: &std::path::Path, base: &std::path::Path) -> Option<String> {
+    if is_windows_path(path) || is_windows_path(base) {
+        let p = path.to_string_lossy().replace('/', "\\");
+        let b = base.to_string_lossy().replace('/', "\\");
+        let p_trimmed = p.trim_end_matches('\\');
+        let b_trimmed = b.trim_end_matches('\\');
+        if p_trimmed.len() < b_trimmed.len() {
+            return None;
+        }
+        if !p_trimmed.is_char_boundary(b_trimmed.len()) {
+            return None;
+        }
+        let (head, tail) = p_trimmed.split_at(b_trimmed.len());
+        if !head.eq_ignore_ascii_case(b_trimmed) {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(String::new());
+        }
+        let rest = tail.strip_prefix('\\')?;
+        return Some(rest.to_string());
+    }
+    path.strip_prefix(base).ok().map(|p| p.display().to_string())
+}
+
+/// Whether two remote paths refer to the same file, normalizing Windows separators and ASCII case.
+pub fn same_remote_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_windows_path(a) || is_windows_path(b) {
+        let na = a.to_string_lossy().replace('/', "\\");
+        let nb = b.to_string_lossy().replace('/', "\\");
+        return na.trim_end_matches('\\').eq_ignore_ascii_case(nb.trim_end_matches('\\'));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -227,5 +311,44 @@ mod tests {
             remote_file_name(Path::new("/Users/idoubi/my-app")),
             Some("my-app".into())
         );
+
+        assert!(is_any_absolute(Path::new(r"D:\code\demo\index.html")));
+        assert!(is_any_absolute(Path::new("D:/code/demo/index.html")));
+        assert!(is_any_absolute(Path::new(r"\\server\share\index.html")));
+        assert!(is_any_absolute(Path::new("/Users/idoubi/index.html")));
+        assert!(!is_any_absolute(Path::new(r"sub\index.html")));
+        assert!(!is_any_absolute(Path::new("index.html")));
+
+        assert_eq!(
+            remote_resolve(Path::new(r"D:\code\demo"), Path::new(r"D:\code\demo\index.html")),
+            PathBuf::from(r"D:\code\demo\index.html")
+        );
+        assert_eq!(
+            remote_resolve(Path::new(r"D:\code\demo"), Path::new("sub/index.html")),
+            PathBuf::from(r"D:\code\demo\sub\index.html")
+        );
+
+        assert_eq!(
+            remote_extension(Path::new(r"D:\code\demo\index.html")),
+            Some("html".into())
+        );
+        assert_eq!(remote_extension(Path::new(r"D:\code.v1\README")), None);
+        assert_eq!(
+            remote_file_stem(Path::new(r"D:\code\demo\index.html")),
+            Some("index".into())
+        );
+
+        assert_eq!(
+            remote_strip_prefix(Path::new(r"D:\code\demo\sub\index.html"), Path::new(r"d:\code\demo")),
+            Some(r"sub\index.html".into())
+        );
+        assert_eq!(
+            remote_strip_prefix(Path::new(r"D:\code\demo"), Path::new(r"D:\code\demo")),
+            Some(String::new())
+        );
+        assert!(same_remote_path(
+            Path::new(r"D:\code\demo\index.html"),
+            Path::new("d:/code/demo/index.html")
+        ));
     }
 }

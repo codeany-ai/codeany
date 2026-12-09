@@ -172,6 +172,8 @@ struct State {
     bots_unsupported: HashSet<String>,
     /// Version and self-update capability reported by remote devices' `machine.info`.
     device_meta: HashMap<String, (Option<String>, bool)>,
+    /// Last measured round-trip latency (ms) of `machine.info` per remote device.
+    device_rtt: HashMap<String, u32>,
     /// Ids deleted here that their device should drop.
     deletes: Vec<(String, u64, Option<WorktreeCheckout>)>,
     inbox: Option<mpsc::UnboundedSender<Incoming>>,
@@ -188,6 +190,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         groups: Vec::new(),
         bots_unsupported: HashSet::new(),
         device_meta: HashMap::new(),
+        device_rtt: HashMap::new(),
         deletes: Vec::new(),
         inbox: None,
         url: None,
@@ -268,6 +271,29 @@ pub fn bots_unsupported() -> HashSet<String> {
 /// Version and self-update capability reported by `machine`'s `machine.info`.
 pub fn device_meta(machine: &str) -> Option<(Option<String>, bool)> {
     STATE.lock().unwrap().device_meta.get(machine).cloned()
+}
+
+/// Last measured round-trip latency (ms) to `machine` over its sync channel.
+pub fn device_rtt(machine: &str) -> Option<u32> {
+    STATE.lock().unwrap().device_rtt.get(machine).copied()
+}
+
+/// Actively probe `machine.info` on every configured SSH server so version,
+/// self-update capability, and SSH RTT refresh immediately on demand.
+pub async fn probe_ssh_servers() {
+    let tasks: Vec<_> = crate::ssh::servers()
+        .into_iter()
+        .map(|server| {
+            let machine = server.machine();
+            tokio::spawn(async move {
+                let backend = agl_bridge::backend_for(Some(&machine), SERVICE);
+                let _ = tokio::time::timeout(Duration::from_secs(8), poll_machine_info(&machine, &backend)).await;
+            })
+        })
+        .collect();
+    for task in tasks {
+        let _ = task.await;
+    }
 }
 
 /// Make a workspace on the device it lives on (it keeps the record).
@@ -497,6 +523,15 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         crate::grok_bot::serve_sync(&method, params).await
     } else if method.starts_with("imc.") {
         crate::imc::serve_sync(&method, params).await
+    } else if method == "workspace.tool_call" {
+        crate::remote_workspace::serve_tool_call(params).await
+    } else if method == "remote_agent.prepare_session" {
+        crate::remote_workspace::prepare_agent_session(params).await
+    } else if method == "remote_agent.cleanup_session" {
+        if let Some(id) = params["thread_id"].as_u64() {
+            crate::remote_workspace::cleanup_shadow_dir(id);
+        }
+        Ok(json!({ "ok": true }))
     } else if crate::fs_ops::handles(&method) {
         tokio::task::spawn_blocking(move || crate::fs_ops::serve(&method, params))
             .await
@@ -923,13 +958,17 @@ pub fn refresh_tasks(machine: String, name: String) {
 }
 
 async fn poll_machine_info(machine: &str, backend: &agl_bridge::Backend) {
+    let started = std::time::Instant::now();
     if let Ok(info) = backend.call("machine.info", json!({})).await {
+        let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let version = info["version"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
         let self_update = info["self_update"].as_bool().unwrap_or(false);
         if self_update {
             crate::peer::mark_server(machine);
         }
-        STATE.lock().unwrap().device_meta.insert(machine.to_string(), (version, self_update));
+        let mut state = STATE.lock().unwrap();
+        state.device_meta.insert(machine.to_string(), (version, self_update));
+        state.device_rtt.insert(machine.to_string(), rtt_ms.max(1));
     }
 }
 

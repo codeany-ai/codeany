@@ -413,10 +413,13 @@ impl Shared {
         self.store.threads.iter_mut().find(|t| t.id == id)
     }
 
-    /// The thread's live agl session for its current agent, if open.
+    /// The thread's live agl session for its current agent and runner machine, if open.
     pub fn live_agl_session(&self, id: u64) -> Option<&Session> {
         let thread = self.thread(id)?;
-        self.sessions.get(&id).filter(|s| s.agent == thread.agent && s.machine == thread.machine)
+        let agent_machine = thread.effective_agent_machine();
+        self.sessions
+            .get(&id)
+            .filter(|s| s.agent == thread.agent && s.machine == agent_machine)
     }
 
     /// A private chat owns the choices shown in its composer. Its current
@@ -917,10 +920,12 @@ impl Engine {
         }
         // And tabs that strayed into another workspace's row go too.
         store.drop_foreign_tabs();
+        let merged_tabs = store.merge_workspace_tabs();
+        let backfilled_created = store.backfill_created_at();
 
         let migrated =
             migrate_bot_chats(&mut store) | ensure_bot_greetings(&mut store) | link_historical_bot_work(&mut store) | migrate_groups(&mut store) | name_worktrees(&mut store) | retarget_chat_tasks(&mut store);
-        if tidy_bot_folders(&mut store) || migrated || dropped_empty {
+        if tidy_bot_folders(&mut store) || migrated || dropped_empty || merged_tabs || backfilled_created {
             store.save();
         }
 
@@ -1266,8 +1271,8 @@ impl Engine {
         compacted
     }
 
-    /// Open the thread's agl session and subscribe to it; the session id.
-    fn open_session(&mut self, id: u64, fresh: Option<String>, cx: &mut Cx<Self>) -> Task<Result<String, String>> {
+    /// Open the thread's agl session and subscribe to it; returns `(session_id, opening_briefing)`.
+    fn open_session(&mut self, id: u64, fresh: Option<String>, cx: &mut Cx<Self>) -> Task<Result<(String, String), String>> {
         let s = self.s();
         let Some(thread) = s.thread(id) else {
             return Task::ready(Err("thread is gone".into()));
@@ -1275,13 +1280,16 @@ impl Engine {
         if thread.bot.is_some() && thread.agent.is_empty() {
             return Task::ready(Err(crate::i18n::t("Agents unavailable").into()));
         }
-        let machine = thread.machine.clone();
+        let project_machine = thread.machine.clone();
+        let agent_machine = thread.effective_agent_machine();
+        let split_exec = project_machine.is_none() && agent_machine.is_some();
         let agent = thread.agent.clone();
         let name = thread.session_name(fresh.as_deref());
         let previous = fresh.as_ref().and_then(|_| s.sessions.get(&id)).map(|s| (s.id.clone(), s.machine.clone()));
+        let native_key = thread.native_session_key();
         // Another device's thread with no project works in a folder of its own
         // there, as one here does; a device too old to make one uses its home.
-        let remote_dir = thread.machine.clone().filter(|_| thread.project.is_none()).map(|machine| {
+        let remote_dir = project_machine.clone().filter(|_| thread.project.is_none()).map(|machine| {
             async move {
                 // A server has no CodeAny to ask: the folder is made through agl.
                 if crate::ssh::is_ssh(&machine) {
@@ -1296,9 +1304,9 @@ impl Engine {
             model: thread.model.clone(),
             effort: thread.effort.clone(),
             access: thread.access.clone(),
-            resume: if fresh.is_some() { None } else { thread.native_ids.get(&thread.agent).cloned() },
-            // Only this machine's agents take the arguments set here.
-            extra_args: if thread.machine.is_none() {
+            resume: if fresh.is_some() { None } else { thread.native_ids.get(&native_key).cloned() },
+            // Only local (non-split) sessions attach this machine's local MCP args.
+            extra_args: if project_machine.is_none() && !split_exec {
                 let from_agent = thread
                     .bot
                     .as_deref()
@@ -1319,10 +1327,11 @@ impl Engine {
         let worktree = thread.worktree.clone();
         let branch = thread.start_branch.clone();
         let project = thread.project.clone();
+        let own_dir = thread.own_dir();
         drop(s);
         cx.spawn(async move |this, cx| {
             if let Some(project) = project.filter(|_| worktree.is_some() || branch.is_some()) {
-                if let Some(machine) = machine.as_deref() {
+                if let Some(machine) = project_machine.as_deref() {
                     let checkout = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE)
                         .call("git.prepare", serde_json::json!({
                             "id": id, "path": project, "worktree": worktree, "branch": branch,
@@ -1352,7 +1361,7 @@ impl Engine {
                             .any(|t| t.worktree.as_ref().is_some_and(|other| other.same(w))));
                         return (false, shared);
                     };
-                    if machine.is_some()
+                    if project_machine.is_some()
                         && let Some(worktree) = &mut thread.worktree
                         && worktree.checkout_dir != opts.cwd
                     {
@@ -1366,7 +1375,7 @@ impl Engine {
                     // Deletion can arrive while checkout is still in flight;
                     // a worktree another thread works in stays.
                     if let Some(worktree) = worktree.filter(|_| !shared) {
-                        if let Some(machine) = machine.as_deref() {
+                        if let Some(machine) = project_machine.as_deref() {
                             crate::sync::deleted(machine, id, Some((project, worktree)));
                         } else {
                             drop(rt::blocking(move || worktree.cleanup()));
@@ -1380,7 +1389,84 @@ impl Engine {
                     opts.cwd = reply["path"].as_str().map(std::path::PathBuf::from);
                 }
             }
-            let backend = agl_bridge::backend(machine.as_deref());
+
+            let mut remote_briefing = String::new();
+            if split_exec
+                && let Some(runner_id) = agent_machine.as_deref()
+            {
+                let local_root = match opts.cwd.clone() {
+                    Some(dir) => dir,
+                    None => {
+                        let _ = std::fs::create_dir_all(&own_dir);
+                        own_dir
+                    }
+                };
+                let grant = crate::remote_workspace::issue_grant(id, &local_root, &opts.access, runner_id)
+                    .map_err(|err| format!("{err:#}"))?;
+                let instructions: Vec<serde_json::Value> =
+                    crate::remote_workspace::read_project_instructions(&local_root)
+                        .into_iter()
+                        .map(|(name, content)| serde_json::json!({ "name": name, "content": content }))
+                        .collect();
+                let policy = crate::automation::policy();
+                let with_browser = policy.browser_use_enabled || policy.headless_browser_enabled;
+                let with_computer = crate::computer_use::supported() && policy.computer_use_enabled;
+                let project_machine_name = remote::this_name();
+                let prepared = agl_bridge::backend_for(Some(runner_id), crate::sync::SERVICE)
+                    .call(
+                        "remote_agent.prepare_session",
+                        serde_json::json!({
+                            "agent": opts.agent,
+                            "thread_id": id,
+                            "project_dir": local_root.to_string_lossy(),
+                            "project_machine_name": project_machine_name,
+                            "project_identities": remote::self_identities(),
+                            "access": opts.access,
+                            "grant": grant,
+                            "with_browser": with_browser,
+                            "with_computer": with_computer,
+                            "instructions": instructions,
+                        }),
+                    )
+                    .await
+                    .map_err(|err| {
+                        let msg = format!("{err:#}");
+                        if msg.contains("unknown method") {
+                            tf(
+                                "{device} needs to be updated to the latest CodeAny version to run remote agents for this project.",
+                                &[("device", remote::name_of(runner_id))],
+                            )
+                        } else {
+                            msg
+                        }
+                    })?;
+                if let Some(shadow_cwd) = prepared["cwd"].as_str() {
+                    opts.cwd = Some(std::path::PathBuf::from(shadow_cwd));
+                }
+                if let Some(extra) = prepared["extra_args"].as_array() {
+                    opts.extra_args = extra
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(session_access) = prepared["session_access"].as_str() {
+                    opts.access = session_access.to_string();
+                }
+                let has_workspace_mcp = prepared["has_workspace_mcp"].as_bool().unwrap_or(false);
+                let hard_isolated = prepared["hard_isolated"].as_bool().unwrap_or(false);
+                remote_briefing = crate::remote_workspace::remote_session_briefing(
+                    &project_machine_name,
+                    &local_root,
+                    std::env::consts::OS,
+                    has_workspace_mcp,
+                    hard_isolated,
+                    with_browser,
+                    with_computer,
+                );
+            }
+
+            let backend = agl_bridge::backend(agent_machine.as_deref());
             if let Some((id, previous_machine)) = previous {
                 agl_bridge::backend(previous_machine.as_deref()).close_for_reset(&id).await.map_err(|err| format!("{err:#}"))?;
             }
@@ -1391,6 +1477,7 @@ impl Engine {
             this.update(cx, |this, cx| {
                 if this.s().thread(id).is_none() {
                     backend.close(meta.id);
+                    crate::remote_workspace::revoke_thread_grants(id);
                     return Err("thread is gone".into());
                 }
                 if let Some(epoch) = fresh {
@@ -1400,7 +1487,8 @@ impl Engine {
                     thread.native_ids.clear();
                     let seen = thread.items.len();
                     thread.seen.values_mut().for_each(|n| *n = seen);
-                    thread.seen.insert(thread.agent.clone(), seen);
+                    let key = thread.native_session_key();
+                    thread.seen.insert(key, seen);
                     thread.context = None;
                     s.store.save();
                 }
@@ -1419,9 +1507,9 @@ impl Engine {
                 });
                 this.sm().sessions.insert(
                     id,
-                    Session { id: meta.id.clone(), agent, machine, features: meta.features, _events: task },
+                    Session { id: meta.id.clone(), agent, machine: agent_machine, features: meta.features, _events: task },
                 );
-                Ok(meta.id)
+                Ok((meta.id, remote_briefing))
             })
             .map_err(|_| "the app is closing".to_string())?
         })
@@ -1477,7 +1565,9 @@ impl Engine {
             Some(_) => String::new(),
             None => return,
         };
-        let machine = s.thread(id).and_then(|t| t.machine.clone());
+        let project_machine = s.thread(id).and_then(|t| t.machine.clone());
+        let agent_machine = s.thread(id).and_then(Thread::effective_agent_machine);
+        let split_exec = project_machine.is_none() && agent_machine.is_some();
         let session = s.live_agl_session(id).filter(|_| !fresh).map(|s| s.id.clone());
         // Reopen the same named session and await its configuration before
         // sending. A failed reopen must take that path again on retry.
@@ -1485,8 +1575,9 @@ impl Engine {
             s.sessions.remove(&id);
         }
         // A new session here learns about the other devices and built-in
-        // scheduled tasks.
-        let briefing = if machine.is_none() && session.is_none() && !running {
+        // scheduled tasks (for local non-split sessions; split sessions get a
+        // remote-workspace briefing from `open_session` instead).
+        let briefing = if project_machine.is_none() && !split_exec && session.is_none() && !running {
             // The command reaches CodeAny on a device, which a server has not.
             let names: Vec<String> = s.hosts.iter().filter(|h| !h.ssh).map(|h| h.name.clone()).collect();
             let devices = crate::device_cli::briefing(id, &names).unwrap_or_default();
@@ -1527,6 +1618,19 @@ impl Engine {
                 String::new()
             };
             devices + &tasks + &peers + &connectors + &automation + &skills + &ui_cards
+        } else if split_exec && session.is_none() && !running {
+            let supports_ui_cards = !crate::is_server_mode()
+                && s.thread(id).is_some_and(|t| {
+                    t.bot.is_none()
+                        && t.member_of.is_none()
+                        && t.group.is_none()
+                        && t.task.is_none()
+                });
+            if supports_ui_cards {
+                crate::briefing::ui_cards()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -1550,15 +1654,23 @@ impl Engine {
         let prefix = briefing + &persona + &context;
         pending.state = PromptState::Sending;
         drop(s);
-        let open = session.filter(|_| !changed_settings).map_or_else(|| self.open_session(id, fresh.then(|| turn_id.clone()), cx), |session| Task::ready(Ok(session)));
+        let open = session
+            .filter(|_| !changed_settings)
+            .map_or_else(
+                || self.open_session(id, fresh.then(|| turn_id.clone()), cx),
+                |session| Task::ready(Ok((session, String::new()))),
+            );
         let mode = if running { "steer" } else { "queue" };
         cx.spawn(async move |this, cx| {
-            // Ensure every attachment lives on the device where the agent runs.
+            // In Split Execution, attachments stay on `project_machine` (`None`)
+            // and are whitelisted read-only for the remote `Read` tool; otherwise
+            // ensure every attachment lives on the device where the agent runs.
+            let attach_target = if split_exec { None } else { agent_machine.as_deref() };
             let uploaded = if !message.images.is_empty()
-                && (machine.is_some() || !message.attachment_machines.is_empty())
+                && (attach_target.is_some() || !message.attachment_machines.is_empty())
             {
                 resolve_attachments_for_target(
-                    machine.as_deref(),
+                    attach_target,
                     &message.images,
                     &message.attachment_machines,
                 )
@@ -1572,10 +1684,15 @@ impl Engine {
             };
             let result = match (uploaded, open.await) {
                 (Err(err), _) | (_, Err(err)) => Err(err),
-                (Ok(()), Ok(session_id)) => agl_bridge::backend(machine.as_deref())
-                    .prompt(&session_id, &turn_id, prefix + &message.prompt(), mode)
-                    .await
-                    .map_err(|err| format!("{err:#}")),
+                (Ok(()), Ok((session_id, remote_briefing))) => {
+                    if split_exec && !message.images.is_empty() {
+                        crate::remote_workspace::allow_grant_files(id, &message.images);
+                    }
+                    agl_bridge::backend(agent_machine.as_deref())
+                        .prompt(&session_id, &turn_id, remote_briefing + &prefix + &message.prompt(), mode)
+                        .await
+                        .map_err(|err| format!("{err:#}"))
+                }
             };
             if let Err(err) = result {
                 this.update(cx, |this, cx| {
@@ -2398,6 +2515,10 @@ impl Engine {
                 }
                 thread.machine = None;
                 thread.machine_name = None;
+                if thread.agent_machine.as_deref().is_some_and(remote::is_self_id) {
+                    thread.agent_machine = None;
+                    thread.agent_machine_name = None;
+                }
                 thread.items.clear();
                 thread.native_ids.clear();
                 thread.session_epoch = None;
@@ -2469,7 +2590,7 @@ impl Engine {
                 // merging only the keys supplied in `params`.
                 let mut merged = serde_json::to_value(&existing_patch).map_err(|e| e.to_string())?;
                 if let (Some(dst), Some(src)) = (merged.as_object_mut(), params.as_object()) {
-                    for key in ["title", "workspace", "agent", "model", "effort", "access", "settled"] {
+                    for key in ["title", "workspace", "agent", "model", "effort", "access", "settled", "agent_machine", "agent_machine_name"] {
                         if let Some(val) = src.get(key) {
                             dst.insert(key.to_string(), val.clone());
                         }
@@ -2478,6 +2599,14 @@ impl Engine {
                 serde_json::from_value(merged).map_err(|e| e.to_string())?
             }
         };
+        let owner_is_local = s.thread(id).is_some_and(|t| t.machine.is_none());
+        let normalized_agent_machine = patch
+            .agent_machine
+            .clone()
+            .filter(|runner_id| !(owner_is_local && remote::is_self_id(runner_id)));
+        let normalized_agent_machine_name = normalized_agent_machine
+            .as_ref()
+            .and_then(|_| patch.agent_machine_name.clone());
         let workspace_here = patch
             .workspace
             .as_ref()
@@ -2485,7 +2614,8 @@ impl Engine {
         let session = s.live_agl_session(id).map(|session| (session.id.clone(), session.machine.clone()));
         let Some(thread) = s.thread_mut(id) else { return Err("thread is gone".into()) };
         let mut configure = (None, None, None);
-        if patch.agent != thread.agent || patch.model != thread.model {
+        let machine_changed = normalized_agent_machine != thread.agent_machine;
+        if patch.agent != thread.agent || patch.model != thread.model || machine_changed {
             let from_label = params["from_label"].as_str().map(str::to_string).unwrap_or_else(|| {
                 thread.model.clone().unwrap_or_else(|| thread.agent.clone())
             });
@@ -2493,10 +2623,17 @@ impl Engine {
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| patch.model.clone().unwrap_or_else(|| patch.agent.clone()));
-            if patch.agent == thread.agent {
+            if patch.agent == thread.agent && !machine_changed {
                 configure.1 = Some(patch.model.clone().unwrap_or_else(|| "default".into()));
             }
-            thread.switch(patch.agent.clone(), patch.model.clone(), from_label, to_label);
+            thread.switch_runtime(
+                patch.agent.clone(),
+                patch.model.clone(),
+                normalized_agent_machine.clone(),
+                normalized_agent_machine_name,
+                from_label,
+                to_label,
+            );
         }
         if patch.effort != thread.effort {
             thread.effort = patch.effort.clone();
@@ -2505,6 +2642,7 @@ impl Engine {
         if patch.access != thread.access {
             thread.access = patch.access.clone();
             configure.0 = Some(patch.access.clone());
+            crate::remote_workspace::update_grant_access(id, &patch.access);
         }
         thread.title = patch.title;
         let newly_settled = patch.settled && !thread.settled;
@@ -2514,7 +2652,16 @@ impl Engine {
         if workspace_here {
             thread.workspace = patch.workspace;
         }
+        if machine_changed {
+            if let Some(old_session) = s.sessions.remove(&id) {
+                agl_bridge::backend(old_session.machine.as_deref()).close(old_session.id);
+            }
+            if normalized_agent_machine.is_none() {
+                crate::remote_workspace::revoke_thread_grants(id);
+            }
+        }
         if newly_settled {
+            crate::remote_workspace::revoke_thread_grants(id);
             for set in &mut s.store.tabs {
                 set.retain_threads(|t| t != id);
             }
@@ -2666,6 +2813,9 @@ impl Engine {
                         update_len > prev.len
                     } else {
                         if let Some(mut meta) = update.meta {
+                            if meta.created_at == 0 {
+                                meta.created_at = existing.effective_created_at();
+                            }
                             meta.items = Vec::new();
                             meta.machine = Some(machine.clone());
                             meta.machine_name = existing.machine_name.take().or(Some(name));
@@ -2687,6 +2837,9 @@ impl Engine {
                         existing.items.extend(update.items);
                     }
                     if let Some(mut meta) = update.meta {
+                        if meta.created_at == 0 {
+                            meta.created_at = existing.effective_created_at();
+                        }
                         meta.items = std::mem::take(&mut existing.items);
                         meta.machine = Some(machine.clone());
                         meta.machine_name = existing.machine_name.take().or(Some(name));
@@ -2722,6 +2875,9 @@ impl Engine {
                 };
                 thread.machine = Some(machine.clone());
                 thread.machine_name = Some(name);
+                if thread.created_at == 0 {
+                    thread.created_at = thread.effective_created_at();
+                }
                 let grew = if is_full {
                     thread.items = update.items;
                     clear_unloaded = true;
@@ -3244,8 +3400,18 @@ impl Engine {
                 delete_pasted_images(&prompt.message.images);
             }
         }
+        crate::remote_workspace::revoke_thread_grants(id);
         let thread_machine = s.thread(id).and_then(|t| t.machine.clone());
         if let Some(thread) = s.thread(id) {
+            if thread.machine.is_none()
+                && let Some(runner) = thread.agent_machine.clone()
+            {
+                agl_bridge::runtime().spawn(async move {
+                    let _ = agl_bridge::backend_for(Some(&runner), crate::sync::SERVICE)
+                        .call("remote_agent.cleanup_session", serde_json::json!({ "thread_id": id }))
+                        .await;
+                });
+            }
             if let Some(machine) = thread.machine.as_deref().filter(|_| propagate) {
                 crate::sync::deleted(machine, id, thread.project.clone().zip(thread.worktree.clone()));
             }
@@ -5162,7 +5328,7 @@ impl Engine {
         use crate::sync::Incoming;
         match incoming {
             // An older CodeAny wrote back a thread that runs here.
-            Incoming::Put(thread) => {
+            Incoming::Put(mut thread) => {
                 let id = thread.id;
                 let mut s = self.sm();
                 // A turn under way here owns the thread until it ends. The
@@ -5179,13 +5345,21 @@ impl Engine {
                     // Another thread that happens to share the id: leave it.
                     Some(existing) if existing.machine.is_some() => return,
                     Some(existing) => {
+                        if thread.created_at == 0 {
+                            thread.created_at = existing.effective_created_at();
+                        }
                         let grew = thread.items.len() > existing.items.len();
                         *existing = thread;
                         if grew && !shown {
                             s.unread.insert(id);
                         }
                     }
-                    None => s.store.threads.push(thread),
+                    None => {
+                        if thread.created_at == 0 {
+                            thread.created_at = thread.effective_created_at();
+                        }
+                        s.store.threads.push(thread);
+                    }
                 }
                 s.store.save();
                 drop(s);

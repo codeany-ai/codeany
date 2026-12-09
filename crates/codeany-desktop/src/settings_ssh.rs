@@ -214,13 +214,14 @@ impl Settings {
         cx.notify();
     }
 
-    fn refresh_ssh_servers(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_ssh_servers(&mut self, cx: &mut Context<Self>) {
         if self.measuring {
             return;
         }
         self.measuring = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let _ = device_call::<()>("devices.ssh_measure", json!({})).await;
             let state = device_call::<desktop_devices::State>("devices.state", json!({})).await;
             this.update(cx, |this, cx| {
                 this.measuring = false;
@@ -310,15 +311,89 @@ impl Settings {
                 list = list.child(div().py_2().child(self.render_ssh_form(cx)));
                 continue;
             }
-            // The name with how the connection is; under it the address, and
-            // why a connection failed.
-            let (color, status, error): (Hsla, Option<&'static str>, Option<String>) =
-                match self.device_state.as_ref().and_then(|s| s.ssh_connections.get(&server.id)).cloned() {
-                    Some(ConnState::Connected) => (theme.success, Some(t("connected")), None),
-                    Some(ConnState::Failed(message)) => (theme.danger, Some(t("connection failed")), Some(message)),
-                    Some(ConnState::Connecting) => (theme.warning, Some(t("Connecting…")), None),
-                    None => (theme.muted_foreground, None, None),
-                };
+            let conn_state = self
+                .device_state
+                .as_ref()
+                .and_then(|s| s.ssh_connections.get(&server.id))
+                .cloned();
+            let ssh_meta = self
+                .device_state
+                .as_ref()
+                .and_then(|s| s.ssh_meta.get(&server.id))
+                .cloned();
+            let connected = matches!(conn_state, Some(ConnState::Connected))
+                || (conn_state.is_none() && ssh_meta.as_ref().is_some_and(|m| m.version.is_some() || m.rtt_ms.is_some()));
+            let (color, status, error): (Hsla, Option<&'static str>, Option<String>) = match conn_state {
+                Some(ConnState::Connected) => (theme.success, None, None),
+                Some(ConnState::Failed(message)) => (theme.danger, Some(t("connection failed")), Some(message)),
+                Some(ConnState::Connecting) => (theme.warning, Some(t("Connecting…")), None),
+                None if connected => (theme.success, None, None),
+                None => (theme.muted_foreground.opacity(0.4), None, None),
+            };
+            let mut detail = vec![server.address()];
+            if let Some(version) = ssh_meta.as_ref().and_then(|m| m.version.as_deref()) {
+                detail.push(format!("v{version}"));
+            }
+            let rtt_badge = ssh_meta.as_ref().and_then(|m| m.rtt_ms).map(|ms| format!("SSH {ms} ms"));
+            let machine_id = server.machine();
+            let target_version = self
+                .latest_server_version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            let update_available = connected
+                && ssh_meta.as_ref().is_some_and(|m| m.self_update)
+                && ssh_meta
+                    .as_ref()
+                    .and_then(|m| m.version.as_deref())
+                    .is_some_and(|v| crate::server_updater::newer(target_version, v));
+            let mut update_error = None;
+            let remote_update: Option<AnyElement> = match self.remote_updates.get(&machine_id).cloned() {
+                Some(RemoteUpdateState::Updating) => Some(
+                    Button::new(("update-ssh-server", ix))
+                        .outline()
+                        .disabled(true)
+                        .app_label(t("Updating…"))
+                        .into_any_element(),
+                ),
+                Some(RemoteUpdateState::Restarting(version)) => Some(
+                    div()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(tf("Restarting to v{version}…", &[("version", version)]))
+                        .into_any_element(),
+                ),
+                Some(RemoteUpdateState::Scheduled(version)) => Some(
+                    div()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(tf("Will update to v{version} when idle", &[("version", version)]))
+                        .into_any_element(),
+                ),
+                Some(RemoteUpdateState::Failed(err)) => {
+                    update_error = Some(err);
+                    let id = machine_id.clone();
+                    Some(
+                        Button::new(("update-ssh-server", ix))
+                            .outline()
+                            .app_icon(IconName::RefreshCw)
+                            .app_label(t("Retry update"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.update_remote_device(id.clone(), cx)))
+                            .into_any_element(),
+                    )
+                }
+                None if update_available => {
+                    let id = machine_id.clone();
+                    Some(
+                        Button::new(("update-ssh-server", ix))
+                            .outline()
+                            .app_icon(IconName::RefreshCw)
+                            .app_label(tf("Update to v{version}", &[("version", target_version.to_string())]))
+                            .on_click(cx.listener(move |this, _, _, cx| this.update_remote_device(id.clone(), cx)))
+                            .into_any_element(),
+                    )
+                }
+                None => None,
+            };
             let (edit, ask, remove) = (server.clone(), server.id.clone(), server.id.clone());
             let (actions, confirmation) = if self.confirm == Some(Confirm::RemoveSsh(server.id.clone())) {
                 let confirmation = self.confirm_row(
@@ -372,6 +447,7 @@ impl Settings {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .child(Self::status_dot(color))
                             .child(
                                 div()
                                     .flex_1()
@@ -386,15 +462,42 @@ impl Settings {
                                             .gap_2()
                                             .child(div().text_size(TEXT).font_weight(FontWeight::MEDIUM).child(server.name.clone()))
                                             .when_some(status, |this, status| {
-                                                this.child(Self::status_dot(color))
-                                                    .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(status))
+                                                this.child(div().text_size(TEXT).text_color(theme.muted_foreground).child(status))
                                             }),
                                     )
-                                    .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(server.address()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_size(TEXT)
+                                            .text_color(theme.muted_foreground)
+                                            .child(detail.join(" · "))
+                                            .when_some(rtt_badge, |this, badge| {
+                                                this.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .rounded_md()
+                                                        .bg(theme.secondary)
+                                                        .text_color(theme.foreground)
+                                                        .child(badge),
+                                                )
+                                            }),
+                                    )
                                     .when_some(error, |this, error| {
                                         this.child(div().text_size(TEXT).text_color(theme.danger).child(error))
+                                    })
+                                    .when_some(update_error, |this, err| {
+                                        this.child(
+                                            div()
+                                                .text_size(TEXT)
+                                                .text_color(theme.danger)
+                                                .child(tf("The update failed: {error}", &[("error", err)])),
+                                        )
                                     }),
                             )
+                            .when_some(remote_update, |this, btn| this.child(btn))
                             .when_some(actions, |this, actions| this.child(actions)),
                     )
                     .when_some(confirmation, |this, confirmation| this.child(confirmation)),

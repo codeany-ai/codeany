@@ -62,12 +62,6 @@ pub(crate) struct LivePane {
     _subscriptions: Vec<Subscription>,
 }
 
-struct ClosedTerminalTab {
-    workspace_key: String,
-    page_id: String,
-    tab: TerminalTab,
-}
-
 #[derive(Clone)]
 pub(crate) struct SplitDividerDrag {
     pub(crate) split_id: String,
@@ -256,14 +250,11 @@ pub struct TerminalWorkspace {
     /// Live metadata for all background mux sessions on the active device
     /// (including panes on pages/tabs not attached in this window yet).
     pub(crate) pane_meta: HashMap<String, MuxMeta>,
-    closed_tabs: Vec<ClosedTerminalTab>,
     pub(crate) renaming_node: Option<(String, Entity<InputState>)>,
     _node_rename_sub: Option<Subscription>,
     pub(crate) renaming_tab: Option<(String, String, Entity<InputState>)>,
     _tab_rename_sub: Option<Subscription>,
     pub(crate) sidebar_scroll: ScrollHandle,
-    pub(crate) tabs_scroll: ScrollHandle,
-    pub(crate) last_header_tab: Option<(String, usize, usize)>,
     pub(crate) split_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) page_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) tab_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -282,8 +273,23 @@ pub struct TerminalWorkspace {
 }
 
 #[derive(Clone, Debug)]
+pub struct TerminalTabSummary {
+    pub page_id: String,
+    pub tab_id: String,
+    pub title: SharedString,
+    pub rename_seed: String,
+    pub pane_ids: Vec<String>,
+    pub focused_pane: String,
+    pub has_waiting: bool,
+    pub has_working: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum TerminalWorkspaceEvent {
-    Activated,
+    /// Open or focus this terminal tab in the workspace's unified top tab bar.
+    OpenTab(String),
+    /// These terminal tabs were permanently deleted from the sidebar.
+    TabsRemoved(Vec<String>),
     OpenUrl { machine: Option<String>, url: String },
 }
 
@@ -463,14 +469,11 @@ impl TerminalWorkspace {
             default_cwd,
             panes: HashMap::new(),
             pane_meta: HashMap::new(),
-            closed_tabs: Vec::new(),
             renaming_node: None,
             _node_rename_sub: None,
             renaming_tab: None,
             _tab_rename_sub: None,
             sidebar_scroll: ScrollHandle::new(),
-            tabs_scroll: ScrollHandle::new(),
-            last_header_tab: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -517,22 +520,6 @@ impl TerminalWorkspace {
             self.finish_tab_rename(false, cx);
             cx.notify();
         }
-    }
-
-    /// Called when the user enters Terminal mode: guarantees there is at least
-    /// one page ready, spawns visible panes, and focuses the active terminal.
-    pub fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let home_cwd = self.resolved_home_cwd();
-        let had_pages = self
-            .current_workspace()
-            .is_some_and(|ws| ws.page_count() > 0);
-        self.current_workspace_mut().ensure_initial_page(home_cwd);
-        if !had_pages {
-            self.save_now();
-        }
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        cx.notify();
     }
 
     /// Whether any live (non-exited) terminal is running in the current workspace.
@@ -587,12 +574,91 @@ impl TerminalWorkspace {
         None
     }
 
-    /// Detected agent on this page's currently focused pane (returns `None`
-    /// when focused on a plain shell pane so the page shows the terminal icon).
-    pub(crate) fn page_primary_agent(&self, page_id: &str) -> Option<String> {
-        let page = self.current_workspace()?.find_page(page_id)?;
-        let tab = page.active_tab()?;
+    pub(crate) fn tab_status_kind(&self, tab: &TerminalTab) -> Option<&'static str> {
+        let ids = tab.all_pane_ids();
+        if ids.iter().any(|id| self.pane_status_kind(id) == Some("waiting")) {
+            return Some("waiting");
+        }
+        if ids.iter().any(|id| self.pane_status_kind(id) == Some("working")) {
+            return Some("working");
+        }
+        if ids.iter().any(|id| self.pane_status_kind(id) == Some("error")) {
+            return Some("error");
+        }
+        if ids.iter().any(|id| self.pane_status_kind(id) == Some("done")) {
+            return Some("done");
+        }
+        None
+    }
+
+    pub(crate) fn tab_primary_agent(&self, tab: &TerminalTab) -> Option<String> {
         self.pane_agent(&tab.focused_pane)
+    }
+
+    pub fn has_tab(&self, tab_id: &str) -> bool {
+        self.current_workspace()
+            .is_some_and(|ws| ws.contains_tab(tab_id))
+    }
+
+    pub fn tab_summary(&self, tab_id: &str) -> Option<TerminalTabSummary> {
+        let (page, _, tab) = self.current_workspace()?.find_tab(tab_id)?;
+        let title = self.tab_display_title(tab);
+        let rename_seed = tab
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| title.to_string());
+        let pane_ids = tab.all_pane_ids();
+        let has_waiting = pane_ids
+            .iter()
+            .any(|pid| self.pane_status_kind(pid) == Some("waiting"));
+        let has_working = pane_ids
+            .iter()
+            .any(|pid| self.pane_status_kind(pid) == Some("working"));
+        Some(TerminalTabSummary {
+            page_id: page.id.clone(),
+            tab_id: tab.id.clone(),
+            title,
+            rename_seed,
+            pane_ids,
+            focused_pane: tab.focused_pane.clone(),
+            has_waiting,
+            has_working,
+        })
+    }
+
+    /// All terminal tabs in the current workspace for Search Palette (`⌘K`).
+    /// Returns `(tab_id, tab_title, group_name, cwd)`.
+    pub fn all_tabs_for_search(&self) -> Vec<(String, String, Option<String>, Option<PathBuf>)> {
+        let Some(ws) = self.current_workspace() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for page in &ws.pages {
+            let group = self.page_group_title(page).to_string();
+            for tab in &page.tabs {
+                let title = self.tab_display_title(tab).to_string();
+                let cwd = self
+                    .live_pane_cwd(&tab.focused_pane)
+                    .or_else(|| page.cwd.clone());
+                out.push((tab.id.clone(), title, Some(group.clone()), cwd));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn page_group_title(&self, page: &TerminalPage) -> SharedString {
+        if page.has_custom_name() {
+            return SharedString::from(page.name.clone());
+        }
+        if let Some(dir) = page.cwd.as_deref() {
+            let label = crate::threads::project_label(dir);
+            if !label.is_empty() {
+                return SharedString::from(label);
+            }
+        }
+        SharedString::from(page.name.clone())
     }
 
     pub(crate) fn pane_agent(&self, pane_id: &str) -> Option<String> {
@@ -609,19 +675,6 @@ impl TerminalWorkspace {
                 .and_then(detect_agent_from_text)
                 .map(str::to_string)
         })
-    }
-
-    /// All pages in the current workspace for Search Palette (`⌘K`).
-    pub fn all_pages(&self) -> Vec<(String, String, Option<PathBuf>)> {
-        self.current_workspace()
-            .map(WorkspaceTerminals::all_pages)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, name, cwd)| {
-                let display = self.page_display_title(&id, &name).to_string();
-                (id, display, cwd)
-            })
-            .collect()
     }
 
     /// `(machine, cwd)` for the active terminal pane/page, used by the right-side Surfaces panel.
@@ -899,13 +952,14 @@ impl TerminalWorkspace {
 
     fn find_pane_cwd(&self, pane_id: &str) -> Option<PathBuf> {
         let ws = self.current_workspace()?;
-        let page = ws.active_page()?;
-        for tab in &page.tabs {
-            if let Some(cwd) = tab.pane_cwd(pane_id) {
-                return Some(cwd);
+        for page in &ws.pages {
+            for tab in &page.tabs {
+                if let Some(cwd) = tab.pane_cwd(pane_id) {
+                    return Some(cwd);
+                }
             }
         }
-        page.cwd.clone()
+        ws.active_page().and_then(|p| p.cwd.clone())
     }
 
     pub(crate) fn ensure_active_tab_panes_spawned(&mut self, cx: &mut Context<Self>) {
@@ -999,61 +1053,6 @@ impl TerminalWorkspace {
         self.pane_title(&tab.focused_pane, &fallback)
     }
 
-    /// Two-tone sidebar label for a page: `(primary_label, muted_path_suffix)`.
-    /// - Explicitly renamed pages show `(page.name, None)`.
-    /// - Coding agent pages show `(live_title_or_agent, None)`.
-    /// - Plain shell pages show `("zsh", Some("~/code/app"))` (matching Rex style).
-    pub(crate) fn page_sidebar_label(
-        &self,
-        page_id: &str,
-    ) -> (SharedString, Option<SharedString>) {
-        let Some(page) = self.current_workspace().and_then(|ws| ws.find_page(page_id)) else {
-            return (SharedString::from(super::model::default_shell_name()), None);
-        };
-        if page.has_custom_name() {
-            return (SharedString::from(page.name.clone()), None);
-        }
-        let focused_pane = page.active_tab().map(|t| t.focused_pane.as_str());
-        if let Some(agent) = self.page_primary_agent(page_id) {
-            let title = focused_pane
-                .and_then(|pid| self.live_pane_title(pid))
-                .unwrap_or_else(|| SharedString::from(agent));
-            return (title, None);
-        }
-        let raw_title = focused_pane.and_then(|pid| self.raw_pane_title(pid));
-        let live_cwd = focused_pane.and_then(|pid| self.live_pane_cwd(pid));
-        let home_fallback = self.resolved_home_cwd();
-        let path_suffix = live_cwd
-            .as_deref()
-            .map(super::model::abbreviate_home_path)
-            .or_else(|| {
-                super::model::extract_terminal_path(
-                    raw_title,
-                    page.cwd.as_deref().or(home_fallback.as_deref()),
-                )
-            })
-            .map(SharedString::from);
-        (
-            SharedString::from(super::model::default_shell_name()),
-            path_suffix,
-        )
-    }
-
-    /// Single-string display title for search palette / rename pre-fill.
-    pub(crate) fn page_display_title(&self, page_id: &str, fallback: &str) -> SharedString {
-        let Some(page) = self.current_workspace().and_then(|ws| ws.find_page(page_id)) else {
-            return SharedString::from(fallback.to_string());
-        };
-        if page.has_custom_name() {
-            return SharedString::from(page.name.clone());
-        }
-        let (primary, suffix) = self.page_sidebar_label(page_id);
-        match suffix {
-            Some(path) => SharedString::from(format!("{primary} {path}")),
-            None => primary,
-        }
-    }
-
     // ---- Focus helpers ------------------------------------------------------
 
     pub fn focus_active_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1105,20 +1104,49 @@ impl TerminalWorkspace {
         }
     }
 
-    // ---- Flat Page actions --------------------------------------------------
+    // ---- Two-level Page (Group) & Terminal Tab actions ----------------------
 
-    pub fn select_page(&mut self, page_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let exists = self
-            .current_workspace()
-            .is_some_and(|ws| ws.find_page(page_id).is_some());
-        if !exists {
+    pub fn toggle_page_collapsed(&mut self, page_id: &str, cx: &mut Context<Self>) {
+        if self.current_workspace_mut().toggle_page_collapsed(page_id) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Activate `tab_id` (used when switching to a Terminal tab in the unified top bar).
+    pub fn activate_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.current_workspace_mut().activate_tab(tab_id) {
+            return false;
+        }
+        self.ensure_active_tab_panes_spawned(cx);
+        self.focus_active_pane(window, cx);
+        self.schedule_save(cx);
+        cx.notify();
+        true
+    }
+
+    /// Click a Level-2 terminal row in the sidebar: activate it and open/focus
+    /// it in the workspace's unified top tab bar.
+    pub fn select_tab_by_id(
+        &mut self,
+        page_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = page_id;
+        if !self.current_workspace_mut().activate_tab(tab_id) {
             return;
         }
-        self.current_workspace_mut().active_page = Some(page_id.to_string());
         self.ensure_active_tab_panes_spawned(cx);
         self.focus_active_pane(window, cx);
         self.save_now();
-        cx.emit(TerminalWorkspaceEvent::Activated);
+        cx.emit(TerminalWorkspaceEvent::OpenTab(tab_id.to_string()));
         cx.notify();
     }
 
@@ -1131,6 +1159,11 @@ impl TerminalWorkspace {
     ) {
         let cwd = cwd.or_else(|| self.resolved_home_cwd());
         let page_id = self.current_workspace_mut().create_page(None, None, cwd);
+        let tab_id = self
+            .current_workspace()
+            .and_then(|ws| ws.find_page(&page_id))
+            .and_then(TerminalPage::active_tab)
+            .map(|t| t.id.clone());
         self.ensure_active_tab_panes_spawned(cx);
         self.focus_active_pane(window, cx);
         self.sidebar_scroll.scroll_to_bottom();
@@ -1139,22 +1172,101 @@ impl TerminalWorkspace {
             cx.notify();
         });
         self.save_now();
-        cx.emit(TerminalWorkspaceEvent::Activated);
+        if let Some(tab_id) = tab_id {
+            cx.emit(TerminalWorkspaceEvent::OpenTab(tab_id));
+        }
         cx.notify();
-        let _ = page_id;
+    }
+
+    /// Create a new terminal tab inside `page_id`, expanding the group and opening
+    /// the new terminal in the workspace's unified top tab bar.
+    pub fn new_tab_in_page(
+        &mut self,
+        page_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let home_cwd = self.resolved_home_cwd();
+        let active_cwd = self
+            .current_workspace()
+            .and_then(|ws| ws.find_page(page_id))
+            .and_then(|page| {
+                page.cwd.clone().or_else(|| {
+                    page.active_tab()
+                        .and_then(|tab| self.live_pane_cwd(&tab.focused_pane))
+                })
+            })
+            .or(home_cwd);
+        let new_tab_id = {
+            let ws = self.current_workspace_mut();
+            let page = ws.find_page_mut(page_id)?;
+            page.collapsed = false;
+            let ix = page.add_tab_with_cwd(active_cwd);
+            let tid = page.tabs[ix].id.clone();
+            ws.active_page = Some(page_id.to_string());
+            tid
+        };
+        self.ensure_active_tab_panes_spawned(cx);
+        self.focus_active_pane(window, cx);
+        self.save_now();
+        cx.emit(TerminalWorkspaceEvent::OpenTab(new_tab_id.clone()));
+        cx.notify();
+        Some(new_tab_id)
+    }
+
+    /// Create a new terminal tab inside the active page (or a fresh page if none exists),
+    /// opening it in the unified top tab bar.
+    pub fn create_new_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let home_cwd = self.resolved_home_cwd();
+        let existing_page_id = self
+            .current_workspace()
+            .and_then(|ws| ws.active_page.clone().or_else(|| ws.pages.first().map(|p| p.id.clone())));
+        if let Some(page_id) = existing_page_id {
+            return self.new_tab_in_page(&page_id, window, cx);
+        }
+        let page_id = self.current_workspace_mut().create_page(None, None, home_cwd);
+        let tab_id = self
+            .current_workspace()
+            .and_then(|ws| ws.find_page(&page_id))
+            .and_then(TerminalPage::active_tab)
+            .map(|t| t.id.clone());
+        self.ensure_active_tab_panes_spawned(cx);
+        self.focus_active_pane(window, cx);
+        self.save_now();
+        if let Some(ref tid) = tab_id {
+            cx.emit(TerminalWorkspaceEvent::OpenTab(tid.clone()));
+        }
+        cx.notify();
+        tab_id
     }
 
     pub fn duplicate_page(&mut self, page_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current_workspace_mut().duplicate_page(page_id).is_some() {
+        if let Some(copy_page_id) = self.current_workspace_mut().duplicate_page(page_id) {
+            let tab_id = self
+                .current_workspace()
+                .and_then(|ws| ws.find_page(&copy_page_id))
+                .and_then(TerminalPage::active_tab)
+                .map(|t| t.id.clone());
             self.ensure_active_tab_panes_spawned(cx);
             self.focus_active_pane(window, cx);
             self.save_now();
-            cx.emit(TerminalWorkspaceEvent::Activated);
+            if let Some(tab_id) = tab_id {
+                cx.emit(TerminalWorkspaceEvent::OpenTab(tab_id));
+            }
             cx.notify();
         }
     }
 
     pub fn delete_page(&mut self, page_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let removed_tab_ids: Vec<String> = self
+            .current_workspace()
+            .and_then(|ws| ws.find_page(page_id))
+            .map(|p| p.tabs.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
         let removed_panes = self.current_workspace_mut().delete_page(page_id);
         self.drop_panes(&removed_panes);
         if self
@@ -1164,10 +1276,99 @@ impl TerminalWorkspace {
         {
             self.finish_node_rename(false, cx);
         }
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
+        if self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(pid, _, _)| pid == page_id)
+        {
+            self.finish_tab_rename(false, cx);
+        }
         self.save_now();
+        if !removed_tab_ids.is_empty() {
+            cx.emit(TerminalWorkspaceEvent::TabsRemoved(removed_tab_ids));
+        }
+        let _ = window;
         cx.notify();
+    }
+
+    pub fn duplicate_tab_by_id(
+        &mut self,
+        page_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(copy_id) = self
+            .current_workspace_mut()
+            .duplicate_tab_by_id(page_id, tab_id)
+        {
+            self.ensure_active_tab_panes_spawned(cx);
+            self.focus_active_pane(window, cx);
+            self.save_now();
+            cx.emit(TerminalWorkspaceEvent::OpenTab(copy_id));
+            cx.notify();
+        }
+    }
+
+    /// Permanently delete a terminal tab from the sidebar and kill its PTY mux sessions.
+    pub fn delete_tab_by_id(
+        &mut self,
+        page_id: &str,
+        tab_id: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(removed_panes) = self.current_workspace_mut().delete_tab(page_id, tab_id) else {
+            return;
+        };
+        self.drop_panes(&removed_panes);
+        if self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(_, tid, _)| tid == tab_id)
+        {
+            self.finish_tab_rename(false, cx);
+        }
+        self.save_now();
+        cx.emit(TerminalWorkspaceEvent::TabsRemoved(vec![tab_id.to_string()]));
+        cx.notify();
+    }
+
+    /// Rename a terminal tab by ID (used by the unified top tab bar inline rename).
+    pub fn rename_tab_by_id(&mut self, tab_id: &str, new_title: &str, cx: &mut Context<Self>) {
+        let trimmed = new_title.trim();
+        if let Some(tab) = self.current_workspace_mut().find_tab_by_id_mut(tab_id) {
+            tab.title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            self.save_now();
+            cx.notify();
+        }
+    }
+
+    /// Close the focused pane if the active tab has multiple panes (split or floating).
+    /// Returns `true` if a pane was closed, or `false` if only 1 pane remains
+    /// (caller should close the top tab while keeping the PTY alive in the background).
+    pub fn close_focused_pane_only(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let split_info = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .and_then(TerminalPage::active_tab)
+            .map(|tab| {
+                (
+                    tab.root.leaf_count() + tab.floating_panes.len(),
+                    tab.focused_pane.clone(),
+                )
+            });
+        match split_info {
+            Some((count, pane_id)) if count > 1 => {
+                self.close_pane(&pane_id, window, cx);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn pick_page_cwd(&mut self, page_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1287,218 +1488,6 @@ impl TerminalWorkspace {
         cx.notify();
     }
 
-    // ---- Multi-tab operations inside each Terminal Page ---------------------
-
-    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let home_cwd = self.resolved_home_cwd();
-        self.current_workspace_mut().ensure_initial_page(home_cwd.clone());
-        let active_cwd = self
-            .current_workspace()
-            .and_then(WorkspaceTerminals::active_page)
-            .and_then(|page| {
-                page.active_tab()
-                    .and_then(|tab| self.live_pane_cwd(&tab.focused_pane))
-                    .or_else(|| page.cwd.clone())
-            })
-            .or(home_cwd);
-        if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            page.add_tab_with_cwd(active_cwd);
-        }
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        self.save_now();
-        cx.notify();
-    }
-
-    pub fn duplicate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            if let Some(source) = page.tabs.get(index) {
-                let copy = source.clone_fresh();
-                let insert_at = (index + 1).min(page.tabs.len());
-                page.tabs.insert(insert_at, copy);
-                page.active_tab = insert_at;
-            }
-        }
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        self.save_now();
-        cx.notify();
-    }
-
-    pub fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            if index < page.tabs.len() {
-                page.active_tab = index;
-                self.ensure_active_tab_panes_spawned(cx);
-                self.focus_active_pane(window, cx);
-                self.schedule_save(cx);
-                cx.notify();
-            }
-        }
-    }
-
-    pub fn select_last_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let last = self
-            .current_workspace()
-            .and_then(WorkspaceTerminals::active_page)
-            .and_then(|page| page.tabs.len().checked_sub(1));
-        if let Some(ix) = last {
-            self.select_tab(ix, window, cx);
-        }
-    }
-
-    pub fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self
-            .current_workspace()
-            .and_then(WorkspaceTerminals::active_page)
-            .filter(|page| page.tabs.len() > 1)
-            .map(|page| {
-                let len = page.tabs.len() as isize;
-                (page.active_tab as isize + delta).rem_euclid(len) as usize
-            });
-        if let Some(ix) = next {
-            self.select_tab(ix, window, cx);
-        }
-    }
-
-    /// `⌘W`: close the focused pane if the active tab is split or has floating panes,
-    /// otherwise close the active tab.
-    pub fn close_focused_pane_or_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let split_info = self
-            .current_workspace()
-            .and_then(WorkspaceTerminals::active_page)
-            .and_then(TerminalPage::active_tab)
-            .map(|tab| (tab.root.leaf_count() + tab.floating_panes.len(), tab.focused_pane.clone()));
-        match split_info {
-            Some((count, pane_id)) if count > 1 => {
-                self.close_pane(&pane_id, window, cx);
-            }
-            Some(_) => {
-                self.close_tab(None, window, cx);
-            }
-            None => {}
-        }
-    }
-
-    pub fn close_tab(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace_key = self.workspace_key();
-        let removed = {
-            let Some(page) = self.current_workspace_mut().active_page_mut() else {
-                return;
-            };
-            let ix = index.unwrap_or(page.active_tab);
-            if ix >= page.tabs.len() {
-                return;
-            }
-            let page_id = page.id.clone();
-            let tab = page.tabs.remove(ix);
-            if page.tabs.is_empty() {
-                page.tabs.push(TerminalTab::new(page.cwd.clone()));
-                page.active_tab = 0;
-            } else if page.active_tab >= page.tabs.len() {
-                page.active_tab = page.tabs.len() - 1;
-            } else if ix < page.active_tab {
-                page.active_tab -= 1;
-            }
-            (page_id, tab)
-        };
-        let pane_ids = removed.1.all_pane_ids();
-        self.drop_panes(&pane_ids);
-        self.closed_tabs.push(ClosedTerminalTab {
-            workspace_key,
-            page_id: removed.0,
-            tab: removed.1.clone_fresh(),
-        });
-        if self.closed_tabs.len() > 20 {
-            self.closed_tabs.remove(0);
-        }
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        self.save_now();
-        cx.notify();
-    }
-
-    pub fn close_other_tabs(&mut self, keep_index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace_key = self.workspace_key();
-        let mut removed_panes = Vec::new();
-        let mut closed = Vec::new();
-        if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            if keep_index >= page.tabs.len() {
-                return;
-            }
-            let page_id = page.id.clone();
-            let kept = page.tabs.remove(keep_index);
-            for tab in page.tabs.drain(..) {
-                removed_panes.extend(tab.all_pane_ids());
-                closed.push(ClosedTerminalTab {
-                    workspace_key: workspace_key.clone(),
-                    page_id: page_id.clone(),
-                    tab: tab.clone_fresh(),
-                });
-            }
-            page.tabs.push(kept);
-            page.active_tab = 0;
-        }
-        self.drop_panes(&removed_panes);
-        self.closed_tabs.extend(closed);
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        self.save_now();
-        cx.notify();
-    }
-
-    pub fn close_tabs_to_right(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace_key = self.workspace_key();
-        let mut removed_panes = Vec::new();
-        let mut closed = Vec::new();
-        if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            if index + 1 >= page.tabs.len() {
-                return;
-            }
-            let page_id = page.id.clone();
-            for tab in page.tabs.drain((index + 1)..) {
-                removed_panes.extend(tab.all_pane_ids());
-                closed.push(ClosedTerminalTab {
-                    workspace_key: workspace_key.clone(),
-                    page_id: page_id.clone(),
-                    tab: tab.clone_fresh(),
-                });
-            }
-            page.active_tab = page.active_tab.min(page.tabs.len().saturating_sub(1));
-        }
-        self.drop_panes(&removed_panes);
-        self.closed_tabs.extend(closed);
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        self.save_now();
-        cx.notify();
-    }
-
-    pub fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_key = self.workspace_key();
-        let Some(pos) = self
-            .closed_tabs
-            .iter()
-            .rposition(|entry| entry.workspace_key == ws_key)
-        else {
-            return;
-        };
-        let entry = self.closed_tabs.remove(pos);
-        let ws = self.current_workspace_mut();
-        if let Some(page) = ws.find_page_mut(&entry.page_id) {
-            page.tabs.push(entry.tab);
-            page.active_tab = page.tabs.len() - 1;
-            ws.active_page = Some(entry.page_id);
-        } else if let Some(page) = ws.active_page_mut() {
-            page.tabs.push(entry.tab);
-            page.active_tab = page.tabs.len() - 1;
-        }
-        self.ensure_active_tab_panes_spawned(cx);
-        self.focus_active_pane(window, cx);
-        self.save_now();
-        cx.notify();
-    }
-
     // ---- Split pane operations ----------------------------------------------
 
     pub fn split_focused_pane(
@@ -1596,7 +1585,17 @@ impl TerminalWorkspace {
                 cx.notify();
             }
             Some(false) => {
-                self.close_tab(None, window, cx);
+                // Closing the sole pane of a tab permanently deletes that terminal tab.
+                let target = self
+                    .current_workspace()
+                    .and_then(WorkspaceTerminals::active_page)
+                    .and_then(|page| {
+                        page.active_tab()
+                            .map(|tab| (page.id.clone(), tab.id.clone()))
+                    });
+                if let Some((page_id, tab_id)) = target {
+                    self.delete_tab_by_id(&page_id, &tab_id, window, cx);
+                }
             }
             None => {}
         }
@@ -1777,7 +1776,7 @@ impl TerminalWorkspace {
         }
     }
 
-    pub(crate) fn reorder_tab_at(
+    pub(crate) fn reorder_tab_vertical_at(
         &mut self,
         page_id: &str,
         tab_id: &str,
@@ -1802,10 +1801,10 @@ impl TerminalWorkspace {
             let Some(bounds) = bounds_map.get(id) else {
                 continue;
             };
-            let mid = bounds.center().x;
-            if ix > current_ix && pointer.x > mid + px(3.) {
+            let mid = bounds.center().y;
+            if ix > current_ix && pointer.y > mid + px(2.) {
                 target_ix = ix;
-            } else if ix < current_ix && pointer.x < mid - px(3.) {
+            } else if ix < current_ix && pointer.y < mid - px(2.) {
                 target_ix = ix;
                 break;
             }
@@ -1840,7 +1839,7 @@ impl TerminalWorkspace {
             self.ensure_active_tab_panes_spawned(cx);
             self.focus_active_pane(window, cx);
             self.save_now();
-            cx.emit(TerminalWorkspaceEvent::Activated);
+            cx.emit(TerminalWorkspaceEvent::OpenTab(tab_id.to_string()));
             cx.notify();
         }
     }
@@ -1924,6 +1923,7 @@ impl TerminalWorkspace {
     ) {
         self.dragging_pane = None;
         self.pane_drop_target = None;
+        let src_tab_id = drag.tab_id.clone();
         if self.current_workspace_mut().move_pane_to_tab(
             &drag.page_id,
             &drag.tab_id,
@@ -1931,12 +1931,45 @@ impl TerminalWorkspace {
             target_page_id,
             target_tab_id,
         ) {
+            let src_still_exists = self.has_tab(&src_tab_id);
+            let opened_tab_id = self
+                .current_workspace()
+                .and_then(WorkspaceTerminals::active_tab_id);
             self.ensure_active_tab_panes_spawned(cx);
             self.focus_pane_by_id(&drag.pane_id, window, cx);
             self.save_now();
-            cx.emit(TerminalWorkspaceEvent::Activated);
+            if !src_still_exists {
+                cx.emit(TerminalWorkspaceEvent::TabsRemoved(vec![src_tab_id]));
+            }
+            if let Some(tid) = opened_tab_id {
+                cx.emit(TerminalWorkspaceEvent::OpenTab(tid));
+            }
             cx.notify();
         }
+    }
+
+    pub fn move_pane_to_tab_by_id(
+        &mut self,
+        drag: &DraggedPane,
+        target_tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((page, _, _)) = self.current_workspace().and_then(|ws| ws.find_tab(target_tab_id)) else {
+            return;
+        };
+        let target_page_id = page.id.clone();
+        self.move_pane_to_tab(drag, &target_page_id, Some(target_tab_id), window, cx);
+    }
+
+    pub fn move_pane_to_new_tab(
+        &mut self,
+        drag: &DraggedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_page_id = drag.page_id.clone();
+        self.move_pane_to_tab(drag, &target_page_id, None, window, cx);
     }
 
     pub(crate) fn float_pane(

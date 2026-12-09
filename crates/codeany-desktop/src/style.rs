@@ -2,7 +2,8 @@
 //! system, or one of the built-in themes in [`crate::themes`].
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    cell::RefCell,
+    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash as _, Hasher as _},
     sync::RwLock,
 };
@@ -12,7 +13,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable, Sizable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     menu::PopupMenuItem,
-    text::{MarkdownNode, TextView, TextViewStyle},
+    text::{MarkdownNode, RenderedText, TextView, TextViewState, TextViewStyle},
 };
 use anyhow::Result;
 use gpui_kit::*;
@@ -363,6 +364,116 @@ fn code_block_key(owner_hash: u64, span_start: usize) -> u64 {
     hasher.finish()
 }
 
+struct CachedCodeBlock {
+    owner_hash: u64,
+    source: SharedString,
+    state: Entity<TextViewState>,
+    last_rendered: RenderedText,
+    _observe: Subscription,
+}
+
+/// Persistent `TextViewState` cache for fenced code blocks rendered inside
+/// markdown messages. Keeping code block states off `window.use_keyed_state`
+/// prevents eviction when a row leaves overdraw and avoids measuring >4 KB code
+/// blocks at 0 px on their first layout pass.
+#[derive(Default)]
+struct CodeBlockMarkdownCache {
+    entries: HashMap<u64, CachedCodeBlock>,
+    order: VecDeque<u64>,
+}
+
+impl Global for CodeBlockMarkdownCache {}
+
+const MAX_CACHED_CODE_BLOCKS: usize = 256;
+
+impl CodeBlockMarkdownCache {
+    fn get_or_insert(
+        block_key: u64,
+        owner_hash: u64,
+        markdown_source: SharedString,
+        cx: &mut App,
+    ) -> Entity<TextViewState> {
+        let existing = cx.try_global::<Self>().and_then(|cache| {
+            cache
+                .entries
+                .get(&block_key)
+                .map(|entry| (entry.state.clone(), entry.source == markdown_source))
+        });
+
+        if let Some((state, same_source)) = existing {
+            if !same_source {
+                state.update(cx, |s, cx| s.set_text(markdown_source.as_ref(), cx));
+                let rendered = state.read(cx).rendered_text();
+                if cx.has_global::<Self>()
+                    && let Some(entry) = cx.global_mut::<Self>().entries.get_mut(&block_key)
+                {
+                    entry.owner_hash = owner_hash;
+                    entry.source = markdown_source;
+                    entry.last_rendered = rendered;
+                }
+            }
+            return state;
+        }
+
+        let state = cx.new(|cx| TextViewState::markdown(markdown_source.as_ref(), cx));
+        let last_rendered = state.read(cx).rendered_text();
+        let observe = cx.observe(&state, move |state, cx| {
+            let rendered = state.read(cx).rendered_text();
+            let changed = cx
+                .has_global::<CodeBlockMarkdownCache>()
+                .then(|| cx.global_mut::<CodeBlockMarkdownCache>().entries.get_mut(&block_key))
+                .flatten()
+                .is_some_and(|entry| {
+                    if rendered == entry.last_rendered {
+                        false
+                    } else {
+                        entry.last_rendered = rendered;
+                        true
+                    }
+                });
+            if changed {
+                cx.refresh_windows();
+            }
+        });
+
+        let cache = cx.default_global::<Self>();
+        cache.entries.insert(
+            block_key,
+            CachedCodeBlock {
+                owner_hash,
+                source: markdown_source,
+                state: state.clone(),
+                last_rendered,
+                _observe: observe,
+            },
+        );
+        cache.order.push_back(block_key);
+        while cache.entries.len() > MAX_CACHED_CODE_BLOCKS {
+            if let Some(oldest) = cache.order.pop_front() {
+                if oldest != block_key {
+                    cache.entries.remove(&oldest);
+                }
+            } else {
+                break;
+            }
+        }
+        state
+    }
+}
+
+/// Whether every cached fenced code block belonging to `owner_hash` has
+/// committed the parse for its current source text.
+pub(crate) fn code_blocks_ready(owner_hash: u64, cx: &App) -> bool {
+    let Some(cache) = cx.try_global::<CodeBlockMarkdownCache>() else {
+        return true;
+    };
+    cache
+        .entries
+        .values()
+        .filter(|entry| entry.owner_hash == owner_hash)
+        .all(|entry| entry.state.read(cx).rendered_text().source() == entry.source.as_ref())
+}
+
 fn render_code_block_card(
     owner_hash: u64,
     node: &MarkdownNode,
@@ -420,7 +531,13 @@ fn render_code_block_card(
         .px(px(14.))
         .pt(px(10.))
         .pb(px(12.));
-    let body = TextView::markdown(("code-block-body", block_key), node.as_markdown().to_string())
+    let block_state = CodeBlockMarkdownCache::get_or_insert(
+        block_key,
+        owner_hash,
+        SharedString::from(node.as_markdown().to_string()),
+        cx,
+    );
+    let body = TextView::new(&block_state)
         .style(TextViewStyle::default().code_block(body_style))
         .code_block_actions(|_, _, _| div());
 
@@ -702,51 +819,118 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
     normalized.into()
 }
 
+/// Cached wrapper around [`normalize_markdown_bold`] so repeated renders
+/// during scrolling do not re-parse unchanged messages with `markdown::to_mdast`.
+pub(crate) fn normalize_markdown_bold_cached(text: SharedString) -> SharedString {
+    if !text.contains("**") {
+        return text;
+    }
+
+    const MAX_ENTRIES: usize = 512;
+    struct BoldCache {
+        entries: HashMap<u64, (SharedString, SharedString)>,
+        order: VecDeque<u64>,
+    }
+
+    thread_local! {
+        static CACHE: RefCell<BoldCache> = RefCell::new(BoldCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        });
+    }
+
+    let mut hasher = DefaultHasher::new();
+    text.len().hash(&mut hasher);
+    text.as_str().hash(&mut hasher);
+    let key = hasher.finish();
+
+    let hit = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .entries
+            .get(&key)
+            .filter(|(raw, _)| raw.as_str() == text.as_str())
+            .map(|(_, normalized)| normalized.clone())
+    });
+    if let Some(normalized) = hit {
+        return normalized;
+    }
+
+    let normalized = match normalize_markdown_bold(text.as_ref()) {
+        std::borrow::Cow::Borrowed(_) => text.clone(),
+        std::borrow::Cow::Owned(out) => SharedString::from(out),
+    };
+
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.entries.insert(key, (text, normalized.clone())).is_none() {
+            cache.order.push_back(key);
+            while cache.entries.len() > MAX_ENTRIES {
+                if let Some(oldest) = cache.order.pop_front() {
+                    if oldest != key {
+                        cache.entries.remove(&oldest);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+
+    normalized
+}
+
+fn configure_markdown_view(view: TextView, owner_hash: u64, cx: &App) -> TextView {
+    let font_size = cx.theme().font_size;
+    let text_style = StyleRefinement::default().text_size(size::TEXT);
+    view.style(
+        TextViewStyle::default()
+            .heading_font_size(move |_, _| font_size)
+            .code_block(text_style.clone())
+            .table_cell(text_style.clone()),
+    )
+    .inline_code_style(text_style)
+    .markdown_block_parser(|node, _| {
+        let markdown::mdast::Node::Code(code) = node else {
+            return None;
+        };
+        let lang = code
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("text");
+        let fenced = fenced_markdown(code.lang.as_deref(), &code.value);
+        Some(
+            MarkdownNode::new(
+                CODE_BLOCK_NODE,
+                MarkdownCodeBlock {
+                    lang: SharedString::from(lang.to_string()),
+                    code: SharedString::from(code.value.clone()),
+                },
+            )
+            .text(code.value.clone())
+            .markdown(fenced),
+        )
+    })
+    .markdown_block_renderer(CODE_BLOCK_NODE, move |node, window, cx| {
+        render_code_block_card(owner_hash, node, window, cx)
+    })
+    .on_link_click(|url, _, _, cx| open_link(url, cx))
+}
+
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> TextView {
     let id: ElementId = id.into();
     let owner_hash = element_id_hash(&id);
-    let text: SharedString = text.into();
-    let text: SharedString = match normalize_markdown_bold(text.as_ref()) {
-        std::borrow::Cow::Borrowed(_) => text,
-        std::borrow::Cow::Owned(normalized) => SharedString::from(normalized),
-    };
-    let font_size = cx.theme().font_size;
-    let text_style = StyleRefinement::default().text_size(size::TEXT);
-    TextView::markdown(id, text)
-        .style(
-            TextViewStyle::default()
-                .heading_font_size(move |_, _| font_size)
-                .code_block(text_style.clone())
-                .table_cell(text_style.clone()),
-        )
-        .inline_code_style(text_style)
-        .markdown_block_parser(|node, _| {
-            let markdown::mdast::Node::Code(code) = node else {
-                return None;
-            };
-            let lang = code
-                .lang
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("text");
-            let fenced = fenced_markdown(code.lang.as_deref(), &code.value);
-            Some(
-                MarkdownNode::new(
-                    CODE_BLOCK_NODE,
-                    MarkdownCodeBlock {
-                        lang: SharedString::from(lang.to_string()),
-                        code: SharedString::from(code.value.clone()),
-                    },
-                )
-                .text(code.value.clone())
-                .markdown(fenced),
-            )
-        })
-        .markdown_block_renderer(CODE_BLOCK_NODE, move |node, window, cx| {
-            render_code_block_card(owner_hash, node, window, cx)
-        })
-        .on_link_click(|url, _, _, cx| open_link(url, cx))
+    let text = normalize_markdown_bold_cached(text.into());
+    configure_markdown_view(TextView::markdown(id, text), owner_hash, cx)
+}
+
+/// Render a persistent [`TextViewState`] with CodeAny's markdown styling and
+/// code-block cards.
+pub(crate) fn markdown_with_state(state: &Entity<TextViewState>, cx: &App) -> TextView {
+    let owner_hash = state.entity_id().as_u64();
+    configure_markdown_view(TextView::new(state), owner_hash, cx)
 }
 
 /// Open a link from an answer. Agents often link files by path
@@ -815,6 +999,24 @@ pub(crate) fn resolve_file_link(
         let parsed = url::Url::parse(trimmed).ok()?;
         let anchored = parsed.fragment().is_some();
         let file_path = parsed.to_file_path().ok()?;
+        let file_path = if remote {
+            // `file:///D:/code/demo/index.html` parses to `/D:/code/demo/index.html` on Unix;
+            // normalize it back to a Windows path when targeting a remote device.
+            let s = file_path.to_string_lossy();
+            let bytes = s.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && bytes[3] == b'/'
+            {
+                PathBuf::from(s[1..].replace('/', "\\"))
+            } else {
+                file_path
+            }
+        } else {
+            file_path
+        };
         (file_path, anchored)
     } else {
         // Reject explicit non-file URL schemes (https://, mailto:, tel:, etc.),
@@ -842,8 +1044,9 @@ pub(crate) fn resolve_file_link(
         (path, anchored)
     };
 
-    if !path.is_absolute() {
-        path = workspace?.join(path);
+    if !crate::paths::is_any_absolute(&path) {
+        let base = workspace?;
+        path = crate::paths::remote_join(base, &path.to_string_lossy());
     }
 
     if !remote {
@@ -881,13 +1084,17 @@ pub(crate) fn resolve_file_link(
 }
 
 fn looks_like_file_path(path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if name.is_empty() || name.ends_with('/') {
+    let raw = path.to_string_lossy();
+    if raw.ends_with('/') || raw.ends_with('\\') {
         return false;
     }
-    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| !e.is_empty() && e.len() <= 12) {
+    let Some(name) = crate::paths::remote_file_name(path) else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    if crate::paths::remote_extension(path).is_some_and(|e| !e.is_empty() && e.len() <= 12) {
         return true;
     }
     matches!(
@@ -993,6 +1200,32 @@ mod link_tests {
         .unwrap();
         assert_eq!(remote.path, Path::new("/Users/remote/project/docs/outline.md"));
         assert!(!remote.has_line_anchor);
+
+        // Remote Windows absolute, file://, and relative paths on a Unix host.
+        let win_abs = resolve_file_link(
+            r"D:\code\demo\index.html",
+            Some(Path::new(r"D:\code\demo")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(win_abs.path, Path::new(r"D:\code\demo\index.html"));
+        assert!(!win_abs.has_line_anchor);
+
+        let win_rel = resolve_file_link(
+            "sub/index.html",
+            Some(Path::new(r"D:\code\demo")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(win_rel.path, Path::new(r"D:\code\demo\sub\index.html"));
+
+        let win_url = resolve_file_link(
+            "file:///D:/code/demo/index.html",
+            Some(Path::new(r"D:\code\demo")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(win_url.path, Path::new(r"D:\code\demo\index.html"));
 
         assert!(resolve_file_link("https://example.com/a.md", Some(manifest), true).is_none());
         assert!(resolve_file_link("#section", Some(manifest), true).is_none());
@@ -1308,5 +1541,17 @@ mod code_block_tests {
         ] {
             assert_eq!(normalize_markdown_bold(untouched), untouched);
         }
+    }
+
+    #[test]
+    fn normalize_markdown_bold_cached_returns_consistent_results() {
+        let input = super::SharedString::from("这是**（推荐）**方案");
+        let first = super::normalize_markdown_bold_cached(input.clone());
+        let second = super::normalize_markdown_bold_cached(input);
+        assert_eq!(first, second);
+        assert_eq!(first.as_ref(), normalize_markdown_bold("这是**（推荐）**方案").as_ref());
+
+        let plain = super::SharedString::from("没有加粗语法的普通文本");
+        assert_eq!(super::normalize_markdown_bold_cached(plain.clone()), plain);
     }
 }

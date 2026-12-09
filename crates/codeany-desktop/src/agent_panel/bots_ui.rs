@@ -189,12 +189,15 @@ impl AgentPanel {
             }
             BotDialogEvent::ToggleFavorite { agent, model } => {
                 let key = (agent.clone(), model.clone());
-                if let Some(ix) = self.s().store.favorites.iter().position(|f| *f == key) {
-                    self.sm().store.favorites.remove(ix);
-                } else {
-                    self.sm().store.favorites.push(key);
-                }
-                let favorites = self.s().store.favorites.clone();
+                let favorites = {
+                    let mut s = self.sm();
+                    if let Some(ix) = s.store.favorites.iter().position(|f| *f == key) {
+                        s.store.favorites.remove(ix);
+                    } else {
+                        s.store.favorites.push(key);
+                    }
+                    s.store.favorites.clone()
+                };
                 self.picker.update(cx, |picker, cx| picker.set_favorites(favorites.clone(), cx));
                 if let Some((dialog, _)) = &self.bot_dialog {
                     dialog.update(cx, |dialog, cx| dialog.set_favorites(favorites, cx));
@@ -713,7 +716,7 @@ impl AgentPanel {
         let panel = cx.entity().downgrade();
         let s = self.s();
         // A chat is marked while it, or a thread of its bots' work, is shown.
-        let shown = (self.sidebar_tab() != super::SidebarTab::Terminal)
+        let shown = (!self.is_terminal_tab_active())
             .then(|| self.active.and_then(|id| s.thread(id)).map(|t| t.member_of.unwrap_or(t.id)))
             .flatten();
         let (key, face, title, subtitle, active, busy, unread): (SharedString, AnyElement, String, Option<String>, bool, bool, bool) =
@@ -895,7 +898,7 @@ impl AgentPanel {
             let old = self.group_sigs.len();
             let shared = old.min(sigs.len());
             for ix in (0..shared).filter(|&ix| self.group_sigs[ix] != sigs[ix]) {
-                self.group_list.splice(ix..ix + 1, 1);
+                self.group_list.remeasure_items(ix..ix + 1);
             }
             if old != sigs.len() {
                 self.group_list.splice(shared..old, sigs.len() - shared);
@@ -1408,7 +1411,6 @@ impl AgentPanel {
         let mut live_bubbles: Vec<String> = Vec::new();
         let mut linked_images = Vec::new();
         let mut remote_images: Vec<super::AttachmentItem> = Vec::new();
-        let mut file_cards = Vec::new();
         let mut approvals: Vec<AnyElement> = Vec::new();
         let mut live_exchanges: Vec<bots::PeerExchange> = Vec::new();
         let remote = machine.is_some();
@@ -1428,7 +1430,6 @@ impl AgentPanel {
                     for img in super::generated_tool_images(item) {
                         super::push_unique_file(&mut linked_images, img, remote);
                     }
-                    super::collect_written_file_from_item(item, workspace, remote, &mut file_cards);
                 }
                 let scope = super::TurnGenerationScope::from_slice(slice, None, None, true);
                 live_bubbles = turn_bubbles(slice);
@@ -1440,20 +1441,21 @@ impl AgentPanel {
                         &refs,
                         scope,
                         &mut remote_images,
-                        &mut file_cards,
+                        None,
                         cx,
                     );
                     for item in &remote_images {
                         super::push_unique_file(&mut linked_images, item.target.clone(), true);
                     }
                 }
+                let mut ignored_files = Vec::new();
                 prepare_reply_bubbles(
                     &mut live_bubbles,
                     workspace,
                     remote,
                     scope,
                     &mut linked_images,
-                    &mut file_cards,
+                    &mut ignored_files,
                 );
                 step_label = live_bot_step_label(slice);
             }
@@ -1546,19 +1548,6 @@ impl AgentPanel {
                     panel.clone(),
                     &theme,
                 ))
-            })
-            .when(!file_cards.is_empty(), |this| {
-                this.child(
-                    div().w_full().max_w(relative(0.84)).child(super::render_file_cards(
-                        "bot-live-file-card",
-                        0,
-                        &file_cards,
-                        machine.map(str::to_string),
-                        workspace,
-                        panel.clone(),
-                        &theme,
-                    )),
-                )
             })
             .child(status)
             .when(!approvals.is_empty(), |this| {
@@ -1980,7 +1969,7 @@ impl AgentPanel {
                     &refs,
                     scope,
                     &mut remote_images,
-                    &mut file_cards,
+                    Some(&mut file_cards),
                     cx,
                 );
                 for item in &remote_images {
@@ -2775,8 +2764,7 @@ fn describe_running_tool(title: &str, detail: Option<&str>) -> String {
             .and_then(|d| d.lines().next())
             .map(str::trim)
             .filter(|d| !d.is_empty())
-            .and_then(|d| std::path::Path::new(d).file_name())
-            .map(|name| name.to_string_lossy().into_owned()),
+            .and_then(|d| crate::paths::remote_file_name(std::path::Path::new(d))),
         _ => detail
             .and_then(|d| d.lines().next())
             .map(str::trim)
@@ -2980,7 +2968,7 @@ fn prepare_reply_bubbles(
             Node::Image(image) => {
                 let previewed = add_image_preview(&image.url, workspace, remote, scope, images);
                 let local = image.url.starts_with("file://")
-                    || Path::new(&image.url).is_absolute()
+                    || crate::paths::is_any_absolute(Path::new(&image.url))
                     || url::Url::parse(&image.url).is_err();
                 if (previewed || local) && let Some(position) = &image.position {
                     // Show images generated by this turn below the reply; turn

@@ -36,6 +36,7 @@ pub mod power;
 pub mod project_logo;
 pub mod pty_host;
 pub mod remote;
+pub mod remote_workspace;
 pub mod rt;
 pub mod script_connect;
 pub mod serve;

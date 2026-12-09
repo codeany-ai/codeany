@@ -176,6 +176,7 @@ impl UserMessage {
             ("<codeany-tasks>", "</codeany-tasks>\n\n"),
             ("<codeany-peers>", "</codeany-peers>\n\n"),
             ("<codeany-connectors>", "</codeany-connectors>\n\n"),
+            ("<codeany-remote-workspace>", "</codeany-remote-workspace>\n\n"),
             ("Context handoff:", "</transcript>\n\n"),
         ] {
             if text.starts_with(start)
@@ -443,6 +444,14 @@ pub struct Thread {
     /// That device's name when the thread started, for while it is offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_name: Option<String>,
+    /// Optional separate device that runs the coding agent while `project` /
+    /// `worktree` / git / terminal stay on `machine` ("Split Execution").
+    /// `None` means the agent runs on the same device as `machine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_machine: Option<String>,
+    /// Display name of `agent_machine` for offline display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_machine_name: Option<String>,
     /// The workspace it belongs to; `None`: its device's first workspace
     /// (threads from before workspaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,7 +506,15 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_of: Option<u64>,
     pub items: Vec<ChatItem>,
+    /// When the thread was created (Unix seconds), kept fixed so sidebar order
+    /// never jumps while conversations update or run in parallel.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at: u64,
     pub updated_at: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The tokens in an agent's context window, and the window's size when known.
@@ -763,6 +780,8 @@ impl Thread {
             project,
             machine: None,
             machine_name: None,
+            agent_machine: None,
+            agent_machine_name: None,
             workspace: None,
             agent,
             access,
@@ -782,6 +801,7 @@ impl Thread {
             group: None,
             member_of: None,
             items: Vec::new(),
+            created_at: now_secs(),
             updated_at: now_secs(),
         }
     }
@@ -839,6 +859,22 @@ impl Thread {
     /// Most recent recorded activity timestamp (Unix seconds).
     pub fn last_activity_at(&self) -> u64 {
         self.updated_at.max(self.last_turn_at().unwrap_or(0))
+    }
+
+    /// Stable creation timestamp (Unix seconds) used for fixed sidebar ordering.
+    /// Legacy threads without a persisted `created_at` fall back to their
+    /// earliest recorded turn timestamp or `updated_at`.
+    pub fn effective_created_at(&self) -> u64 {
+        if self.created_at > 0 {
+            return self.created_at;
+        }
+        self.items
+            .iter()
+            .find_map(|item| match item {
+                ChatItem::TurnEnd { at: Some(at), .. } => Some(*at),
+                _ => None,
+            })
+            .unwrap_or(self.updated_at)
     }
 
     /// Manually archive or unarchive this thread. Unarchiving marks it exempt
@@ -958,6 +994,8 @@ impl Thread {
             project: self.project.clone(),
             machine: self.machine.clone(),
             machine_name: self.machine_name.clone(),
+            agent_machine: self.agent_machine.clone(),
+            agent_machine_name: self.agent_machine_name.clone(),
             workspace: self.workspace.clone(),
             agent: self.agent.clone(),
             access: self.access.clone(),
@@ -977,7 +1015,33 @@ impl Thread {
             member_of: self.member_of,
             group: self.group.clone(),
             items: Vec::new(),
+            created_at: self.created_at,
             updated_at: self.updated_at,
+        }
+    }
+
+    /// The device where this thread's agent runs, from this device's point of
+    /// view (`None` = this device). Falls back to `machine` when `agent_machine`
+    /// is unset.
+    pub fn effective_agent_machine(&self) -> Option<String> {
+        match &self.agent_machine {
+            Some(id) if crate::remote::is_self_id(id) => None,
+            Some(id) => Some(id.clone()),
+            None => self.machine.clone(),
+        }
+    }
+
+    /// Whether this thread runs its agent on a different device than the
+    /// machine holding its project directory.
+    pub fn is_split_execution(&self) -> bool {
+        self.effective_agent_machine() != self.machine
+    }
+
+    /// Storage key in `native_ids` and `seen` for the active `(agent, agent_machine)`.
+    pub fn native_session_key(&self) -> String {
+        match &self.agent_machine {
+            Some(machine) => format!("{}@{machine}", self.agent),
+            None => self.agent.clone(),
         }
     }
 
@@ -990,7 +1054,26 @@ impl Thread {
 
     /// Switch to another agent or model, marking the point in the transcript.
     pub fn switch(&mut self, agent: String, model: Option<String>, from_label: String, to_label: String) {
-        if agent == self.agent && model == self.model {
+        let current_machine = self.agent_machine.clone();
+        let current_machine_name = self.agent_machine_name.clone();
+        self.switch_runtime(agent, model, current_machine, current_machine_name, from_label, to_label);
+    }
+
+    /// Switch agent, model, and/or runner device (`agent_machine`).
+    pub fn switch_runtime(
+        &mut self,
+        agent: String,
+        model: Option<String>,
+        agent_machine: Option<String>,
+        agent_machine_name: Option<String>,
+        from_label: String,
+        to_label: String,
+    ) {
+        let same_machine = agent_machine == self.agent_machine;
+        if agent == self.agent && model == self.model && same_machine {
+            if agent_machine_name.is_some() {
+                self.agent_machine_name = agent_machine_name;
+            }
             return;
         }
         if !self.items.is_empty() {
@@ -1001,20 +1084,22 @@ impl Thread {
                 to_label,
             });
         }
-        if agent != self.agent {
-            // Efforts are per model family; let the new agent use its default.
+        if agent != self.agent || !same_machine {
+            // Efforts and context belong to the previous agent/runner session.
             self.effort = None;
-            // The new agent's context is its own, unknown until it answers.
             self.context = None;
         }
         self.agent = agent;
         self.model = model;
+        self.agent_machine = agent_machine;
+        self.agent_machine_name = agent_machine_name;
     }
 
     /// The part of the conversation the current agent has not seen, as a
     /// transcript to prepend to its next prompt.
     pub fn handoff_context(&self) -> Option<String> {
-        let seen = self.seen.get(&self.agent).copied().unwrap_or(0).min(self.items.len());
+        let key = self.native_session_key();
+        let seen = self.seen.get(&key).copied().unwrap_or(0).min(self.items.len());
         let unseen = &self.items[seen..];
         let start = unseen.iter().rposition(|item| matches!(item, ChatItem::User(message) if message.fresh)).unwrap_or(0);
         let mut lines = Vec::new();
@@ -1259,7 +1344,8 @@ impl Thread {
             }
             AgentEvent::Info { native_id, .. } => {
                 if let Some(id) = native_id {
-                    self.native_ids.insert(self.agent.clone(), id);
+                    let key = self.native_session_key();
+                    self.native_ids.insert(key, id);
                 }
             }
             AgentEvent::TurnEnded {
@@ -1298,7 +1384,8 @@ impl Thread {
                     at: Some(now_secs()),
                     usage,
                 });
-                self.seen.insert(self.agent.clone(), self.items.len());
+                let key = self.native_session_key();
+                self.seen.insert(key, self.items.len());
             }
             AgentEvent::Error { message } => self.items.push(ChatItem::Error(message)),
             _ => {}
@@ -1425,8 +1512,10 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
     let bare_name = bare_tail
         .strip_prefix("mcp_codeany_automation_")
         .or_else(|| bare_tail.strip_prefix("mcp_codeany_tasks_"))
+        .or_else(|| bare_tail.strip_prefix("mcp_codeany_workspace_"))
         .or_else(|| bare_tail.strip_prefix("codeany_automation_"))
         .or_else(|| bare_tail.strip_prefix("codeany_tasks_"))
+        .or_else(|| bare_tail.strip_prefix("codeany_workspace_"))
         .unwrap_or(bare_tail);
     if bare_name == "codeany_browser" || bare_name.starts_with("browser_") {
         let action = str_field(input, "action")
@@ -1927,6 +2016,43 @@ impl Store {
         self.workspaces.iter().find(|w| &w.id == id)
     }
 
+    /// Freeze `created_at` on legacy persisted threads so their sidebar order
+    /// stops moving on subsequent updates.
+    pub fn backfill_created_at(&mut self) -> bool {
+        let mut changed = false;
+        for thread in &mut self.threads {
+            if thread.created_at == 0 {
+                let ts = thread.effective_created_at();
+                if ts > 0 {
+                    thread.created_at = ts;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Collapse legacy per-project tab sets belonging to the same workspace
+    /// into one unified workspace-level tab bar (preserving active tabs).
+    pub fn merge_workspace_tabs(&mut self) -> bool {
+        let mut merged: Vec<crate::chat_tabs::TabSet> = Vec::with_capacity(self.tabs.len());
+        let mut changed = false;
+        for mut set in std::mem::take(&mut self.tabs) {
+            if set.project.is_some() {
+                set.project = None;
+                changed = true;
+            }
+            if let Some(existing) = merged.iter_mut().find(|m| m.workspace == set.workspace) {
+                existing.merge_from(set);
+                changed = true;
+            } else {
+                merged.push(set);
+            }
+        }
+        self.tabs = merged;
+        changed
+    }
+
     /// Close the tabs showing a thread of another workspace: each workspace's
     /// row of tabs holds its own threads only.
     pub fn drop_foreign_tabs(&mut self) {
@@ -2112,14 +2238,12 @@ pub fn delete_thread_files(thread: &Thread) {
 
 /// Whether a file looks like an image an agent can open.
 pub fn is_image_path(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp"
-            )
-        })
+    crate::paths::remote_extension(path).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        )
+    })
 }
 
 impl Store {
@@ -2921,18 +3045,32 @@ mod workspace_tests {
         (mine.id, theirs.id) = (1, 2);
         store.threads = vec![mine, theirs];
         // A tab of mbp's thread strayed into this machine's row; 3 is not synced yet.
+        use crate::chat_tabs::TabItem;
         store.tabs = vec![
-            crate::chat_tabs::TabSet { project: None, workspace: Some(here), tabs: vec![Some(1), Some(2), None], active: 2 },
-            crate::chat_tabs::TabSet { project: None, workspace: Some(mbp_id), tabs: vec![Some(2), Some(3)], active: 0 },
+            crate::chat_tabs::TabSet {
+                project: None,
+                workspace: Some(here),
+                tabs: vec![TabItem::thread(1), TabItem::thread(2), TabItem::new_thread()],
+                active: 2,
+            },
+            crate::chat_tabs::TabSet {
+                project: None,
+                workspace: Some(mbp_id),
+                tabs: vec![TabItem::thread(2), TabItem::thread(3)],
+                active: 0,
+            },
         ];
         store.drop_foreign_tabs();
-        assert_eq!((store.tabs[0].tabs.clone(), store.tabs[0].active), (vec![Some(1), None], 1));
-        assert_eq!(store.tabs[1].tabs, [Some(2), Some(3)]);
+        assert_eq!(
+            (store.tabs[0].tabs.clone(), store.tabs[0].active),
+            (vec![TabItem::thread(1), TabItem::new_thread()], 1)
+        );
+        assert_eq!(store.tabs[1].tabs, [TabItem::thread(2), TabItem::thread(3)]);
     }
 
     #[test]
     fn older_tabs_restore_only_chats_the_desktop_can_open() {
-        use crate::{bots::Chat, chat_tabs::TabSet};
+        use crate::{bots::Chat, chat_tabs::{TabItem, TabSet}};
         let mut store = Store::default();
         let mut private = thread(None, None);
         private.bot = Some("bot".into());
@@ -2946,21 +3084,24 @@ mod workspace_tests {
         store.threads.extend([private, group, member]);
         for workspace in [Some("workspace".into()), None] {
             store.tabs.push(TabSet {
-                project: None, workspace, tabs: vec![Some(group_chat), Some(topic), Some(bot_chat)], active: 2,
+                project: None,
+                workspace,
+                tabs: vec![TabItem::thread(group_chat), TabItem::thread(topic), TabItem::thread(bot_chat)],
+                active: 2,
             });
         }
-        store.tabs.push(TabSet { project: None, workspace: None, tabs: vec![Some(group_chat)], active: 0 });
+        store.tabs.push(TabSet { project: None, workspace: None, tabs: vec![TabItem::thread(group_chat)], active: 0 });
         store.close_hidden_chat_tabs();
         for set in &store.tabs[..2] {
             if cfg!(feature = "bot-groups") {
-                assert_eq!(set.tabs, [Some(group_chat), Some(bot_chat)]);
+                assert_eq!(set.tabs, [TabItem::thread(group_chat), TabItem::thread(bot_chat)]);
             } else {
-                assert_eq!(set.tabs, [Some(bot_chat)]);
+                assert_eq!(set.tabs, [TabItem::thread(bot_chat)]);
             }
             assert_eq!(set.current(), Some(bot_chat));
         }
         let lone = &store.tabs[2];
-        assert_eq!(lone.tabs, [cfg!(feature = "bot-groups").then_some(group_chat)]);
+        assert_eq!(lone.tabs, [TabItem::Thread(cfg!(feature = "bot-groups").then_some(group_chat))]);
         assert_eq!(lone.active, 0);
         assert_eq!(store.threads.len(), 3);
     }
@@ -3380,5 +3521,42 @@ mod other_devices_tests {
         assert_eq!(threads[1].seen.get("codex"), Some(&2));
         // Running again is a no-op.
         assert!(!clear_legacy_isolated_native_ids(&mut threads, |agent| agent == "codex"));
+    }
+
+    #[test]
+    fn split_execution_runtime_switching_and_native_keys() {
+        let mut t = Thread::new(Some(PathBuf::from("/code/app")), "claude".into(), "full".into());
+        assert!(!t.is_split_execution());
+        assert_eq!(t.effective_agent_machine(), None);
+        assert_eq!(t.native_session_key(), "claude");
+
+        t.items.push(ChatItem::User("hello".into()));
+        t.effort = Some("high".into());
+        t.switch_runtime(
+            "claude".into(),
+            Some("claude-opus".into()),
+            Some("dev_win".into()),
+            Some("win-remote".into()),
+            "Claude".into(),
+            "Claude Opus @ win-remote".into(),
+        );
+        assert!(t.is_split_execution());
+        assert_eq!(t.effective_agent_machine().as_deref(), Some("dev_win"));
+        assert_eq!(t.native_session_key(), "claude@dev_win");
+        assert!(t.effort.is_none());
+        assert!(matches!(t.items.last(), Some(ChatItem::Handoff { to_label, .. }) if to_label == "Claude Opus @ win-remote"));
+
+        // describe_tool normalizes mcp__codeany_workspace__* cleanly.
+        let (title, detail, path) = describe_tool(
+            "mcp__codeany_workspace__Edit",
+            &serde_json::json!({ "file_path": "src/main.rs" }),
+        );
+        assert_eq!(title, "Edit");
+        assert_eq!(detail.as_deref(), Some("src/main.rs"));
+        assert_eq!(path, Some(PathBuf::from("src/main.rs")));
+
+        // UserMessage::from_prompt strips remote-workspace briefing cleanly.
+        let prompt = "<codeany-remote-workspace>\ninfo\n</codeany-remote-workspace>\n\nfix bug";
+        assert_eq!(UserMessage::from_prompt(prompt).text, "fix bug");
     }
 }

@@ -228,12 +228,22 @@ pub(crate) fn empty_state(text: impl Into<SharedString>, cx: &App) -> Div {
     use gpui_kit::component::ActiveTheme as _;
     div()
         .size_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
         .px_6()
-        .text_size(TEXT)
-        .text_color(cx.theme().muted_foreground)
-        .text_center()
-        .child(text.into())
+        .child(
+            div()
+                .w_full()
+                .max_w(px(440.))
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(TEXT)
+                .text_color(cx.theme().muted_foreground)
+                .text_center()
+                .child(text.into()),
+        )
 }

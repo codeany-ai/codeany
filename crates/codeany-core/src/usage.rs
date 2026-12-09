@@ -1108,11 +1108,21 @@ fn collect_files_recursive(dir: &Path, ext: &str, cutoff: i64, out: &mut Vec<Pat
 fn parse_iso_timestamp(val: Option<&Value>) -> Option<i64> {
     let val = val?;
     if let Some(s) = val.as_str() {
+        let s = s.trim();
         if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
             return Some(dt.timestamp());
         }
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+        }
     } else if let Some(n) = val.as_i64() {
         // Handle milliseconds vs seconds
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    } else if let Some(n) = val.as_f64()
+        && n.is_finite()
+        && n > 0.0
+    {
+        let n = n as i64;
         return Some(if n > 10_000_000_000 { n / 1000 } else { n });
     }
     None
@@ -2562,6 +2572,7 @@ async fn fetch_claude_limits_api() -> Result<Vec<LimitWindow>, ClaudeFetchError>
         .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", "claude-code/2.1.0")
         .header("Accept", "application/json")
         .send()
         .await
@@ -2588,54 +2599,192 @@ async fn fetch_claude_limits_api() -> Result<Vec<LimitWindow>, ClaudeFetchError>
     Ok(parse_claude_api_usage(&body))
 }
 
+fn prettify_claude_scope_key(raw: &str) -> String {
+    raw.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn claude_limit_scope_label(item: &Value) -> Option<String> {
+    let scope = item.get("scope");
+    if let Some(scope) = scope {
+        if let Some(model) = scope.get("model") {
+            if let Some(name) = model
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_string());
+            }
+            if let Some(id) = model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(prettify_claude_scope_key(id));
+            }
+            if let Some(s) = model.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(prettify_claude_scope_key(s));
+            }
+        }
+        if let Some(surface) = scope.get("surface") {
+            if let Some(name) = surface
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_string());
+            }
+            if let Some(s) = surface.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(prettify_claude_scope_key(s));
+            }
+        }
+    }
+    item.get("display_name")
+        .or_else(|| item.get("label"))
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_claude_api_usage(body: &Value) -> Vec<LimitWindow> {
-    let mut windows = Vec::new();
-    let parse_bucket = |obj: &Value, label: String, window_secs: u64| -> Option<LimitWindow> {
-        let used = obj["utilization"].as_f64()?.clamp(0.0, 100.0);
-        let resets_at = parse_iso_timestamp(obj.get("resets_at"));
+    let mut windows: Vec<LimitWindow> = Vec::new();
+    let upsert_window = |windows: &mut Vec<LimitWindow>, win: LimitWindow| {
+        if let Some(existing) = windows
+            .iter_mut()
+            .find(|w| w.label.eq_ignore_ascii_case(&win.label))
+        {
+            if existing.resets_at.is_none() && win.resets_at.is_some() {
+                existing.resets_at = win.resets_at;
+            }
+            if existing.window_secs.is_none() && win.window_secs.is_some() {
+                existing.window_secs = win.window_secs;
+            }
+            if existing.extra.is_none() && win.extra.is_some() {
+                existing.extra = win.extra;
+            }
+        } else {
+            windows.push(win);
+        }
+    };
+
+    let parse_bucket = |obj: &Value, label: String, window_secs: Option<u64>| -> Option<LimitWindow> {
+        let used = obj["utilization"]
+            .as_f64()
+            .or_else(|| obj["percent"].as_f64())
+            .or_else(|| obj["used_percentage"].as_f64())?
+            .clamp(0.0, 100.0);
+        let resets_at = parse_iso_timestamp(obj.get("resets_at").or_else(|| obj.get("reset_at")));
         Some(LimitWindow {
             label,
             remaining_pct: (100.0 - used).clamp(0.0, 100.0),
             used_pct: used,
             resets_at,
-            window_secs: Some(window_secs),
+            window_secs,
             extra: None,
         })
     };
 
-    if let Some(w) = parse_bucket(&body["five_hour"], "Session".into(), 5 * 3600) {
-        windows.push(w);
+    if let Some(w) = parse_bucket(&body["five_hour"], "Session".into(), Some(5 * 3600)) {
+        upsert_window(&mut windows, w);
     }
-    if let Some(w) = parse_bucket(&body["seven_day"], "Weekly".into(), 7 * 86400) {
-        windows.push(w);
+    if let Some(w) = parse_bucket(&body["seven_day"], "Weekly".into(), Some(7 * 86400)) {
+        upsert_window(&mut windows, w);
     }
     if let Some(map) = body.as_object() {
         let mut extras: BTreeMap<String, &Value> = BTreeMap::new();
         for (k, v) in map {
             if let Some(suffix) = k.strip_prefix("seven_day_")
                 && v.is_object()
-                && v["utilization"].is_number()
+                && (v["utilization"].is_number()
+                    || v["percent"].is_number()
+                    || v["used_percentage"].is_number())
             {
                 extras.insert(suffix.to_string(), v);
             }
         }
         for (suffix, v) in extras {
-            let pretty = suffix
-                .split('_')
-                .map(|part| {
-                    let mut chars = part.chars();
-                    match chars.next() {
-                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            if let Some(w) = parse_bucket(v, format!("Weekly · {pretty}"), 7 * 86400) {
-                windows.push(w);
+            let pretty = prettify_claude_scope_key(&suffix);
+            if let Some(w) = parse_bucket(v, format!("Weekly · {pretty}"), Some(7 * 86400)) {
+                upsert_window(&mut windows, w);
             }
         }
     }
+
+    // Newer Anthropic `/api/oauth/usage` responses include a unified `limits[]` array
+    // (including model-scoped buckets like `weekly_scoped` for Fable, even when
+    // `is_active` is false because another window is the currently binding limit).
+    if let Some(limits) = body.get("limits").and_then(Value::as_array) {
+        for item in limits {
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let group = item
+                .get("group")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let scope_label = claude_limit_scope_label(item);
+            let explicit_secs = item
+                .get("window_seconds")
+                .or_else(|| item.get("limit_window_seconds"))
+                .and_then(Value::as_u64);
+
+            let (label, default_secs) = match kind {
+                "session" | "five_hour" => ("Session".to_string(), Some(5 * 3600)),
+                "weekly_all" | "weekly" | "seven_day" => ("Weekly".to_string(), Some(7 * 86400)),
+                "weekly_scoped" => {
+                    let lbl = match scope_label {
+                        Some(scope) => format!("Weekly · {scope}"),
+                        None => "Weekly".to_string(),
+                    };
+                    (lbl, Some(7 * 86400))
+                }
+                "session_scoped" => {
+                    let lbl = match scope_label {
+                        Some(scope) => format!("Session · {scope}"),
+                        None => "Session".to_string(),
+                    };
+                    (lbl, Some(5 * 3600))
+                }
+                _ => {
+                    let default_secs = match group {
+                        "session" => Some(5 * 3600),
+                        "weekly" => Some(7 * 86400),
+                        _ => None,
+                    };
+                    let lbl = match (group, scope_label) {
+                        ("weekly", Some(scope)) => format!("Weekly · {scope}"),
+                        ("session", Some(scope)) => format!("Session · {scope}"),
+                        (_, Some(scope)) => scope,
+                        (_, None) if !kind.is_empty() => prettify_claude_scope_key(kind),
+                        _ => continue,
+                    };
+                    (lbl, default_secs)
+                }
+            };
+
+            if let Some(w) = parse_bucket(item, label, explicit_secs.or(default_secs)) {
+                upsert_window(&mut windows, w);
+            }
+        }
+    }
+
     if let Some(extra) = body.get("extra_usage").filter(|e| e["is_enabled"].as_bool() == Some(true))
         && let Some(used) = extra["utilization"].as_f64()
     {
@@ -2644,14 +2793,19 @@ fn parse_claude_api_usage(body: &Value) -> Vec<LimitWindow> {
             .as_f64()
             .zip(extra["monthly_limit"].as_f64())
             .map(|(u, l)| format!("${:.2} / ${:.0}", u / 100.0, l / 100.0));
-        windows.push(LimitWindow {
-            label: "Extra usage".into(),
-            remaining_pct: (100.0 - used_pct).clamp(0.0, 100.0),
-            used_pct,
-            resets_at: None,
-            window_secs: None,
-            extra: detail,
-        });
+        upsert_window(
+            &mut windows,
+            LimitWindow {
+                label: "Extra usage".into(),
+                remaining_pct: (100.0 - used_pct).clamp(0.0, 100.0),
+                used_pct,
+                resets_at: parse_iso_timestamp(
+                    extra.get("resets_at").or_else(|| extra.get("reset_at")),
+                ),
+                window_secs: None,
+                extra: detail,
+            },
+        );
     }
     windows
 }
@@ -2814,6 +2968,87 @@ mod tests {
         assert!((cw[1].remaining_pct - 23.0).abs() < 1e-6);
         assert_eq!(cw[2].label, "Weekly · Sonnet");
         assert!((cw[2].remaining_pct - 42.0).abs() < 1e-6);
+
+        // Hybrid legacy + unified `limits[]` with model-scoped Fable (even when is_active=false)
+        let claude_fable = serde_json::json!({
+            "five_hour": { "utilization": 20.0, "resets_at": "2026-12-09T12:00:00Z" },
+            "seven_day": { "utilization": 41.0, "resets_at": "2026-12-15T18:59:59Z" },
+            "seven_day_sonnet": { "utilization": 10.0, "resets_at": "2026-12-15T18:59:59Z" },
+            "limits": [
+                {
+                    "kind": "session",
+                    "group": "session",
+                    "percent": 20,
+                    "resets_at": "2026-12-09T12:00:00Z",
+                    "is_active": true
+                },
+                {
+                    "kind": "weekly_all",
+                    "group": "weekly",
+                    "percent": 41,
+                    "resets_at": "2026-12-15T18:59:59Z",
+                    "is_active": false
+                },
+                {
+                    "kind": "weekly_scoped",
+                    "group": "weekly",
+                    "percent": 10,
+                    "resets_at": "2026-12-15T18:59:59Z",
+                    "scope": { "model": { "id": null, "display_name": "Sonnet" }, "surface": null },
+                    "is_active": false
+                },
+                {
+                    "kind": "weekly_scoped",
+                    "group": "weekly",
+                    "percent": 44,
+                    "resets_at": "2026-12-16T15:00:00+00:00",
+                    "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
+                    "severity": "normal",
+                    "is_active": false
+                }
+            ]
+        });
+        let fw = parse_claude_api_usage(&claude_fable);
+        assert_eq!(fw.len(), 4);
+        assert_eq!(fw[0].label, "Session");
+        assert_eq!(fw[1].label, "Weekly");
+        assert_eq!(fw[2].label, "Weekly · Sonnet");
+        assert_eq!(fw[3].label, "Weekly · Fable");
+        assert!((fw[3].remaining_pct - 56.0).abs() < 1e-6);
+        assert!(fw[3].resets_at.is_some());
+        assert_eq!(fw[3].window_secs, Some(7 * 86400));
+
+        // Pure `limits[]`-only payload (without legacy five_hour / seven_day keys)
+        let claude_limits_only = serde_json::json!({
+            "limits": [
+                {
+                    "kind": "session",
+                    "percent": 15.5,
+                    "resets_at": "2026-12-09T14:00:00Z"
+                },
+                {
+                    "kind": "weekly_all",
+                    "percent": 30.0,
+                    "resets_at": "2026-12-15T00:00:00Z"
+                },
+                {
+                    "kind": "weekly_scoped",
+                    "percent": 78,
+                    "resets_at": "2026-12-16T08:59:59+00:00",
+                    "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
+                    "is_active": true
+                }
+            ]
+        });
+        let lw = parse_claude_api_usage(&claude_limits_only);
+        assert_eq!(lw.len(), 3);
+        assert_eq!(lw[0].label, "Session");
+        assert!((lw[0].remaining_pct - 84.5).abs() < 1e-6);
+        assert_eq!(lw[1].label, "Weekly");
+        assert!((lw[1].remaining_pct - 70.0).abs() < 1e-6);
+        assert_eq!(lw[2].label, "Weekly · Fable");
+        assert!((lw[2].remaining_pct - 22.0).abs() < 1e-6);
+        assert!(lw[2].resets_at.is_some());
 
         let codex = serde_json::json!({
             "rate_limit": {

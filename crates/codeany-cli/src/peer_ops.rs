@@ -203,6 +203,7 @@ pub fn ask_peer_tool(device: Option<&str>, args: &Value, opts: &PeerContext) -> 
             project,
             workspace: None,
             agent: agent_id,
+            agent_device: None,
             model,
             effort: None,
             access: access.or_else(|| Some("edit".to_string())),

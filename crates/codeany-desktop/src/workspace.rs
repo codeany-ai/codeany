@@ -33,7 +33,7 @@ use crate::{
     git::{self, RepoSnapshot},
     surface_host::{SurfaceHost, SurfaceHostEvent},
     terminal_workspace::{
-        CloseTerminalTab, EqualizePanes, FocusDirection, FocusNextPane, FocusPaneDown,
+        CloseTerminalTab, DraggedPane, EqualizePanes, FocusDirection, FocusNextPane, FocusPaneDown,
         FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPrevPane, NewTerminalPage, SplitAxis,
         SplitPaneDown, SplitPaneRight, TerminalWorkspace, TerminalWorkspaceEvent, ToggleZoomPane,
     },
@@ -165,10 +165,16 @@ fn draws_window_buttons(window: &Window) -> bool {
     cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Client { .. })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenamingTab {
+    Thread(u64),
+    Terminal(String),
+}
+
 pub struct Workspace {
     root: Option<PathBuf>,
-    /// The chat tab whose title is being typed: its thread and the input.
-    renaming_tab: Option<(u64, Entity<InputState>)>,
+    /// The unified top tab whose title is being typed: thread or terminal, plus the input.
+    renaming_tab: Option<(RenamingTab, Entity<InputState>)>,
     _rename_subscription: Option<Subscription>,
     /// The active thread's worktree, shown in the file tree, surfaces and git
     /// status in place of `root`.
@@ -222,9 +228,8 @@ pub struct Workspace {
 }
 
 pub(crate) fn language_for(path: &Path) -> &'static str {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
+    let name = crate::paths::remote_file_name(path)
+        .map(|n| n.to_lowercase())
         .unwrap_or_default();
     match name.as_str() {
         "cargo.lock" => return "toml",
@@ -232,7 +237,10 @@ pub(crate) fn language_for(path: &Path) -> &'static str {
         ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" => return "bash",
         _ => {}
     }
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let ext = crate::paths::remote_extension(path)
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
         "rs" => "rust",
         "go" => "go",
         "py" | "pyi" => "python",
@@ -328,8 +336,10 @@ impl Workspace {
         // opens nothing.
         let root = root.or_else(|| agent_panel.read(cx).default_root());
         let this = Self::build(root, Mode::Agent, agent_panel, None, window, cx);
-        if this.is_terminal_mode(cx) {
-            this.terminal_workspace.update(cx, |tw, cx| tw.activate(window, cx));
+        if let Some(tab_id) = this.active_terminal_tab(cx) {
+            this.terminal_workspace.update(cx, |tw, cx| {
+                tw.activate_tab(&tab_id, window, cx);
+            });
         } else {
             let handle = this.agent_panel.read(cx).composer_focus_handle(cx);
             handle.focus(window, cx);
@@ -404,10 +414,19 @@ impl Workspace {
             }),
             cx.observe(&surfaces, |_, _, cx| cx.notify()),
             cx.subscribe_in(&terminal_workspace, window, |this, _, event: &TerminalWorkspaceEvent, window, cx| match event {
-                TerminalWorkspaceEvent::Activated => {
-                    if !this.is_terminal_mode(cx) {
-                        this.enter_terminal_mode(window, cx);
-                    }
+                TerminalWorkspaceEvent::OpenTab(tab_id) => {
+                    let tab_id = tab_id.clone();
+                    this.agent_panel.update(cx, |panel, cx| panel.open_terminal_tab(tab_id, cx));
+                    this.sync_surfaces(window, cx);
+                    cx.notify();
+                }
+                TerminalWorkspaceEvent::TabsRemoved(removed_ids) => {
+                    let removed_ids = removed_ids.clone();
+                    this.agent_panel.update(cx, |panel, cx| {
+                        panel.remove_terminal_tabs(&removed_ids, window, cx);
+                    });
+                    this.sync_surfaces(window, cx);
+                    cx.notify();
                 }
                 TerminalWorkspaceEvent::OpenUrl { machine, url } => {
                     if this.overview_open {
@@ -862,8 +881,14 @@ impl Workspace {
         cx.notify();
     }
 
+    fn active_terminal_tab(&self, cx: &App) -> Option<String> {
+        (self.mode == Mode::Agent)
+            .then(|| self.agent_panel.read(cx).active_terminal_tab())
+            .flatten()
+    }
+
     fn is_terminal_mode(&self, cx: &App) -> bool {
-        self.mode == Mode::Agent && self.agent_panel.read(cx).sidebar_tab() == SidebarTab::Terminal
+        self.active_terminal_tab(cx).is_some()
     }
 
     fn sync_terminal_workspace_context(&self, cx: &mut Context<Self>) {
@@ -879,18 +904,34 @@ impl Workspace {
 
     fn enter_terminal_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_terminal_workspace_context(cx);
-        self.agent_panel
-            .update(cx, |panel, cx| panel.set_sidebar_tab(SidebarTab::Terminal, cx));
-        self.terminal_workspace
-            .update(cx, |tw, cx| tw.activate(window, cx));
+        let existing_tab = self
+            .terminal_workspace
+            .read(cx)
+            .current_workspace()
+            .and_then(|ws| ws.active_tab_id());
+        if let Some(tab_id) = existing_tab {
+            self.terminal_workspace
+                .update(cx, |tw, cx| tw.activate_tab(&tab_id, window, cx));
+            self.agent_panel
+                .update(cx, |panel, cx| panel.open_terminal_tab(tab_id, cx));
+        } else {
+            self.terminal_workspace
+                .update(cx, |tw, cx| tw.create_new_tab(window, cx));
+        }
         self.sync_surfaces(window, cx);
         cx.notify();
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_terminal_mode(cx) {
-            self.terminal_workspace
-                .update(cx, |tw, cx| tw.close_focused_pane_or_tab(window, cx));
+            let closed_pane = self
+                .terminal_workspace
+                .update(cx, |tw, cx| tw.close_focused_pane_only(window, cx));
+            if closed_pane {
+                return;
+            }
+            // Sole pane: close the top tab while keeping the PTY alive in the background.
+            self.agent_panel.update(cx, |panel, cx| panel.close_tab(None, window, cx));
             return;
         }
         if self.mode == Mode::Agent {
@@ -986,10 +1027,9 @@ impl Workspace {
     fn relative_path(&self, path: &Path) -> String {
         self.root
             .as_ref()
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(path)
-            .display()
-            .to_string()
+            .and_then(|root| crate::paths::remote_strip_prefix(path, root))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.display().to_string())
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1005,10 +1045,7 @@ impl Workspace {
             .border_color(theme.border)
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let active = self.active_tab == Some(ix);
-                let name: SharedString = tab
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
+                let name: SharedString = crate::paths::remote_file_name(&tab.path)
                     .unwrap_or_default()
                     .into();
                 let status = self.git.statuses.get(&tab.path).copied().filter(|_| tab.machine.is_none());
@@ -1249,8 +1286,8 @@ impl Workspace {
                     None => (None, self.shown_dir()),
                 };
                 let machine = machine.clone().or(default_machine);
-                let path = match (&root, path.is_relative()) {
-                    (Some(root), true) => root.join(path),
+                let path = match (&root, !crate::paths::is_any_absolute(path)) {
+                    (Some(root), true) => crate::paths::remote_join(root, &path.to_string_lossy()),
                     _ => path.clone(),
                 };
                 if self.overview_open {
@@ -1264,8 +1301,8 @@ impl Workspace {
                     None => (None, self.shown_dir()),
                 };
                 let machine = machine.clone().or(default_machine);
-                let path = match (&root, path.is_relative()) {
-                    (Some(root), true) => root.join(path),
+                let path = match (&root, !crate::paths::is_any_absolute(path)) {
+                    (Some(root), true) => crate::paths::remote_join(root, &path.to_string_lossy()),
                     _ => path.clone(),
                 };
                 if self.overview_open {
@@ -1313,6 +1350,20 @@ impl Workspace {
                 if *project != self.root {
                     self.set_root(project.clone(), window, cx);
                 }
+            }
+            AgentPanelEvent::ActivateTerminalTab(tab_id) => {
+                let tab_id = tab_id.clone();
+                self.sync_terminal_workspace_context(cx);
+                let ok = self
+                    .terminal_workspace
+                    .update(cx, |tw, cx| tw.activate_tab(&tab_id, window, cx));
+                if !ok {
+                    self.agent_panel.update(cx, |panel, cx| {
+                        panel.remove_terminal_tabs(&[tab_id], window, cx);
+                    });
+                }
+                self.sync_surfaces(window, cx);
+                cx.notify();
             }
             AgentPanelEvent::OpenProjectInEditor { machine, project } => {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
@@ -1678,9 +1729,11 @@ impl Workspace {
             .chain(
                 self.terminal_workspace
                     .read(cx)
-                    .all_pages()
+                    .all_tabs_for_search()
                     .into_iter()
-                    .map(|(id, name, cwd)| search_palette::terminal_page_item(id, name, cwd)),
+                    .map(|(tab_id, title, group, cwd)| {
+                        search_palette::terminal_tab_item(tab_id, title, group, cwd)
+                    }),
             )
             .collect();
         drop(threads);
@@ -1797,20 +1850,28 @@ impl Workspace {
             Target::OpenTerminalMode => {
                 self.enter_terminal_mode(window, cx);
             }
-            Target::TerminalPage(page_id) => {
-                self.enter_terminal_mode(window, cx);
-                self.terminal_workspace
-                    .update(cx, |tw, cx| tw.select_page(&page_id, window, cx));
+            Target::TerminalTab(tab_id) => {
+                self.sync_terminal_workspace_context(cx);
+                let ok = self
+                    .terminal_workspace
+                    .update(cx, |tw, cx| tw.activate_tab(&tab_id, window, cx));
+                if ok {
+                    self.agent_panel
+                        .update(cx, |panel, cx| panel.open_terminal_tab(tab_id, cx));
+                    self.sync_surfaces(window, cx);
+                }
             }
         }
         cx.notify();
     }
 
-    /// ⌘T: a new tab (terminal tab in Terminal mode, chat tab in Agent mode,
-    /// surfaces launcher in an editor window).
+    /// ⌘T: a new tab (follows the active tab type: new terminal when on a terminal tab,
+    /// new chat tab otherwise, or surfaces launcher in an editor window).
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_terminal_mode(cx) {
-            self.terminal_workspace.update(cx, |tw, cx| tw.new_tab(window, cx));
+            self.terminal_workspace.update(cx, |tw, cx| {
+                tw.create_new_tab(window, cx);
+            });
             return;
         }
         match self.mode {
@@ -1951,10 +2012,13 @@ impl Workspace {
         } else {
             SidebarLayout::Bottom
         };
-        let terminal_mode = self.is_terminal_mode(cx);
-        let show_terminal_sidebar = terminal_mode && sidebar_layout != SidebarLayout::List;
+        let show_terminal_sidebar = self.mode == Mode::Agent
+            && sidebar_layout != SidebarLayout::List
+            && self.agent_panel.read(cx).sidebar_tab() == SidebarTab::Terminal;
+        let active_terminal = self.active_terminal_tab(cx);
         let content = if show_terminal_sidebar {
-            self.terminal_workspace.update(cx, |tw, cx| tw.render_sidebar(cx))
+            self.terminal_workspace
+                .update(cx, |tw, cx| tw.render_sidebar(active_terminal.as_deref(), cx))
         } else {
             match self.mode {
                 Mode::Agent => crate::panel_views::cached(self.sidebar_view.clone()).into_any_element(),
@@ -2162,17 +2226,12 @@ impl Workspace {
             .app_tooltip(crate::i18n::tf("Update to v{version}", &[("version", version)]))
     }
 
-    fn select_sidebar_tab(&mut self, target: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_sidebar_tab(&mut self, target: SidebarTab, _window: &mut Window, cx: &mut Context<Self>) {
         if target == SidebarTab::Terminal {
-            self.enter_terminal_mode(window, cx);
-        } else {
-            let was_terminal = self.is_terminal_mode(cx);
-            self.agent_panel.update(cx, |panel, cx| panel.set_sidebar_tab(target, cx));
-            if was_terminal {
-                self.sync_surfaces(window, cx);
-            }
-            cx.notify();
+            self.sync_terminal_workspace_context(cx);
         }
+        self.agent_panel.update(cx, |panel, cx| panel.set_sidebar_tab(target, cx));
+        cx.notify();
     }
 
     /// Vertical icon rail on the left edge of the sidebar (`SidebarLayout::Left`).
@@ -2480,8 +2539,8 @@ impl Workspace {
     /// The agent window's tabs, one per open thread, drawn like a browser's:
     /// the active tab takes the page's color and flows into it, with curved
     /// feet; the others sit on the darker strip, split by thin rules.
-    /// Type a new title for a tab's thread, in the tab itself.
-    fn start_tab_rename(&mut self, id: u64, title: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Type a new title for a tab's thread or terminal, in the tab itself.
+    fn start_tab_rename(&mut self, target: RenamingTab, title: String, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_value(title, window, cx);
@@ -2494,16 +2553,24 @@ impl Workspace {
                 this.finish_tab_rename(true, cx);
             }
         }));
-        self.renaming_tab = Some((id, input));
+        self.renaming_tab = Some((target, input));
         cx.notify();
     }
 
     fn finish_tab_rename(&mut self, keep: bool, cx: &mut Context<Self>) {
-        let Some((id, input)) = self.renaming_tab.take() else { return };
+        let Some((target, input)) = self.renaming_tab.take() else { return };
         self._rename_subscription = None;
         if keep {
             let title = input.read(cx).value().to_string();
-            self.agent_panel.update(cx, |panel, cx| panel.rename_thread(id, &title, cx));
+            match target {
+                RenamingTab::Thread(id) => {
+                    self.agent_panel.update(cx, |panel, cx| panel.rename_thread(id, &title, cx));
+                }
+                RenamingTab::Terminal(tab_id) => {
+                    self.terminal_workspace
+                        .update(cx, |tw, cx| tw.rename_tab_by_id(&tab_id, &title, cx));
+                }
+            }
         }
         cx.notify();
     }
@@ -2589,6 +2656,22 @@ impl Workspace {
                         ))
                         .into_any_element()
                 };
+                let terminal_summary = tab
+                    .terminal_id
+                    .as_deref()
+                    .and_then(|tid| self.terminal_workspace.read(cx).tab_summary(tid));
+                let display_title = match &terminal_summary {
+                    Some(summary) => summary.title.to_string(),
+                    None if tab.terminal_id.is_some() => t("Terminal").into(),
+                    None => tab.title.clone(),
+                };
+                let rename_seed = match &terminal_summary {
+                    Some(summary) => summary.rename_seed.clone(),
+                    None => display_title.clone(),
+                };
+                let terminal_dup_info = terminal_summary
+                    .as_ref()
+                    .map(|s| (s.page_id.clone(), s.tab_id.clone()));
                 let icon = match &tab.icon {
                     ChatTabIcon::Bot { id, avatar } => chat_avatar(crate::bots::avatar(avatar, id, avatar_size, cx).into_any_element()),
                     ChatTabIcon::Group(id) => chat_avatar(self.agent_panel.read(cx).render_group_avatar(*id, avatar_size, cx)),
@@ -2603,17 +2686,27 @@ impl Workspace {
                         .into_any_element(),
                     ChatTabIcon::Agent(agent) => crate::agent_icons::agent_icon(agent, icon_size, cx),
                     ChatTabIcon::New => Icon::new(IconName::MessageCirclePlus).size(TAB_ACTION_ICON).into_any_element(),
+                    ChatTabIcon::Terminal(tid) => {
+                        self.terminal_workspace.read(cx).render_tab_icon_for(tid, selected, cx)
+                    }
                 };
                 let edit_label = match &tab.icon {
                     ChatTabIcon::Bot { .. } => t("Edit bot…"),
                     ChatTabIcon::Group(_) => t("Edit group chat…"),
                     _ => t("Rename"),
                 };
-                let tab_editable = tab.id.is_some()
-                    && !matches!(&tab.icon, ChatTabIcon::Bot { id, .. } if self.agent_panel.read(cx).is_cloud_bot(id));
+                let tab_editable = (tab.id.is_some()
+                    && !matches!(&tab.icon, ChatTabIcon::Bot { id, .. } if self.agent_panel.read(cx).is_cloud_bot(id)))
+                    || tab.terminal_id.is_some();
+                let is_renaming_this = match (&self.renaming_tab, tab.id, tab.terminal_id.as_deref()) {
+                    (Some((RenamingTab::Thread(rid), _)), Some(id), _) => *rid == id,
+                    (Some((RenamingTab::Terminal(rtid), _)), _, Some(tid)) => rtid.as_str() == tid,
+                    _ => false,
+                };
                 let edit_tab = {
                     let id = tab.id;
-                    let title = tab.title.clone();
+                    let tid = tab.terminal_id.clone();
+                    let title = rename_seed;
                     let icon = tab.icon;
                     move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match &icon {
                         ChatTabIcon::Bot { id, .. } => {
@@ -2624,13 +2717,19 @@ impl Workspace {
                         ChatTabIcon::Group(id) => {
                             this.agent_panel.update(cx, |panel, cx| panel.open_group_dialog(Some(*id), window, cx));
                         }
+                        ChatTabIcon::Terminal(_) => {
+                            if let Some(tid) = tid.clone() {
+                                this.start_tab_rename(RenamingTab::Terminal(tid), title.clone(), window, cx);
+                            }
+                        }
                         _ => {
                             if let Some(id) = id {
-                                this.start_tab_rename(id, title.clone(), window, cx);
+                                this.start_tab_rename(RenamingTab::Thread(id), title.clone(), window, cx);
                             }
                         }
                     }
                 };
+                let drop_terminal_id = tab.terminal_id.clone();
                 div()
                     .id(("chat-tab", ix))
                     .group("chat-tab")
@@ -2662,31 +2761,47 @@ impl Workspace {
                                 .when(ix == active + 1, |this| this.child(foot(false).left_0()))
                         }
                     })
+                    .when_some(drop_terminal_id, |this, target_tid| {
+                        this.drag_over::<DraggedPane>(|style, _, _, cx| {
+                            let theme = cx.theme();
+                            style.bg(theme.primary.opacity(0.14))
+                        })
+                        .on_drop(cx.listener(move |this, drag: &DraggedPane, window, cx| {
+                            this.terminal_workspace.update(cx, |tw, cx| {
+                                tw.move_pane_to_tab_by_id(drag, &target_tid, window, cx);
+                            });
+                        }))
+                    })
                     .child(div().flex_none().flex().items_center().child(icon))
-                    .child(match (&self.renaming_tab, tab.id) {
-                        (Some((renaming, input)), Some(id)) if *renaming == id => div()
-                            .flex_1()
-                            .min_w_0()
-                            // Clicks in the field stay there: the tab would
-                            // otherwise take them and move focus away.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            // Esc puts the old title back.
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    this.finish_tab_rename(false, cx);
-                                }
-                            }))
-                            .child(gpui_kit::component::Sizable::small(Input::new(input).text_size(TEXT)))
-                            .into_any_element(),
-                        _ => div()
+                    .child(if is_renaming_this {
+                        if let Some((_, input)) = &self.renaming_tab {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                // Clicks in the field stay there: the tab would
+                                // otherwise take them and move focus away.
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                // Esc puts the old title back.
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.finish_tab_rename(false, cx);
+                                    }
+                                }))
+                                .child(gpui_kit::component::Sizable::small(Input::new(input).text_size(TEXT)))
+                                .into_any_element()
+                        } else {
+                            div().flex_1().into_any_element()
+                        }
+                    } else {
+                        div()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(tab.title.clone())
-                            .into_any_element(),
+                            .child(display_title)
+                            .into_any_element()
                     })
                     .when(closable, |this| {
                         this.child(
@@ -2747,13 +2862,30 @@ impl Workspace {
                                 })
                                 .detach();
                             }
-                            let (rename, close, others, right, reopen) =
-                                (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
+                            let (rename, dup_ws, close, others, right, reopen) = (
+                                workspace.clone(),
+                                workspace.clone(),
+                                workspace.clone(),
+                                workspace.clone(),
+                                workspace.clone(),
+                                workspace.clone(),
+                            );
                             let edit_tab = edit_tab.clone();
+                            let dup_info = terminal_dup_info.clone();
                             menu.when(editable, |menu| {
                                 menu.item(crate::style::menu_item(edit_label).on_click(move |_, window, cx| {
                                     rename.update(cx, |this, cx| edit_tab(this, window, cx)).ok();
                                 }))
+                                .when_some(dup_info, |menu, (pid, tid)| {
+                                    menu.item(crate::style::menu_item(t("Duplicate")).on_click(move |_, window, cx| {
+                                        dup_ws
+                                            .update(cx, |this, cx| {
+                                                this.terminal_workspace
+                                                    .update(cx, |tw, cx| tw.duplicate_tab_by_id(&pid, &tid, window, cx));
+                                            })
+                                            .ok();
+                                    }))
+                                })
                                 .separator()
                             })
                             .item(crate::style::menu_item(t("Close Tab")).on_click(move |_, window, cx| {
@@ -2780,7 +2912,12 @@ impl Workspace {
                             .separator()
                             .item(crate::style::menu_item(t("Reopen Closed Tab")).on_click(move |_, window, cx| {
                                 reopen
-                                    .update(cx, |this, cx| this.agent_panel.update(cx, |panel, cx| panel.reopen_tab(window, cx)))
+                                    .update(cx, |this, cx| {
+                                        let tw = this.terminal_workspace.clone();
+                                        this.agent_panel.update(cx, |panel, cx| {
+                                            panel.reopen_tab_with(|tid, cx| tw.read(cx).has_tab(tid), window, cx);
+                                        });
+                                    })
                                     .ok();
                             }))
                         }
@@ -2788,7 +2925,22 @@ impl Workspace {
             })),
             )
             .child(
-                div().h_full().flex_none().flex().items_center().pl_1()
+                div()
+                    .id("new-chat-tab-drop")
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .pl_1()
+                    .rounded(RADIUS)
+                    .drag_over::<DraggedPane>(|style, _, _, cx| {
+                        let theme = cx.theme();
+                        style.bg(theme.primary.opacity(0.14))
+                    })
+                    .on_drop(cx.listener(|this, drag: &DraggedPane, window, cx| {
+                        this.terminal_workspace
+                            .update(cx, |tw, cx| tw.move_pane_to_new_tab(drag, window, cx));
+                    }))
                     .child(
                         chrome_button("new-chat-tab")
                             .text_color(theme.muted_foreground)
@@ -3774,10 +3926,7 @@ impl Workspace {
                             .child(current),
                     )
             })
-            .when(self.mode == Mode::Agent && terminal_mode, |this| {
-                this.child(self.terminal_workspace.update(cx, |tw, cx| tw.render_header_tabs(cx)))
-            })
-            .when(self.mode == Mode::Agent && !terminal_mode, |this| this.child(self.render_chat_tabs(cx)))
+            .when(self.mode == Mode::Agent, |this| this.child(self.render_chat_tabs(cx)))
             .when(self.mode == Mode::Editor, |this| {
                 this.child(Self::drag_region("header-drag"))
                     .child(
@@ -3786,6 +3935,26 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.open_editor(&OpenEditor, window, cx)))
                             .app_tooltip(t("Return to CodeAny")),
                     )
+            })
+            .when(self.mode == Mode::Agent && terminal_mode, |this| {
+                this.child(
+                    chrome_button("header-split-right")
+                        .app_icon(IconName::Columns2)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal_workspace
+                                .update(cx, |tw, cx| tw.split_focused_pane(SplitAxis::Horizontal, window, cx));
+                        }))
+                        .app_tooltip(t("Split Right (⌘D)")),
+                )
+                .child(
+                    chrome_button("header-split-down")
+                        .app_icon(IconName::Rows2)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal_workspace
+                                .update(cx, |tw, cx| tw.split_focused_pane(SplitAxis::Vertical, window, cx));
+                        }))
+                        .app_tooltip(t("Split Down (⇧⌘D)")),
+                )
             })
             .when(!self.show_sidebar && self.mode == Mode::Agent && !terminal_mode, |this| {
                 this.child(self.render_editor_button("header-editor", cx))
@@ -3899,9 +4068,11 @@ impl Render for Workspace {
         self.sync_surface_overlay(window, cx);
 
         let reserve_window_buttons = !cfg!(target_os = "macos") || !window.is_fullscreen();
-        let terminal_mode = self.is_terminal_mode(cx);
-        let content = if terminal_mode {
-            self.terminal_workspace.update(cx, |tw, cx| tw.render_canvas(window, cx))
+        let active_terminal = self.active_terminal_tab(cx);
+        let terminal_mode = active_terminal.is_some();
+        let content = if let Some(tab_id) = active_terminal {
+            self.terminal_workspace
+                .update(cx, |tw, cx| tw.render_canvas_for_tab(&tab_id, window, cx))
         } else {
             match self.mode {
                 Mode::Agent => crate::panel_views::cached(self.chat_view.clone()).into_any_element(),
@@ -3966,7 +4137,7 @@ impl Render for Workspace {
                         this.terminal_workspace.update(cx, |tw, cx| tw.split_focused_pane(SplitAxis::Vertical, window, cx));
                     }))
                     .on_action(cx.listener(|this, _: &CloseTerminalTab, window, cx| {
-                        this.terminal_workspace.update(cx, |tw, cx| tw.close_tab(None, window, cx));
+                        this.agent_panel.update(cx, |panel, cx| panel.close_tab(None, window, cx));
                     }))
                     .on_action(cx.listener(|this, _: &ToggleZoomPane, window, cx| {
                         this.terminal_workspace.update(cx, |tw, cx| tw.toggle_zoom_pane(window, cx));
@@ -4024,88 +4195,43 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(|this, _: &ReopenTab, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.reopen_tab(window, cx));
-                } else {
-                    this.with_tabs(window, cx, |panel, window, cx| panel.reopen_tab(window, cx));
-                }
+                let tw = this.terminal_workspace.clone();
+                this.with_tabs(window, cx, move |panel, window, cx| {
+                    panel.reopen_tab_with(|tid, cx| tw.read(cx).has_tab(tid), window, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.cycle_tab(1, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(1, window, cx));
-                }
+                this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(1, window, cx));
             }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.cycle_tab(-1, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(-1, window, cx));
-                }
+                this.with_tabs(window, cx, |panel, window, cx| panel.cycle_tab(-1, window, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(0, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(0, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(0, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(1, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(1, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(1, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(2, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(2, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(2, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(3, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(3, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(3, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(4, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(4, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(4, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(5, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(5, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(5, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(6, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(6, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(6, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_tab(7, window, cx));
-                } else {
-                    this.with_tabs(window, cx, |p, w, cx| p.select_tab(7, w, cx));
-                }
+                this.with_tabs(window, cx, |p, w, cx| p.select_tab(7, w, cx));
             }))
             .on_action(cx.listener(|this, _: &SelectLastTab, window, cx| {
-                if this.is_terminal_mode(cx) {
-                    this.terminal_workspace.update(cx, |tw, cx| tw.select_last_tab(window, cx));
-                } else {
-                    this.with_tabs(window, cx, |panel, window, cx| panel.select_last_tab(window, cx));
-                }
+                this.with_tabs(window, cx, |panel, window, cx| panel.select_last_tab(window, cx));
             }))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_usage))

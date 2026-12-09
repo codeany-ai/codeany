@@ -106,6 +106,23 @@ impl DeviceTab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentTab {
+    Installed,
+    NotInstalled,
+}
+
+impl AgentTab {
+    const ALL: [AgentTab; 2] = [AgentTab::Installed, AgentTab::NotInstalled];
+
+    fn label(self) -> &'static str {
+        match self {
+            AgentTab::Installed => "Installed",
+            AgentTab::NotInstalled => "Not installed",
+        }
+    }
+}
+
 /// Which section's device picker: each keeps the device it shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceFilter {
@@ -335,6 +352,8 @@ pub struct Settings {
     automation_device: Option<String>,
     /// The tab Settings → Devices shows.
     device_tab: DeviceTab,
+    /// The tab Settings → Agents shows (Installed / Not installed).
+    agent_tab: AgentTab,
     /// The workspace being made or changed.
     workspace_editor: Option<workspaces_pane::WorkspaceEditor>,
     /// The workspace waiting for its deletion to be confirmed.
@@ -441,6 +460,7 @@ impl Settings {
             integration_device: None,
             automation_device: None,
             device_tab: DeviceTab::Account,
+            agent_tab: AgentTab::Installed,
             workspace_editor: None,
             workspace_delete: None,
             workspace_error: None,
@@ -2238,8 +2258,112 @@ impl Settings {
             let builtin = crate::agl_bridge::builtin_agent_ids().contains(&agent.id);
             (builtin, builtin && !agent.available)
         });
+        let installed_count = agents.iter().filter(|a| a.available).count();
+        let not_installed_count = agents.len().saturating_sub(installed_count);
+        let active_tab = self.agent_tab;
+        let agent_tabs = div()
+            .mb_3()
+            .flex()
+            .items_end()
+            .gap_5()
+            .border_b_1()
+            .border_color(theme.border)
+            .children(AgentTab::ALL.into_iter().map(|tab| {
+                let selected = active_tab == tab;
+                let count = match tab {
+                    AgentTab::Installed => installed_count,
+                    AgentTab::NotInstalled => not_installed_count,
+                };
+                div()
+                    .id(SharedString::from(format!("agent-tab-{}", tab.label())))
+                    .pb_2()
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(if selected { theme.primary } else { gpui_kit::transparent_black() })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(TEXT)
+                    .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                    .cursor_pointer()
+                    .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
+                    .child(t(tab.label()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.agent_tab != tab {
+                            this.agent_tab = tab;
+                            cx.notify();
+                        }
+                    }))
+            }));
+        let section = section.child(agent_tabs);
+        let visible_agents: Vec<_> = agents
+            .into_iter()
+            .filter(|agent| {
+                let has_open_op = self.agent_operation.as_ref().is_some_and(|op| {
+                    op.device == device
+                        && op.agent == agent.id
+                        && op.tab.as_ref().and_then(WeakEntity::upgrade).is_none()
+                });
+                match active_tab {
+                    AgentTab::Installed => agent.available,
+                    AgentTab::NotInstalled => {
+                        !agent.available
+                            || (has_open_op
+                                && self
+                                    .agent_operation
+                                    .as_ref()
+                                    .is_some_and(|op| op.kind == AgentOperationKind::Install))
+                    }
+                }
+            })
+            .collect();
+        if visible_agents.is_empty() {
+            let empty = match active_tab {
+                AgentTab::Installed => div()
+                    .py_8()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("No agents installed yet")),
+                    )
+                    .when(not_installed_count > 0, |this| {
+                        this.child(
+                            Button::new("agent-tab-browse-uninstalled")
+                                .outline()
+                                .small()
+                                .app_label(t("Browse not installed"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_tab = AgentTab::NotInstalled;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+                AgentTab::NotInstalled => div()
+                    .py_8()
+                    .flex()
+                    .justify_center()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(t("All agents are installed"))
+                    .into_any_element(),
+            };
+            return section.child(Self::card(empty, cx)).into_any_element();
+        }
         let mut rows = div();
-        for (ix, agent) in agents.into_iter().enumerate() {
+        for (ix, agent) in visible_agents.into_iter().enumerate() {
             let id = agent.id.clone();
             let editing = self.agent_editor.as_ref().is_some_and(|e| !e.is_draft() && e.id == id);
             let enabled = agent.available
@@ -4121,6 +4245,8 @@ impl Settings {
                         this.device_tab = tab;
                         if matches!(tab, DeviceTab::Account | DeviceTab::Script) {
                             this.load_devices(cx);
+                        } else if tab == DeviceTab::Ssh {
+                            this.refresh_ssh_servers(cx);
                         }
                         cx.notify();
                     }))

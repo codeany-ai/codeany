@@ -82,9 +82,7 @@ pub(crate) enum FileKind {
 
 impl FileKind {
     pub(crate) fn from_path(path: &Path) -> Self {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
+        let ext = crate::paths::remote_extension(path)
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         match ext.as_str() {
@@ -256,7 +254,12 @@ impl PreviewSurface {
     }
 
     pub(crate) fn matches(&self, machine: &Option<String>, path: &Path) -> bool {
-        &self.machine == machine && self.path == path
+        &self.machine == machine
+            && if self.machine.is_some() {
+                crate::paths::same_remote_path(&self.path, path)
+            } else {
+                self.path == path
+            }
     }
 
     fn load(&mut self, silent: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,10 +311,7 @@ impl PreviewSurface {
                             }
                         }));
                         let csv_rows = (this.kind == FileKind::Csv).then(|| {
-                            let sep = if this
-                                .path
-                                .extension()
-                                .and_then(|e| e.to_str())
+                            let sep = if crate::paths::remote_extension(&this.path)
                                 .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
                             {
                                 b'\t'
@@ -451,9 +451,7 @@ impl PreviewSurface {
         self.render_generation += 1;
         match kind {
             FileKind::Csv => {
-                let sep = if path
-                    .extension()
-                    .and_then(|e| e.to_str())
+                let sep = if crate::paths::remote_extension(&path)
                     .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
                 {
                     b'\t'
@@ -604,10 +602,8 @@ impl PreviewSurface {
         if self.saving {
             return;
         }
-        let suggested = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let suggested = crate::paths::remote_file_name(&self.path)
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "file".to_string());
         let default_dir = default_downloads_dir();
         let prompt = cx.prompt_for_new_path(&default_dir, Some(&suggested));
@@ -692,22 +688,18 @@ impl PreviewSurface {
         let saved = self.feedback == Some(ActionFeedback::Saved);
         let preview_entity = cx.entity().downgrade();
         let more_entity = preview_entity.clone();
-        let file_name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let file_name = crate::paths::remote_file_name(&self.path)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.path.display().to_string());
-        let ext_badge = self
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
+        let ext_badge = crate::paths::remote_extension(&self.path)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase());
         let size_label = self.size_label();
 
         div()
             .h(px(40.))
+            .min_w_0()
+            .overflow_hidden()
             .flex_none()
             .px_2()
             .flex()
@@ -998,7 +990,7 @@ impl PreviewSurface {
 
     fn render_markdown_preview(&self, text: &str, cx: &mut Context<Self>) -> AnyElement {
         let preview = cx.entity().downgrade();
-        let base_dir = self.path.parent().map(Path::to_path_buf);
+        let base_dir = crate::paths::remote_parent(&self.path);
         let remote = self.machine.is_some();
         let md = crate::style::markdown(
             ("preview-md", self.render_generation),
@@ -1133,10 +1125,8 @@ impl PreviewSurface {
 
     fn render_binary_summary(&self, size: u64, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let name = crate::paths::remote_file_name(&self.path)
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.path.display().to_string());
         let is_local = self.machine.is_none();
         div()
@@ -1303,6 +1293,8 @@ impl Render for PreviewSurface {
 
         div()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(theme.background)
@@ -1314,6 +1306,8 @@ impl Render for PreviewSurface {
                 this.child(
                     div()
                         .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px_3()
                         .py_1()
                         .bg(theme.danger.opacity(0.1))
@@ -1324,7 +1318,7 @@ impl Render for PreviewSurface {
                         .child(notice),
                 )
             })
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(body))
     }
 }
 
@@ -1364,11 +1358,9 @@ fn cache_key(machine: Option<&str>, path: &Path, suffix: &str) -> PathBuf {
     path.hash(&mut hasher);
     suffix.hash(&mut hasher);
     let hash = hasher.finish();
-    let stem = path
-        .file_stem()
+    let stem = crate::paths::remote_file_stem(path)
         .map(|s| {
-            s.to_string_lossy()
-                .chars()
+            s.chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
                 .take(32)
                 .collect::<String>()
@@ -1379,8 +1371,8 @@ fn cache_key(machine: Option<&str>, path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn cached_remote_raw_path(machine: Option<&str>, path: &Path) -> Option<PathBuf> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-    Some(cache_key(machine, path, ext))
+    let ext = crate::paths::remote_extension(path).unwrap_or_else(|| "bin".to_string());
+    Some(cache_key(machine, path, &ext))
 }
 
 fn load_file_data(
@@ -1478,8 +1470,8 @@ fn load_remote_file_data(
             }
             let bytes = read_remote_bytes(machine, path, MAX_BINARY_PREVIEW_BYTES)?;
             let size = probed_size.unwrap_or(bytes.len() as u64);
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
-            let cached = cache_key(Some(machine), path, ext);
+            let ext = crate::paths::remote_extension(path).unwrap_or_else(|| "png".to_string());
+            let cached = cache_key(Some(machine), path, &ext);
             std::fs::write(&cached, &bytes).map_err(|e| SharedString::from(e.to_string()))?;
             let dims = image::image_dimensions(&cached).ok().filter(|&(w, h)| w > 0 && h > 0);
             Ok(LoadedData::Image {
@@ -1569,8 +1561,8 @@ fn try_remote_file_size(machine: &str, path: &Path) -> Option<u64> {
 pub(crate) fn fetch_remote_image_to_cache(machine: &str, path: &Path) -> Option<PathBuf> {
     const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
     let bytes = read_remote_bytes(machine, path, MAX_INLINE_IMAGE_BYTES).ok()?;
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
-    let cached = cache_key(Some(machine), path, ext);
+    let ext = crate::paths::remote_extension(path).unwrap_or_else(|| "png".to_string());
+    let cached = cache_key(Some(machine), path, &ext);
     std::fs::write(&cached, &bytes).ok()?;
     image::image_dimensions(&cached).ok().filter(|&(w, h)| w > 0 && h > 0)?;
     Some(cached)
@@ -1649,10 +1641,7 @@ fn write_markdown_browser_html(path: &Path, text: &str, dark: bool) -> std::io::
     let body = markdown::to_html_with_options(text, &markdown::Options::gfm())
         .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(text)));
     let title = escape_html(
-        &path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Preview".to_string()),
+        &crate::paths::remote_file_name(path).unwrap_or_else(|| "Preview".to_string()),
     );
     let (bg, fg, muted, border, code_bg) = if dark {
         ("#141416", "#e4e4e7", "#a1a1aa", "#27272a", "#1f1f23")
@@ -1682,10 +1671,7 @@ fn write_markdown_browser_html(path: &Path, text: &str, dark: bool) -> std::io::
 
 fn write_csv_browser_html(path: &Path, rows: &[Vec<String>], dark: bool) -> std::io::Result<PathBuf> {
     let title = escape_html(
-        &path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Table".to_string()),
+        &crate::paths::remote_file_name(path).unwrap_or_else(|| "Table".to_string()),
     );
     let (bg, fg, border, head_bg, stripe) = if dark {
         ("#141416", "#e4e4e7", "#27272a", "#1f1f23", "#18181b")
@@ -1729,10 +1715,7 @@ fn write_csv_browser_html(path: &Path, rows: &[Vec<String>], dark: bool) -> std:
 
 fn write_text_browser_html(path: &Path, text: &str, dark: bool) -> std::io::Result<PathBuf> {
     let title = escape_html(
-        &path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Source".to_string()),
+        &crate::paths::remote_file_name(path).unwrap_or_else(|| "Source".to_string()),
     );
     let (bg, fg) = if dark { ("#141416", "#e4e4e7") } else { ("#ffffff", "#18181b") };
     let escaped = escape_html(text);

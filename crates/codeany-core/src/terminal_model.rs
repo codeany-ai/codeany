@@ -1072,6 +1072,9 @@ pub struct TerminalPage {
     pub tabs: Vec<TerminalTab>,
     #[serde(default)]
     pub active_tab: usize,
+    /// Whether this page/group is collapsed in the sidebar tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 impl TerminalPage {
@@ -1084,6 +1087,7 @@ impl TerminalPage {
             cwd,
             tabs: vec![tab],
             active_tab: 0,
+            collapsed: false,
         }
     }
 
@@ -1096,7 +1100,6 @@ impl TerminalPage {
 
     pub fn ensure_tab(&mut self) {
         if self.tabs.is_empty() {
-            self.tabs.push(TerminalTab::new(self.cwd.clone()));
             self.active_tab = 0;
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
@@ -1170,6 +1173,7 @@ impl TerminalPage {
             cwd: self.cwd.clone(),
             tabs,
             active_tab,
+            collapsed: false,
         }
     }
 }
@@ -1209,6 +1213,8 @@ impl<'de> Deserialize<'de> for WorkspaceTerminals {
             tabs: Vec<TerminalTab>,
             #[serde(default)]
             active_tab: usize,
+            #[serde(default)]
+            collapsed: bool,
             #[serde(default)]
             children: Vec<RawNode>,
         }
@@ -1261,6 +1267,7 @@ impl<'de> Deserialize<'de> for WorkspaceTerminals {
                         cwd,
                         tabs,
                         active_tab,
+                        collapsed: false,
                     };
                     page.ensure_tab();
                     pages.push(page);
@@ -1273,6 +1280,7 @@ impl<'de> Deserialize<'de> for WorkspaceTerminals {
                         cwd: raw_page.cwd,
                         tabs: raw_page.tabs,
                         active_tab: raw_page.active_tab,
+                        collapsed: raw_page.collapsed,
                     };
                     page.ensure_tab();
                     pages.push(page);
@@ -1311,10 +1319,15 @@ impl WorkspaceTerminals {
         }
     }
 
-    /// Create an initial page if this workspace has no pages yet.
+    /// Create an initial page (and at least one tab) if this workspace has none yet.
     pub fn ensure_initial_page(&mut self, default_cwd: Option<PathBuf>) -> String {
         self.ensure_valid();
         if let Some(id) = self.active_page.clone() {
+            if let Some(page) = self.find_page_mut(&id) {
+                if page.tabs.is_empty() {
+                    page.add_tab_with_cwd(default_cwd);
+                }
+            }
             return id;
         }
         self.create_page(None, None, default_cwd)
@@ -1437,7 +1450,6 @@ impl WorkspaceTerminals {
             };
             let tab = src.tabs.remove(pos);
             if src.tabs.is_empty() {
-                src.tabs.push(TerminalTab::new(src.cwd.clone()));
                 src.active_tab = 0;
             } else if src.active_tab >= src.tabs.len() {
                 src.active_tab = src.tabs.len() - 1;
@@ -1447,6 +1459,7 @@ impl WorkspaceTerminals {
             tab
         };
         if let Some(dst) = self.find_page_mut(target_page_id) {
+            dst.collapsed = false;
             dst.tabs.push(extracted);
             dst.active_tab = dst.tabs.len() - 1;
             self.active_page = Some(target_page_id.to_string());
@@ -1532,7 +1545,6 @@ impl WorkspaceTerminals {
                         } else {
                             src_page.tabs.remove(tab_pos);
                             if src_page.tabs.is_empty() {
-                                src_page.tabs.push(TerminalTab::new(src_page.cwd.clone()));
                                 src_page.active_tab = 0;
                             } else if src_page.active_tab >= src_page.tabs.len() {
                                 src_page.active_tab = src_page.tabs.len() - 1;
@@ -1576,6 +1588,7 @@ impl WorkspaceTerminals {
             zoomed_pane: None,
             floating_panes: Vec::new(),
         };
+        dst_page.collapsed = false;
         dst_page.tabs.push(new_tab);
         dst_page.active_tab = dst_page.tabs.len() - 1;
         self.active_page = Some(target_page_id.to_string());
@@ -1597,6 +1610,94 @@ impl WorkspaceTerminals {
     pub fn active_page_mut(&mut self) -> Option<&mut TerminalPage> {
         let id = self.active_page.clone()?;
         self.find_page_mut(&id)
+    }
+
+    pub fn toggle_page_collapsed(&mut self, page_id: &str) -> bool {
+        let Some(page) = self.find_page_mut(page_id) else {
+            return false;
+        };
+        page.collapsed = !page.collapsed;
+        true
+    }
+
+    pub fn set_page_collapsed(&mut self, page_id: &str, collapsed: bool) -> bool {
+        let Some(page) = self.find_page_mut(page_id) else {
+            return false;
+        };
+        if page.collapsed == collapsed {
+            return false;
+        }
+        page.collapsed = collapsed;
+        true
+    }
+
+    pub fn find_tab(&self, tab_id: &str) -> Option<(&TerminalPage, usize, &TerminalTab)> {
+        for page in &self.pages {
+            if let Some((ix, tab)) = page.tabs.iter().enumerate().find(|(_, t)| t.id == tab_id) {
+                return Some((page, ix, tab));
+            }
+        }
+        None
+    }
+
+    pub fn find_tab_by_id_mut(&mut self, tab_id: &str) -> Option<&mut TerminalTab> {
+        for page in &mut self.pages {
+            if let Some(tab) = page.tabs.iter_mut().find(|t| t.id == tab_id) {
+                return Some(tab);
+            }
+        }
+        None
+    }
+
+    pub fn contains_tab(&self, tab_id: &str) -> bool {
+        self.find_tab(tab_id).is_some()
+    }
+
+    /// Make `tab_id` the active tab in its owning page, and make that page the active page.
+    pub fn activate_tab(&mut self, tab_id: &str) -> bool {
+        for page in &mut self.pages {
+            if let Some(ix) = page.tabs.iter().position(|t| t.id == tab_id) {
+                page.active_tab = ix;
+                self.active_page = Some(page.id.clone());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn active_tab_id(&self) -> Option<String> {
+        self.active_page()
+            .and_then(TerminalPage::active_tab)
+            .map(|t| t.id.clone())
+    }
+
+    /// Delete a specific terminal tab from a page. Returns its removed pane IDs.
+    pub fn delete_tab(&mut self, page_id: &str, tab_id: &str) -> Option<Vec<String>> {
+        let page = self.find_page_mut(page_id)?;
+        let pos = page.tabs.iter().position(|t| t.id == tab_id)?;
+        let removed = page.tabs.remove(pos);
+        if page.tabs.is_empty() {
+            page.active_tab = 0;
+        } else if page.active_tab >= page.tabs.len() {
+            page.active_tab = page.tabs.len() - 1;
+        } else if pos < page.active_tab {
+            page.active_tab -= 1;
+        }
+        Some(removed.all_pane_ids())
+    }
+
+    /// Duplicate a specific terminal tab inside `page_id`, returning the new tab's id.
+    pub fn duplicate_tab_by_id(&mut self, page_id: &str, tab_id: &str) -> Option<String> {
+        let page = self.find_page_mut(page_id)?;
+        let pos = page.tabs.iter().position(|t| t.id == tab_id)?;
+        let copy = page.tabs[pos].clone_fresh();
+        let copy_id = copy.id.clone();
+        let insert_at = (pos + 1).min(page.tabs.len());
+        page.tabs.insert(insert_at, copy);
+        page.active_tab = insert_at;
+        page.collapsed = false;
+        self.active_page = Some(page_id.to_string());
+        Some(copy_id)
     }
 
     pub fn set_pane_cwd(&mut self, pane_id: &str, cwd: PathBuf) -> bool {

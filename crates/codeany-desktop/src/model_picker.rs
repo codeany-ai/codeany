@@ -47,11 +47,25 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// One machine offered in the ModelPicker's runner-device switcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunnerDevice {
+    /// Device id from this window's perspective (`None` = this device).
+    pub id: Option<String>,
+    pub name: String,
+    /// Whether this device holds the thread's project folder.
+    pub is_project_device: bool,
+    pub online: bool,
+}
+
 pub enum ModelPickerEvent {
     /// `effort` is `None` when only the model was picked: keep the effort.
     /// `done` closes the picker: an effort was picked, or the model has none
     /// to pick, so there is nothing left to choose.
     Select { agent: String, model: Option<String>, effort: Option<Option<String>>, done: bool },
+    /// Preview and pick an agent/model running on another connected device
+    /// (Split Execution: project stays on its machine, agent runs on `machine`).
+    SelectRunnerDevice(Option<String>),
     ToggleFavorite { agent: String, model: String },
     /// Open a terminal on `machine` (`None` = this device), optionally running
     /// `command` (e.g. an agent's login CLI).
@@ -91,6 +105,11 @@ struct Row {
 pub struct ModelPicker {
     /// The machine the agents run on (a nex device id); `None` is this one.
     machine: Option<String>,
+    /// Candidate runner devices when Split Execution is available.
+    runner_devices: Vec<RunnerDevice>,
+    /// Whether the inline runner-device selector dropdown is open.
+    runner_menu_open: bool,
+    agents_loading: bool,
     agents: Vec<AgentInfo>,
     models: HashMap<String, Models>,
     tab: Tab,
@@ -140,6 +159,9 @@ impl ModelPicker {
         Self {
             agents: Vec::new(),
             machine: None,
+            runner_devices: Vec::new(),
+            runner_menu_open: false,
+            agents_loading: false,
             models: HashMap::new(),
             tab: Tab::Favorites,
             favorites: Vec::new(),
@@ -165,17 +187,51 @@ impl ModelPicker {
             self.machine = machine;
             self.agents.clear();
             self.models.clear();
+            self.agents_loading = true;
+            cx.notify();
+        }
+    }
+
+    pub fn set_runner_devices(&mut self, devices: Vec<RunnerDevice>, cx: &mut Context<Self>) {
+        if self.runner_devices != devices {
+            self.runner_devices = devices;
+            if self.runner_devices.len() <= 1 {
+                self.runner_menu_open = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_agents_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        if self.agents_loading != loading {
+            self.agents_loading = loading;
             cx.notify();
         }
     }
 
     pub fn set_agents(&mut self, agents: &[AgentInfo], cx: &mut Context<Self>) {
         self.agents = agents.iter().filter(|a| a.available).cloned().collect();
+        self.agents_loading = false;
+        // When switching runner device, ensure the active tab points to an
+        // available agent on the newly selected machine.
+        if let Tab::Agent(active) = &self.tab {
+            if !self.agents.iter().any(|a| &a.id == active)
+                && let Some(first) = self.agents.first()
+            {
+                let first_id = first.id.clone();
+                self.tab = Tab::Agent(first_id.clone());
+                self.highlighted = 0;
+                self.ensure_models(&first_id, cx);
+            }
+        }
         cx.notify();
     }
 
     pub fn set_favorites(&mut self, favorites: Vec<(String, String)>, cx: &mut Context<Self>) {
         self.favorites = favorites;
+        if self.tab == Tab::Favorites {
+            self.highlighted = self.highlighted.min(self.favorites.len().saturating_sub(1));
+        }
         cx.notify();
     }
 
@@ -191,6 +247,7 @@ impl ModelPicker {
         self.tab = Tab::Agent(agent.clone());
         self.current = (agent.clone(), model);
         self.effort = effort;
+        self.runner_menu_open = false;
         self.show_more = false;
         self.locked = false;
         self.highlighted = self.current_index(cx).unwrap_or(0);
@@ -198,12 +255,14 @@ impl ModelPicker {
             query.set_value("", window, cx);
             query.focus(window, cx);
         });
-        if matches!(self.models.get(&agent), Some(Models::Ready(m)) if m.is_empty())
-            || matches!(self.models.get(&agent), Some(Models::Failed(_)))
-        {
-            self.models.remove(&agent);
+        if !agent.is_empty() {
+            if matches!(self.models.get(&agent), Some(Models::Ready(m)) if m.is_empty())
+                || matches!(self.models.get(&agent), Some(Models::Failed(_)))
+            {
+                self.models.remove(&agent);
+            }
+            self.ensure_models(&agent, cx);
         }
-        self.ensure_models(&agent, cx);
         cx.notify();
     }
 
@@ -419,8 +478,8 @@ impl ModelPicker {
         };
 
         let divider = || div().flex_none().w(px(32.)).h(px(1.)).bg(theme.border);
-        // Favorites stay on top and settings at the bottom; the agents
-        // between them scroll when they don't fit.
+        // Favorites stay on top (aligned with the search & reasoning header rule)
+        // and settings at the bottom; the agents between them scroll when they don't fit.
         let mut agents = div()
             .id("model-picker-agents")
             .flex_1()
@@ -444,32 +503,64 @@ impl ModelPicker {
                 })),
             );
         }
+        let favorites_selected = self.tab == Tab::Favorites;
+        let favorites_header = div()
+            .w_full()
+            .mt_2()
+            .mb_2()
+            .h(HEADER_H)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("rail-favorites")
+                    .relative()
+                    .size(px(30.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .when(favorites_selected, |this| this.bg(theme.list_active))
+                    .when(!favorites_selected, |this| this.hover(|this| this.bg(theme.list_hover)))
+                    .child(
+                        Icon::new(IconName::Star)
+                            .size(ICON)
+                            .text_color(theme.foreground),
+                    )
+                    .when(favorites_selected, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .right(px(-13.))
+                                .top(px(5.))
+                                .w(px(3.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(theme.primary),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Favorites, cx))),
+            );
         div()
             .id("model-picker-rail")
             .w(px(56.))
             .flex_none()
             .h_full()
-            .py_2()
+            .pb_2()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.))
             .border_r_1()
             .border_color(theme.border)
-            .child(
-                rail_button(
-                    "rail-favorites".into(),
-                    self.tab == Tab::Favorites,
-                    Icon::new(IconName::Star)
-                        .size(ICON)
-                        .text_color(theme.foreground)
-                        .into_any_element(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Favorites, cx))),
-            )
-            .child(divider())
+            .child(favorites_header)
             .child(agents)
-            .child(divider())
+            .child(div().my_2().child(divider()))
             .child(
                 Button::new("rail-agent-settings")
                     .ghost()
@@ -581,7 +672,7 @@ impl ModelPicker {
         let theme = cx.theme().clone();
         let row = rows.get(self.highlighted).cloned();
         let header = div()
-            .mx_3()
+            .px_3()
             .mt_2()
             .mb_2()
             .h(HEADER_H)
@@ -749,6 +840,217 @@ impl ModelPicker {
             )
             .into_any_element()
     }
+
+    fn render_runner_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.runner_devices.len() <= 1 {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let active = self
+            .runner_devices
+            .iter()
+            .find(|d| d.id == self.machine)
+            .or_else(|| self.runner_devices.first());
+        let (label, is_this_device, online) = match active {
+            Some(d) => (d.name.clone(), d.id.is_none(), d.online),
+            None => (t("This device").to_string(), true, true),
+        };
+        let open = self.runner_menu_open;
+        let trigger = div()
+            .id("runner-device-select")
+            .h(px(26.))
+            .min_w(px(160.))
+            .max_w(px(280.))
+            .px(px(8.))
+            .rounded_md()
+            .border_1()
+            .border_color(if open { theme.ring } else { theme.border })
+            .bg(theme.background)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .text_size(TEXT)
+            .hover(|this| this.bg(theme.list_hover))
+            .child(Icon::new(IconName::Server).size(px(13.)).text_color(theme.muted_foreground))
+            .child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if online { theme.success } else { theme.muted_foreground }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(label),
+            )
+            .when(is_this_device, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t("This device")),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(12.))
+                    .text_color(theme.muted_foreground),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.runner_menu_open = !this.runner_menu_open;
+                cx.notify();
+            }));
+
+        Some(
+            div()
+                .id("runner-device-bar")
+                .h(px(40.))
+                .flex_none()
+                .px_3()
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(trigger)
+                .into_any_element(),
+        )
+    }
+
+    fn render_runner_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.runner_menu_open || self.runner_devices.len() <= 1 {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let mut menu = div()
+            .id("runner-device-menu")
+            .w(px(260.))
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for (ix, device) in self.runner_devices.iter().enumerate() {
+            let selected = self.machine == device.id;
+            let online = device.online;
+            let id = device.id.clone();
+            let badge = if device.id.is_none() {
+                Some(t("This device"))
+            } else if !online {
+                Some(t("Offline"))
+            } else {
+                None
+            };
+            let mut row = div()
+                .id(("runner-device-option", ix))
+                .h(px(30.))
+                .px_2()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(TEXT)
+                .when(selected, |this| this.bg(theme.list_active))
+                .when(online, |this| {
+                    this.cursor_pointer()
+                        .text_color(theme.foreground)
+                        .hover(|this| this.bg(theme.list_hover))
+                })
+                .when(!online, |this| {
+                    this.text_color(theme.muted_foreground).opacity(0.5)
+                })
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(if online { theme.success } else { theme.muted_foreground }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(device.name.clone()),
+                )
+                .when_some(badge, |this, text| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(text),
+                    )
+                })
+                .when(selected, |this| {
+                    this.child(
+                        Icon::new(IconName::Check)
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(theme.foreground),
+                    )
+                });
+            if online {
+                row = row.on_click(cx.listener(move |this, _, _, cx| {
+                    this.runner_menu_open = false;
+                    if this.machine != id {
+                        cx.emit(ModelPickerEvent::SelectRunnerDevice(id.clone()));
+                    } else {
+                        cx.notify();
+                    }
+                }));
+            }
+            menu = menu.child(row);
+        }
+
+        // Transparent backdrop within ModelPicker so clicking outside the menu
+        // closes only the device dropdown without dismissing ModelPicker.
+        Some(
+            div()
+                .id("runner-device-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.runner_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(38.))
+                        .left(px(12.))
+                        .child(menu),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for ModelPicker {
@@ -756,14 +1058,20 @@ impl Render for ModelPicker {
         let theme = cx.theme().clone();
         let (rows, folded) = self.rows(cx);
         let reasoning = self.render_reasoning(&rows, cx);
+        let runner_bar = self.render_runner_bar(cx);
+        let runner_dropdown = self.render_runner_dropdown(cx);
         let searching = !self.query.read(cx).value().trim().is_empty();
-        let loading = match &self.tab {
-            Tab::Agent(agent) => match self.models.get(agent) {
-                Some(Models::Loading) | None => Some(None),
-                Some(Models::Failed(err)) => Some(Some(err.clone())),
-                Some(Models::Ready(_)) => None,
-            },
-            Tab::Favorites => None,
+        let loading = if self.agents_loading {
+            Some(None)
+        } else {
+            match &self.tab {
+                Tab::Agent(agent) if !agent.is_empty() => match self.models.get(agent) {
+                    Some(Models::Loading) | None => Some(None),
+                    Some(Models::Failed(err)) => Some(Some(err.clone())),
+                    Some(Models::Ready(_)) => None,
+                },
+                _ => None,
+            }
         };
 
         let empty = |text: String| {
@@ -873,43 +1181,53 @@ impl Render for ModelPicker {
             .on_action(cx.listener(|this, _: &Pick7, _, cx| this.pick(6, cx)))
             .on_action(cx.listener(|this, _: &Pick8, _, cx| this.pick(7, cx)))
             .on_action(cx.listener(|this, _: &Pick9, _, cx| this.pick(8, cx)))
+            .relative()
             .w(px(700.))
-            .h(px(400.))
+            .h(if runner_bar.is_some() { px(440.) } else { px(400.) })
             .flex()
-            .child(self.render_rail(cx))
+            .flex_col()
+            .when_some(runner_bar, |this, bar| this.child(bar))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
+                    .child(self.render_rail(cx))
                     .child(
-                        // The same height and rule as the reasoning header, so
-                        // the two read as one line across the picker.
                         div()
-                            .mx_3()
-                            .mt_2()
-                            .mb_2()
-                            .h(HEADER_H)
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .text_size(TEXT)
+                            .flex_col()
                             .child(
-                                Input::new(&self.query).text_size(TEXT)
-                                    .appearance(false)
-                                    .prefix(
-                                        Icon::new(IconName::Search)
-                                            .size(ICON)
-                                            .text_color(theme.muted_foreground),
+                                // The same height and rule across rail, search, and
+                                // reasoning headers, so all three read as one line.
+                                div()
+                                    .px_3()
+                                    .mt_2()
+                                    .mb_2()
+                                    .h(HEADER_H)
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .text_size(TEXT)
+                                    .child(
+                                        Input::new(&self.query).text_size(TEXT)
+                                            .appearance(false)
+                                            .prefix(
+                                                Icon::new(IconName::Search)
+                                                    .size(ICON)
+                                                    .text_color(theme.muted_foreground),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .child(list),
                     )
-                    .child(list),
+                    .child(reasoning),
             )
-            .child(reasoning)
+            .when_some(runner_dropdown, |this, menu| this.child(menu))
     }
 }
 

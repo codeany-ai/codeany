@@ -1,11 +1,9 @@
-//! Header multi-tab strip and card-based recursive split-pane terminal canvas.
+//! Card-based recursive split-pane terminal canvas and tab icon cluster helper.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon,
     button::{Button, ButtonVariants as _},
-    input::Input,
-    menu::ContextMenuExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -13,13 +11,13 @@ use gpui_kit::*;
 use crate::{
     i18n::t,
     style::{
-        AppButtonStyle as _, chrome_button, layout,
-        size::{TAB_ACTION_ICON, TEXT},
+        AppButtonStyle as _,
+        size::TEXT,
     },
 };
 
 use super::{
-    DraggedPane, DraggedTab, FloatingPaneDrag, FloatingPaneResize, FloatingResizeEdge,
+    DraggedPane, FloatingPaneDrag, FloatingPaneResize, FloatingResizeEdge,
     SplitDividerDrag, TerminalWorkspace,
     model::{FloatingPane, PaneDropZone, PaneNode, SplitAxis, WorkspaceTerminals},
 };
@@ -29,349 +27,29 @@ const PANE_CARD_RADIUS: Pixels = px(10.);
 const PANE_HEADER_HEIGHT: Pixels = px(34.);
 
 impl TerminalWorkspace {
-    /// Browser-style multi-tab strip for the active terminal page: tab icons,
-    /// inline rename, context menu, and `+` new tab button.
-    pub fn render_header_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        const RADIUS: Pixels = px(8.);
-        const RULE_HEIGHT: Pixels = px(14.);
-        const TAB_MAX_WIDTH: Pixels = px(210.);
-        const TAB_MIN_WIDTH: Pixels = px(120.);
-        self.clear_stale_drag_state(cx);
-        let theme = cx.theme().clone();
-
-        let Some(page) = self
-            .current_workspace()
-            .and_then(WorkspaceTerminals::active_page)
-            .cloned()
-        else {
-            return div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .child(Self::header_drag_region("terminal-empty-drag"))
-                .into_any_element();
-        };
-
-        let active = page.active_tab.min(page.tabs.len().saturating_sub(1));
-        let count = page.tabs.len();
-        let page_id = page.id.clone();
-        if count > 0 {
-            let key = (page_id.clone(), count, active);
-            if self.last_header_tab.as_ref() != Some(&key) {
-                self.last_header_tab = Some(key);
-                if active == 0 {
-                    self.tabs_scroll.set_offset(point(px(0.), px(0.)));
-                } else {
-                    self.tabs_scroll.scroll_to_item(active);
-                }
-            }
+    /// Icon cluster (terminal / coding-agent glyph + live status dot) for a
+    /// terminal tab shown inside the workspace's unified top tab bar.
+    pub fn render_tab_icon_for(
+        &self,
+        tab_id: &str,
+        selected: bool,
+        cx: &App,
+    ) -> AnyElement {
+        if let Some(summary) = self.tab_summary(tab_id) {
+            return self.render_tab_icon_cluster(
+                &summary.pane_ids,
+                &summary.focused_pane,
+                selected,
+                summary.has_waiting,
+                summary.has_working,
+                cx,
+            );
         }
-
-        let tabs_page_id = page_id.clone();
-        let new_tab_drop_page_id = page_id.clone();
-        let tabs_strip = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .pl(layout::SPACE_2)
-            .child(
-                div()
-                    .id("terminal-tabs")
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tabs_scroll)
-                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                        let drag = event.drag(cx).clone();
-                        if drag.page_id == tabs_page_id && event.bounds.contains(&event.event.position) {
-                            this.reorder_tab_at(&drag.page_id, &drag.tab_id, event.event.position, cx);
-                        }
-                    }))
-                    .on_drop(cx.listener(|this, _: &DraggedTab, _, cx| {
-                        this.dragging_tab = None;
-                        this.save_now();
-                        cx.notify();
-                    }))
-                    .children(page.tabs.iter().enumerate().map(|(ix, tab)| {
-                let selected = ix == active;
-                let rule = ix + 1 < count && !selected && ix + 1 != active;
-                let tab_id = tab.id.clone();
-                let title = self.tab_display_title(tab);
-                let pane_ids = tab.all_pane_ids();
-                let is_renaming = self
-                    .renaming_tab
-                    .as_ref()
-                    .is_some_and(|(rp, rt, _)| rp == &page_id && rt == &tab_id);
-                let is_being_dragged = self.dragging_tab.as_deref() == Some(tab_id.as_str());
-                let has_waiting = pane_ids
-                    .iter()
-                    .any(|pid| self.pane_status_kind(pid) == Some("waiting"));
-                let has_working = pane_ids
-                    .iter()
-                    .any(|pid| self.pane_status_kind(pid) == Some("working"));
-
-                let tab_icon = self.render_tab_icon_cluster(
-                    &pane_ids,
-                    &tab.focused_pane,
-                    selected,
-                    has_waiting,
-                    has_working,
-                    cx,
-                );
-
-                let ws_weak = cx.entity().downgrade();
-                let ws_drag = ws_weak.clone();
-                let page_id_click = page_id.clone();
-                let tab_id_click = tab_id.clone();
-                let title_click = title.to_string();
-                let tab_bounds = self.tab_bounds.clone();
-                let measure_tab_id = tab_id.clone();
-                let measure = canvas(
-                    move |bounds, _, _| {
-                        tab_bounds.borrow_mut().insert(measure_tab_id.clone(), bounds);
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0();
-
-                let drag_payload = DraggedTab {
-                    page_id: page_id.clone(),
-                    tab_id: tab_id.clone(),
-                    title: title.clone(),
-                    agent: self.pane_agent(&tab.focused_pane),
-                };
-                let drag_start_tab_id = tab_id.clone();
-                let drop_pane_page_id = page_id.clone();
-                let drop_pane_tab_id = tab_id.clone();
-
-                div()
-                    .id(SharedString::from(format!("terminal-tab-{tab_id}")))
-                    .group(SharedString::from(format!("terminal-tab-{tab_id}")))
-                    .relative()
-                    .w(TAB_MAX_WIDTH)
-                    .flex_shrink(1.)
-                    .min_w(TAB_MIN_WIDTH)
-                    .h(layout::CONTROL)
-                    .pl_2p5()
-                    .pr_1p5()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(RADIUS)
-                    .border_1()
-                    .border_color(gpui_kit::transparent_black())
-                    .text_size(TEXT)
-                    .cursor_pointer()
-                    .map(|this| {
-                        if is_being_dragged {
-                            this.opacity(0.38)
-                                .bg(theme.primary.opacity(0.08))
-                                .border_color(theme.primary.opacity(0.35))
-                                .text_color(theme.foreground)
-                        } else if selected {
-                            this.bg(theme.background)
-                                .border_color(theme.border)
-                                .text_color(theme.foreground)
-                        } else {
-                            this.text_color(theme.muted_foreground)
-                                .hover(|this| this.bg(theme.list_hover).text_color(theme.foreground))
-                        }
-                    })
-                    .when(!is_renaming, |this| {
-                        this.on_drag(drag_payload, move |drag, _, _, cx| {
-                            let _ = ws_drag.update(cx, |this, cx| {
-                                this.dragging_tab = Some(drag_start_tab_id.clone());
-                                cx.notify();
-                            });
-                            cx.new(|_| drag.clone())
-                        })
-                    })
-                    .drag_over::<DraggedPane>(|style, _, _, cx| {
-                        let theme = cx.theme();
-                        style
-                            .bg(theme.primary.opacity(0.14))
-                            .border_color(theme.primary.opacity(0.8))
-                    })
-                    .on_drop(cx.listener(move |this, drag: &DraggedPane, window, cx| {
-                        this.move_pane_to_tab(
-                            drag,
-                            &drop_pane_page_id,
-                            Some(&drop_pane_tab_id),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child(measure)
-                    .child(tab_icon)
-                    .child(if is_renaming {
-                        if let Some((_, _, input)) = &self.renaming_tab {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                    if event.keystroke.key == "escape" {
-                                        cx.stop_propagation();
-                                        this.finish_tab_rename(false, cx);
-                                    }
-                                }))
-                                .child(gpui_kit::component::Sizable::small(
-                                    Input::new(input).text_size(TEXT),
-                                ))
-                                .into_any_element()
-                        } else {
-                            div().flex_1().into_any_element()
-                        }
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(title.clone())
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .id(("terminal-tab-close", ix))
-                            .size(px(18.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .text_color(theme.muted_foreground)
-                            .hover(|this| {
-                                this.bg(theme.foreground.opacity(0.1))
-                                    .text_color(theme.foreground)
-                            })
-                            .child(Icon::new(IconName::X).size(TAB_ACTION_ICON))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(Some(ix), window, cx);
-                            })),
-                    )
-                    .when(rule, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .right(px(-3.))
-                                .top((layout::CONTROL - RULE_HEIGHT) / 2.)
-                                .w(px(1.))
-                                .h(RULE_HEIGHT)
-                                .bg(theme.border),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if event.click_count() == 2 {
-                            this.start_tab_rename(
-                                page_id_click.clone(),
-                                tab_id_click.clone(),
-                                title_click.clone(),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.select_tab(ix, window, cx);
-                        }
-                    }))
-                    .context_menu({
-                        let page_id = page_id.clone();
-                        let tab_id = tab_id.clone();
-                        let title = title.to_string();
-                        move |menu, _, _| {
-                            let ws1 = ws_weak.clone();
-                            let ws2 = ws_weak.clone();
-                            let ws3 = ws_weak.clone();
-                            let ws4 = ws_weak.clone();
-                            let ws5 = ws_weak.clone();
-                            let ws6 = ws_weak.clone();
-                            let p1 = page_id.clone();
-                            let t1 = tab_id.clone();
-                            let title1 = title.clone();
-                            menu.item(crate::style::menu_item(t("Rename")).on_click(move |_, window, cx| {
-                                let _ = ws1.update(cx, |this, cx| {
-                                    this.start_tab_rename(p1.clone(), t1.clone(), title1.clone(), window, cx);
-                                });
-                            }))
-                            .item(crate::style::menu_item(t("Duplicate Tab")).on_click(move |_, window, cx| {
-                                let _ = ws2.update(cx, |this, cx| {
-                                    this.duplicate_tab(ix, window, cx);
-                                });
-                            }))
-                            .separator()
-                            .item(crate::style::menu_item(t("Close Tab")).on_click(move |_, window, cx| {
-                                let _ = ws3.update(cx, |this, cx| {
-                                    this.close_tab(Some(ix), window, cx);
-                                });
-                            }))
-                            .item(
-                                crate::style::menu_item(t("Close Other Tabs"))
-                                    .disabled(count < 2)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = ws4.update(cx, |this, cx| {
-                                            this.close_other_tabs(ix, window, cx);
-                                        });
-                                    }),
-                            )
-                            .item(
-                                crate::style::menu_item(t("Close Tabs to the Right"))
-                                    .disabled(ix + 1 >= count)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = ws5.update(cx, |this, cx| {
-                                            this.close_tabs_to_right(ix, window, cx);
-                                        });
-                                    }),
-                            )
-                            .separator()
-                            .item(crate::style::menu_item(t("Reopen Closed Tab")).on_click(move |_, window, cx| {
-                                let _ = ws6.update(cx, |this, cx| {
-                                    this.reopen_tab(window, cx);
-                                });
-                            }))
-                        }
-                    })
-            })),
-            )
-            .child(
-                div()
-                    .id("new-terminal-tab-drop")
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .pl_1()
-                    .rounded(RADIUS)
-                    .drag_over::<DraggedPane>(|style, _, _, cx| {
-                        let theme = cx.theme();
-                        style.bg(theme.primary.opacity(0.14))
-                    })
-                    .on_drop(cx.listener(move |this, drag: &DraggedPane, window, cx| {
-                        this.move_pane_to_tab(drag, &new_tab_drop_page_id, None, window, cx);
-                    }))
-                    .child(
-                        chrome_button("new-terminal-tab")
-                            .text_color(theme.muted_foreground)
-                            .child(Icon::new(IconName::Plus).size(TAB_ACTION_ICON))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_tab(window, cx);
-                            }))
-                            .app_tooltip(t("New Tab (⌘T)")),
-                    ),
-            )
-            .child(Self::header_drag_region("terminal-tabs-drag"));
-
-        tabs_strip.into_any_element()
+        let theme = cx.theme();
+        crate::icons::terminal()
+            .size(px(15.))
+            .text_color(theme.muted_foreground)
+            .into_any_element()
     }
 
     fn render_tab_icon_cluster(
@@ -508,6 +186,24 @@ impl TerminalWorkspace {
             .size(size)
             .text_color(theme.muted_foreground)
             .into_any_element()
+    }
+
+    /// Render the canvas for a specific terminal tab ID from the unified top tab bar.
+    pub fn render_canvas_for_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_tab_id)
+            .as_deref()
+            != Some(tab_id)
+        {
+            self.current_workspace_mut().activate_tab(tab_id);
+        }
+        self.render_canvas(window, cx)
     }
 
     /// Main terminal area: Rex-style rounded pane cards separated by soft
@@ -1570,28 +1266,6 @@ impl TerminalWorkspace {
                 .children(pills)
                 .into_any_element(),
         )
-    }
-
-    fn header_drag_region(id: &'static str) -> impl IntoElement {
-        div()
-            .id(id)
-            .flex_1()
-            .h_full()
-            .when(cfg!(target_os = "windows"), |this| {
-                this.min_w(px(32.))
-                    .window_control_area(WindowControlArea::Drag)
-            })
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 {
-                    if cfg!(target_os = "linux") {
-                        window.zoom_window();
-                    } else {
-                        window.titlebar_double_click();
-                    }
-                } else {
-                    window.start_window_move();
-                }
-            })
     }
 }
 

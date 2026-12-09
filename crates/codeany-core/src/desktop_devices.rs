@@ -16,6 +16,16 @@ pub struct PairRequest {
     pub code: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SshMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub self_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     pub account: Option<remote::Status>,
@@ -26,11 +36,26 @@ pub struct State {
     pub hosting: bool,
     pub strict: bool,
     pub ssh_connections: std::collections::HashMap<String, crate::agl_bridge::ConnState>,
+    #[serde(default)]
+    pub ssh_meta: std::collections::HashMap<String, SshMeta>,
     pub default_port: u16,
     pub configured_port: Option<NonZeroU16>,
     pub port_override: Option<u16>,
     pub port: Option<u16>,
     pub listen_error: Option<String>,
+}
+
+fn best_ssh_conn_state(machine: &str) -> Option<crate::agl_bridge::ConnState> {
+    use crate::agl_bridge::ConnState;
+    let agl = crate::agl_bridge::state_of(machine);
+    let sync = crate::agl_bridge::state_of_service(machine, crate::sync::SERVICE);
+    match (agl, sync) {
+        (Some(ConnState::Connected), _) | (_, Some(ConnState::Connected)) => Some(ConnState::Connected),
+        (Some(ConnState::Connecting), _) | (_, Some(ConnState::Connecting)) => Some(ConnState::Connecting),
+        (Some(err @ ConnState::Failed(_)), _) => Some(err),
+        (_, Some(err @ ConnState::Failed(_))) => Some(err),
+        (None, None) => None,
+    }
 }
 
 impl State {
@@ -52,8 +77,19 @@ impl State {
             strict: peer::strict(),
             ssh_connections: ssh::servers()
                 .into_iter()
+                .filter_map(|s| best_ssh_conn_state(&s.machine()).map(|state| (s.id, state)))
+                .collect(),
+            ssh_meta: ssh::servers()
+                .into_iter()
                 .filter_map(|s| {
-                    crate::agl_bridge::state_of(&s.machine()).map(|state| (s.id, state))
+                    let machine = s.machine();
+                    let meta = crate::sync::device_meta(&machine);
+                    let rtt_ms = crate::sync::device_rtt(&machine);
+                    if meta.is_none() && rtt_ms.is_none() {
+                        return None;
+                    }
+                    let (version, self_update) = meta.unwrap_or((None, false));
+                    Some((s.id, SshMeta { version, self_update, rtt_ms }))
                 })
                 .collect(),
             default_port: peer::default_port(),
@@ -91,6 +127,7 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
         }
         "devices.rename" => remote::rename(arg("id")?.into(), arg("name")?.into()).await?,
         "devices.measure" => remote::remeasure().await?,
+        "devices.ssh_measure" => crate::sync::probe_ssh_servers().await,
         "devices.join" => {
             return Ok(json!(
                 remote::join(arg("server")?, arg("code")?, true).await?

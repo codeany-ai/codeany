@@ -268,13 +268,69 @@ fn read_device_name() -> String {
 
 // The desktop gets names from the core's snapshot. Rendering a window
 // must never initialize a second copy of the pairing/relay state.
-static CLIENT_NAMES: LazyLock<Mutex<(String, HashMap<String, String>)>> = LazyLock::new(Default::default);
+static CLIENT_NAMES: LazyLock<Mutex<(String, Option<String>, HashMap<String, String>)>> =
+    LazyLock::new(Default::default);
 
 pub fn update_client_names(name: String, hosts: &[Device]) {
+    let self_id = hosts
+        .iter()
+        .find(|d| d.is_self && d.id != SELF_ID)
+        .map(|d| d.id.clone());
     *CLIENT_NAMES.lock().unwrap() = (
         name,
+        self_id,
         hosts.iter().map(|d| (d.id.clone(), d.name.clone())).collect(),
     );
+}
+
+/// This device's own ID when known (nex device id, or `peer:<pk>`).
+pub fn self_device_id() -> Option<String> {
+    if crate::desktop_core::is_client() {
+        return CLIENT_NAMES.lock().unwrap().1.clone();
+    }
+    if let Some((_, id)) = account() {
+        return Some(id);
+    }
+    let pk = peer::public_key();
+    (!pk.is_empty()).then(|| peer::peer_id(&pk))
+}
+
+/// All candidate identifiers another machine may know this device by
+/// (nex device id, peer id, and display name), for cross-device callbacks.
+pub fn self_identities() -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some((_, id)) = account()
+        && !id.is_empty()
+    {
+        ids.push(id);
+    }
+    let pk = peer::public_key();
+    if !pk.is_empty() {
+        let pid = peer::peer_id(&pk);
+        if !ids.contains(&pid) {
+            ids.push(pid);
+        }
+    }
+    let name = this_name();
+    if !name.is_empty() && !ids.contains(&name) {
+        ids.push(name);
+    }
+    ids
+}
+
+/// Whether `id` identifies this device itself.
+pub fn is_self_id(id: &str) -> bool {
+    if id == SELF_ID {
+        return true;
+    }
+    if crate::desktop_core::is_client() {
+        return CLIENT_NAMES.lock().unwrap().1.as_deref() == Some(id);
+    }
+    if account().is_some_and(|(_, own)| own == id) {
+        return true;
+    }
+    let pk = peer::public_key();
+    !pk.is_empty() && peer::peer_id(&pk) == id
 }
 
 /// This device's name as the others see it.
@@ -294,7 +350,7 @@ pub fn this_name() -> String {
 /// A device's name, for messages.
 pub fn name_of(id: &str) -> String {
     if crate::desktop_core::is_client() {
-        return CLIENT_NAMES.lock().unwrap().1.get(id).cloned().unwrap_or_else(|| id.to_string());
+        return CLIENT_NAMES.lock().unwrap().2.get(id).cloned().unwrap_or_else(|| id.to_string());
     }
     if crate::ssh::is_ssh(id) {
         return crate::ssh::name_of(id).unwrap_or_else(|| id.to_string());
@@ -1351,22 +1407,43 @@ pub fn parse_oauth_input(input: &str, expected_state: &str) -> Result<Option<Str
 
 fn try_open_browser_cli(url: &str) {
     // Only auto-open on local desktop sessions, never over SSH or headless Linux.
-    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+    if std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+    {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+            let _ = std::process::Command::new("xdg-open")
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
         }
     }
     #[cfg(windows)]
     {
-        let _ = crate::command("cmd").args(["/C", "start", "", url]).spawn();
+        // Invoke rundll32 directly instead of `cmd /C start`: cmd.exe treats
+        // unescaped `&` in OAuth query strings as a command separator, truncating
+        // the URL before `&state=...` and printing shell errors to stderr.
+        let _ = crate::command("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 }
 

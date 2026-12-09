@@ -257,6 +257,7 @@ impl BotDialog {
                     command: command.clone(),
                 });
             }
+            ModelPickerEvent::SelectRunnerDevice(_) => {}
         }
         cx.notify();
     }

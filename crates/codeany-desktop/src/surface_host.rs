@@ -940,6 +940,8 @@ impl Render for SurfaceHost {
         });
         div()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(theme.background)
@@ -1025,6 +1027,13 @@ impl Render for SurfaceHost {
                             .app_tooltip(t("Hide panel")),
                     ),
             )
-            .child(div().flex_1().min_h_0().when_some(content, |this, view| this.child(view)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when_some(content, |this, view| this.child(view)),
+            )
     }
 }

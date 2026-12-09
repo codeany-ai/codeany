@@ -159,6 +159,10 @@ pub struct Patch {
     pub effort: Option<String>,
     pub access: String,
     pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_machine_name: Option<String>,
 }
 
 impl Patch {
@@ -171,6 +175,8 @@ impl Patch {
             effort: thread.effort.clone(),
             access: thread.access.clone(),
             settled: thread.settled,
+            agent_machine: thread.agent_machine.clone(),
+            agent_machine_name: thread.agent_machine_name.clone(),
         }
     }
 }
@@ -811,8 +817,8 @@ pub fn saved(machine: &str, thread: &Thread) {
     }
     let mut patch = serde_json::to_value(&now).unwrap_or(Value::Null);
     patch["id"] = json!(thread.id);
-    // A switch of agent or model is marked in the transcript as here.
-    if (known.agent != now.agent || known.model != now.model)
+    // A switch of agent, model, or runner device is marked in the transcript as here.
+    if (known.agent != now.agent || known.model != now.model || known.agent_machine != now.agent_machine)
         && let Some(ChatItem::Handoff { from_label, to_label, .. }) = thread.items.last()
     {
         patch["from_label"] = json!(from_label);

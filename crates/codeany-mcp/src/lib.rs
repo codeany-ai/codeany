@@ -22,6 +22,14 @@ const PROTOCOL: &str = "2025-06-18";
 /// How long a tool waits for a reply before handing back the thread's id.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteWorkspaceOpts {
+    device: String,
+    cwd: String,
+    grant: String,
+    access: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Options {
     tasks_only: bool,
@@ -29,6 +37,7 @@ struct Options {
     with_connectors: bool,
     with_browser: bool,
     with_computer: bool,
+    remote_workspace: Option<RemoteWorkspaceOpts>,
     domains: Option<Vec<String>>,
     thread: Option<u64>,
     from_agent: Option<String>,
@@ -91,6 +100,7 @@ fn parse_options(args: &[String]) -> Options {
         with_connectors: false,
         with_browser: false,
         with_computer: false,
+        remote_workspace: None,
         domains: None,
         thread: std::env::var("CODEANY_THREAD").ok().and_then(|v| v.parse().ok()),
         from_agent: std::env::var("AGC_FROM_AGENT").ok().filter(|v| !v.trim().is_empty()),
@@ -100,9 +110,40 @@ fn parse_options(args: &[String]) -> Options {
             .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
             .unwrap_or_default(),
     };
+    let mut rw_mode = false;
+    let mut rw_device = String::new();
+    let mut rw_cwd = String::new();
+    let mut rw_grant = String::new();
+    let mut rw_access = "full".to_string();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--tasks-only" {
+        if arg == "--remote-workspace" {
+            rw_mode = true;
+        } else if arg == "--device" {
+            if let Some(v) = it.next() {
+                rw_device = v.clone();
+            }
+        } else if let Some(v) = arg.strip_prefix("--device=") {
+            rw_device = v.to_string();
+        } else if arg == "--cwd" {
+            if let Some(v) = it.next() {
+                rw_cwd = v.clone();
+            }
+        } else if let Some(v) = arg.strip_prefix("--cwd=") {
+            rw_cwd = v.to_string();
+        } else if arg == "--grant" {
+            if let Some(v) = it.next() {
+                rw_grant = v.clone();
+            }
+        } else if let Some(v) = arg.strip_prefix("--grant=") {
+            rw_grant = v.to_string();
+        } else if arg == "--access" {
+            if let Some(v) = it.next() {
+                rw_access = v.clone();
+            }
+        } else if let Some(v) = arg.strip_prefix("--access=") {
+            rw_access = v.to_string();
+        } else if arg == "--tasks-only" {
             opts.tasks_only = true;
         } else if arg == "--with-peers" {
             opts.with_peers = true;
@@ -150,6 +191,14 @@ fn parse_options(args: &[String]) -> Options {
             }
         }
     }
+    if rw_mode && !rw_device.is_empty() && !rw_grant.is_empty() {
+        opts.remote_workspace = Some(RemoteWorkspaceOpts {
+            device: rw_device,
+            cwd: rw_cwd,
+            grant: rw_grant,
+            access: rw_access,
+        });
+    }
     opts
 }
 
@@ -189,7 +238,17 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
             let automation_only = opts.domains.as_ref().is_some_and(|d| {
                 !d.is_empty() && d.iter().all(|item| matches!(item.as_str(), "browser" | "computer"))
             });
-            let (name, instructions) = if automation_only {
+            let (name, instructions) = if let Some(rw) = &opts.remote_workspace {
+                (
+                    "codeany-workspace",
+                    format!(
+                        "Scoped remote workspace tools bound to `{}` on the project device. \
+                         Use `Read`, `Edit`, `Write`, `Glob`, `Grep`, and `Bash` for all file and command operations; \
+                         relative paths resolve automatically inside `{}`.",
+                        rw.cwd, rw.cwd
+                    ),
+                )
+            } else if automation_only {
                 (
                     "codeany-automation",
                     "CodeAny built-in Browser Use and macOS Computer Use tools. Go straight to the action without status/permissions checks, prefer `action: \"steps\"` to batch sequential interactions in one call, and set `screenshot: false` when the accessibility tree already contains all needed information.".to_string(),
@@ -900,7 +959,190 @@ fn skills_tools() -> Vec<Value> {
     })]
 }
 
+fn remote_workspace_tools(
+    rw: &RemoteWorkspaceOpts,
+    with_browser: bool,
+    with_computer: bool,
+) -> Vec<Value> {
+    let read_only = rw.access == "read_only";
+    let mut list = vec![
+        json!({
+            "name": "Read",
+            "description": format!("Read a file (UTF-8 text or image) inside `{}` on the project device. Relative paths resolve inside the project directory.", rw.cwd),
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {
+                    "file_path": { "type": "string", "description": "Relative or absolute path within the project directory." },
+                    "offset": { "type": "integer", "minimum": 1, "description": "1-based start line for text files." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Maximum number of lines to read." }
+                }
+            }
+        }),
+        json!({
+            "name": "Glob",
+            "description": format!("Find files matching a glob pattern (e.g. `**/*.rs`, `src/*.ts`) inside `{}` on the project device, sorted by modification time.", rw.cwd),
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "required": ["pattern"],
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob pattern to match." },
+                    "path": { "type": "string", "description": "Optional subdirectory inside the project." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }
+            }
+        }),
+        json!({
+            "name": "Grep",
+            "description": format!("Search file contents by regex inside `{}` on the project device.", rw.cwd),
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "required": ["pattern"],
+                "properties": {
+                    "pattern": { "type": "string", "description": "Regular expression pattern to search for." },
+                    "path": { "type": "string", "description": "Optional subdirectory inside the project." },
+                    "glob": { "type": "string", "description": "Optional file glob filter (e.g. `*.rs`)." },
+                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"] },
+                    "-i": { "type": "boolean", "description": "Case-insensitive search." },
+                    "-C": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Context lines around matches." },
+                    "head_limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }
+        }),
+    ];
+    if !read_only {
+        list.extend([
+            json!({
+                "name": "Edit",
+                "description": format!("Replace an exact string in a file inside `{}` on the project device.", rw.cwd),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["file_path", "old_string", "new_string"],
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match." }
+                    }
+                }
+            }),
+            json!({
+                "name": "Write",
+                "description": format!("Create or overwrite a file inside `{}` on the project device (atomic write, creates parent dirs).", rw.cwd),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["file_path", "content"],
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "content": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "Bash",
+                "description": format!("Run a shell command inside `{}` on the project device and return stdout, stderr, and exit code.", rw.cwd),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to execute on the project device." },
+                        "cwd": { "type": "string", "description": "Optional working subdirectory inside the project." },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "Timeout in milliseconds (default 120000)." }
+                    }
+                }
+            }),
+        ]);
+    }
+    if with_browser {
+        list.push(json!({
+            "name": "Browser",
+            "description": "Control the browser on the project device (open, snapshot, read, click, type, key, scroll, wait, steps, screenshot, close).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "tabs", "open", "navigate", "snapshot", "read", "click", "type", "key", "scroll", "select", "wait", "screenshot", "eval", "steps", "close"] },
+                    "mode": { "type": "string", "enum": ["auto", "user", "headless"] },
+                    "tab_id": { "type": "integer" },
+                    "url": { "type": "string" },
+                    "element": { "type": "integer" },
+                    "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "steps": { "type": "array", "items": { "type": "object" } },
+                    "screenshot": { "type": "boolean" }
+                }
+            }
+        }));
+    }
+    if with_computer {
+        list.push(json!({
+            "name": "Computer",
+            "description": "macOS Computer Use on the project device (apps, state, open, click, type, key, scroll, drag, steps).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["apps", "state", "open", "click", "type", "key", "scroll", "drag", "set_value", "ax_action", "steps", "stop"] },
+                    "app": { "type": "string" },
+                    "element": { "type": "integer" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "steps": { "type": "array", "items": { "type": "object" } },
+                    "screenshot": { "type": "boolean" }
+                }
+            }
+        }));
+    }
+    list
+}
+
+fn call_remote_workspace_tool(
+    rw: &RemoteWorkspaceOpts,
+    name: &str,
+    args: &Value,
+    with_browser: bool,
+    with_computer: bool,
+) -> Result<ToolOutput> {
+    match name {
+        "Read" | "Glob" | "Grep" | "Edit" | "Write" | "Bash" => {}
+        "Browser" if with_browser => {}
+        "Computer" if with_computer => {}
+        _ => anyhow::bail!("unknown remote workspace tool `{name}`"),
+    }
+    let reply = codeany_core::device_cli::call(
+        Some(&rw.device),
+        "workspace.tool_call",
+        json!({
+            "grant": rw.grant,
+            "tool": name,
+            "arguments": args,
+        }),
+    )?;
+    let text = reply["text"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string_pretty(&reply).unwrap_or_else(|_| reply.to_string()));
+    let mut images = Vec::new();
+    if let Some(arr) = reply["images"].as_array() {
+        for item in arr {
+            if let Some(data) = item["data"].as_str() {
+                let mime = item["mime"].as_str().unwrap_or("image/png").to_string();
+                images.push((mime, data.to_string()));
+            }
+        }
+    }
+    Ok(ToolOutput { text, images })
+}
+
 fn tools(opts: &Options) -> Value {
+    if let Some(rw) = &opts.remote_workspace {
+        return Value::Array(remote_workspace_tools(rw, opts.with_browser, opts.with_computer));
+    }
     if opts.tasks_only && opts.domains.is_none() {
         let mut list = task_tools(false);
         if opts.with_peers {
@@ -950,6 +1192,7 @@ fn tools(opts: &Options) -> Value {
                     "project": { "type": "string", "description": "The folder it works in, on that device. Default: a folder of its own." },
                     "workspace": { "type": "string", "description": "Optional workspace id or title." },
                     "agent": { "type": "string", "description": "claude, codex, … Default claude." },
+                    "agent_device": { "type": "string", "description": "Optional separate device to run the coding agent on while keeping project files on `device` (Split Execution)." },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
                     "access": { "type": "string", "enum": ["full", "edit", "ask", "read_only"], "description": "What it may do without asking. Default full." },
@@ -1028,6 +1271,9 @@ fn tools(opts: &Options) -> Value {
 }
 
 fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
+    if let Some(rw) = &opts.remote_workspace {
+        return call_remote_workspace_tool(rw, name, args, opts.with_browser, opts.with_computer);
+    }
     let device = if opts.tasks_only && opts.domains.is_none() {
         None
     } else {
@@ -1392,6 +1638,7 @@ fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
                 project: text("project").map(Into::into),
                 workspace: text("workspace"),
                 agent: text("agent"),
+                agent_device: text("agent_device"),
                 model: text("model"),
                 effort: text("effort"),
                 access: text("access"),
@@ -1732,5 +1979,63 @@ mod tests {
                 tool["name"]
             );
         }
+    }
+
+    #[test]
+    fn remote_workspace_mode_exposes_scoped_tools_and_respects_read_only() {
+        let full_args: Vec<String> = [
+            "--remote-workspace",
+            "--device",
+            "dev_mbp",
+            "--cwd",
+            "/Users/me/code/app",
+            "--grant",
+            "tok_123",
+            "--access",
+            "full",
+            "--with-browser",
+            "--with-computer",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let full_opts = parse_options(&full_args);
+        let init = answer("initialize", &json!({}), &full_opts).unwrap();
+        assert_eq!(init["serverInfo"]["name"], "codeany-workspace");
+        let list = answer("tools/list", &json!({}), &full_opts).unwrap();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Read", "Glob", "Grep", "Edit", "Write", "Bash", "Browser", "Computer"]
+        );
+
+        let ro_args: Vec<String> = [
+            "--remote-workspace",
+            "--device",
+            "dev_mbp",
+            "--cwd",
+            "/Users/me/code/app",
+            "--grant",
+            "tok_123",
+            "--access",
+            "read_only",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let ro_opts = parse_options(&ro_args);
+        let ro_list = answer("tools/list", &json!({}), &ro_opts).unwrap();
+        let ro_names: Vec<&str> = ro_list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(ro_names, vec!["Read", "Glob", "Grep"]);
     }
 }

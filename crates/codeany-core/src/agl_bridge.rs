@@ -647,6 +647,7 @@ pub fn set_home() {
     unsafe { std::env::remove_var("AGL_HOME") };
     ensure_agent_runtime_env();
     crate::browser_bridge::register_agl_provider();
+    crate::remote_workspace::register_agl_provider();
 }
 
 /// Default installation directories for CLIs whose installers may not be on a
@@ -680,8 +681,16 @@ fn extra_agent_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
             dirs.push(local.join("agy").join("bin"));
             dirs.push(local.join("Programs").join("Antigravity").join("bin"));
             dirs.push(local.join("Programs").join("cursor").join("resources").join("app").join("bin"));
+            dirs.push(local.join("cursor-agent"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            dirs.push(pf.join("Kiro-Cli"));
         }
         dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join("bin"));
+        dirs.push(home.join(".kimi-code").join("bin"));
+        dirs.push(home.join(".grok").join("bin"));
+        dirs.push(home.join(".hermes").join("bin"));
         dirs.push(home.join(".antigravity").join("antigravity").join("bin"));
         dirs.push(home.join(".antigravity").join("bin"));
         dirs.push(home.join(".cursor").join("bin"));
@@ -2012,11 +2021,17 @@ pub fn is_connected(machine: &str) -> bool {
 /// How the connection to `machine`'s agents is, if one was ever asked for.
 /// Only looks, like [`is_connected`].
 pub fn state_of(machine: &str) -> Option<ConnState> {
+    state_of_service(machine, "agl")
+}
+
+/// How the connection to a named service (`agl` or `codeany`) on `machine` is,
+/// if one was ever asked for. Only looks, never opens a connection.
+pub fn state_of_service(machine: &str, service: &'static str) -> Option<ConnState> {
     BACKENDS
         .lock()
         .unwrap()
         .as_ref()
-        .and_then(|all| all.get(&(Some(machine.to_string()), "agl")))
+        .and_then(|all| all.get(&(Some(machine.to_string()), service)))
         .map(|b| b.state())
 }
 
@@ -2169,12 +2184,14 @@ impl Backend {
 
     /// Installed agents and what agl can do with each.
     pub fn detect(&self) -> impl Future<Output = Result<Vec<AgentInfo>>> + Send + 'static {
-        if self.shared.machine.is_none() {
+        let is_local = self.shared.machine.is_none();
+        if is_local {
             sync_agent_homes();
         }
         let call = self.call("agents.list", json!({}));
         async move {
             let mut agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
+            enrich_agent_install_commands(&mut agents, is_local);
             agents.sort_by_key(|agent| builtin_agent_ids().contains(&agent.id));
             Ok(agents)
         }
@@ -3132,6 +3149,101 @@ mod live_tests {
     }
 }
 
+/// Official one-click install scripts missing from the pinned `agl` release,
+/// keyed by built-in agent id and target platform (`windows`).
+fn fallback_install_command(agent_id: &str, windows: bool) -> Option<&'static str> {
+    if windows {
+        match agent_id {
+            "antigravity" => Some("Invoke-RestMethod https://antigravity.google/cli/install.ps1 | Invoke-Expression"),
+            "kiro" => Some("Invoke-RestMethod https://cli.kiro.dev/install.ps1 | Invoke-Expression"),
+            "kimi" => Some("Invoke-RestMethod https://code.kimi.com/kimi-code/install.ps1 | Invoke-Expression"),
+            "droid" => Some("Invoke-RestMethod https://app.factory.ai/cli/windows | Invoke-Expression"),
+            "cursor" => Some("Invoke-RestMethod 'https://cursor.com/install?win32=true' | Invoke-Expression"),
+            "hermes" => Some("Invoke-RestMethod https://hermes-agent.nousresearch.com/install.ps1 | Invoke-Expression"),
+            "grok" => Some("Invoke-RestMethod https://x.ai/cli/install.ps1 | Invoke-Expression"),
+            _ => None,
+        }
+    } else {
+        match agent_id {
+            "antigravity" => Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
+            _ => None,
+        }
+    }
+}
+
+/// Infer whether a remote `agents.list` response came from Windows or a POSIX
+/// host, using platform-specific commands and binary paths already emitted by
+/// `agl`.
+fn infer_agents_target_is_windows(agents: &[AgentInfo]) -> Option<bool> {
+    for agent in agents {
+        if let Some(path) = agent.path.as_deref() {
+            let lower = path.to_ascii_lowercase();
+            if path.contains('\\') || lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                return Some(true);
+            }
+            if path.starts_with('/') {
+                return Some(false);
+            }
+        }
+        if let Some(install) = agent.install.as_ref() {
+            for cmd in [
+                install.install_command.as_deref(),
+                install.update_command.as_deref(),
+                install.uninstall_command.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if cmd.contains("npm.cmd")
+                    || cmd.contains("winget ")
+                    || cmd.contains("Invoke-RestMethod")
+                    || cmd.contains("Remove-Item")
+                    || cmd.contains(".exe")
+                {
+                    return Some(true);
+                }
+                if cmd.contains("npm install")
+                    || cmd.contains("curl -fsSL")
+                    || cmd.contains("| bash")
+                    || cmd.contains("| sh")
+                    || cmd.contains("/brew")
+                    || cmd.contains("rm -f")
+                {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fill in official one-click install (and standalone reinstall-update)
+/// commands when `agl` omits them for the target platform. Never overrides a
+/// command `agl` already provided.
+fn enrich_agent_install_commands(agents: &mut [AgentInfo], local: bool) {
+    let target_windows = if local {
+        Some(cfg!(windows))
+    } else {
+        infer_agents_target_is_windows(agents)
+    };
+    let Some(windows) = target_windows else { return };
+    enrich_agent_install_commands_for_platform(agents, windows);
+}
+
+fn enrich_agent_install_commands_for_platform(agents: &mut [AgentInfo], windows: bool) {
+    for agent in agents {
+        let Some(cmd) = fallback_install_command(&agent.id, windows) else { continue };
+        let install = agent.install.get_or_insert_with(agl::protocol::InstallInfo::default);
+        if !agent.available {
+            if install.install_command.is_none() {
+                install.install_command = Some(cmd.to_string());
+            }
+        } else if install.source.as_deref() == Some("unknown") && install.update_command.is_none() {
+            install.update_command = Some(cmd.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod antigravity_compat_tests {
     use super::*;
@@ -3485,5 +3597,146 @@ mod antigravity_compat_tests {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(!text.lines().any(|l| l.starts_with("CODEX_HOME=")));
         assert!(text.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/user/claude"));
+    }
+
+    fn stub_agent(id: &str, available: bool, path: Option<&str>, install: Option<agl::protocol::InstallInfo>) -> AgentInfo {
+        AgentInfo {
+            id: id.into(),
+            name: id.into(),
+            icon: None,
+            protocol: "acp".into(),
+            available,
+            path: path.map(Into::into),
+            version: None,
+            features: Vec::new(),
+            status: String::new(),
+            desktop_app: None,
+            install,
+            latest_version: None,
+            update: None,
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn enrich_install_commands_fills_windows_and_antigravity_fallbacks() {
+        let mut win_agents = vec![
+            stub_agent(
+                "openclaw",
+                false,
+                None,
+                Some(agl::protocol::InstallInfo {
+                    install_command: Some("npm.cmd install -g openclaw@latest".into()),
+                    ..Default::default()
+                }),
+            ),
+            stub_agent(
+                "antigravity",
+                false,
+                None,
+                Some(agl::protocol::InstallInfo {
+                    guide: Some("https://antigravity.google/".into()),
+                    ..Default::default()
+                }),
+            ),
+            stub_agent("kiro", false, None, Some(agl::protocol::InstallInfo::default())),
+            stub_agent("kimi", false, None, Some(agl::protocol::InstallInfo::default())),
+            stub_agent("droid", false, None, Some(agl::protocol::InstallInfo::default())),
+            stub_agent("cursor", false, None, Some(agl::protocol::InstallInfo::default())),
+            stub_agent("hermes", false, None, Some(agl::protocol::InstallInfo::default())),
+            stub_agent("grok", false, None, Some(agl::protocol::InstallInfo::default())),
+        ];
+        // Remote inference detects Windows from `npm.cmd`.
+        assert_eq!(infer_agents_target_is_windows(&win_agents), Some(true));
+        enrich_agent_install_commands(&mut win_agents, false);
+        for id in ["antigravity", "kiro", "kimi", "droid", "cursor", "hermes", "grok"] {
+            let cmd = win_agents
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.install.as_ref())
+                .and_then(|i| i.install_command.as_deref());
+            assert!(
+                cmd.is_some_and(|c| c.starts_with("Invoke-RestMethod ") && c.ends_with("| Invoke-Expression")),
+                "expected PowerShell installer for {id}, got {cmd:?}"
+            );
+        }
+
+        // POSIX gets Antigravity's bash installer and preserves existing agl commands.
+        let mut unix_agents = vec![
+            stub_agent(
+                "kiro",
+                false,
+                None,
+                Some(agl::protocol::InstallInfo {
+                    install_command: Some("curl -fsSL https://cli.kiro.dev/install | bash".into()),
+                    ..Default::default()
+                }),
+            ),
+            stub_agent(
+                "antigravity",
+                false,
+                None,
+                Some(agl::protocol::InstallInfo {
+                    guide: Some("https://antigravity.google/".into()),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        assert_eq!(infer_agents_target_is_windows(&unix_agents), Some(false));
+        enrich_agent_install_commands(&mut unix_agents, false);
+        assert_eq!(
+            unix_agents[1].install.as_ref().and_then(|i| i.install_command.as_deref()),
+            Some("curl -fsSL https://antigravity.google/cli/install.sh | bash")
+        );
+        assert_eq!(
+            unix_agents[0].install.as_ref().and_then(|i| i.install_command.as_deref()),
+            Some("curl -fsSL https://cli.kiro.dev/install | bash")
+        );
+    }
+
+    #[test]
+    fn enrich_install_commands_preserves_existing_and_updates_unknown_installed_only() {
+        let mut agents = vec![
+            // Upstream agl already provides an install command: never override it.
+            stub_agent(
+                "antigravity",
+                false,
+                None,
+                Some(agl::protocol::InstallInfo {
+                    install_command: Some("custom-agl-installer".into()),
+                    ..Default::default()
+                }),
+            ),
+            // Installed droid on Windows with source=unknown gets reinstall-update command.
+            stub_agent(
+                "droid",
+                true,
+                Some(r"C:\Users\u\bin\droid.exe"),
+                Some(agl::protocol::InstallInfo {
+                    source: Some("unknown".into()),
+                    ..Default::default()
+                }),
+            ),
+            // Installed antigravity app-bundle keeps update_command = None.
+            stub_agent(
+                "antigravity",
+                true,
+                Some("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                Some(agl::protocol::InstallInfo {
+                    source: Some("app-bundle".into()),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        enrich_agent_install_commands_for_platform(&mut agents, true);
+        assert_eq!(
+            agents[0].install.as_ref().and_then(|i| i.install_command.as_deref()),
+            Some("custom-agl-installer")
+        );
+        assert_eq!(
+            agents[1].install.as_ref().and_then(|i| i.update_command.as_deref()),
+            Some("Invoke-RestMethod https://app.factory.ai/cli/windows | Invoke-Expression")
+        );
+        assert_eq!(agents[2].install.as_ref().and_then(|i| i.update_command.as_deref()), None);
     }
 }

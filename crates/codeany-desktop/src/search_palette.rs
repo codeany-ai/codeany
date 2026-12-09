@@ -23,7 +23,7 @@ pub enum Target {
     Action(Box<dyn Action>),
     Thread(u64),
     Project(PathBuf),
-    TerminalPage(String),
+    TerminalTab(String),
     OpenTerminalMode,
     ChooseThreadProject,
     NewThreadInProject(Option<PathBuf>),
@@ -37,7 +37,7 @@ impl Clone for Target {
             Target::Action(action) => Target::Action(action.boxed_clone()),
             Target::Thread(id) => Target::Thread(*id),
             Target::Project(path) => Target::Project(path.clone()),
-            Target::TerminalPage(id) => Target::TerminalPage(id.clone()),
+            Target::TerminalTab(id) => Target::TerminalTab(id.clone()),
             Target::OpenTerminalMode => Target::OpenTerminalMode,
             Target::ChooseThreadProject => Target::ChooseThreadProject,
             Target::NewThreadInProject(path) => Target::NewThreadInProject(path.clone()),
@@ -457,14 +457,29 @@ pub fn thread_item(thread: &crate::threads::Thread, detail: String) -> Item {
     }
 }
 
-pub fn terminal_page_item(id: String, name: String, cwd: Option<PathBuf>) -> Item {
+pub fn terminal_tab_item(
+    tab_id: String,
+    title: String,
+    group: Option<String>,
+    cwd: Option<PathBuf>,
+) -> Item {
+    let mut parts = Vec::new();
+    if let Some(group) = group.filter(|g| !g.is_empty() && g != &title) {
+        parts.push(group);
+    }
+    if let Some(path) = cwd {
+        let label = crate::threads::project_label(&path);
+        if !label.is_empty() && parts.last().map(String::as_str) != Some(label.as_str()) {
+            parts.push(label);
+        }
+    }
     Item {
         icon: IconName::SquareTerminal,
         agent: None,
-        label: name,
-        detail: cwd.map(|p| crate::threads::project_label(&p)),
+        label: title,
+        detail: (!parts.is_empty()).then(|| parts.join(" · ")),
         shortcut: None,
-        target: Target::TerminalPage(id),
+        target: Target::TerminalTab(tab_id),
         updated_at: 0,
     }
 }

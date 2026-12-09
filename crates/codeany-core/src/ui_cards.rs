@@ -515,6 +515,9 @@ pub fn split_message_ui_segments(text: &str) -> Vec<MessageSegment> {
 
 /// Returns true if `text` contains at least one valid `codeany-ui` card block.
 pub fn has_ui_cards(text: &str) -> bool {
+    if !text.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"codeany")) {
+        return false;
+    }
     split_message_ui_segments(text)
         .iter()
         .any(|seg| matches!(seg, MessageSegment::Card(_)))

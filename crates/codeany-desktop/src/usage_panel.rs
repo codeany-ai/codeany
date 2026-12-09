@@ -3,7 +3,7 @@
 //! and a unified telemetry deck on the right combining live radial quota dials,
 //! a stacked activity histogram, cache efficiency, and model/time breakdowns.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -53,7 +53,6 @@ enum BreakdownKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum DeviceScope {
     #[default]
-    All,
     Local,
     Remote(String),
 }
@@ -67,7 +66,7 @@ pub struct UsagePanel {
     breakdown: BreakdownKind,
     device_scope: DeviceScope,
     snapshots: Vec<DeviceUsageSnapshot>,
-    last_refreshed_at: Option<i64>,
+    last_refreshed_at: HashMap<String, i64>,
     loading: bool,
     generation: u64,
 }
@@ -82,51 +81,79 @@ impl UsagePanel {
             metric: MetricKind::Cost,
             range: UsageRange::Past24h,
             breakdown: BreakdownKind::Model,
-            device_scope: DeviceScope::All,
+            device_scope: DeviceScope::Local,
             snapshots: cached,
-            last_refreshed_at: None,
+            last_refreshed_at: HashMap::new(),
             loading: false,
             generation: 0,
         }
     }
 
-    /// Refresh usage logs and live quota limits from this device and connected devices.
+    fn set_device_scope(&mut self, scope: DeviceScope, cx: &mut Context<Self>) {
+        if self.device_scope == scope {
+            return;
+        }
+        self.device_scope = scope;
+        self.refresh(false, cx);
+        cx.notify();
+    }
+
+    /// Refresh usage logs and live quota limits for the currently selected device.
     /// Pass `force = true` when the user clicks Refresh explicitly.
     pub fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
-        // Skip redundant work if the user reopens the modal within 30s of the last refresh.
+        let scope_key = self.device_filter_key().to_string();
+        let has_snap = self
+            .snapshots
+            .iter()
+            .any(|s| s.device_id.as_deref().unwrap_or("") == scope_key);
+        // Skip redundant work if this device was refreshed within 30s.
         let now = chrono::Utc::now().timestamp();
         if !force
-            && !self.snapshots.is_empty()
-            && self.last_refreshed_at.is_some_and(|ts| now - ts < 30)
+            && has_snap
+            && self
+                .last_refreshed_at
+                .get(&scope_key)
+                .is_some_and(|ts| now - ts < 30)
         {
+            if self.loading {
+                self.generation = self.generation.wrapping_add(1);
+                self.loading = false;
+                cx.notify();
+            }
             return;
         }
         let Some(panel) = self.agent_panel.upgrade() else {
             return;
         };
-        let (local_enabled, local_threads, remote_devices) = {
+        let target = {
             let p = panel.read(cx);
-            let local_enabled = p.enabled_agents_for(None);
             let threads_ref = p.threads();
-            let local_threads: Vec<_> = threads_ref
-                .iter()
-                .filter(|t| t.machine.is_none())
-                .cloned()
-                .collect();
-            let remote_devices: Vec<(String, String, Vec<String>, Vec<_>)> = p
-                .settings_devices()
-                .into_iter()
-                .map(|(id, name)| {
-                    let enabled = p.enabled_agents_for(Some(&id));
-                    let rthreads: Vec<_> = threads_ref
+            match &self.device_scope {
+                DeviceScope::Local => {
+                    let enabled = p.enabled_agents_for(None);
+                    let threads: Vec<_> = threads_ref
+                        .iter()
+                        .filter(|t| t.machine.is_none())
+                        .cloned()
+                        .collect();
+                    Err((enabled, threads))
+                }
+                DeviceScope::Remote(id) => {
+                    let name = p
+                        .settings_devices()
+                        .into_iter()
+                        .find(|(d, _)| d == id)
+                        .map(|(_, name)| name)
+                        .unwrap_or_else(|| p.machine_name(id, None));
+                    let enabled = p.enabled_agents_for(Some(id));
+                    let threads: Vec<_> = threads_ref
                         .iter()
                         .filter(|t| t.machine.as_deref() == Some(id.as_str()))
                         .cloned()
                         .collect();
-                    (id, name, enabled, rthreads)
-                })
-                .collect();
-            (local_enabled, local_threads, remote_devices)
+                    Ok((id.clone(), name, enabled, threads))
+                }
+            }
         };
 
         self.loading = true;
@@ -136,32 +163,42 @@ impl UsagePanel {
 
         let (tx, rx) = futures::channel::oneshot::channel();
         crate::agl_bridge::runtime().spawn(async move {
-            let local_fut =
-                collect_local_snapshot_with_options(local_enabled, local_threads, force);
-            let remote_futs = remote_devices.into_iter().map(|(id, name, enabled, threads)| async move {
-                match crate::sync::fetch_remote_usage(&id, name.clone(), enabled, force).await {
-                    Ok(snap) => snap,
-                    Err(_) => snapshot_from_threads(Some(id), name, &threads),
+            let snap = match target {
+                Err((local_enabled, local_threads)) => {
+                    collect_local_snapshot_with_options(local_enabled, local_threads, force).await
                 }
-            });
-            let (local_snap, remote_snaps) =
-                futures::future::join(local_fut, futures::future::join_all(remote_futs)).await;
-            let mut all = Vec::with_capacity(1 + remote_snaps.len());
-            all.push(local_snap);
-            all.extend(remote_snaps);
-            save_cached_snapshots(&all);
-            let _ = tx.send(all);
+                Ok((id, name, enabled, threads)) => {
+                    match crate::sync::fetch_remote_usage(&id, name.clone(), enabled, force).await {
+                        Ok(snap) => snap,
+                        Err(_) => snapshot_from_threads(Some(id), name, &threads),
+                    }
+                }
+            };
+            let _ = tx.send(snap);
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(snapshots) = rx.await else { return };
+            let Ok(snap) = rx.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.generation != seq {
-                    return;
+                let key = snap.device_id.as_deref().unwrap_or("").to_string();
+                if let Some(existing) = this
+                    .snapshots
+                    .iter_mut()
+                    .find(|s| s.device_id.as_deref().unwrap_or("") == key)
+                {
+                    *existing = snap;
+                } else {
+                    this.snapshots.push(snap);
                 }
-                this.snapshots = snapshots;
-                this.last_refreshed_at = Some(chrono::Utc::now().timestamp());
-                this.loading = false;
+                this.last_refreshed_at
+                    .insert(key, chrono::Utc::now().timestamp());
+                let to_save = this.snapshots.clone();
+                crate::agl_bridge::runtime().spawn_blocking(move || {
+                    save_cached_snapshots(&to_save);
+                });
+                if this.generation == seq {
+                    this.loading = false;
+                }
                 cx.notify();
             });
         })
@@ -175,22 +212,14 @@ impl UsagePanel {
         let p = panel.read(cx);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut push = |list: Vec<String>| {
-            for a in list {
-                let base = canonical_agent_id(&a);
-                if seen.insert(base.clone()) {
-                    out.push(base);
-                }
-            }
+        let list = match &self.device_scope {
+            DeviceScope::Local => p.enabled_agents_for(None),
+            DeviceScope::Remote(id) => p.enabled_agents_for(Some(id)),
         };
-        match &self.device_scope {
-            DeviceScope::Local => push(p.enabled_agents_for(None)),
-            DeviceScope::Remote(id) => push(p.enabled_agents_for(Some(id))),
-            DeviceScope::All => {
-                push(p.enabled_agents_for(None));
-                for (id, _) in p.settings_devices() {
-                    push(p.enabled_agents_for(Some(&id)));
-                }
+        for a in list {
+            let base = canonical_agent_id(&a);
+            if seen.insert(base.clone()) {
+                out.push(base);
             }
         }
         out
@@ -202,32 +231,31 @@ impl UsagePanel {
         };
         let machine = match &self.device_scope {
             DeviceScope::Remote(id) => Some(id.as_str()),
-            _ => None,
+            DeviceScope::Local => None,
         };
         panel.read(cx).agent_display_name_on(machine, agent)
     }
 
-    fn device_filter_key(&self) -> Option<&str> {
+    fn device_filter_key(&self) -> &str {
         match &self.device_scope {
-            DeviceScope::All => None,
-            DeviceScope::Local => Some(""),
-            DeviceScope::Remote(id) => Some(id.as_str()),
+            DeviceScope::Local => "",
+            DeviceScope::Remote(id) => id.as_str(),
         }
     }
 
     fn device_scope_label(&self, cx: &App) -> String {
         match &self.device_scope {
-            DeviceScope::All => t("All devices").into(),
             DeviceScope::Local => crate::remote::this_name(),
             DeviceScope::Remote(id) => self
                 .agent_panel
                 .upgrade()
                 .and_then(|p| {
-                    p.read(cx)
-                        .settings_devices()
+                    let p = p.read(cx);
+                    p.settings_devices()
                         .into_iter()
                         .find(|(d, _)| d == id)
                         .map(|(_, name)| name)
+                        .or_else(|| Some(p.machine_name(id, None)))
                 })
                 .unwrap_or_else(|| id.clone()),
         }
@@ -239,40 +267,27 @@ impl UsagePanel {
         let relevant_snaps: Vec<&DeviceUsageSnapshot> = self
             .snapshots
             .iter()
-            .filter(|s| filter_key.is_none_or(|f| s.device_id.as_deref().unwrap_or("") == f))
+            .filter(|s| s.device_id.as_deref().unwrap_or("") == filter_key)
             .collect();
-        let multi_device = relevant_snaps.len() > 1 && filter_key.is_none();
 
         let mut out = Vec::new();
         for agent in agents {
-            let matching: Vec<(&DeviceUsageSnapshot, &ProviderLimits)> = relevant_snaps
+            let matching: Vec<&ProviderLimits> = relevant_snaps
                 .iter()
                 .filter_map(|s| {
                     s.limits
                         .iter()
                         .find(|l| canonical_agent_id(&l.agent) == *agent)
-                        .map(|l| (*s, l))
                 })
                 .collect();
 
-            let ok_entries: Vec<_> = matching
+            if let Some(ok) = matching
                 .iter()
-                .filter(|(_, l)| matches!(l.status, LimitStatus::Ok) && !l.windows.is_empty())
                 .copied()
-                .collect();
-
-            if !ok_entries.is_empty() {
-                if ok_entries.len() == 1 || !multi_device {
-                    let (snap, lim) = ok_entries[0];
-                    let dev_tag = (multi_device && snap.device_id.is_some())
-                        .then(|| snap.device_name.clone());
-                    out.push((agent.clone(), dev_tag, lim.clone()));
-                } else {
-                    for (snap, lim) in ok_entries {
-                        out.push((agent.clone(), Some(snap.device_name.clone()), lim.clone()));
-                    }
-                }
-            } else if let Some((_, first)) = matching.first() {
+                .find(|l| matches!(l.status, LimitStatus::Ok) && !l.windows.is_empty())
+            {
+                out.push((agent.clone(), None, ok.clone()));
+            } else if let Some(first) = matching.first() {
                 out.push((agent.clone(), None, (*first).clone()));
             } else {
                 out.push((
@@ -298,7 +313,7 @@ impl UsagePanel {
         let filter_key = self.device_filter_key();
         self.snapshots
             .iter()
-            .filter(|s| filter_key.is_none_or(|f| s.device_id.as_deref().unwrap_or("") == f))
+            .filter(|s| s.device_id.as_deref().unwrap_or("") == filter_key)
             .flat_map(|s| s.limits.iter())
             .filter(|l| canonical_agent_id(&l.agent) == agent && matches!(l.status, LimitStatus::Ok))
             .flat_map(|l| l.windows.iter())
@@ -328,62 +343,60 @@ impl UsagePanel {
         let theme = cx.theme().clone();
         let inner_radius = (theme.radius_lg - FRAME_BORDER).max(px(0.));
         let entity = cx.entity().clone();
-        let devices = self
+        let mut devices = self
             .agent_panel
             .upgrade()
             .map(|p| p.read(cx).settings_devices())
             .unwrap_or_default();
         let current_scope = self.device_scope.clone();
+        if let DeviceScope::Remote(id) = &current_scope
+            && !devices.iter().any(|(d, _)| d == id)
+        {
+            devices.push((id.clone(), self.device_scope_label(cx)));
+        }
+        let show_device_picker = !devices.is_empty();
         let scope_label = self.device_scope_label(cx);
         let local_name = crate::remote::this_name();
 
-        let device_picker = Button::new("usage-device-picker")
-            .outline()
-            .w_full()
-            .justify_between()
-            .app_icon(IconName::Monitor)
-            .app_label(scope_label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                let e = entity.clone();
-                menu = menu.item(
-                    style::menu_item(t("All devices"))
-                        .checked(current_scope == DeviceScope::All)
-                        .on_click(move |_, _, cx| {
-                            e.update(cx, |this, cx| {
-                                this.device_scope = DeviceScope::All;
-                                cx.notify();
-                            });
-                        }),
-                );
-                let e = entity.clone();
-                menu = menu.item(
-                    style::menu_item_with_badge(local_name.clone(), t("This device"))
-                        .checked(current_scope == DeviceScope::Local)
-                        .on_click(move |_, _, cx| {
-                            e.update(cx, |this, cx| {
-                                this.device_scope = DeviceScope::Local;
-                                cx.notify();
-                            });
-                        }),
-                );
-                for (id, name) in &devices {
+        let device_picker = show_device_picker.then(|| {
+            Button::new("usage-device-picker")
+                .outline()
+                .w_full()
+                .justify_between()
+                .app_icon(IconName::Monitor)
+                .app_label(scope_label)
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
                     let e = entity.clone();
-                    let id_clone = id.clone();
-                    let checked = current_scope == DeviceScope::Remote(id.clone());
                     menu = menu.item(
-                        style::menu_item(name.clone())
-                            .checked(checked)
+                        style::menu_item_with_badge(local_name.clone(), t("This device"))
+                            .checked(current_scope == DeviceScope::Local)
                             .on_click(move |_, _, cx| {
                                 e.update(cx, |this, cx| {
-                                    this.device_scope = DeviceScope::Remote(id_clone.clone());
-                                    cx.notify();
+                                    this.set_device_scope(DeviceScope::Local, cx);
                                 });
                             }),
                     );
-                }
-                menu
-            });
+                    for (id, name) in &devices {
+                        let e = entity.clone();
+                        let id_clone = id.clone();
+                        let checked = current_scope == DeviceScope::Remote(id.clone());
+                        menu = menu.item(
+                            style::menu_item(name.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.set_device_scope(
+                                            DeviceScope::Remote(id_clone.clone()),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+        });
 
         let overview_selected = self.selected_agent.is_none();
         let overview_item = div()
@@ -510,7 +523,7 @@ impl UsagePanel {
                     .text_color(theme.muted_foreground)
                     .child(t("Usage")),
             )
-            .child(div().pb_4().child(device_picker))
+            .when_some(device_picker, |el, picker| el.child(div().pb_4().child(picker)))
             .child(overview_item)
             .child(
                 div()
@@ -1759,9 +1772,10 @@ impl Render for UsagePanel {
         }
 
         let now = chrono::Utc::now().timestamp();
+        let filter_key = Some(self.device_filter_key());
         let all_agg = aggregate_usage(
             &self.snapshots,
-            self.device_filter_key(),
+            filter_key,
             &enabled,
             None,
             self.range,
@@ -1771,7 +1785,7 @@ impl Render for UsagePanel {
             None => all_agg.clone(),
             Some(agent) => aggregate_usage(
                 &self.snapshots,
-                self.device_filter_key(),
+                filter_key,
                 &enabled,
                 Some(agent.as_str()),
                 self.range,

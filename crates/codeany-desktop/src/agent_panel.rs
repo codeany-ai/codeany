@@ -23,6 +23,7 @@ use gpui_kit::component::{
     Disableable as _,
     shimmer::ShimmerText,
     spinner::Spinner,
+    text::{RenderedText, TextView, TextViewState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -41,10 +42,10 @@ use crate::{
     agl_bridge,
     file_tree::DraggedFile,
     git::ProjectGit,
-    chat_tabs::TabSet,
+    chat_tabs::{TabItem, TabSet},
     i18n::{t, tf},
     image_clipboard::copy_image_menu,
-    model_picker::{ModelPicker, ModelPickerEvent, model_display_name},
+    model_picker::{ModelPicker, ModelPickerEvent, RunnerDevice, model_display_name},
     project_avatar::{ProjectAvatar, avatar_size},
     project_dialog::{ProjectDialog, ProjectDialogEvent},
     project_filter::{ProjectFilter, ProjectFilterEvent, ProjectSelection},
@@ -119,10 +120,12 @@ impl SidebarTab {
     }
 }
 
-/// What a tab in the header shows.
+/// What a tab in the unified workspace header shows.
 pub struct ChatTab {
-    /// The thread it shows; `None` for a new thread.
+    /// The thread it shows; `None` for a new thread or terminal tab.
     pub id: Option<u64>,
+    /// The terminal canvas ID (`TerminalTab.id`) when this is a terminal tab.
+    pub terminal_id: Option<String>,
     pub title: String,
     pub icon: ChatTabIcon,
     pub running: bool,
@@ -134,6 +137,7 @@ pub enum ChatTabIcon {
     Agent(String),
     Bot { id: String, avatar: String },
     Group(u64),
+    Terminal(String),
 }
 
 pub(crate) struct GroupOverview {
@@ -147,9 +151,28 @@ pub(crate) struct GroupOverview {
 }
 
 impl ChatTab {
+    fn from_item(item: &TabItem, state: &Shared) -> Self {
+        match item {
+            TabItem::Thread(id) => Self::from_thread(*id, state),
+            TabItem::Terminal { terminal } => Self {
+                id: None,
+                terminal_id: Some(terminal.clone()),
+                title: String::new(),
+                icon: ChatTabIcon::Terminal(terminal.clone()),
+                running: false,
+            },
+        }
+    }
+
     fn from_thread(id: Option<u64>, state: &Shared) -> Self {
         let Some(thread) = id.and_then(|id| state.thread(id)) else {
-            return Self { id, title: t("New thread").into(), icon: ChatTabIcon::New, running: false };
+            return Self {
+                id,
+                terminal_id: None,
+                title: t("New thread").into(),
+                icon: ChatTabIcon::New,
+                running: false,
+            };
         };
         let running = state.is_busy(thread.id);
         if thread.is_bot_chat()
@@ -157,6 +180,7 @@ impl ChatTab {
         {
             return Self {
                 id,
+                terminal_id: None,
                 title: bot.name.clone(),
                 icon: ChatTabIcon::Bot { id: bot.id.clone(), avatar: bot.avatar.clone() },
                 running: running || !state.group_busy(thread.id).is_empty(),
@@ -165,12 +189,19 @@ impl ChatTab {
         if thread.is_group_chat() {
             return Self {
                 id,
+                terminal_id: None,
                 title: state.store.group_of(thread).map_or(&thread.title, |group| &group.name).clone(),
                 icon: ChatTabIcon::Group(thread.id),
                 running: running || !state.group_busy(thread.id).is_empty(),
             };
         }
-        Self { id, title: display_title(&thread.title), icon: ChatTabIcon::Agent(thread.agent.clone()), running }
+        Self {
+            id,
+            terminal_id: None,
+            title: display_title(&thread.title),
+            icon: ChatTabIcon::Agent(thread.agent.clone()),
+            running,
+        }
     }
 }
 
@@ -221,6 +252,8 @@ pub enum AgentPanelEvent {
     OpenGenerativeUi { thread_id: u64, title: String, card: codeany_core::ui_cards::UiCard },
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
+    /// The unified workspace tab bar activated a terminal tab (spawn & focus it).
+    ActivateTerminalTab(String),
     TurnFinished,
     /// A scheduled task was added, changed, removed, or ran.
     TasksChanged,
@@ -254,6 +287,72 @@ enum RemoteLookup<T> {
     Ready(T),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MarkdownCacheKey {
+    thread_id: u64,
+    item_ix: usize,
+    part: u16,
+}
+
+struct CachedMarkdownEntry {
+    row: usize,
+    live: bool,
+    source: SharedString,
+    state: Entity<TextViewState>,
+    last_rendered: RenderedText,
+    _observe: Subscription,
+}
+
+/// Persistent `TextViewState` cache for the active chat thread's markdown
+/// blocks. Keeping states off `window.use_keyed_state` stops rows from losing
+/// their parsed document when they leave overdraw, and lets `ListState` wait
+/// for >4 KB async parses before caching a row's height.
+#[derive(Default)]
+struct ChatMarkdownCache {
+    thread_id: Option<u64>,
+    entries: HashMap<MarkdownCacheKey, CachedMarkdownEntry>,
+    row_keys: HashMap<usize, Vec<MarkdownCacheKey>>,
+}
+
+impl ChatMarkdownCache {
+    fn reset(&mut self, thread_id: u64) {
+        self.thread_id = Some(thread_id);
+        self.entries.clear();
+        self.row_keys.clear();
+    }
+
+    fn contains(&self, thread_id: u64, item_ix: usize, part: u16) -> bool {
+        self.entries.contains_key(&MarkdownCacheKey { thread_id, item_ix, part })
+    }
+
+    fn register_row_key(&mut self, row: usize, key: MarkdownCacheKey) {
+        let keys = self.row_keys.entry(row).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    fn is_row_ready(&self, row: usize, cx: &App) -> bool {
+        let Some(keys) = self.row_keys.get(&row) else {
+            return true;
+        };
+        keys.iter().all(|key| {
+            let Some(entry) = self.entries.get(key) else {
+                return true;
+            };
+            let rendered = entry.state.read(cx).rendered_text();
+            let owner_ready = if entry.live {
+                entry.source.is_empty() || !rendered.source().is_empty()
+            } else {
+                rendered.source() == entry.source.as_ref()
+            };
+            owner_ready && crate::style::code_blocks_ready(entry.state.entity_id().as_u64(), cx)
+        })
+    }
+}
+
+/// The thread the rows are of, its turns, and a cheap signature of each
+/// row, to tell the list which rows to measure again.
 pub struct AgentPanel {
     /// What every window shares (`crate::hub`), and the same state to read
     /// without going through the app context.
@@ -268,8 +367,13 @@ pub struct AgentPanel {
     /// next new thread's.
     agents: Option<Result<Vec<AgentInfo>, String>>,
     agents_machine: Option<String>,
-    /// The machine the next new thread runs on; `None` is this one.
+    /// The machine the next new thread's project lives on; `None` is this one.
     machine: Option<String>,
+    /// Optional separate runner device for the next new thread (`Thread.agent_machine`
+    /// semantics: `None` = same as project `machine`).
+    agent_machine: Option<String>,
+    /// Temporary runner device being previewed inside the open `ModelPicker`.
+    picker_runner: Option<Option<String>>,
     /// The composer's project/bot menu, and whether it is open.
     project_picker: Entity<ProjectPicker>,
     project_picker_open: bool,
@@ -301,7 +405,7 @@ pub struct AgentPanel {
     /// Open composer popovers/dropdowns that could overlap a side-panel native WebView.
     open_composer_menus: HashSet<&'static str>,
     /// Threads of closed tabs, most recent last, for reopening.
-    closed_tabs: Vec<u64>,
+    closed_tabs: Vec<TabItem>,
     /// Threads where the user opted to keep full history instead of compacting
     /// before the next send after prompt cache expiry.
     keep_full_history: HashSet<u64>,
@@ -359,6 +463,12 @@ pub struct AgentPanel {
     chat_thread: Option<u64>,
     chat_turns: Vec<Turn>,
     chat_sigs: Vec<u64>,
+    /// Persistent `TextViewState`s for the active chat thread's markdown rows,
+    /// shared with `chat_list`'s measurement-readiness predicate.
+    chat_markdown: Rc<RefCell<ChatMarkdownCache>>,
+    /// Cached question rail entries `(row, question, first_paragraph_answer)`,
+    /// recomputed only when `chat_turns`/`chat_sigs` change instead of every scroll frame.
+    chat_rail_questions: Vec<(usize, String, String)>,
     /// Whether the transcript keeps to its end, as the list last reported.
     follow: bool,
     /// The transcript row at the top of the view, for the question rail.
@@ -597,29 +707,38 @@ impl AgentPanel {
             let panel = cx.weak_entity();
             group_list.set_scroll_handler(move |event, _, cx| {
                 let following = event.is_following_tail;
+                // `List::scroll` already notifies `ChatView`; updating the flag
+                // without notifying `AgentPanel` avoids re-rendering the sidebar
+                // and composer during scroll gestures.
                 panel
-                    .update(cx, |this, cx| {
-                        if this.group_follow != following {
-                            this.group_follow = following;
-                            cx.notify();
-                        }
+                    .update(cx, |this, _| {
+                        this.group_follow = following;
                     })
                     .ok();
             });
         }
-        let chat_list = ListState::new(0, ListAlignment::Top, px(1200.));
+        let chat_markdown = Rc::new(RefCell::new(ChatMarkdownCache::default()));
+        let chat_list = ListState::new(0, ListAlignment::Top, px(1600.));
         chat_list.set_follow_mode(FollowMode::Tail);
+        chat_list.set_item_measurement_readiness({
+            let markdown = chat_markdown.clone();
+            move |row, cx| markdown.borrow().is_row_ready(row, cx)
+        });
         {
             let panel = cx.weak_entity();
             chat_list.set_scroll_handler(move |event, _, cx| {
                 let following = event.is_following_tail;
                 let top = event.visible_range.start;
+                // `List::scroll` already notifies `ChatView`; updating `follow`
+                // and `chat_top` without notifying `AgentPanel` keeps scroll
+                // frames off `SidebarView` and `ComposerView`.
                 panel
                     .update(cx, |this, cx| {
-                        if this.follow != following || this.chat_top != top {
-                            this.follow = following;
-                            this.chat_top = top;
-                            cx.notify();
+                        let moved_up = top < this.chat_top;
+                        this.follow = following;
+                        this.chat_top = top;
+                        if moved_up && let Some(id) = this.chat_thread {
+                            this.prewarm_chat_markdown(id, top.saturating_sub(3)..top, cx);
                         }
                     })
                     .ok();
@@ -649,6 +768,8 @@ impl AgentPanel {
             workspace,
             entity_id,
             machine: machine.clone(),
+            agent_machine: None,
+            picker_runner: None,
             agents_machine: machine,
             project_picker,
             project_picker_open: false,
@@ -708,6 +829,8 @@ impl AgentPanel {
             chat_thread: None,
             chat_turns: Vec::new(),
             chat_sigs: Vec::new(),
+            chat_markdown,
+            chat_rail_questions: Vec::new(),
             follow: true,
             chat_top: 0,
             rail_hover: None,
@@ -762,13 +885,14 @@ impl AgentPanel {
             return;
         }
         self.project = project;
-        // Each project has its own tabs; show the one last active there.
-        let current = self.tab_set_mut().current();
-        self.active = current;
-        if let Some(id) = current
-            && self.s().thread(id).is_some_and(|t| t.machine.is_some())
-        {
-            self.request_remote_thread(id, true);
+        if self.active.is_none() && !self.is_terminal_tab_active() {
+            let current = self.tab_set_mut().current();
+            self.active = current;
+            if let Some(id) = current
+                && self.s().thread(id).is_some_and(|t| t.machine.is_some())
+            {
+                self.request_remote_thread(id, true);
+            }
         }
         self.sync_machine(cx);
         cx.notify();
@@ -784,42 +908,93 @@ impl AgentPanel {
 
     /// A new thread opens in a tab of its own.
     pub fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let preferred = if self.project.is_some() { SidebarTab::Projects } else { SidebarTab::Chats };
-        self.leave_terminal_tab(Some(preferred));
         self.new_tab(window, cx);
     }
 
-    // ---- Tabs ---------------------------------------------------------------
+    // ---- Unified Workspace Tabs ---------------------------------------------
 
-    /// The open project's tabs in the workspace shown, if any yet.
+    /// The workspace's unified row of open tabs (threads, bots, and terminals), if any yet.
     fn tab_set(&self) -> Option<Ref<'_, TabSet>> {
         let workspace = &self.workspace;
-        let project = &self.project;
-        Ref::filter_map(self.s(), |s| s.store.tabs.iter().find(|t| &t.project == project && &t.workspace == workspace)).ok()
+        Ref::filter_map(self.s(), |s| s.store.tabs.iter().find(|t| &t.workspace == workspace)).ok()
     }
 
-    /// The open project's tabs in the workspace shown, created on first use.
+    /// The workspace's unified row of open tabs, created (or merged from legacy per-project rows) on first use.
     fn tab_set_mut(&mut self) -> RefMut<'_, TabSet> {
         let workspace = self.workspace.clone();
-        let project = self.project.clone();
         RefMut::map(self.sm(), |s| {
             let tabs = &mut s.store.tabs;
-            let ix = match tabs.iter().position(|t| t.project == project && t.workspace == workspace) {
+            // Collapse any legacy per-project rows for this workspace into one unified row.
+            let mut primary: Option<usize> = None;
+            let mut i = 0;
+            while i < tabs.len() {
+                if tabs[i].workspace == workspace {
+                    if let Some(p) = primary {
+                        let extra = tabs.remove(i);
+                        tabs[p].merge_from(extra);
+                    } else {
+                        tabs[i].project = None;
+                        primary = Some(i);
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let ix = match primary {
                 Some(ix) => ix,
-                None => match tabs.iter().position(|t| t.project == project && t.workspace.is_none()) {
+                None => match tabs.iter().position(|t| t.workspace.is_none()) {
                     // Tabs from before workspaces join the first one to open them.
                     Some(ix) => {
                         tabs[ix].workspace = workspace;
+                        tabs[ix].project = None;
                         ix
                     }
                     None => {
-                        tabs.push(TabSet::new(project, workspace));
+                        tabs.push(TabSet::new(None, workspace));
                         tabs.len() - 1
                     }
                 },
             };
             &mut tabs[ix]
         })
+    }
+
+    /// The currently active terminal tab ID in the unified workspace tab bar, if any.
+    pub fn active_terminal_tab(&self) -> Option<String> {
+        self.tab_set().and_then(|s| s.current_terminal().map(str::to_string))
+    }
+
+    /// Whether the currently active tab in the unified top bar is a terminal canvas.
+    pub fn is_terminal_tab_active(&self) -> bool {
+        self.active_terminal_tab().is_some()
+    }
+
+    /// Open or focus a terminal canvas tab in the unified workspace tab bar.
+    pub fn open_terminal_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        self.tab_set_mut().open_terminal(tab_id);
+        self.s().store.save();
+        cx.notify();
+    }
+
+    /// Remove permanently-deleted terminal tabs from all workspace tab bars and closed-tab history.
+    pub fn remove_terminal_tabs(
+        &mut self,
+        removed_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if removed_ids.is_empty() {
+            return;
+        }
+        self.closed_tabs.retain(|item| {
+            item.terminal_id()
+                .is_none_or(|id| !removed_ids.iter().any(|r| r == id))
+        });
+        for set in &mut self.sm().store.tabs {
+            set.retain_terminals(|id| !removed_ids.iter().any(|r| r == id));
+        }
+        self.show_active_tab(window, cx);
     }
 
     /// Tell the other windows what this one shows.
@@ -833,19 +1008,19 @@ impl AgentPanel {
         }
     }
 
-    /// Whether any tab shows a thread; a lone new tab cannot be closed.
+    /// Whether any tab shows a concrete thread or terminal; a lone new tab cannot be closed.
     pub fn has_open_thread(&self) -> bool {
-        self.tab_set().is_some_and(|s| s.tabs.iter().any(Option::is_some))
+        self.tab_set().is_some_and(|s| s.has_open_content())
     }
 
-    /// The open project's tabs, and the active one.
+    /// The workspace's unified tabs, and the active one.
     pub fn tab_items(&self) -> (Vec<ChatTab>, usize) {
         let (tabs, active) = match self.tab_set() {
             Some(set) => (set.tabs.clone(), set.active),
-            None => (vec![self.active], 0),
+            None => (vec![TabItem::Thread(self.active)], 0),
         };
         let s = self.s();
-        let items = tabs.into_iter().map(|id| ChatTab::from_thread(id, &s)).collect();
+        let items = tabs.iter().map(|item| ChatTab::from_item(item, &s)).collect();
         (items, active)
     }
 
@@ -862,26 +1037,29 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Close every tab but `ix`; the threads stay in the sidebar.
+    /// Close every tab but `ix`; threads and terminals stay alive in the sidebar.
     pub fn close_other_tabs(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = self.tab_set_mut().close_others(ix);
         self.closed_tabs.extend(closed);
         self.show_active_tab(window, cx);
     }
 
-    /// Close the tabs after `ix`.
+    /// Close the tabs after `ix`; threads and terminals stay alive in the sidebar.
     pub fn close_tabs_to_right(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = self.tab_set_mut().close_right(ix);
         self.closed_tabs.extend(closed);
         self.show_active_tab(window, cx);
     }
 
-    /// Show what the active tab holds.
+    /// Show what the active tab holds (a thread, an empty new thread, or a terminal canvas).
     fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.tab_set_mut().current();
+        let current = self.tab_set_mut().current_item().cloned();
         match current {
-            Some(id) => self.select_thread(id, window, cx),
-            None => {
+            Some(TabItem::Thread(Some(id))) => self.select_thread(id, window, cx),
+            Some(TabItem::Terminal { terminal }) => {
+                cx.emit(AgentPanelEvent::ActivateTerminalTab(terminal));
+            }
+            Some(TabItem::Thread(None)) | None => {
                 self.active = None;
                 self.sync_machine(cx);
                 self.focus_composer(window, cx);
@@ -897,26 +1075,43 @@ impl AgentPanel {
         self.show_active_tab(window, cx);
     }
 
-    /// Close tab `ix`, or the active one. The thread stays in the sidebar.
+    /// Close tab `ix`, or the active one. Threads and terminals stay alive in the sidebar.
     pub fn close_tab(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let closed = {
             let mut set = self.tab_set_mut();
             let ix = ix.unwrap_or(set.active);
             set.close(ix)
         };
-        if let Some(id) = closed {
-            self.closed_tabs.push(id);
+        if let Some(item) = closed {
+            self.closed_tabs.push(item);
         }
         self.show_active_tab(window, cx);
     }
 
-    /// Reopen the tab closed last whose thread still exists.
-    pub fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(id) = self.closed_tabs.pop() {
-            if self.s().thread(id).is_some_and(Thread::can_open_chat) {
-                self.tab_set_mut().open(id);
-                self.show_active_tab(window, cx);
-                return;
+    /// Reopen the tab closed last whose thread or terminal still exists.
+    pub fn reopen_tab_with(
+        &mut self,
+        terminal_exists: impl Fn(&str, &App) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        while let Some(item) = self.closed_tabs.pop() {
+            match item {
+                TabItem::Thread(Some(id)) => {
+                    if self.s().thread(id).is_some_and(Thread::can_open_chat) {
+                        self.tab_set_mut().open(id);
+                        self.show_active_tab(window, cx);
+                        return;
+                    }
+                }
+                TabItem::Terminal { terminal } => {
+                    if terminal_exists(&terminal, cx) {
+                        self.tab_set_mut().open_terminal(terminal);
+                        self.show_active_tab(window, cx);
+                        return;
+                    }
+                }
+                TabItem::Thread(None) => {}
             }
         }
     }
@@ -947,28 +1142,24 @@ impl AgentPanel {
         let Some(thread) = s.thread(id).filter(|t| t.can_open_chat()) else {
             return;
         };
-        // Another project's or workspace's thread gets its tab when
-        // `select_thread` moves there.
         let elsewhere = s.store.workspace_of(thread).map(|w| &w.id) != self.workspace.as_ref();
-        let here = !elsewhere && (thread.machine.is_some() || thread.project == self.project);
         drop(s);
-        if here {
+        if !elsewhere {
             self.tab_set_mut().open(id);
         }
         self.select_thread(id, window, cx);
         self.s().store.save();
     }
 
-    /// Whether a tab of its project shows `id`.
+    /// Whether a tab of its workspace shows `id`.
     fn is_open_in_tab(&self, thread: &Thread) -> bool {
-        let project = if thread.machine.is_some() { &self.project } else { &thread.project };
         let s = self.s();
         let workspace = s.store.workspace_of(thread).map(|w| w.id.clone());
         s.store
             .tabs
             .iter()
-            .find(|s| &s.project == project && s.workspace == workspace)
-            .is_some_and(|s| s.tabs.contains(&Some(thread.id)))
+            .find(|s| s.workspace == workspace)
+            .is_some_and(|s| s.contains_thread(thread.id))
     }
 
 
@@ -1072,17 +1263,9 @@ impl AgentPanel {
         }
         self.active = Some(id);
         self.picked_bot = None;
-        let preferred_tab = if is_bot_space {
-            if !self.sidebar_tabs().bots {
-                self.set_sidebar_tab_enabled(SidebarTab::Bots, true, cx);
-            }
-            SidebarTab::Bots
-        } else if project.is_some() {
-            SidebarTab::Projects
-        } else {
-            SidebarTab::Chats
-        };
-        self.leave_terminal_tab(Some(preferred_tab));
+        if is_bot_space && !self.sidebar_tabs().bots {
+            self.set_sidebar_tab_enabled(SidebarTab::Bots, true, cx);
+        }
         if self.sm().unread.remove(&id) {
             let _ = crate::desktop_core::client::action(crate::desktop_core::Action::Read(id));
         }
@@ -1172,12 +1355,12 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Keep to the end of the transcript if the reader is following it.
+    /// Keep to the end of the transcript if the reader is still following it.
     fn follow_to_bottom(&mut self) {
-        if self.follow {
+        if self.follow && self.chat_list.is_following_tail() {
             self.chat_list.scroll_to_end();
         }
-        if self.group_follow {
+        if self.group_follow && self.group_list.is_following_tail() {
             self.group_list.scroll_to_end();
         }
     }
@@ -1477,6 +1660,15 @@ impl AgentPanel {
                     None => Thread::new(self.project.clone(), agent, self.access.clone()),
                 };
                 thread.workspace = self.workspace.clone();
+                if let Some(runner_id) = self.agent_machine.clone() {
+                    let runner_name = if remote::is_self_id(&runner_id) {
+                        remote::this_name()
+                    } else {
+                        self.machine_name(&runner_id, None)
+                    };
+                    thread.agent_machine = Some(runner_id);
+                    thread.agent_machine_name = Some(runner_name);
+                }
                 thread.model = self.model.clone();
                 thread.effort = self.effort.clone();
                 thread.title = if text.is_empty() {
@@ -1608,13 +1800,104 @@ impl AgentPanel {
 
     // ---- Machines ---------------------------------------------------------
 
-    /// The machine the composer talks to: the open thread's, or the next
-    /// new thread's.
+    /// The machine the composer's project lives on: the open thread's, or the
+    /// next new thread's.
     fn context_machine(&self) -> Option<String> {
         match self.active_thread() {
             Some(thread) => thread.machine.clone(),
             None => self.machine.clone(),
         }
+    }
+
+    /// The effective runner device for the next new thread (`None` = this device).
+    fn effective_new_thread_agent_machine(&self) -> Option<String> {
+        match &self.agent_machine {
+            Some(id) if remote::is_self_id(id) => None,
+            Some(id) => Some(id.clone()),
+            None => self.machine.clone(),
+        }
+    }
+
+    /// The machine whose agents/models the composer and `ModelPicker` show.
+    fn context_agent_machine(&self) -> Option<String> {
+        if self.picker_open
+            && let Some(preview) = &self.picker_runner
+        {
+            return preview.clone();
+        }
+        match self.active_thread() {
+            Some(thread) => thread.effective_agent_machine(),
+            None => self.effective_new_thread_agent_machine(),
+        }
+    }
+
+    /// Candidate devices that can run coding agents for the current project.
+    fn runner_devices(&self) -> Vec<RunnerDevice> {
+        // Bot chats stay pinned to their bot's device.
+        if self.active_thread().is_some_and(|t| t.is_bot_chat() || t.is_group_chat()) {
+            return Vec::new();
+        }
+        let project_machine = self.context_machine();
+        let mut out = vec![RunnerDevice {
+            id: None,
+            name: remote::this_name(),
+            is_project_device: project_machine.is_none(),
+            online: true,
+        }];
+        for host in self.s().hosts.iter().filter(|h| !h.ssh && !h.is_self) {
+            out.push(RunnerDevice {
+                id: Some(host.id.clone()),
+                name: host.name.clone(),
+                is_project_device: project_machine.as_deref() == Some(host.id.as_str()),
+                online: host.usable(),
+            });
+        }
+        out.sort_by(|a, b| {
+            b.is_project_device
+                .cmp(&a.is_project_device)
+                .then_with(|| b.online.cmp(&a.online))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out
+    }
+
+    /// Encode a chosen runner device (in this window's perspective) into
+    /// `(Thread.agent_machine, Thread.agent_machine_name)` relative to `project_machine`.
+    fn encode_agent_machine(
+        &self,
+        project_machine: Option<&str>,
+        runner: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        if runner == project_machine {
+            return (None, None);
+        }
+        match runner {
+            None => (remote::self_device_id(), Some(remote::this_name())),
+            Some(id) => (Some(id.to_string()), Some(self.machine_name(id, None))),
+        }
+    }
+
+    /// Display name of the remote runner device when Split Execution is active
+    /// (i.e. the agent runs on a different device than the project folder).
+    fn split_runner_label(&self, thread: Option<&Thread>) -> Option<String> {
+        let (project_machine, runner_machine, fallback_name) = match thread {
+            Some(t) => (
+                t.machine.clone(),
+                t.effective_agent_machine(),
+                t.agent_machine_name.clone(),
+            ),
+            None => {
+                let runner = self.effective_new_thread_agent_machine();
+                (self.machine.clone(), runner, None)
+            }
+        };
+        if runner_machine == project_machine {
+            return None;
+        }
+        Some(match runner_machine {
+            None => remote::this_name(),
+            Some(id) => self.machine_name(&id, fallback_name.as_deref()),
+        })
     }
 
     pub(crate) fn machine_online(&self, machine: &str) -> bool {
@@ -1820,19 +2103,26 @@ impl AgentPanel {
         // Another device has other projects.
         if machine != self.machine {
             self.shown_project = ProjectSelection::All;
+            // Reset explicit runner override if it equals the newly chosen project device.
+            if self.effective_new_thread_agent_machine() == machine {
+                self.agent_machine = None;
+            }
         }
         self.machine = machine.clone();
         self.sm().store.machine = machine;
         self.s().store.save();
         self.project_picker_open = false;
         self.picked_bot = None;
+        self.picker_runner = None;
         self.sync_machine(cx);
         cx.notify();
     }
 
-    /// Show the agents of the machine the composer talks to.
+    /// Show the agents of the runner machine the composer/picker talks to.
     fn sync_machine(&mut self, cx: &mut Context<Self>) {
-        let machine = self.context_machine();
+        let machine = self.context_agent_machine();
+        let runners = self.runner_devices();
+        self.picker.update(cx, |picker, cx| picker.set_runner_devices(runners, cx));
         if self.agents_machine == machine {
             // A different chat on the same device can have a different agent.
             if self.agents.is_some() {
@@ -1847,6 +2137,7 @@ impl AgentPanel {
             self.show_agents(cx);
         } else {
             self.agents = None;
+            self.picker.update(cx, |picker, cx| picker.set_agents_loading(true, cx));
             self.detect_agents(machine, cx);
         }
         cx.notify();
@@ -1993,8 +2284,12 @@ impl AgentPanel {
         if let Some(Ok(agents)) = &self.agents {
             let enabled = self.s().store.enabled_agents_for(machine.as_deref()).to_vec();
             let usable = |a: &AgentInfo| a.available && enabled.contains(&a.id);
-            // The next new thread's agent must be one installed and enabled there.
-            if machine == self.machine && self.agent.as_deref().is_none_or(|id| !agents.iter().any(|a| a.id == id && usable(a))) {
+            let previewing_other = self.picker_open && self.picker_runner.is_some();
+            // The next new thread's agent must be one installed and enabled on its runner.
+            if !previewing_other
+                && machine == self.effective_new_thread_agent_machine()
+                && self.agent.as_deref().is_none_or(|id| !agents.iter().any(|a| a.id == id && usable(a)))
+            {
                 self.agent = agents.iter().find(|a| usable(a)).map(|a| a.id.clone());
                 self.model = None;
             }
@@ -2006,17 +2301,23 @@ impl AgentPanel {
             // own even if it has been turned off since.
             let offered: Vec<AgentInfo> = agents
                 .iter()
-                .filter(|a| usable(a) || agent.as_deref() == Some(a.id.as_str()))
+                .filter(|a| usable(a) || (!previewing_other && agent.as_deref() == Some(a.id.as_str())))
                 .cloned()
                 .collect();
+            let runners = self.runner_devices();
             self.picker.update(cx, |picker, cx| {
+                picker.set_runner_devices(runners, cx);
                 picker.set_agents(&offered, cx);
                 picker.set_favorites(favorites, cx);
                 // Load the agent's models for its label and efforts.
-                if let Some(agent) = agent.filter(|id| !id.is_empty()) {
+                if let Some(agent) = agent.filter(|id| !id.is_empty() && offered.iter().any(|a| a.id == *id)) {
                     picker.ensure_models(&agent, cx);
+                } else if let Some(first) = offered.first() {
+                    picker.ensure_models(&first.id, cx);
                 }
             });
+        } else if matches!(&self.agents, Some(Err(_))) {
+            self.picker.update(cx, |picker, cx| picker.set_agents_loading(false, cx));
         }
         cx.notify();
     }
@@ -2078,12 +2379,21 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         match event {
+            ModelPickerEvent::SelectRunnerDevice(runner) => {
+                self.picker_runner = Some(runner.clone());
+                self.sync_machine(cx);
+            }
             ModelPickerEvent::Select { agent, model, effort, done } => {
-                self.choose_model(agent.clone(), model.clone(), effort.clone(), cx);
+                let runner = self
+                    .picker_runner
+                    .clone()
+                    .unwrap_or_else(|| self.context_agent_machine());
+                self.choose_model_on(agent.clone(), model.clone(), effort.clone(), Some(runner), cx);
                 // Picking a model leaves the picker open for its effort;
                 // picking the effort (or a model without any) closes it.
                 if *done {
                     self.picker_open = false;
+                    self.picker_runner = None;
                     if self.overview_picker_open {
                         self.overview_picker_open = false;
                         cx.emit(AgentPanelEvent::CloseOverview);
@@ -2112,12 +2422,15 @@ impl AgentPanel {
             }
             ModelPickerEvent::ToggleFavorite { agent, model } => {
                 let key = (agent.clone(), model.clone());
-                if let Some(ix) = self.s().store.favorites.iter().position(|f| *f == key) {
-                    self.sm().store.favorites.remove(ix);
-                } else {
-                    self.sm().store.favorites.push(key);
-                }
-                let favorites = self.s().store.favorites.clone();
+                let favorites = {
+                    let mut s = self.sm();
+                    if let Some(ix) = s.store.favorites.iter().position(|f| *f == key) {
+                        s.store.favorites.remove(ix);
+                    } else {
+                        s.store.favorites.push(key);
+                    }
+                    s.store.favorites.clone()
+                };
                 self.picker
                     .update(cx, |picker, cx| picker.set_favorites(favorites.clone(), cx));
                 if let Some((dialog, _)) = &self.bot_dialog {
@@ -2157,6 +2470,17 @@ impl AgentPanel {
     /// Pick the agent and model: for the open thread (a handoff when the
     /// agent changes), or for the next new one.
     fn choose_model(&mut self, agent: String, model: Option<String>, effort: Option<Option<String>>, cx: &mut Context<Self>) {
+        self.choose_model_on(agent, model, effort, None, cx);
+    }
+
+    fn choose_model_on(
+        &mut self,
+        agent: String,
+        model: Option<String>,
+        effort: Option<Option<String>>,
+        runner_override: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
         // Cloud-backed bots cannot have their model or runtime changed locally.
         if self.active_bot().is_some_and(|b| b.is_cloud()) {
             return;
@@ -2164,23 +2488,50 @@ impl AgentPanel {
         // The default model is the one with no explicit choice.
         let model = model.filter(|m| m != "default");
         let private_chat = self.active_thread().is_some_and(|thread| thread.is_bot_chat());
+        let project_machine = self.context_machine();
+        let chosen_runner = if private_chat {
+            None
+        } else {
+            runner_override.map(|r| self.encode_agent_machine(project_machine.as_deref(), r.as_deref()))
+        };
         let active = {
             let s = self.s();
-            self.active.filter(|id| {
-                private_chat
-                    || s.thread(*id).is_some_and(|t| {
-                        !t.items.is_empty() || s.pending_prompts.contains_key(id) || s.is_remote_unloaded(*id)
-                    })
-            })
+            self.active.filter(|id| s.thread(*id).is_some())
         };
         if let Some(id) = active {
-            let Some((from_agent, from_model)) = self.s().thread(id).map(|t| (t.agent.clone(), t.model.clone())) else {
+            let Some((from_agent, from_model, from_runner_name, old_agent_machine, old_agent_machine_name)) =
+                self.s().thread(id).map(|t| {
+                    let runner_label = self.split_runner_label(Some(t));
+                    (
+                        t.agent.clone(),
+                        t.model.clone(),
+                        runner_label,
+                        t.agent_machine.clone(),
+                        t.agent_machine_name.clone(),
+                    )
+                })
+            else {
                 return;
             };
-            let from_label = self.model_label(&from_agent, from_model.as_deref(), cx);
-            let to_label = self.model_label(&agent, model.as_deref(), cx);
+            let (new_agent_machine, new_agent_machine_name) =
+                chosen_runner.clone().unwrap_or((old_agent_machine, old_agent_machine_name));
+            let mut from_label = self.model_label(&from_agent, from_model.as_deref(), cx);
+            if let Some(r) = from_runner_name {
+                from_label = format!("{from_label} @ {r}");
+            }
+            let mut to_label = self.model_label(&agent, model.as_deref(), cx);
+            if let Some(name) = new_agent_machine_name.as_deref() {
+                to_label = format!("{to_label} @ {name}");
+            }
             if let Some(mut thread) = self.thread_mut(id) {
-                thread.switch(agent.clone(), model.clone(), from_label, to_label);
+                thread.switch_runtime(
+                    agent.clone(),
+                    model.clone(),
+                    new_agent_machine,
+                    new_agent_machine_name,
+                    from_label,
+                    to_label,
+                );
             }
             self.follow_to_bottom();
         }
@@ -2212,6 +2563,9 @@ impl AgentPanel {
                 });
             }
         } else {
+            if let Some((runner_id, _)) = chosen_runner {
+                self.agent_machine = runner_id;
+            }
             self.agent = Some(agent.clone());
             self.model = model.clone();
             self.sm().store.agent = Some(agent.clone());
@@ -2396,13 +2750,23 @@ impl AgentPanel {
     fn set_picker_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = open;
         if open {
+            self.picker_runner = None;
+            let runners = self.runner_devices();
+            let has_remote_runners = runners.len() > 1;
+            self.picker.update(cx, |picker, cx| picker.set_runner_devices(runners, cx));
             let (agent, model, effort) = self.composer_selection(self.active_thread().as_deref());
             if let Some(agent) = agent {
                 self.picker.update(cx, |picker, cx| picker.open(agent, model, effort, window, cx));
+            } else if has_remote_runners {
+                self.picker.update(cx, |picker, cx| picker.open(String::new(), None, None, window, cx));
             } else {
                 self.picker_open = false;
             }
         } else {
+            let was_previewing = self.picker_runner.take().is_some();
+            if was_previewing {
+                self.sync_machine(cx);
+            }
             self.focus_composer(window, cx);
         }
         cx.notify();
@@ -2571,6 +2935,7 @@ impl AgentPanel {
     fn render_blocks(
         &self,
         thread_id: u64,
+        chat_row: Option<usize>,
         items: &[ChatItem],
         ixs: &[usize],
         at_top: bool,
@@ -2599,7 +2964,9 @@ impl AgentPanel {
             };
             previous_step = Some(step);
             let element = match block {
-                Block::Single(ix) => self.render_item(thread_id, ix, &items[ix], live_tail_ix == Some(ix), cx),
+                Block::Single(ix) => {
+                    self.render_item_in_row(thread_id, chat_row, ix, &items[ix], live_tail_ix == Some(ix), cx)
+                }
                 Block::Gallery(ixs) => self.render_gallery(thread_id, items, &ixs, cx),
                 Block::Group(ixs) => {
                     let key = (thread_id, ixs[0]);
@@ -2778,6 +3145,13 @@ impl AgentPanel {
     fn toggle_expanded(&mut self, key: (u64, usize), cx: &mut Context<Self>) {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
+            // Expanding a thinking/tool block while a turn is actively streaming
+            // should keep the reader anchored on what they just opened instead
+            // of snapping back to the tail on the next token.
+            if self.s().running.contains(&key.0) {
+                self.chat_list.pause_following_tail();
+                self.follow = false;
+            }
         }
         cx.notify();
     }
@@ -3138,7 +3512,7 @@ impl AgentPanel {
     fn render_thread_row(&self, thread: &Thread, indent: bool, flat: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let id = thread.id;
-        let active = self.active == Some(id) && self.sidebar_tab() != SidebarTab::Terminal;
+        let active = self.active == Some(id) && !self.is_terminal_tab_active();
         let menu_background = theme.sidebar.opacity(1.).blend(if active { theme.list_active } else { theme.list_hover });
         let running = self.s().running.contains(&id);
         let background = !running && self.s().has_running_task(id);
@@ -3451,15 +3825,24 @@ impl AgentPanel {
         // active there.
         self.tab_set_mut();
         self.sm().store.drop_foreign_tabs();
-        let current = self.tab_set_mut().current();
-        self.active = current;
-        if let Some(id) = current
-            && self.s().thread(id).is_some_and(|t| t.machine.is_some())
-        {
-            self.request_remote_thread(id, true);
-        }
-        if self.active_thread().is_some_and(|t| !self.in_active_workspace(&t)) {
-            self.new_thread(window, cx);
+        let current_item = self.tab_set_mut().current_item().cloned();
+        match current_item {
+            Some(TabItem::Terminal { terminal }) => {
+                self.active = None;
+                cx.emit(AgentPanelEvent::ActivateTerminalTab(terminal));
+            }
+            Some(TabItem::Thread(Some(id))) => {
+                self.active = Some(id);
+                if self.s().thread(id).is_some_and(|t| t.machine.is_some()) {
+                    self.request_remote_thread(id, true);
+                }
+                if self.active_thread().is_some_and(|t| !self.in_active_workspace(&t)) {
+                    self.new_thread(window, cx);
+                }
+            }
+            Some(TabItem::Thread(None)) | None => {
+                self.active = None;
+            }
         }
         self.sync_machine(cx);
         self.pin_to_bottom(cx);
@@ -3703,24 +4086,6 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn leave_terminal_tab(&mut self, preferred: Option<SidebarTab>) {
-        if self.sidebar_tab != SidebarTab::Terminal {
-            return;
-        }
-        let target = preferred
-            .filter(|&t| t != SidebarTab::Terminal && self.is_sidebar_tab_visible(t))
-            .or_else(|| {
-                [SidebarTab::Projects, SidebarTab::Chats, SidebarTab::Bots]
-                    .into_iter()
-                    .find(|&t| self.is_sidebar_tab_visible(t))
-            })
-            .unwrap_or(SidebarTab::Projects);
-        self.sidebar_tab = target;
-        self.project_filter_open = false;
-        self.sm().store.tab = Some(target.as_setting().into());
-        self.s().store.save();
-    }
-
     pub(crate) fn is_sidebar_tab_visible(&self, tab: SidebarTab) -> bool {
         let tabs = self.sidebar_tabs();
         match tab {
@@ -3852,9 +4217,21 @@ impl AgentPanel {
             Thread(&'a Thread),
         }
         impl Entry<'_> {
+            fn created(&self) -> u64 {
+                match self {
+                    Entry::Thread(t) => t.effective_created_at(),
+                }
+            }
+
             fn updated(&self) -> u64 {
                 match self {
                     Entry::Thread(t) => t.updated_at,
+                }
+            }
+
+            fn id(&self) -> u64 {
+                match self {
+                    Entry::Thread(t) => t.id,
                 }
             }
         }
@@ -4015,7 +4392,7 @@ impl AgentPanel {
                     selection.includes(Some(path)) && workspace.is_none_or(|workspace| !workspace.removed(path))
                 }))
                 .collect();
-            entries.sort_by_key(|thread| (std::cmp::Reverse(thread.updated_at), thread.id));
+            entries.sort_by_key(|thread| (std::cmp::Reverse(thread.effective_created_at()), thread.id));
             let entries: Vec<_> = entries.into_iter().map(Entry::Thread).collect();
             if entries.is_empty() {
                 let label = if self.device_projects().is_empty() { "Open a folder to start a project" } else { "No threads yet" };
@@ -4031,10 +4408,7 @@ impl AgentPanel {
             }
             for entries in groups.values_mut() {
                 entries.sort_by(|a, b| {
-                    let key = |e: &Entry| match e {
-                        Entry::Thread(t) => t.id.to_string(),
-                    };
-                    b.updated().cmp(&a.updated()).then_with(|| key(a).cmp(&key(b)))
+                    b.created().cmp(&a.created()).then_with(|| a.id().cmp(&b.id()))
                 });
             }
 
@@ -4053,8 +4427,7 @@ impl AgentPanel {
             let activity = |p: &PathBuf| {
                 groups
                     .get(&Some(p.clone()))
-                    .and_then(|entries| entries.first())
-                    .map(Entry::updated)
+                    .and_then(|entries| entries.iter().map(Entry::updated).max())
                     .unwrap_or(0)
             };
             // Left as added unless asked otherwise, so a project stays put
@@ -4098,7 +4471,7 @@ impl AgentPanel {
                 let entries: &[Entry] = groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
                 let name: SharedString = project_label(project).into();
                 let expanded = *selection != ProjectSelection::All || self.expanded_projects.contains(project);
-                let current = self.project.as_ref() == Some(project) && tab != SidebarTab::Terminal;
+                let current = self.project.as_ref() == Some(project) && !self.is_terminal_tab_active();
                 let live = entries.iter().any(|e| match e {
                     Entry::Thread(t) => self.s().running.contains(&t.id),
                 });
@@ -4226,7 +4599,7 @@ impl AgentPanel {
             section_count += 1;
             if !chats_collapsed {
                 let mut chats: Vec<_> = active_threads().filter(|thread| thread.project.is_none()).collect();
-                chats.sort_by_key(|thread| (std::cmp::Reverse(thread.updated_at), thread.id));
+                chats.sort_by_key(|thread| (std::cmp::Reverse(thread.effective_created_at()), thread.id));
                 let chats: Vec<_> = chats.into_iter().map(Entry::Thread).collect();
                 if chats.is_empty() {
                     list = list.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
@@ -4247,21 +4620,24 @@ impl AgentPanel {
         if show_terminal {
             if let Some(tw) = terminal_workspace {
                 let terminal_collapsed = self.collapsed_sections.contains(&SidebarTab::Terminal);
-                let tw_add = tw.clone();
+                let tw_add_group = tw.clone();
+                let active_term = self.active_terminal_tab();
                 list = list.child(
                     section_header(self, "terminal-section", "Terminal", SidebarTab::Terminal, section_count > 0, cx)
                         .id("terminal-section-row")
                         .child(
-                            icon_button("new-terminal-page", IconName::SquarePen)
-                                .accessibility_label(t("New Page"))
+                            icon_button("new-terminal-group", IconName::FolderPlus)
+                                .accessibility_label(t("New Group"))
                                 .on_click(move |_, window, cx| {
-                                    tw_add.update(cx, |tw, cx| tw.create_page(None, None, window, cx));
+                                    tw_add_group.update(cx, |tw, cx| tw.create_page(None, None, window, cx));
                                 })
-                                .app_tooltip(t("New Page")),
+                                .app_tooltip(t("New Group")),
                         ),
                 );
                 if !terminal_collapsed {
-                    let pages_el = tw.update(cx, |tw, cx| tw.render_embedded_pages(tab == SidebarTab::Terminal, cx));
+                    let pages_el = tw.update(cx, |tw, cx| {
+                        tw.render_embedded_pages(active_term.as_deref(), cx)
+                    });
                     list = list.child(pages_el);
                 }
             }
@@ -4291,7 +4667,7 @@ impl AgentPanel {
             .map(Entry::Thread)
             .collect();
         if !archived.is_empty() {
-            archived.sort_by(|a, b| b.updated().cmp(&a.updated()));
+            archived.sort_by(|a, b| b.created().cmp(&a.created()).then_with(|| a.id().cmp(&b.id())));
             list = list.child(
                 div()
                     .id("archived")
@@ -4365,7 +4741,7 @@ impl AgentPanel {
         let Some(id) = id else {
             return self.render_empty(window, cx);
         };
-        self.sync_chat_rows(id);
+        self.sync_chat_rows(id, cx);
 
         // Only the rows in view (and a margin) are laid out; the rest keep
         // the height they were last measured at.
@@ -4483,7 +4859,7 @@ impl AgentPanel {
         if !self.rail_fits {
             return None;
         }
-        let questions = self.rail_questions();
+        let questions = &self.chat_rail_questions;
         if questions.len() < 2 {
             return None;
         }
@@ -4492,7 +4868,10 @@ impl AgentPanel {
         let current = questions.iter().rposition(|(row, _, _)| *row <= self.chat_top).unwrap_or(0);
         // Many questions pack closer, so the rail stays short.
         let slot = px((360. / questions.len() as f32).clamp(4., 12.));
-        let marks = questions.into_iter().enumerate().map(|(n, (row, question, answer))| {
+        let marks = questions.iter().enumerate().map(|(n, (row, question, answer))| {
+            let row = *row;
+            let question = question.clone();
+            let answer = answer.clone();
             let here = n == current;
             let hovered = self.rail_hover == Some(row);
             div()
@@ -4620,12 +4999,15 @@ impl AgentPanel {
     /// turn, then the "Working…" line while it runs, then a bottom margin.
     /// Rows whose signature changed are measured again; the others keep
     /// their height, so a growing reply touches one row.
-    fn sync_chat_rows(&mut self, id: u64) {
+    fn sync_chat_rows(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some((turns, sigs)) = self.chat_rows(id) else { return };
-        if self.chat_thread != Some(id) {
+        let switched = self.chat_thread != Some(id);
+        let mut changed = switched;
+        if switched {
             self.chat_thread = Some(id);
             self.chat_top = 0;
             self.rail_hover = None;
+            self.chat_markdown.borrow_mut().reset(id);
             self.chat_list.reset(sigs.len());
             if self.follow {
                 self.chat_list.set_follow_mode(FollowMode::Tail);
@@ -4634,14 +5016,160 @@ impl AgentPanel {
             let old = self.chat_sigs.len();
             let shared = old.min(sigs.len());
             for ix in (0..shared).filter(|&ix| self.chat_sigs[ix] != sigs[ix]) {
-                self.chat_list.splice(ix..ix + 1, 1);
+                self.chat_list.remeasure_items(ix..ix + 1);
+                changed = true;
             }
             if old != sigs.len() {
                 self.chat_list.splice(shared..old, sigs.len() - shared);
+                changed = true;
             }
         }
         self.chat_turns = turns;
         self.chat_sigs = sigs;
+        if changed {
+            self.chat_rail_questions = self.rail_questions();
+        }
+        if switched {
+            // Pre-parse the turns just above the latest turn in the background
+            // so scrolling upward does not hit unparsed >4 KB markdown rows.
+            let end = self.chat_turns.len().saturating_sub(1);
+            let start = end.saturating_sub(3);
+            self.prewarm_chat_markdown(id, start..end, cx);
+        }
+    }
+
+    fn ensure_chat_markdown(
+        &self,
+        thread_id: u64,
+        row: usize,
+        item_ix: usize,
+        part: u16,
+        raw_text: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        let normalized = crate::style::normalize_markdown_bold_cached(SharedString::from(raw_text.to_string()));
+        let key = MarkdownCacheKey { thread_id, item_ix, part };
+        let existing = {
+            let mut cache = self.chat_markdown.borrow_mut();
+            cache.register_row_key(row, key);
+            cache.entries.get_mut(&key).map(|entry| {
+                entry.row = row;
+                entry.live = live;
+                let changed = entry.source != normalized;
+                if changed {
+                    entry.source = normalized.clone();
+                }
+                (entry.state.clone(), changed)
+            })
+        };
+        if let Some((state, changed)) = existing {
+            if changed {
+                state.update(cx, |s, cx| s.set_text(normalized.as_ref(), cx));
+                let rendered = state.read(cx).rendered_text();
+                if let Some(entry) = self.chat_markdown.borrow_mut().entries.get_mut(&key) {
+                    entry.last_rendered = rendered;
+                }
+            }
+            return state;
+        }
+
+        let state = cx.new(|cx| TextViewState::markdown(normalized.as_ref(), cx));
+        let last_rendered = state.read(cx).rendered_text();
+        let observe = cx.observe(&state, move |this, state, cx| {
+            let rendered = state.read(cx).rendered_text();
+            let row_to_remeasure = {
+                let mut cache = this.chat_markdown.borrow_mut();
+                cache.entries.get_mut(&key).and_then(|entry| {
+                    if rendered == entry.last_rendered {
+                        None
+                    } else {
+                        entry.last_rendered = rendered;
+                        Some(entry.row)
+                    }
+                })
+            };
+            if let Some(row) = row_to_remeasure {
+                this.chat_list.remeasure_items(row..row + 1);
+                cx.notify();
+            }
+        });
+        let mut cache = self.chat_markdown.borrow_mut();
+        cache.register_row_key(row, key);
+        cache.entries.insert(
+            key,
+            CachedMarkdownEntry {
+                row,
+                live,
+                source: normalized,
+                state: state.clone(),
+                last_rendered,
+                _observe: observe,
+            },
+        );
+        state
+    }
+
+    fn chat_markdown_view(
+        &self,
+        thread_id: u64,
+        row: Option<usize>,
+        item_ix: usize,
+        part: u16,
+        text: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        let Some(row) = row.filter(|_| self.chat_thread == Some(thread_id)) else {
+            let fallback_key = thread_id
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ((item_ix as u64).wrapping_mul(64) + part as u64);
+            return crate::style::markdown(
+                ("msg", fallback_key),
+                text.to_string(),
+                cx,
+            )
+            .selectable(true);
+        };
+        let state = self.ensure_chat_markdown(thread_id, row, item_ix, part, text, live, cx);
+        crate::style::markdown_with_state(&state, cx).selectable(true)
+    }
+
+    fn prewarm_chat_markdown(&self, id: u64, rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if self.chat_thread != Some(id) || rows.is_empty() {
+            return;
+        }
+        let to_warm: Vec<(usize, usize, String)> = {
+            let s = self.s();
+            let Some(thread) = s.thread(id) else { return };
+            let running = s.running.contains(&id);
+            let last = self.chat_turns.len().saturating_sub(1);
+            let mut out = Vec::new();
+            for row in rows {
+                let Some(turn) = self.chat_turns.get(row) else { continue };
+                if running && row == last && turn.end.is_none() {
+                    continue;
+                }
+                for &ix in &turn.visible {
+                    if let Some(ChatItem::Assistant(text)) = thread.items.get(ix)
+                        && crate::threads::provider_error(text).is_none()
+                        && !self.chat_markdown.borrow().contains(id, ix, 0)
+                    {
+                        let clean = without_control_lines(text);
+                        if !clean.trim().is_empty()
+                            && !has_ui_cards(&clean)
+                            && extract_choice_card_from_text(&clean).is_none()
+                        {
+                            out.push((row, ix, clean.into_owned()));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for (row, ix, text) in to_warm {
+            let _ = self.ensure_chat_markdown(id, row, ix, 0, &text, false, cx);
+        }
     }
 
     fn chat_rows(&self, id: u64) -> Option<(Vec<Turn>, Vec<u64>)> {
@@ -4750,7 +5278,18 @@ impl AgentPanel {
                 _ => None,
             })
         });
-        row = self.render_turn_body(row, &thread, turn, live, is_latest, first, next_user_text, Some(window), cx);
+        row = self.render_turn_body(
+            row,
+            &thread,
+            Some(n),
+            turn,
+            live,
+            is_latest,
+            first,
+            next_user_text,
+            Some(window),
+            cx,
+        );
         if let Some(end) = turn.end {
             row = row.child(self.render_turn_actions(thread.id, &thread.items, turn, end, cx));
         }
@@ -4773,6 +5312,7 @@ impl AgentPanel {
         let body = self.render_turn_body(
             div().w_full().min_w_0().flex().flex_col(),
             member,
+            None,
             &work,
             live,
             is_latest,
@@ -4789,6 +5329,7 @@ impl AgentPanel {
         &self,
         mut row: Div,
         thread: &Thread,
+        chat_row: Option<usize>,
         turn: &Turn,
         live: bool,
         is_latest: bool,
@@ -4848,7 +5389,7 @@ impl AgentPanel {
             // In progress: everything in order, the newest steps open.
             let mut ixs: Vec<usize> = turn.work.iter().chain(&visible_without_choice).copied().collect();
             ixs.sort_unstable();
-            row = row.children(self.render_blocks(thread.id, &thread.items, &ixs, first, live, cx));
+            row = row.children(self.render_blocks(thread.id, chat_row, &thread.items, &ixs, first, live, cx));
         } else {
             // Done: the work folds under "Worked for …"; the answer stays.
             let key = (thread.id, turn.work[0]);
@@ -4877,9 +5418,9 @@ impl AgentPanel {
                     })),
             );
             if open {
-                row = row.children(self.render_blocks(thread.id, &thread.items, &turn.work, false, false, cx));
+                row = row.children(self.render_blocks(thread.id, chat_row, &thread.items, &turn.work, false, false, cx));
             }
-            row = row.children(self.render_blocks(thread.id, &thread.items, &visible_without_choice, false, false, cx));
+            row = row.children(self.render_blocks(thread.id, chat_row, &thread.items, &visible_without_choice, false, false, cx));
         }
         let can_resume = is_latest && !live && !self.s().running.contains(&thread.id);
         if !ui_card_items.is_empty() {
@@ -4889,12 +5430,15 @@ impl AgentPanel {
                     match seg {
                         MessageSegment::Markdown(md_text) => {
                             let md = bind_markdown_links(
-                                crate::style::markdown(
-                                    ("uimd", ix * 64 + seg_ix),
-                                    md_text.clone(),
+                                self.chat_markdown_view(
+                                    thread.id,
+                                    chat_row,
+                                    *ix,
+                                    (seg_ix + 1).min(999) as u16,
+                                    md_text,
+                                    false,
                                     cx,
-                                )
-                                .selectable(true),
+                                ),
                                 panel.clone(),
                                 machine.clone(),
                                 workspace.clone(),
@@ -4929,14 +5473,9 @@ impl AgentPanel {
         }
         if let Some((ix, ref card)) = choice_card {
             let panel = cx.entity().downgrade();
-            let render_md = |id_prefix: &'static str, md_text: &str, cx: &mut Context<Self>| {
+            let render_md = |part: u16, md_text: &str, cx: &mut Context<Self>| {
                 let md = bind_markdown_links(
-                    crate::style::markdown(
-                        (id_prefix, ix),
-                        md_text.to_string(),
-                        cx,
-                    )
-                    .selectable(true),
+                    self.chat_markdown_view(thread.id, chat_row, ix, part, md_text, false, cx),
                     panel.clone(),
                     machine.clone(),
                     workspace.clone(),
@@ -4950,7 +5489,7 @@ impl AgentPanel {
                     .child(md)
             };
             if !card.prefix_markdown.is_empty() {
-                row = row.child(render_md("choice-pre", &card.prefix_markdown, cx));
+                row = row.child(render_md(1000, &card.prefix_markdown, cx));
             }
             let top_gap = if !card.prefix_markdown.is_empty() || !visible_without_choice.is_empty() || has_work {
                 layout::SPACE_3
@@ -4970,12 +5509,15 @@ impl AgentPanel {
                 )),
             );
             if !card.suffix_markdown.is_empty() {
-                row = row.child(render_md("choice-post", &card.suffix_markdown, cx));
+                row = row.child(render_md(1001, &card.suffix_markdown, cx));
             }
         }
         // Show file cards and image previews ONLY for files/images actually
         // generated or written during this turn — never for existing workspace
         // files merely read or referenced in the reply.
+        // Deliverable file cards wait until the turn finishes (`!live`) so
+        // in-progress edits aren't surfaced prematurely; inline generated
+        // images (such as login QR codes) can still appear while running.
         let remote = machine.is_some();
         let end_at = turn.end.and_then(|ix| match thread.items.get(ix) {
             Some(ChatItem::TurnEnd { at, .. }) => *at,
@@ -4986,7 +5528,9 @@ impl AgentPanel {
         let mut gallery_images = Vec::new();
         for &ix in &turn.work {
             if let Some(item) = thread.items.get(ix) {
-                collect_written_file_from_item(item, workspace.as_deref(), remote, &mut deliverables);
+                if !live {
+                    collect_written_file_from_item(item, workspace.as_deref(), remote, &mut deliverables);
+                }
                 gallery_images.extend(generated_images(item));
             }
         }
@@ -4996,12 +5540,13 @@ impl AgentPanel {
             for &ix in &turn.visible {
                 if let Some(ChatItem::Assistant(text)) = thread.items.get(ix) {
                     let text = without_control_lines(text);
+                    let mut ignored_files = Vec::new();
                     extract_generated_links(
                         &text,
                         workspace.as_deref(),
                         scope,
                         &mut local_imgs,
-                        &mut deliverables,
+                        if live { &mut ignored_files } else { &mut deliverables },
                     );
                 }
             }
@@ -5023,7 +5568,7 @@ impl AgentPanel {
                 &refs,
                 scope,
                 &mut script_images,
-                &mut deliverables,
+                (!live).then_some(&mut deliverables),
                 cx,
             );
             script_images.retain(|item| !contains_file_path(&gallery_images, &item.target, true));
@@ -5043,7 +5588,7 @@ impl AgentPanel {
                 )),
             );
         }
-        if !deliverables.is_empty() {
+        if !live && !deliverables.is_empty() {
             row = row.child(
                 div().mt(layout::SPACE_3).child(render_file_cards(
                     "turn-file-card",
@@ -5801,12 +6346,16 @@ impl AgentPanel {
         texts: &[&str],
         scope: TurnGenerationScope,
         images_out: &mut Vec<AttachmentItem>,
-        files_out: &mut Vec<PathBuf>,
+        mut files_out: Option<&mut Vec<PathBuf>>,
         cx: &Context<Self>,
     ) {
+        let include_deliverables = files_out.is_some();
         let mut candidates = Vec::new();
         for text in texts {
             extract_remote_link_candidates(text, workspace, &mut candidates);
+        }
+        if !include_deliverables {
+            candidates.retain(|p| is_image_path(p));
         }
         if candidates.is_empty() {
             return;
@@ -5817,16 +6366,23 @@ impl AgentPanel {
         {
             let mut cache = self.remote_file_mtimes.borrow_mut();
             for path in candidates {
-                if contains_file_path(files_out, &path, true)
-                    || images_out.iter().any(|item| item.target == path)
+                let already_in_files = files_out
+                    .as_deref()
+                    .is_some_and(|files| contains_file_path(files, &path, true));
+                if already_in_files
+                    || images_out
+                        .iter()
+                        .any(|item| crate::paths::same_remote_path(&item.target, &path))
                 {
                     continue;
                 }
                 if is_thread_produced_file(&path, true) {
                     if is_image_path(&path) {
                         confirmed_images.push(path);
-                    } else if is_deliverable_extension(&path) {
-                        push_unique_file(files_out, path, true);
+                    } else if let Some(files) = files_out.as_deref_mut()
+                        && is_deliverable_extension(&path)
+                    {
+                        push_unique_file(files, path, true);
                     }
                     continue;
                 }
@@ -5839,8 +6395,10 @@ impl AgentPanel {
                         if scope.matches_mtime(*mtime) {
                             if is_image_path(&path) {
                                 confirmed_images.push(path);
-                            } else if is_deliverable_extension(&path) {
-                                push_unique_file(files_out, path, true);
+                            } else if let Some(files) = files_out.as_deref_mut()
+                                && is_deliverable_extension(&path)
+                            {
+                                push_unique_file(files, path, true);
                             }
                         }
                     }
@@ -5854,15 +6412,18 @@ impl AgentPanel {
         }
         for remote_img in confirmed_images {
             if let Some(local_cached) = self.resolve_remote_image_preview(machine, &remote_img, cx) {
-                if !images_out.iter().any(|item| item.target == remote_img) {
+                if !images_out
+                    .iter()
+                    .any(|item| crate::paths::same_remote_path(&item.target, &remote_img))
+                {
                     images_out.push(AttachmentItem {
                         display: local_cached,
                         target: remote_img,
                     });
                 }
-            } else {
+            } else if let Some(files) = files_out.as_deref_mut() {
                 // Keep a clickable card while the remote image downloads (or if too large).
-                push_unique_file(files_out, remote_img, true);
+                push_unique_file(files, remote_img, true);
             }
         }
         if to_probe.is_empty() {
@@ -6166,6 +6727,18 @@ impl AgentPanel {
         streaming: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_item_in_row(thread_id, None, ix, item, streaming, cx)
+    }
+
+    fn render_item_in_row(
+        &self,
+        thread_id: u64,
+        chat_row: Option<usize>,
+        ix: usize,
+        item: &ChatItem,
+        streaming: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = (thread_id, ix);
         let expanded = self.expanded.contains(&key);
@@ -6252,7 +6825,10 @@ impl AgentPanel {
                             .bg(theme.secondary)
                             .text_size(TEXT)
                             .line_height(relative(1.6))
-                            .child(gpui_kit::base::SelectableText::new(("user-message", ix), message.text.clone())),
+                            .child(gpui_kit::base::SelectableText::new(
+                                ("user-message", thread_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ix as u64),
+                                message.text.clone(),
+                            )),
                     )
                 })
                 // Copy and resend, shown while the pointer is over the message.
@@ -6323,12 +6899,7 @@ impl AgentPanel {
                 let (machine, workspace) = self.thread_location(thread_id);
                 let panel = cx.entity().downgrade();
                 let md = bind_markdown_links(
-                    crate::style::markdown(
-                        ("msg", ix),
-                        text.clone(),
-                        cx,
-                    )
-                    .selectable(true),
+                    self.chat_markdown_view(thread_id, chat_row, ix, 0, &text, streaming, cx),
                     panel,
                     machine,
                     workspace,
@@ -6433,10 +7004,8 @@ impl AgentPanel {
                         .map(PathBuf::from)
                 });
                 let path = inferred_path.as_ref().map(|p| {
-                    if p.is_absolute() {
-                        p.clone()
-                    } else if let Some(root) = base {
-                        root.join(p)
+                    if let Some(root) = base {
+                        crate::paths::remote_resolve(root, p)
                     } else {
                         p.clone()
                     }
@@ -7299,9 +7868,34 @@ impl AgentPanel {
         let entity = cx.entity().downgrade();
 
         // Agent and model, for the open thread or the next new one.
+        let has_remote_runners = self.runner_devices().len() > 1;
         let agent_picker = match (&self.agents, agent) {
             _ if !show_model_picker => div().into_any_element(),
-            (None, _) => div()
+            // No local agent available/enabled yet, but other connected devices
+            // exist: let the user open the picker to pick a remote runner agent!
+            (None | Some(Ok(_)), None) if has_remote_runners => {
+                let picker = self.picker.clone();
+                Popover::new("model-picker")
+                    .anchor(Anchor::BottomLeft)
+                    .open(self.picker_open && !running)
+                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                        this.set_picker_open(*open, window, cx)
+                    }))
+                    .p_0()
+                    .trigger(
+                        Button::new("agent-picker-remote")
+                            .ghost()
+                            .small()
+                            .h(layout::CONTROL)
+                            .disabled(running)
+                            .text_color(theme.muted_foreground)
+                            .app_icon(IconName::Server)
+                            .app_label(t("Choose remote agent")),
+                    )
+                    .content(move |_, _, _| picker.clone())
+                    .into_any_element()
+            }
+            (None, None) => div()
                 .px_2()
                 .text_size(TEXT)
                 .text_color(theme.muted_foreground)
@@ -7392,7 +7986,7 @@ impl AgentPanel {
                     cx.emit(AgentPanelEvent::OpenAgentSettings(this.agents_machine.clone()));
                 }))
                 .into_any_element(),
-            (Some(Ok(_)), Some(agent)) => {
+            (None | Some(Ok(_)), Some(agent)) => {
                 // A new bot runs the provider's default. Only name that model
                 // when the provider actually identified it as the default.
                 let unknown_default = model.is_none() && thread.is_some_and(Thread::is_bot_chat)
@@ -8539,7 +9133,13 @@ fn is_loopback_url(url: &str) -> bool {
 }
 
 pub(super) fn contains_file_path(list: &[PathBuf], candidate: &std::path::Path, remote: bool) -> bool {
-    if list.iter().any(|existing| existing == candidate) {
+    if list.iter().any(|existing| {
+        if remote {
+            crate::paths::same_remote_path(existing, candidate)
+        } else {
+            existing == candidate
+        }
+    }) {
         return true;
     }
     if !remote
@@ -8753,25 +9353,25 @@ pub(super) fn generated_tool_images(item: &ChatItem) -> Vec<PathBuf> {
 /// (`<codeany_home>/threads/<thread_id>/files/<name>`), such as files
 /// materialized from a FastClaw cloud agent turn.
 pub(super) fn is_thread_produced_file(path: &std::path::Path, remote: bool) -> bool {
-    let Some(files_dir) = path.parent() else {
+    let Some(files_dir) = crate::paths::remote_parent(path) else {
         return false;
     };
-    if files_dir.file_name().and_then(|n| n.to_str()) != Some("files") {
+    if crate::paths::remote_file_name(&files_dir).as_deref() != Some("files") {
         return false;
     }
-    let Some(thread_dir) = files_dir.parent() else {
+    let Some(thread_dir) = crate::paths::remote_parent(&files_dir) else {
         return false;
     };
-    let Some(thread_id) = thread_dir.file_name().and_then(|n| n.to_str()) else {
+    let Some(thread_id) = crate::paths::remote_file_name(&thread_dir) else {
         return false;
     };
     if thread_id.is_empty() || !thread_id.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    let Some(threads_dir) = thread_dir.parent() else {
+    let Some(threads_dir) = crate::paths::remote_parent(&thread_dir) else {
         return false;
     };
-    if threads_dir.file_name().and_then(|n| n.to_str()) != Some("threads") {
+    if crate::paths::remote_file_name(&threads_dir).as_deref() != Some("threads") {
         return false;
     }
     if !remote {
@@ -8785,11 +9385,9 @@ pub(super) fn is_thread_produced_file(path: &std::path::Path, remote: bool) -> b
             return true;
         }
     }
-    threads_dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| matches!(name, ".codeany" | ".codeany-dev"))
+    crate::paths::remote_parent(&threads_dir)
+        .and_then(|p| crate::paths::remote_file_name(&p))
+        .is_some_and(|name| matches!(name.as_str(), ".codeany" | ".codeany-dev"))
 }
 
 /// Extract local images and files linked in Markdown ONLY when `scope` confirms
@@ -8901,8 +9499,26 @@ fn probe_remote_mtimes(machine: &str, paths: &[PathBuf]) -> Vec<Option<u64>> {
     if paths.is_empty() {
         return Vec::new();
     }
-    let cwd = paths[0].parent().unwrap_or(std::path::Path::new("/"));
+    let is_windows = crate::paths::is_windows_path(&paths[0]);
+    let cwd = crate::paths::remote_parent(&paths[0])
+        .unwrap_or_else(|| PathBuf::from(if is_windows { r"C:\" } else { "/" }));
     let path_strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+
+    let run_powershell = || {
+        let ps_script = "$args | ForEach-Object { if (Test-Path -LiteralPath $_ -PathType Leaf) { [DateTimeOffset]::new((Get-Item -LiteralPath $_).LastWriteTimeUtc).ToUnixTimeSeconds() } else { '' } }";
+        let mut win_argv: Vec<&str> = vec!["powershell", "-NoProfile", "-Command", ps_script];
+        win_argv.extend(path_strs.iter().map(String::as_str));
+        crate::exec::run(Some(machine), &cwd, &win_argv, &[])
+            .ok()
+            .filter(|out| out.ok())
+            .map(|out| parse_mtime_lines(&out.stdout, paths.len()))
+    };
+
+    if is_windows {
+        if let Some(mtimes) = run_powershell() {
+            return mtimes;
+        }
+    }
 
     // POSIX (macOS + Linux): pass paths as positional args so spaces/quotes need no escaping.
     let mut posix_argv: Vec<&str> = vec![
@@ -8912,20 +9528,16 @@ fn probe_remote_mtimes(machine: &str, paths: &[PathBuf]) -> Vec<Option<u64>> {
         "_",
     ];
     posix_argv.extend(path_strs.iter().map(String::as_str));
-    if let Ok(out) = crate::exec::run(Some(machine), cwd, &posix_argv, &[])
+    if let Ok(out) = crate::exec::run(Some(machine), &cwd, &posix_argv, &[])
         && out.ok()
     {
         return parse_mtime_lines(&out.stdout, paths.len());
     }
 
-    // Windows remote host fallback via PowerShell.
-    let ps_script = "$args | ForEach-Object { if (Test-Path -LiteralPath $_ -PathType Leaf) { [DateTimeOffset]::new((Get-Item -LiteralPath $_).LastWriteTimeUtc).ToUnixTimeSeconds() } else { '' } }";
-    let mut win_argv: Vec<&str> = vec!["powershell", "-NoProfile", "-Command", ps_script];
-    win_argv.extend(path_strs.iter().map(String::as_str));
-    if let Ok(out) = crate::exec::run(Some(machine), cwd, &win_argv, &[])
-        && out.ok()
+    if !is_windows
+        && let Some(mtimes) = run_powershell()
     {
-        return parse_mtime_lines(&out.stdout, paths.len());
+        return mtimes;
     }
 
     vec![None; paths.len()]
@@ -8941,9 +9553,7 @@ fn parse_mtime_lines(stdout: &str, expected: usize) -> Vec<Option<u64>> {
 }
 
 pub(super) fn is_deliverable_extension(path: &std::path::Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
+    let ext = crate::paths::remote_extension(path)
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     matches!(
@@ -9001,11 +9611,11 @@ pub(super) fn collect_written_file_from_item(
     let Some(mut resolved) = raw else {
         return;
     };
-    if !resolved.is_absolute() {
+    if !crate::paths::is_any_absolute(&resolved) {
         let Some(base) = workspace else {
             return;
         };
-        resolved = base.join(resolved);
+        resolved = crate::paths::remote_join(base, &resolved.to_string_lossy());
     }
     if is_image_path(&resolved) || !is_deliverable_extension(&resolved) {
         return;
@@ -9019,6 +9629,52 @@ pub(super) fn collect_written_file_from_item(
 /// Find the deepest common parent directory of `paths`. Falls back to
 /// `workspace` or the first file's parent when paths only share the filesystem root.
 fn common_parent_dir(paths: &[PathBuf], workspace: Option<&std::path::Path>) -> PathBuf {
+    if paths.first().is_some_and(|p| crate::paths::is_windows_path(p)) {
+        let parents: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                crate::paths::remote_parent(p)
+                    .unwrap_or_else(|| p.clone())
+                    .to_string_lossy()
+                    .replace('/', "\\")
+            })
+            .collect();
+        let Some(first) = parents.first() else {
+            return workspace.map(PathBuf::from).unwrap_or_default();
+        };
+        fn split_segs(s: &str) -> Vec<&str> {
+            s.trim_end_matches('\\')
+                .split('\\')
+                .filter(|seg| !seg.is_empty())
+                .collect()
+        }
+        let mut common = split_segs(first);
+        for parent in &parents[1..] {
+            let segs = split_segs(parent);
+            let matched = common
+                .iter()
+                .zip(segs.iter())
+                .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                .count();
+            common.truncate(matched);
+            if common.is_empty() {
+                break;
+            }
+        }
+        // Only a drive root (e.g. `["D:"]`) or empty: prefer workspace or first parent.
+        if common.len() <= 1 {
+            return workspace
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(first));
+        }
+        let joined = if first.starts_with(r"\\") {
+            format!(r"\\{}", common.join(r"\"))
+        } else {
+            common.join(r"\")
+        };
+        return PathBuf::from(joined);
+    }
+
     let mut parents = paths
         .iter()
         .map(|p| p.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(p.as_path()));
@@ -9052,16 +9708,14 @@ fn directory_card_subtitle(
     is_local: bool,
 ) -> String {
     if let Some(root) = workspace
-        && let Ok(rel) = dir.strip_prefix(root)
+        && let Some(rel) = crate::paths::remote_strip_prefix(dir, root)
     {
-        if rel.as_os_str().is_empty() {
-            return root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+        if rel.is_empty() {
+            return crate::paths::remote_file_name(root)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| root.display().to_string());
         }
-        return rel.display().to_string();
+        return rel;
     }
     if is_local
         && let Some(home) = std::env::var_os("HOME")
@@ -9095,9 +9749,7 @@ pub(super) fn render_file_cards(
     const COLLAPSE_AT: usize = 3;
     let is_local = machine.is_none();
     if paths.len() >= COLLAPSE_AT {
-        let first_name = paths[0]
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let first_name = crate::paths::remote_file_name(&paths[0])
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| paths[0].display().to_string());
         let title = tf(
@@ -9203,24 +9855,20 @@ pub(super) fn render_file_cards(
             let card_machine = machine.clone();
             let card_panel = panel.clone();
             let kind = crate::surfaces::preview::FileKind::from_path(path);
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+            let name = crate::paths::remote_file_name(path)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| path.display().to_string());
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
+            let ext = crate::paths::remote_extension(path)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_ascii_uppercase());
             let size = is_local
                 .then(|| std::fs::metadata(path).ok().map(|m| crate::surfaces::preview::format_bytes(m.len())))
                 .flatten();
             let rel_dir = workspace
-                .and_then(|root| path.strip_prefix(root).ok())
-                .and_then(|rel| rel.parent())
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.display().to_string());
+                .and_then(|root| crate::paths::remote_strip_prefix(path, root))
+                .and_then(|rel| crate::paths::remote_parent(std::path::Path::new(&rel)))
+                .map(|p| p.display().to_string())
+                .filter(|s| !s.is_empty());
             let mut meta_parts = Vec::new();
             if let Some(ext) = ext {
                 meta_parts.push(ext);
@@ -9652,15 +10300,13 @@ fn tool_line(
     let detail = detail.map(|d| d.lines().next().unwrap_or("").trim()).unwrap_or("");
     // Paths inside the project read better relative to it; pasted images in
     // `.codeany/images/` read better as their filename than `../../.codeany/...`.
-    let short = if title == "View image" && detail.contains(".codeany/images/") {
-        std::path::Path::new(detail)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+    let short = if title == "View image" && (detail.contains(".codeany/images/") || detail.contains(r".codeany\images\")) {
+        crate::paths::remote_file_name(std::path::Path::new(detail))
             .unwrap_or_else(|| detail.to_string())
     } else {
         project
-            .and_then(|root| std::path::Path::new(detail).strip_prefix(root).ok())
-            .map(|p| p.display().to_string())
+            .and_then(|root| crate::paths::remote_strip_prefix(std::path::Path::new(detail), root))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| detail.to_string())
     };
     // Each verb has its own key with and without the detail, so every
@@ -10486,6 +11132,48 @@ mod group_tests {
         );
         assert_eq!(remote_code, vec![std::path::PathBuf::from("/remote/ws/out/deck.ppt")]);
 
+        // 6. Remote Windows absolute deliverable paths are not re-joined onto the workspace.
+        let win_edit = ChatItem::Tool {
+            id: "7".into(),
+            title: "Write".into(),
+            detail: Some(r"D:\code\demo\index.html".into()),
+            path: Some(std::path::PathBuf::from(r"D:\code\demo\index.html")),
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let win_edit_rel = ChatItem::Tool {
+            id: "8".into(),
+            title: "Edit".into(),
+            detail: Some("sub/report.md".into()),
+            path: None,
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let mut win_written = Vec::new();
+        super::collect_written_file_from_item(
+            &win_edit,
+            Some(std::path::Path::new(r"D:\code\demo")),
+            true,
+            &mut win_written,
+        );
+        super::collect_written_file_from_item(
+            &win_edit_rel,
+            Some(std::path::Path::new(r"D:\code\demo")),
+            true,
+            &mut win_written,
+        );
+        assert_eq!(
+            win_written,
+            vec![
+                std::path::PathBuf::from(r"D:\code\demo\index.html"),
+                std::path::PathBuf::from(r"D:\code\demo\sub\report.md"),
+            ]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10627,7 +11315,7 @@ fn without_control_lines_for_bubbles(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains(crate::bots::NEW_TOPIC) {
         text = Cow::Owned(crate::bots::take_new_topic(&text).0);
     }
-    if text.to_ascii_lowercase().contains("<agc-plan") {
+    if text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"<agc-plan")) {
         text = Cow::Owned(agc_core::strip_plan_tags(&text));
     }
     const MARKERS: [&str; 1] = ["[MODE_UPDATE]"];
