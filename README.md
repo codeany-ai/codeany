@@ -46,6 +46,18 @@ Accept the pairing request on the inviting device. A paired connection requires 
 
 To use CodeAny from an MCP client, register the local executable as a stdio server with `command: "codeany"` and `args: ["mcp"]`. Its tools list devices, workspaces and threads, start or continue conversations, read replies and stop a turn. Pass the device name to target that machine.
 
+### Searching and running commands in split execution
+
+When the agent and the project run on different devices, the agent can use the `codeany_workspace` MCP tools to search and execute commands on the project device. Update CodeAny on both devices to use the extended tools.
+
+| Tool | Project-device behavior |
+| --- | --- |
+| `Grep` | Combine a ripgrep `type` and `glob`, enable `multiline`, or pass `-A`, `-B`, `-C`, `-i`, `-n` and `-o`. Page through content, filenames or counts with `head_limit` and `offset`. The default is 100 lines, with up to 200 per page. |
+| `Glob` | Set `include_generated` to include directories such as `node_modules`, `dist` and `target`. Set `follow_symlinks` to follow links within the granted workspace. Results are sorted by modification time. |
+| `Bash` | Set `run_in_background` to get a task ID immediately, or `background_on_timeout` to continue the same process after the foreground wait expires. Foreground commands default to two minutes and allow up to ten. Background commands allow up to 30 minutes. |
+| `Monitor` | Supply a `command` such as `tail -f build.log`, or a `ws` object with a public WebSocket URL and optional subprotocols. The default deadline is five minutes, with a maximum of 30. MCP logging notifications carry output as it arrives. The originating chat receives a notice when it can act on new output. |
+| `TaskList`, `TaskOutput`, `TaskStop` | List the session's jobs, resume reading stdout and stderr with independent byte offsets, or stop a job. AGL retains up to 16 MiB per stream and flags truncated output. Revoking the grant or switching to read-only access cancels its jobs. |
+
 ## Development
 
 CodeAny is built with [GPUI](https://gpui.rs) and [gpui-kit](https://gpui-kit.com).

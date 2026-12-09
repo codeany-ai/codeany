@@ -202,20 +202,21 @@ fn parse_options(args: &[String]) -> Options {
     opts
 }
 
+mod workspace_logs;
+
 pub use codeany_core::mcp_launch::{build_session_extra_args, session_extra_args, supports_auto_inject};
 
 /// Serve until stdin closes; the exit code.
 pub fn run(args: &[String]) -> i32 {
     let opts = parse_options(args);
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            let _ = writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } }));
+            let _ = write_packet(&json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } }));
             continue;
         };
         // Notifications are not answered.
@@ -224,11 +225,17 @@ pub fn run(args: &[String]) -> i32 {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("{err:#}") } }),
         };
-        if writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).is_err() {
+        if write_packet(&reply).is_err() {
             break;
         }
     }
     0
+}
+
+fn write_packet(packet: &Value) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{packet}")?;
+    stdout.flush()
 }
 
 fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
@@ -243,8 +250,8 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
                     "codeany-workspace",
                     format!(
                         "Scoped remote workspace tools bound to `{}` on the project device. \
-                         Use `Read`, `Edit`, `Write`, `Glob`, `Grep`, and `Bash` for all file and command operations; \
-                         relative paths resolve automatically inside `{}`.",
+                         Use the workspace tools for project files and commands. For background jobs use the workspace TaskList, TaskOutput and TaskStop tools. \
+                         Relative paths resolve automatically inside `{}`.",
                         rw.cwd, rw.cwd
                     ),
                 )
@@ -297,11 +304,12 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
             }
             Ok(json!({
                 "protocolVersion": match params["protocolVersion"].as_str() { Some(version @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => version, _ => PROTOCOL },
-                "capabilities": { "tools": {} },
+                "capabilities": if opts.remote_workspace.is_some() { json!({"tools": {}, "logging": {}}) } else { json!({"tools": {}}) },
                 "serverInfo": { "name": name, "version": env!("CARGO_PKG_VERSION") },
                 "instructions": instructions,
             }))
         }
+        "logging/setLevel" if opts.remote_workspace.is_some() => workspace_logs::set_level(params),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools(opts) })),
         "tools/call" => {
@@ -990,6 +998,8 @@ fn remote_workspace_tools(
                 "properties": {
                     "pattern": { "type": "string", "description": "Glob pattern to match." },
                     "path": { "type": "string", "description": "Optional subdirectory inside the project." },
+                    "include_generated": { "type": "boolean", "description": "Also search directories normally skipped such as node_modules, dist, target and .git." },
+                    "follow_symlinks": { "type": "boolean", "description": "Follow links to files and directories within the granted workspace." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
                 }
             }
@@ -1003,12 +1013,20 @@ fn remote_workspace_tools(
                 "required": ["pattern"],
                 "properties": {
                     "pattern": { "type": "string", "description": "Regular expression pattern to search for." },
-                    "path": { "type": "string", "description": "Optional subdirectory inside the project." },
+                    "path": { "type": "string", "description": "File or directory inside the project." },
                     "glob": { "type": "string", "description": "Optional file glob filter (e.g. `*.rs`)." },
+                    "type": { "type": "string", "description": "Ripgrep file type, e.g. rust, ts or py." },
+                    "multiline": { "type": "boolean", "description": "Allow matches across lines, including dot matching newlines." },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Skip this many output lines before returning the next page." },
+                    "-A": { "type": "integer", "minimum": 0, "maximum": 10 },
+                    "-B": { "type": "integer", "minimum": 0, "maximum": 10 },
+                    "-n": { "type": "boolean", "description": "Show line numbers in content mode (default true)." },
+                    "-o": { "type": "boolean", "description": "Only print the matching text in content mode." },
+                    "context": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Alias for -C." },
                     "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"] },
                     "-i": { "type": "boolean", "description": "Case-insensitive search." },
                     "-C": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Context lines around matches." },
-                    "head_limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    "head_limit": { "type": "integer", "minimum": 0, "description": "Page size (default 100). Zero requests the maximum transport page of 200 lines. Use offset to continue." }
                 }
             }
         }),
@@ -1050,9 +1068,46 @@ fn remote_workspace_tools(
                     "properties": {
                         "command": { "type": "string", "description": "Shell command to execute on the project device." },
                         "cwd": { "type": "string", "description": "Optional working subdirectory inside the project." },
-                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "Timeout in milliseconds (default 120000)." }
+                        "description": { "type": "string", "description": "Short task description." },
+                        "background_on_timeout": { "type": "boolean", "description": "When the foreground timeout expires, keep this command running and return its task_id. Default false preserves foreground cancellation." },
+                        "run_in_background": { "type": "boolean", "description": "Return a task_id immediately. Use TaskOutput to read output and TaskStop to cancel." },
+                        "timeout": { "type": "integer", "minimum": 1000, "maximum": 1800000, "description": "Timeout in milliseconds. Foreground defaults to 120000, capped at 600000. Background defaults to 1800000." },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 1800000, "description": "Alias for timeout." }
                     }
                 }
+            }),
+            json!({
+                "name": "Monitor",
+                "description": "Watch exactly one source on the project device: a command or a public WebSocket feed. Streams stdout/stderr via MCP logging notifications and notifies the originating thread when output is ready. TaskOutput can replay missed chunks.",
+                "inputSchema": { "type": "object", "properties": {
+                    "command": { "type": "string" },
+                    "ws": {"type":"object","required":["url"],"properties":{
+                        "url":{"type":"string","description":"Public ws:// or wss:// endpoint."},
+                        "protocols":{"type":"array","items":{"type":"string"},"uniqueItems":true}
+                    }},
+                    "cwd": { "type": "string" },
+                    "description": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 1800000 }
+                }}
+            }),
+            json!({
+                "name": "TaskList", "description": "List IDs, statuses and descriptions of retained background commands for this workspace session.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "TaskOutput", "description": "Read a workspace task's status and stdout/stderr from byte offsets. Pass the returned offsets to continue without re-reading. Drain has_more even after completion.",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "required": ["task_id"], "properties": {
+                    "task_id": { "type": "string" },
+                    "stdout_offset": { "type": "integer", "minimum": 0 },
+                    "stderr_offset": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 4, "maximum": 65536 },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 25000 }
+                }}
+            }),
+            json!({
+                "name": "TaskStop", "description": "Cancel a background command on the project device.",
+                "inputSchema": { "type": "object", "required": ["task_id"], "properties": { "task_id": { "type": "string" } } }
             }),
         ]);
     }
@@ -1109,20 +1164,38 @@ fn call_remote_workspace_tool(
     with_computer: bool,
 ) -> Result<ToolOutput> {
     match name {
-        "Read" | "Glob" | "Grep" | "Edit" | "Write" | "Bash" => {}
+        "Read" | "Glob" | "Grep" | "Edit" | "Write" | "Bash" | "Monitor" | "TaskList" | "TaskOutput" | "TaskStop" => {}
         "Browser" if with_browser => {}
         "Computer" if with_computer => {}
         _ => anyhow::bail!("unknown remote workspace tool `{name}`"),
     }
+    // An older project device ignores unknown arguments, which would silently
+    // turn a background launch into a blocking command or return the wrong page.
+    let extended = match name {
+        "Bash" => args["run_in_background"] == true || args["background_on_timeout"] == true,
+        "Glob" => args["include_generated"] == true || args["follow_symlinks"] == true,
+        "Grep" => args["head_limit"].as_u64() == Some(0)
+            || ["type", "multiline", "offset", "-A", "-B", "-n", "-o"].iter().any(|key| args.get(key).is_some()),
+        "Monitor" | "TaskList" | "TaskOutput" | "TaskStop" => true,
+        _ => false,
+    };
     let reply = codeany_core::device_cli::call(
         Some(&rw.device),
-        "workspace.tool_call",
+        if extended { "workspace.tool_call.v2" } else { "workspace.tool_call" },
         json!({
             "grant": rw.grant,
             "tool": name,
             "arguments": args,
         }),
-    )?;
+    ).map_err(|err| {
+        if extended && format!("{err:#}").contains("unknown method") {
+            err.context("update CodeAny on the project device to use extended workspace tools")
+        } else { err }
+    })?;
+    if name == "Monitor" {
+        let id = reply["task_id"].as_str().ok_or_else(|| anyhow!("project device returned no task ID"))?;
+        workspace_logs::follow(rw.clone(), id.to_owned());
+    }
     let text = reply["text"]
         .as_str()
         .map(str::to_string)
@@ -2011,7 +2084,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["Read", "Glob", "Grep", "Edit", "Write", "Bash", "Browser", "Computer"]
+            vec!["Read", "Glob", "Grep", "Edit", "Write", "Bash", "Monitor", "TaskList", "TaskOutput", "TaskStop", "Browser", "Computer"]
         );
 
         let ro_args: Vec<String> = [

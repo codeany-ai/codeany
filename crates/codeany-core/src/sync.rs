@@ -523,7 +523,7 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
         crate::grok_bot::serve_sync(&method, params).await
     } else if method.starts_with("imc.") {
         crate::imc::serve_sync(&method, params).await
-    } else if method == "workspace.tool_call" {
+    } else if matches!(method.as_str(), "workspace.tool_call" | "workspace.tool_call.v2") {
         crate::remote_workspace::serve_tool_call(params).await
     } else if method == "remote_agent.prepare_session" {
         crate::remote_workspace::prepare_agent_session(params).await

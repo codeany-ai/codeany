@@ -22,7 +22,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -30,16 +30,20 @@ use serde_json::{Value, json};
 
 use crate::{agl_bridge, automation, browser_use, computer_use, paths, remote};
 
-const MAX_GLOB_RESULTS: usize = 500;
-const MAX_GREP_MATCHES: usize = 200;
-const MAX_GREP_FILES: usize = 5_000;
+mod jobs;
+mod search;
+mod websocket;
+pub use websocket::websocket_helper;
+pub(crate) use jobs::{monitor_notice, shutdown_jobs};
+pub use search::{run_glob, run_grep};
+use search::{handle_glob, handle_grep};
 const MAX_INSTRUCTION_BYTES: usize = 32 * 1024;
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
 const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 
 /// Built-in local tools disabled on Claude when running in Split Execution so
 /// the remote agent never accidentally reads or mutates `agent_machine`'s disk.
-pub const CLAUDE_DISALLOWED_LOCAL_TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash,NotebookEdit";
+pub const CLAUDE_DISALLOWED_LOCAL_TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash,NotebookEdit,Monitor";
 
 /// MCP server key used for the scoped remote workspace bridge.
 pub const WORKSPACE_MCP_NAME: &str = "codeany_workspace";
@@ -54,6 +58,7 @@ pub struct Grant {
     /// Canonical paths of user attachments explicitly allowed for read-only `Read`.
     pub allowed_files: HashSet<PathBuf>,
     pub created_at: Instant,
+    jobs: HashMap<String, jobs::Job>,
 }
 
 static GRANTS: LazyLock<Mutex<HashMap<String, Grant>>> = LazyLock::new(Default::default);
@@ -75,11 +80,12 @@ pub fn issue_grant(
             && g.root == canonical_root
             && g.agent_machine == agent_machine
     }) {
+        if access == "read_only" { jobs::cancel_all(&mut existing.jobs); }
         existing.access = access.to_string();
         return Ok(existing.token.clone());
     }
     // Drop any superseded grants for this thread before issuing a new one.
-    grants.retain(|_, g| g.thread_id != thread_id);
+    remove_thread_grants(&mut grants, thread_id);
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -95,6 +101,7 @@ pub fn issue_grant(
             agent_machine: agent_machine.to_string(),
             allowed_files: HashSet::new(),
             created_at: Instant::now(),
+            jobs: HashMap::new(),
         },
     );
     Ok(token)
@@ -104,6 +111,7 @@ pub fn issue_grant(
 pub fn update_grant_access(thread_id: u64, access: &str) {
     let mut grants = GRANTS.lock().unwrap();
     for grant in grants.values_mut().filter(|g| g.thread_id == thread_id) {
+        if access == "read_only" { jobs::cancel_all(&mut grant.jobs); }
         grant.access = access.to_string();
     }
 }
@@ -128,7 +136,15 @@ pub fn allow_grant_files(thread_id: u64, files: &[PathBuf]) {
 
 /// Revoke all active workspace grants for `thread_id`.
 pub fn revoke_thread_grants(thread_id: u64) {
-    GRANTS.lock().unwrap().retain(|_, g| g.thread_id != thread_id);
+    remove_thread_grants(&mut GRANTS.lock().unwrap(), thread_id);
+}
+
+fn remove_thread_grants(grants: &mut HashMap<String, Grant>, thread_id: u64) {
+    grants.retain(|_, grant| {
+        if grant.thread_id != thread_id { return true; }
+        jobs::cancel_all(&mut grant.jobs);
+        false
+    });
 }
 
 fn lookup_grant(token: &str) -> Result<Grant> {
@@ -340,7 +356,8 @@ pub async fn serve_tool_call(params: Value) -> Result<Value> {
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("{e}")))
         }
-        "Bash" | "bash" | "exec" => handle_bash(&grant, &args).await,
+        "Bash" | "bash" | "exec" | "Monitor" => handle_bash(&grant, &args, tool == "Monitor").await,
+        "TaskOutput" | "TaskStop" | "TaskList" => jobs::task_call(&grant, tool, &args).await,
         "Browser" | "browser" => handle_browser(&grant, &args).await,
         "Computer" | "computer" => handle_computer(&grant, &args).await,
         other => bail!("unknown remote workspace tool `{other}`"),
@@ -484,13 +501,8 @@ async fn handle_edit(grant: &Grant, args: &Value) -> Result<Value> {
     }
 }
 
-async fn handle_bash(grant: &Grant, args: &Value) -> Result<Value> {
+async fn handle_bash(grant: &Grant, args: &Value, monitor: bool) -> Result<Value> {
     require_write_access(grant, "Bash")?;
-    let command = args["command"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("command is required"))?;
     let cwd = match args["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
         Some(raw) => resolve_scoped_path(grant, raw, false)?,
         None => grant.root.clone(),
@@ -498,22 +510,41 @@ async fn handle_bash(grant: &Grant, args: &Value) -> Result<Value> {
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {}", cwd.display());
     }
-    let timeout_ms = args["timeout_ms"]
-        .as_u64()
-        .or_else(|| args["timeout"].as_u64())
-        .unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
-        .clamp(1_000, MAX_BASH_TIMEOUT_MS);
-
-    let reply = agl_bridge::backend(None)
-        .call(
-            "exec",
-            json!({
-                "command": command,
-                "cwd": cwd.to_string_lossy(),
-                "timeout_ms": timeout_ms,
-            }),
-        )
-        .await?;
+    let background = monitor || args["run_in_background"].as_bool().unwrap_or(false);
+    let (default, max) = if monitor {
+        (300_000, jobs::BACKGROUND_MAX_MS)
+    } else if background {
+        (jobs::BACKGROUND_MAX_MS, jobs::BACKGROUND_MAX_MS)
+    } else {
+        (DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS)
+    };
+    let timeout_ms = args["timeout_ms"].as_u64().or_else(|| args["timeout"].as_u64())
+        .unwrap_or(default).clamp(1_000, max);
+    let mut params = if monitor && args.get("ws").is_some() {
+        anyhow::ensure!(args.get("command").is_none(), "choose one Monitor source: command or ws");
+        websocket::helper_params(&args["ws"])?
+    } else {
+        let command = args["command"].as_str().map(str::trim).filter(|c| !c.is_empty())
+            .context("command is required")?;
+        json!({ "command": command })
+    };
+    params["cwd"] = json!(cwd);
+    params["timeout_ms"] = json!(timeout_ms);
+    let reply = if background || args["background_on_timeout"] == true {
+        if !background { params["timeout_ms"] = json!(jobs::BACKGROUND_MAX_MS); }
+        let id = jobs::start(grant, &mut params, args, monitor)?;
+        if background {
+            return Ok(json!({"task_id": id, "status": "started"}));
+        }
+        let result = jobs::wait_foreground(params, timeout_ms).await?;
+        require_write_access(&lookup_grant(&grant.token)?, "Bash")?;
+        match result {
+            Some(reply) => reply,
+            None => return Ok(json!({"task_id": id, "status": "running", "foreground_timed_out": true})),
+        }
+    } else {
+        agl_bridge::backend(None).call("exec", params).await?
+    };
 
     if let Some(err) = reply["error"].as_str().filter(|s| !s.is_empty()) {
         bail!("{err}");
@@ -607,284 +638,6 @@ fn display_rel(root: &Path, path: &Path) -> String {
 }
 
 // ---- Glob & Grep (used by both remote_workspace and agl ToolProvider) ------
-
-fn glob_to_regex(pattern: &str) -> Result<regex::Regex> {
-    let normalized = pattern.trim().replace('\\', "/");
-    let normalized = normalized.trim_start_matches("./");
-    let mut re = String::from("^");
-    let chars: Vec<char> = normalized.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                if i + 1 < chars.len() && chars[i + 1] == '*' {
-                    if i + 2 < chars.len() && chars[i + 2] == '/' {
-                        re.push_str("(?:.*/)?");
-                        i += 3;
-                    } else {
-                        re.push_str(".*");
-                        i += 2;
-                    }
-                } else {
-                    re.push_str("[^/]*");
-                    i += 1;
-                }
-            }
-            '?' => {
-                re.push_str("[^/]");
-                i += 1;
-            }
-            '{' => {
-                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                    let body: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                    let alts: Vec<String> = body.split(',').map(regex::escape).collect();
-                    re.push_str("(?:");
-                    re.push_str(&alts.join("|"));
-                    re.push(')');
-                    i += rel_end + 2;
-                } else {
-                    re.push_str(r"\{");
-                    i += 1;
-                }
-            }
-            c => {
-                re.push_str(&regex::escape(&c.to_string()));
-                i += 1;
-            }
-        }
-    }
-    re.push('$');
-    regex::Regex::new(&re).with_context(|| format!("invalid glob pattern `{pattern}`"))
-}
-
-fn skipped_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git" | "node_modules" | "target" | ".next" | "dist" | "__pycache__" | ".venv" | "venv"
-    )
-}
-
-pub fn run_glob(root: &Path, pattern: &str, limit: usize) -> Result<Vec<String>> {
-    let re = glob_to_regex(pattern)?;
-    let match_basename = !pattern.contains('/') && !pattern.contains('\\');
-    let mut found: Vec<(SystemTime, String)> = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-
-    while let Some(dir) = stack.pop() {
-        if visited >= 40_000 {
-            break;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if !skipped_dir(&name_s) {
-                    stack.push(p);
-                }
-                continue;
-            }
-            visited += 1;
-            let rel = match p.strip_prefix(root) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            let matched = re.is_match(&rel) || (match_basename && re.is_match(&name_s));
-            if matched {
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push((mtime, rel));
-            }
-        }
-    }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    found.truncate(limit.clamp(1, MAX_GLOB_RESULTS));
-    Ok(found.into_iter().map(|(_, rel)| rel).collect())
-}
-
-fn handle_glob(grant: &Grant, args: &Value) -> Result<Value> {
-    let pattern = args["pattern"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("pattern is required"))?;
-    let search_root = match args["path"].as_str().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => resolve_scoped_path(grant, raw, false)?,
-        None => grant.root.clone(),
-    };
-    let limit = args["limit"].as_u64().unwrap_or(200) as usize;
-    let matches = run_glob(&search_root, pattern, limit)?;
-    let text = if matches.is_empty() {
-        "No files matched.".to_string()
-    } else {
-        matches.join("\n")
-    };
-    Ok(json!({ "text": text, "matches": matches }))
-}
-
-pub fn run_grep(
-    root: &Path,
-    pattern: &str,
-    glob: Option<&str>,
-    ignore_case: bool,
-    output_mode: &str,
-    context_lines: usize,
-    limit: usize,
-) -> Result<String> {
-    let max_results = limit.clamp(1, MAX_GREP_MATCHES);
-    // Prefer ripgrep (`rg`) on the target machine for speed & .gitignore support.
-    let mut cmd = crate::command("rg");
-    cmd.current_dir(root)
-        .arg("--color=never")
-        .arg("--no-heading");
-    match output_mode {
-        "files_with_matches" => {
-            cmd.arg("--files-with-matches");
-        }
-        "count" => {
-            cmd.arg("--count");
-        }
-        _ => {
-            cmd.arg("--line-number");
-            if context_lines > 0 {
-                cmd.arg("-C").arg(context_lines.min(10).to_string());
-            }
-        }
-    }
-    if ignore_case {
-        cmd.arg("-i");
-    }
-    if let Some(g) = glob.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--glob").arg(g);
-    }
-    cmd.arg("--").arg(pattern).arg(".");
-    if let Ok(output) = cmd.output()
-        && matches!(output.status.code(), Some(0 | 1))
-    {
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let lines: Vec<&str> = raw.lines().take(max_results).collect();
-        if lines.is_empty() {
-            return Ok("No matches found.".to_string());
-        }
-        let mut out = lines.join("\n");
-        if raw.lines().count() > max_results {
-            out.push_str(&format!("\n[… truncated at {max_results} lines]"));
-        }
-        return Ok(out);
-    }
-
-    // Pure-Rust fallback when `rg` is not installed.
-    let re_pat = if ignore_case {
-        format!("(?i){pattern}")
-    } else {
-        pattern.to_string()
-    };
-    let re = regex::Regex::new(&re_pat).with_context(|| format!("invalid grep regex `{pattern}`"))?;
-    let glob_re = glob
-        .filter(|s| !s.trim().is_empty())
-        .map(glob_to_regex)
-        .transpose()?;
-
-    let mut out = Vec::new();
-    let mut visited = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if out.len() >= max_results || visited >= MAX_GREP_FILES {
-            break;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            if out.len() >= max_results || visited >= MAX_GREP_FILES {
-                break;
-            }
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if !skipped_dir(&name_s) {
-                    stack.push(p);
-                }
-                continue;
-            }
-            if !meta.is_file() || meta.len() > 1024 * 1024 {
-                continue;
-            }
-            let rel = match p.strip_prefix(root) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            if let Some(gre) = &glob_re
-                && !(gre.is_match(&rel) || gre.is_match(&name_s))
-            {
-                continue;
-            }
-            visited += 1;
-            let Ok(text) = fs::read_to_string(&p) else { continue };
-            let mut file_hits = 0usize;
-            for (idx, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    file_hits += 1;
-                    if output_mode == "files_with_matches" {
-                        out.push(rel.clone());
-                        break;
-                    } else if output_mode != "count" {
-                        let snippet: String = line.chars().take(300).collect();
-                        out.push(format!("{rel}:{}:{snippet}", idx + 1));
-                        if out.len() >= max_results {
-                            break;
-                        }
-                    }
-                }
-            }
-            if output_mode == "count" && file_hits > 0 {
-                out.push(format!("{rel}:{file_hits}"));
-            }
-        }
-    }
-    if out.is_empty() {
-        Ok("No matches found.".to_string())
-    } else {
-        Ok(out.join("\n"))
-    }
-}
-
-fn handle_grep(grant: &Grant, args: &Value) -> Result<Value> {
-    let pattern = args["pattern"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("pattern is required"))?;
-    let search_root = match args["path"].as_str().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => resolve_scoped_path(grant, raw, false)?,
-        None => grant.root.clone(),
-    };
-    let glob = args["glob"].as_str();
-    let ignore_case = args["-i"]
-        .as_bool()
-        .or_else(|| args["ignore_case"].as_bool())
-        .unwrap_or(false);
-    let output_mode = args["output_mode"].as_str().unwrap_or("content");
-    let context_lines = args["-C"]
-        .as_u64()
-        .or_else(|| args["context"].as_u64())
-        .unwrap_or(0) as usize;
-    let limit = args["head_limit"]
-        .as_u64()
-        .or_else(|| args["limit"].as_u64())
-        .unwrap_or(100) as usize;
-
-    let text = run_grep(&search_root, pattern, glob, ignore_case, output_mode, context_lines, limit)?;
-    Ok(json!({ "text": text }))
-}
 
 // ---- Register `glob` & `grep` into agl's host ToolProvider registry --------
 
@@ -1170,6 +923,8 @@ fn claude_allowed_workspace_tools(access: &str, with_browser: bool, with_compute
                 format!("{prefix}Write"),
                 format!("{prefix}Glob"),
                 format!("{prefix}Grep"),
+                format!("{prefix}TaskOutput"),
+                format!("{prefix}TaskList"),
             ];
             if with_browser {
                 list.push(format!("{prefix}Browser"));
@@ -1214,7 +969,7 @@ pub fn remote_session_briefing(
              - Project device: {project_machine_name} ({project_os})\n\
              - Project directory: {dir}\n\
              - {isolation}\n\
-             - Use the `{WORKSPACE_MCP_NAME}` MCP tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`, `Bash`{extra_tools}) \
+             - Use the `{WORKSPACE_MCP_NAME}` MCP tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`, `Bash`, `Monitor`, `TaskList`, `TaskOutput`, `TaskStop`{extra_tools}) \
                for all project file reads/edits and commands. Relative paths resolve inside `{dir}` automatically, \
                and access is strictly sandboxed to this project directory.\n\
              </codeany-remote-workspace>\n\n",
@@ -1238,7 +993,7 @@ pub fn remote_session_briefing(
 mod tests {
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "codeany-rw-{label}-{}",
             uuid::Uuid::new_v4().simple()

@@ -23,6 +23,13 @@ fn main() {
             }
         }
     }
+    if std::env::args().nth(1).as_deref() == Some("--workspace-websocket-monitor") {
+        if let Err(err) = codeany_core::remote_workspace::websocket_helper() {
+            eprintln!("WebSocket monitor: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     codeany_core::set_server_mode(!cfg!(feature = "app"));
     if std::env::args().nth(1).as_deref() == Some(codeany_core::browser_bridge::NATIVE_HOST_ARG) {
         std::process::exit(codeany_core::browser_bridge::run_native_host());
