@@ -248,6 +248,19 @@ impl SurfaceHost {
         self.open.iter().position(|o| o.extension.manifest().id == id && o.title.is_none())
     }
 
+    fn host(&self, cx: &Context<Self>) -> Host {
+        let weak = cx.entity().downgrade();
+        Host::new(move |request, window, cx| {
+            // Surfaces often issue requests from inside their own click or
+            // subscriber callbacks while still leased; defer so switching tabs
+            // or updating contexts runs after the caller releases its lease.
+            let weak = weak.clone();
+            window.defer(cx, move |window, cx| {
+                weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+            });
+        })
+    }
+
     /// Show a surface, opening it if needed. Returns whether it is shown.
     pub fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.extension_allowed(id) {
@@ -264,10 +277,7 @@ impl SurfaceHost {
         if extension.unavailable(&self.ctx).is_some() {
             return false;
         }
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let surface = extension.build(&self.ctx, host, window, cx);
         self.open.push(OpenSurface { extension, surface, title: None, preview: None });
         self.visible = true;
@@ -288,10 +298,7 @@ impl SurfaceHost {
         if extension.unavailable(&self.ctx).is_some() {
             return None;
         }
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let surface = extension.build(&self.ctx, host, window, cx);
         self.open.push(OpenSurface { extension, surface, title, preview: None });
         self.visible = true;
@@ -342,10 +349,7 @@ impl SurfaceHost {
         cx: &mut Context<Self>,
     ) {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "terminal").cloned() else { return };
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         terminal.update(cx, |surface, cx| surface.set_host(host, window, cx));
         self.open.push(OpenSurface { extension, surface: Box::new(terminal), title: Some(title), preview: None });
         self.visible = true;
@@ -372,10 +376,7 @@ impl SurfaceHost {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "preview").cloned() else {
             return;
         };
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let preview = Some((machine.clone(), path.clone()));
         let surface: Box<dyn Surface> = Box::new(cx.new(|cx| {
             surfaces::PreviewSurface::new(machine, path, host, window, cx)
@@ -403,10 +404,7 @@ impl SurfaceHost {
         else {
             return;
         };
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let tab_title: SharedString = title.clone().into();
         let surface: Box<dyn Surface> = Box::new(cx.new(|cx| {
             surfaces::GenerativeUiSurface::new(thread_id, title, card, host, window, cx)
@@ -442,10 +440,7 @@ impl SurfaceHost {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "files").cloned() else {
             return;
         };
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let surface = extension.build(&self.ctx, host, window, cx);
         surface.open_directory(machine, &dir, window, cx);
         self.open.push(OpenSurface { extension, surface, title: None, preview: None });
