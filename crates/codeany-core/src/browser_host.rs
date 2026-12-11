@@ -605,6 +605,12 @@ pub(crate) async fn ensure_chromium() -> Result<u16> {
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
 
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
     #[cfg(target_os = "linux")]
     if unsafe { libc::geteuid() } == 0 {
         cmd.arg("--no-sandbox");
