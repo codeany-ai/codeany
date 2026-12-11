@@ -2137,6 +2137,20 @@ impl Engine {
 
     /// Another device asks to act on a thread or bot that runs here.
     fn command(&mut self, method: &str, params: serde_json::Value, cx: &mut Cx<Self>) -> Result<serde_json::Value, String> {
+        if method == "workspace.monitor_ready" {
+            let (id, notice) = crate::remote_workspace::monitor_notice(&params).map_err(|e| e.to_string())?;
+            let state = self.s();
+            if !state.thread(id).is_some_and(|t| t.machine.is_none() && !t.settled) {
+                return Err("monitor thread is no longer active".into());
+            }
+            // Avoid accumulating turns from a noisy command while an agent or user prompt is busy.
+            if state.running.contains(&id) || state.pending_prompts.get(&id).is_some_and(|q| !q.is_empty()) {
+                return Ok(serde_json::json!(false));
+            }
+            drop(state);
+            self.enqueue(id, UserMessage::from(notice), cx);
+            return Ok(serde_json::json!(true));
+        }
         if method == "workspaces.add_project" {
             let path = std::path::Path::new(params["path"].as_str().ok_or("path is required")?);
             if !path.is_absolute() || !path.is_dir() {
@@ -2656,9 +2670,7 @@ impl Engine {
             if let Some(old_session) = s.sessions.remove(&id) {
                 agl_bridge::backend(old_session.machine.as_deref()).close(old_session.id);
             }
-            if normalized_agent_machine.is_none() {
-                crate::remote_workspace::revoke_thread_grants(id);
-            }
+            crate::remote_workspace::revoke_thread_grants(id);
         }
         if newly_settled {
             crate::remote_workspace::revoke_thread_grants(id);

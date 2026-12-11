@@ -1934,6 +1934,7 @@ pub fn start_local() -> Result<()> {
 pub fn shutdown() {
     HOST.store(false, Ordering::Release);
     runtime().block_on(async {
+        crate::remote_workspace::shutdown_jobs().await;
         let Some(d) = OWN.lock().await.take() else { return };
         let _ = tokio::time::timeout(Duration::from_secs(5), d.shutdown()).await;
     });
@@ -2993,6 +2994,17 @@ impl Shared {
         if self.service == crate::remote::SERVICE && params.is_object() && matches!(method, "session.create" | "exec" | "exec.start") {
             params["app_name"] = json!("CodeAny");
         }
+        // A synchronous workspace Bash crosses two RPC connections. Both must
+        // outlive the requested shell deadline so the caller gets its exit status.
+        let shell_timeout = match method {
+            "exec" => params["timeout_ms"].as_u64(),
+            "workspace.tool_call" | "workspace.tool_call.v2" if params["tool"] == "Bash" => params["arguments"]["timeout_ms"]
+                .as_u64().or_else(|| params["arguments"]["timeout"].as_u64()),
+            _ => None,
+        };
+        let timeout = shell_timeout.map_or(CALL_TIMEOUT, |ms| {
+            CALL_TIMEOUT.max(Duration::from_millis(ms.min(600_000)) + Duration::from_secs(10))
+        });
         let msg = WireMsg::Request {
             id: id.clone(),
             method: method.into(),
@@ -3002,7 +3014,7 @@ impl Shared {
             self.pending.lock().unwrap().remove(&id);
             bail!("lost the connection to {}", self.label());
         }
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(anyhow!("lost the connection to {}", self.label())),
             Err(_) => {
