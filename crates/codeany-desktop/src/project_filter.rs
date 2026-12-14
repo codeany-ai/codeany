@@ -21,6 +21,7 @@ use crate::threads::ProjectSort;
 pub enum ProjectSelection {
     #[default]
     All,
+    NoProject,
     Project(PathBuf),
 }
 
@@ -28,6 +29,7 @@ impl ProjectSelection {
     pub fn includes(&self, project: Option<&Path>) -> bool {
         match self {
             Self::All => true,
+            Self::NoProject => project.is_none(),
             Self::Project(path) => project == Some(path.as_path()),
         }
     }
@@ -65,6 +67,8 @@ impl ProjectFilter {
             InputEvent::PressEnter { .. } => {
                 if let Some(first) = this.matches(cx).into_iter().next() {
                     cx.emit(ProjectFilterEvent::Pick(ProjectSelection::Project(first)));
+                } else if this.matches_no_project(cx) {
+                    cx.emit(ProjectFilterEvent::Pick(ProjectSelection::NoProject));
                 }
             }
             _ => {}
@@ -93,6 +97,11 @@ impl ProjectFilter {
             input.focus(window, cx);
         });
         cx.notify();
+    }
+
+    fn matches_no_project(&self, cx: &App) -> bool {
+        let query = self.input.read(cx).value().trim().to_lowercase();
+        query.is_empty() || t("No project").to_lowercase().contains(&query)
     }
 
     fn matches(&self, cx: &App) -> Vec<PathBuf> {
@@ -141,7 +150,8 @@ impl Render for ProjectFilter {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectFilterEvent::Pick(ProjectSelection::All)))),
             );
         }
-        if matches.is_empty() {
+        let show_no_project = self.matches_no_project(cx);
+        if matches.is_empty() && !show_no_project {
             list = list.child(
                 div()
                     .px(layout::SPACE_2)
@@ -169,6 +179,16 @@ impl Render for ProjectFilter {
                     )
                     .child(check(selected))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(ProjectFilterEvent::Pick(ProjectSelection::Project(pick.clone()))))),
+            );
+        }
+        if show_no_project {
+            let selected = self.selected == ProjectSelection::NoProject;
+            list = list.child(
+                row("no-project".into(), selected)
+                    .child(crate::icons::chat().size(ICON).text_color(theme.muted_foreground))
+                    .child(div().flex_1().child(t("No project")))
+                    .child(check(selected))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectFilterEvent::Pick(ProjectSelection::NoProject)))),
             );
         }
 

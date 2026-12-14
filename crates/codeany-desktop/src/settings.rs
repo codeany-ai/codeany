@@ -1150,13 +1150,6 @@ impl Settings {
                     sidebar_tabs.projects,
                 ))
                 .child(sidebar_toggle(
-                    "sidebar-show-chats",
-                    "Chats",
-                    "Show standalone chats without a project folder in the sidebar.",
-                    crate::agent_panel::SidebarTab::Chats,
-                    sidebar_tabs.chats,
-                ))
-                .child(sidebar_toggle(
                     "sidebar-show-bots",
                     "Bots",
                     "Show Bots in the sidebar and picker. Scheduled tasks keep running when turned off.",

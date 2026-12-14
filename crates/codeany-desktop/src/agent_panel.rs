@@ -35,7 +35,7 @@ use codeany_core::turn_cards::{
     extract_choice_card_from_text, extract_connector_cards,
 };
 use codeany_core::ui_cards::{MessageSegment, has_ui_cards, split_message_ui_segments};
-use crate::hub::{Hub, HubEvent, PromptState, Shared};
+use crate::hub::{Hub, HubEvent, PendingPrompt, PromptState, Shared};
 
 use crate::{
     agent_icons::{agent_color, agent_icon},
@@ -95,7 +95,6 @@ fn capitalize(text: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SidebarTab {
     Projects,
-    Chats,
     Bots,
     Terminal,
 }
@@ -103,7 +102,6 @@ pub(crate) enum SidebarTab {
 impl SidebarTab {
     fn from_setting(value: Option<&str>) -> Self {
         match value {
-            Some("chats" | "chat") => Self::Chats,
             Some("bots") => Self::Bots,
             Some("terminal" | "terminals") => Self::Terminal,
             _ => Self::Projects,
@@ -113,7 +111,6 @@ impl SidebarTab {
     fn as_setting(self) -> &'static str {
         match self {
             Self::Projects => "projects",
-            Self::Chats => "chats",
             Self::Bots => "bots",
             Self::Terminal => "terminal",
         }
@@ -255,6 +252,8 @@ pub enum AgentPanelEvent {
     /// The unified workspace tab bar activated a terminal tab (spawn & focus it).
     ActivateTerminalTab(String),
     TurnFinished,
+    /// The top visible turn row changed as the user scrolled the transcript.
+    ScrollTurnChanged(usize),
     /// A scheduled task was added, changed, removed, or ran.
     TasksChanged,
     /// Open a terminal on `machine` (`None` = this device), optionally running `command`.
@@ -423,6 +422,7 @@ pub struct AgentPanel {
     navigation_index: usize,
     all_projects: bool,
     expanded_projects: HashSet<PathBuf>,
+    no_project_expanded: bool,
     /// Projects showing all their threads, not only the latest few.
     long_projects: HashSet<Option<PathBuf>>,
     expanded: HashSet<(u64, usize)>,
@@ -462,6 +462,7 @@ pub struct AgentPanel {
     /// row, to tell the list which rows to measure again.
     chat_thread: Option<u64>,
     chat_turns: Vec<Turn>,
+    chat_pending: Vec<PendingPrompt>,
     chat_sigs: Vec<u64>,
     /// Persistent `TextViewState`s for the active chat thread's markdown rows,
     /// shared with `chat_list`'s measurement-readiness predicate.
@@ -473,6 +474,9 @@ pub struct AgentPanel {
     follow: bool,
     /// The transcript row at the top of the view, for the question rail.
     chat_top: usize,
+    /// Briefly highlighted turn after jumping from the Thread Map surface.
+    highlighted_turn: Option<(u64, usize)>,
+    _highlight_clear: Option<Task<()>>,
     /// The question rail's mark under the pointer: its row.
     rail_hover: Option<usize>,
     /// Whether the transcript is wide enough for the question rail beside
@@ -543,8 +547,14 @@ impl AgentPanel {
                     ProjectFilterEvent::Pick(selection) => {
                         this.shown_project = selection.clone();
                         this.all_flat_threads = false;
-                        if let ProjectSelection::Project(project) = selection {
-                            this.expanded_projects.insert(project.clone());
+                        match selection {
+                            ProjectSelection::Project(project) => {
+                                this.expanded_projects.insert(project.clone());
+                            }
+                            ProjectSelection::NoProject => {
+                                this.no_project_expanded = true;
+                            }
+                            ProjectSelection::All => {}
                         }
                         this.project_filter_open = false;
                     }
@@ -735,8 +745,12 @@ impl AgentPanel {
                 panel
                     .update(cx, |this, cx| {
                         let moved_up = top < this.chat_top;
+                        let changed_top = top != this.chat_top;
                         this.follow = following;
                         this.chat_top = top;
+                        if changed_top {
+                            cx.emit(AgentPanelEvent::ScrollTurnChanged(top));
+                        }
                         if moved_up && let Some(id) = this.chat_thread {
                             this.prewarm_chat_markdown(id, top.saturating_sub(3)..top, cx);
                         }
@@ -802,6 +816,7 @@ impl AgentPanel {
             navigation_index: 0,
             all_projects: false,
             expanded_projects: HashSet::new(),
+            no_project_expanded: false,
             long_projects: HashSet::new(),
             project: None,
             active: None,
@@ -828,11 +843,14 @@ impl AgentPanel {
             chat_list,
             chat_thread: None,
             chat_turns: Vec::new(),
+            chat_pending: Vec::new(),
             chat_sigs: Vec::new(),
             chat_markdown,
             chat_rail_questions: Vec::new(),
             follow: true,
             chat_top: 0,
+            highlighted_turn: None,
+            _highlight_clear: None,
             rail_hover: None,
             rail_fits: false,
             bot_dialog: None,
@@ -876,6 +894,8 @@ impl AgentPanel {
             if let Some(ws) = self.sm().store.workspaces.iter_mut().find(|w| Some(&w.id) == active.as_ref() && w.device.is_none()) {
                 ws.add_project(project);
             }
+        } else if self.expanded_projects.is_empty() {
+            self.no_project_expanded = true;
         }
         if self.s().store.last_project.as_ref() != listed || listed.is_some() {
             self.sm().store.last_project = listed.cloned();
@@ -1162,6 +1182,42 @@ impl AgentPanel {
             .is_some_and(|s| s.contains_thread(thread.id))
     }
 
+
+    pub fn active_thread_id(&self) -> Option<u64> {
+        self.active
+    }
+
+    pub fn active_turn_row(&self) -> usize {
+        self.chat_top
+    }
+
+    /// Scroll the transcript to turn row `turn_ix` of `thread_id` and briefly
+    /// highlight it.
+    pub fn scroll_to_turn(&mut self, thread_id: u64, turn_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active != Some(thread_id) {
+            self.select_thread(thread_id, window, cx);
+        }
+        self.sync_chat_rows(thread_id, cx);
+        let row = turn_ix.min(self.chat_turns.len().saturating_sub(1));
+        self.follow = false;
+        self.chat_top = row;
+        self.highlighted_turn = Some((thread_id, row));
+        self.chat_list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+        cx.emit(AgentPanelEvent::ScrollTurnChanged(row));
+        self._highlight_clear = Some(cx.spawn(async move |this, cx| {
+            crate::rt::sleep(std::time::Duration::from_millis(1600)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.highlighted_turn == Some((thread_id, row)) {
+                    this.highlighted_turn = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
 
     fn active_thread(&self) -> Option<Ref<'_, Thread>> {
         let id = self.active?;
@@ -3439,6 +3495,9 @@ impl AgentPanel {
     }
 
     pub(crate) fn new_thread_in_project(&mut self, project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if project.is_none() {
+            self.no_project_expanded = true;
+        }
         // Another device's project is a folder there: the new thread works
         // in it on that device; this window's project stays as it is.
         if let Some(machine) = self.machine.clone() {
@@ -3518,7 +3577,6 @@ impl AgentPanel {
         let background = !running && self.s().has_running_task(id);
         let settled = thread.settled;
         let open = self.is_open_in_tab(thread);
-        let project = thread.project.as_ref().filter(|_| flat);
         let icon_size = crate::style::size::icon_pixels(cx);
         let avatar_width = avatar_size(cx);
         let agent_icon_offset = px(-4.);
@@ -3637,8 +3695,11 @@ impl AgentPanel {
             .when(indent, |this| this.pr(layout::SPACE_3))
             .when(flat, |this| this.py(px(3.)))
             .child(first_line)
-            .when_some(project, |this, path| {
-                let name = SharedString::from(project_label(path));
+            .when(flat, |this| {
+                let name: SharedString = match thread.project.as_ref() {
+                    Some(path) => project_label(path).into(),
+                    None => t("No project").into(),
+                };
                 let action_size = px(20.);
                 this.child(
                     div()
@@ -3658,7 +3719,10 @@ impl AgentPanel {
                                 .flex_none()
                                 .overflow_hidden()
                                 .group_hover("project", |this| this.w(action_size))
-                                .child(Self::project_actions(path, action_size, false, cx)),
+                                .child(match thread.project.as_ref() {
+                                    Some(path) => Self::project_actions(path, action_size, false, cx),
+                                    None => Self::no_project_actions(action_size, cx),
+                                }),
                         ),
                 )
             })
@@ -3703,6 +3767,22 @@ impl AgentPanel {
                     }))
                     .app_tooltip(t("New Thread")),
             )
+            .into_any_element()
+    }
+
+    fn no_project_actions(size: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let color = cx.theme().muted_foreground;
+        crate::style::chrome_button("new-no-project-thread")
+            .size(size)
+            .w(size)
+            .h(size)
+            .child(Icon::new(IconName::SquarePen).size(ICON).text_color(color))
+            .accessibility_label(t("New Thread"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.new_thread_in_project(None, window, cx);
+            }))
+            .app_tooltip(t("New Thread"))
             .into_any_element()
     }
 
@@ -4090,14 +4170,13 @@ impl AgentPanel {
         let tabs = self.sidebar_tabs();
         match tab {
             SidebarTab::Projects => tabs.projects,
-            SidebarTab::Chats => tabs.chats,
             SidebarTab::Bots => self.workspace_has_bots(),
             SidebarTab::Terminal => tabs.terminal,
         }
     }
 
     fn fallback_sidebar_tab(&self) -> SidebarTab {
-        [SidebarTab::Projects, SidebarTab::Chats, SidebarTab::Bots, SidebarTab::Terminal]
+        [SidebarTab::Projects, SidebarTab::Bots, SidebarTab::Terminal]
             .into_iter()
             .find(|&tab| self.is_sidebar_tab_visible(tab))
             .unwrap_or(SidebarTab::Projects)
@@ -4135,7 +4214,6 @@ impl AgentPanel {
         let mut next = self.sidebar_tabs();
         match tab {
             SidebarTab::Projects => next.projects = enabled,
-            SidebarTab::Chats => next.chats = enabled,
             SidebarTab::Bots => next.bots = enabled,
             SidebarTab::Terminal => next.terminal = enabled,
         }
@@ -4161,15 +4239,13 @@ impl AgentPanel {
         match tab {
             SidebarTab::Bots => self.bots_tab_badge(),
             SidebarTab::Terminal => (false, false),
-            SidebarTab::Projects | SidebarTab::Chats => {
-                let want_project = tab == SidebarTab::Projects;
+            SidebarTab::Projects => {
                 let s = self.s();
                 let mut running = false;
                 let mut unread = false;
                 for t in s.store.threads.iter().filter(|t| {
                     !t.settled
                         && !t.is_bot_space()
-                        && t.project.is_some() == want_project
                         && s.is_visible_thread(t)
                         && self.in_active_workspace(t)
                 }) {
@@ -4199,11 +4275,6 @@ impl AgentPanel {
             self.is_sidebar_tab_visible(SidebarTab::Projects)
         } else {
             tab == SidebarTab::Projects
-        };
-        let show_chats = if unified {
-            self.is_sidebar_tab_visible(SidebarTab::Chats)
-        } else {
-            tab == SidebarTab::Chats
         };
         let show_bots = if unified {
             self.is_sidebar_tab_visible(SidebarTab::Bots)
@@ -4259,7 +4330,6 @@ impl AgentPanel {
             } else {
                 match tab {
                     SidebarTab::Projects => "project-list",
-                    SidebarTab::Chats => "chat-list",
                     SidebarTab::Bots => "bot-list",
                     SidebarTab::Terminal => "terminal-list",
                 }
@@ -4327,9 +4397,10 @@ impl AgentPanel {
                               id: &'static str,
                               label: &'static str,
                               section_tab: SidebarTab,
+                              collapsible: bool,
                               top_gap: bool,
                               cx: &mut Context<Self>| {
-            let collapsed = unified && this.collapsed_sections.contains(&section_tab);
+            let collapsed = collapsible && this.collapsed_sections.contains(&section_tab);
             div()
                 .flex_none()
                 .when(top_gap, |d| d.mt(layout::SPACE_3))
@@ -4347,7 +4418,8 @@ impl AgentPanel {
                         .gap(layout::SPACE_1)
                         .text_size(TEXT)
                         .text_color(theme.muted_foreground)
-                        .when(unified, |d| {
+                        .child(t(label))
+                        .when(collapsible, |d| {
                             d.cursor_pointer()
                                 .hover(|d| d.text_color(theme.foreground))
                                 .child(
@@ -4364,17 +4436,16 @@ impl AgentPanel {
                                     }
                                     cx.notify();
                                 }))
-                        })
-                        .child(t(label)),
+                        }),
                 )
         };
 
         let mut section_count = 0usize;
 
         if show_projects {
-        let projects_collapsed = unified && self.collapsed_sections.contains(&SidebarTab::Projects);
+        let projects_collapsed = self.collapsed_sections.contains(&SidebarTab::Projects);
         list = list.child(
-            section_header(self, "projects-section", "Projects", SidebarTab::Projects, section_count > 0, cx)
+            section_header(self, "projects-section", "Projects", SidebarTab::Projects, true, section_count > 0, cx)
                 .child(self.render_project_filter(cx))
                 .child(
                     icon_button("add-project", IconName::FolderPlus)
@@ -4388,16 +4459,18 @@ impl AgentPanel {
         if shared.store.flat_project_threads {
             let workspace = shared.store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref());
             let mut entries: Vec<_> = active_threads()
-                .filter(|thread| thread.project.as_ref().is_some_and(|path| {
-                    selection.includes(Some(path)) && workspace.is_none_or(|workspace| !workspace.removed(path))
-                }))
+                .filter(|thread| {
+                    selection.includes(thread.project.as_deref())
+                        && thread.project.as_ref().is_none_or(|path| {
+                            workspace.is_none_or(|workspace| !workspace.removed(path))
+                        })
+                })
                 .collect();
             entries.sort_by_key(|thread| (std::cmp::Reverse(thread.effective_created_at()), thread.id));
             let entries: Vec<_> = entries.into_iter().map(Entry::Thread).collect();
             if entries.is_empty() {
-                let label = if self.device_projects().is_empty() { "Open a folder to start a project" } else { "No threads yet" };
                 list = list.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
-                    .text_color(theme.muted_foreground).child(t(label)));
+                    .text_color(theme.muted_foreground).child(t("No threads yet")));
             }
             list = push_entries(self, list, None, &entries, false, true, cx);
         } else {
@@ -4443,10 +4516,14 @@ impl AgentPanel {
                     rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
                 }),
             }
-            if let ProjectSelection::Project(shown) = selection {
-                projects.retain(|p| p == shown);
-                if projects.is_empty() {
-                    projects.push(shown.clone());
+            match selection {
+                ProjectSelection::All => {}
+                ProjectSelection::NoProject => projects.clear(),
+                ProjectSelection::Project(shown) => {
+                    projects.retain(|p| p == shown);
+                    if projects.is_empty() {
+                        projects.push(shown.clone());
+                    }
                 }
             }
             let hidden_projects = if self.all_projects || *selection != ProjectSelection::All {
@@ -4456,16 +4533,6 @@ impl AgentPanel {
             };
             projects.truncate(projects.len() - hidden_projects);
 
-            if projects.is_empty() {
-                list = list.child(
-                    div()
-                        .px(layout::SIDEBAR_ROW_INSET)
-                        .py_1()
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(t("Open a folder to start a project")),
-                );
-            }
             for project in &projects {
                 let key = Some(project.clone());
                 let entries: &[Entry] = groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
@@ -4578,36 +4645,109 @@ impl AgentPanel {
                         })),
                 );
             }
-        }
-        }
-        }
-
-        if show_chats {
-            let chats_collapsed = unified && self.collapsed_sections.contains(&SidebarTab::Chats);
-            list = list.child(
-                section_header(self, "chats-section", "Chats", SidebarTab::Chats, section_count > 0, cx)
-                    .id("chats-section-row")
-                    .child(
-                        icon_button("new-unprojected-thread", IconName::SquarePen)
-                            .accessibility_label(t("New Thread"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_thread_in_project(None, window, cx);
-                            }))
-                            .app_tooltip(t("New Thread")),
-                    ),
-            );
-            section_count += 1;
-            if !chats_collapsed {
-                let mut chats: Vec<_> = active_threads().filter(|thread| thread.project.is_none()).collect();
-                chats.sort_by_key(|thread| (std::cmp::Reverse(thread.effective_created_at()), thread.id));
-                let chats: Vec<_> = chats.into_iter().map(Entry::Thread).collect();
-                if chats.is_empty() {
-                    list = list.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
-                        .text_color(theme.muted_foreground).child(t("No chats yet")));
-                } else {
-                    list = push_entries(self, list, None, &chats, false, false, cx);
+            if selection.includes(None) {
+                let entries: &[Entry] = groups.get(&None).map(Vec::as_slice).unwrap_or(&[]);
+                let expanded = *selection != ProjectSelection::All || self.no_project_expanded;
+                let current = self.project.is_none() && !self.is_terminal_tab_active();
+                let live = entries.iter().any(|e| match e {
+                    Entry::Thread(t) => self.s().running.contains(&t.id),
+                });
+                let count = entries.len();
+                let size = avatar_size(cx);
+                let avatar = div()
+                    .flex_none()
+                    .size(size)
+                    .rounded((size * 0.23).min(px(5.)))
+                    .bg(theme.foreground.opacity(0.08))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::icons::chat().size(size * 0.6).text_color(theme.muted_foreground));
+                list = list.child(
+                    div()
+                        .id("project-none")
+                        .group("project")
+                        .mt(layout::SPACE_1)
+                        .h(layout::SIDEBAR_NAV_ROW)
+                        .flex_none()
+                        .pl(layout::SIDEBAR_ROW_INSET)
+                        .pr(layout::SPACE_2)
+                        .flex()
+                        .items_center()
+                        .gap(layout::SPACE_2)
+                        .rounded(layout::RADIUS)
+                        .cursor_pointer()
+                        .text_size(TEXT)
+                        .when(current && self.active.is_none(), |this| this.bg(theme.list_active))
+                        .hover(|this| this.bg(theme.list_hover))
+                        .child(avatar)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(theme.foreground)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(t("No project")),
+                        )
+                        .when(live, |this| {
+                            this.child(div().flex_none().size(px(6.)).rounded_full().bg(theme.success))
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .w(layout::CONTROL * 2.)
+                                .h(layout::CONTROL)
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .when(count > 0 && !expanded, |this| {
+                                    this.child(
+                                        div().id("no-project-thread-count")
+                                            .w(layout::CONTROL)
+                                            .text_center()
+                                            .text_color(theme.muted_foreground)
+                                            .group_hover("project", |this| this.invisible())
+                                            .child(count.to_string()),
+                                    )
+                                })
+                                .child(
+                                    div().id("no-project-actions")
+                                        .absolute().inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .invisible()
+                                        .group_hover("project", |this| this.visible())
+                                        .child(Self::no_project_actions(layout::CONTROL, cx)),
+                                ),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.no_project_expanded = !this.no_project_expanded;
+                            cx.notify();
+                        }))
+                        .context_menu(no_project_menu(cx.entity().downgrade())),
+                );
+                if expanded {
+                    if entries.is_empty() {
+                        list = list.child(
+                            div()
+                                .pl(layout::SIDEBAR_ROW_INSET + size + layout::SPACE_2)
+                                .py_1()
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(t("No threads yet")),
+                        );
+                    } else {
+                        list = push_entries(self, list, None, entries, true, false, cx);
+                    }
                 }
             }
+        }
+        }
         }
 
         if show_bots {
@@ -4623,7 +4763,7 @@ impl AgentPanel {
                 let tw_add_group = tw.clone();
                 let active_term = self.active_terminal_tab();
                 list = list.child(
-                    section_header(self, "terminal-section", "Terminal", SidebarTab::Terminal, section_count > 0, cx)
+                    section_header(self, "terminal-section", "Terminal", SidebarTab::Terminal, unified, section_count > 0, cx)
                         .id("terminal-section-row")
                         .child(
                             icon_button("new-terminal-group", IconName::FolderPlus)
@@ -4658,11 +4798,7 @@ impl AgentPanel {
                 {
                     return false;
                 }
-                if t.project.is_some() {
-                    show_projects && selection.includes(t.project.as_deref())
-                } else {
-                    show_chats
-                }
+                show_projects && selection.includes(t.project.as_deref())
             })
             .map(Entry::Thread)
             .collect();
@@ -4671,9 +4807,9 @@ impl AgentPanel {
             list = list.child(
                 div()
                     .id("archived")
-                    .mt(layout::SPACE_4)
+                    .mt(layout::SPACE_3)
                     .mb(layout::SPACE_2)
-                    .h(layout::SIDEBAR_ROW)
+                    .h(layout::SIDEBAR_NAV_ROW)
                     .flex_none()
                     .px(layout::SIDEBAR_ROW_INSET)
                     .flex()
@@ -4681,11 +4817,17 @@ impl AgentPanel {
                     .gap(layout::SPACE_1)
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
+                    .hover(|this| this.text_color(theme.foreground))
                     .cursor_pointer()
                     .child(t("Archived"))
-                    .when(!self.archived_expanded, |this| {
-                        this.child(Icon::new(IconName::ChevronRight).size(ICON))
-                    })
+                    .child(
+                        Icon::new(if self.archived_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.)),
+                    )
                     .child(div().flex_1())
                     .child(archived.len().to_string())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -5000,7 +5142,7 @@ impl AgentPanel {
     /// Rows whose signature changed are measured again; the others keep
     /// their height, so a growing reply touches one row.
     fn sync_chat_rows(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some((turns, sigs)) = self.chat_rows(id) else { return };
+        let Some((turns, pending, sigs)) = self.chat_rows(id) else { return };
         let switched = self.chat_thread != Some(id);
         let mut changed = switched;
         if switched {
@@ -5025,6 +5167,7 @@ impl AgentPanel {
             }
         }
         self.chat_turns = turns;
+        self.chat_pending = pending;
         self.chat_sigs = sigs;
         if changed {
             self.chat_rail_questions = self.rail_questions();
@@ -5172,7 +5315,7 @@ impl AgentPanel {
         }
     }
 
-    fn chat_rows(&self, id: u64) -> Option<(Vec<Turn>, Vec<u64>)> {
+    fn chat_rows(&self, id: u64) -> Option<(Vec<Turn>, Vec<PendingPrompt>, Vec<u64>)> {
         use std::hash::{Hash as _, Hasher as _};
         let s = self.s();
         let thread = s.thread(id)?;
@@ -5180,6 +5323,14 @@ impl AgentPanel {
         let paused = s.paused_for_card.contains(&id);
         let show_live_status = running && !paused;
         let turns = split_turns(&thread.items);
+        let pending: Vec<PendingPrompt> = s
+            .pending_prompts
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|prompt| show_pending_in_transcript(&prompt.state))
+            .cloned()
+            .collect();
         let last = turns.len().saturating_sub(1);
         let mut sigs: Vec<u64> = turns
             .iter()
@@ -5189,8 +5340,10 @@ impl AgentPanel {
                 let is_latest = n == last;
                 let live = is_latest && show_live_status && turn.end.is_none();
                 let probe_rev = if thread.machine.is_some() { self.remote_probe_rev } else { 0 };
+                let highlighted = self.highlighted_turn == Some((id, n));
                 (n, turn.user, live, is_latest, running, paused, turn.end, turn.ms, probe_rev, self.connector_card_rev, self.choice_card_rev, self.ui_card_rev)
                     .hash(&mut h);
+                highlighted.hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
                     (ix, std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
@@ -5206,6 +5359,32 @@ impl AgentPanel {
                 h.finish()
             })
             .collect();
+        for (p_ix, prompt) in pending.iter().enumerate() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let row_ix = turns.len() + p_ix;
+            (
+                u64::MAX - 2,
+                row_ix,
+                &prompt.turn_id,
+                &prompt.message.text,
+                &prompt.message.images,
+                prompt.message.fresh,
+                &prompt.message.task,
+                prompt.message.at,
+            )
+                .hash(&mut h);
+            match &prompt.state {
+                PromptState::Waiting => 0u8.hash(&mut h),
+                PromptState::Sending => 1u8.hash(&mut h),
+                PromptState::Accepted { queued } => (2u8, queued).hash(&mut h),
+                PromptState::Failed(err) => (3u8, err).hash(&mut h),
+            }
+            if thread.machine.is_some() {
+                self.remote_probe_rev.hash(&mut h);
+            }
+            (self.copied == Some((id, usize::MAX - p_ix))).hash(&mut h);
+            sigs.push(h.finish());
+        }
         if show_live_status {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let status = s
@@ -5217,11 +5396,11 @@ impl AgentPanel {
             sigs.push(h.finish());
         }
         sigs.push(u64::MAX);
-        Some((turns, sigs))
+        Some((turns, pending, sigs))
     }
 
-    /// One row of the transcript: a turn, the "Working…" line, or the
-    /// bottom margin.
+    /// One row of the transcript: a turn, an in-flight/failed user prompt,
+    /// the "Working…" line, or the bottom margin.
     fn render_chat_row(&self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut row = div()
             .w_full()
@@ -5235,7 +5414,21 @@ impl AgentPanel {
         let running = self.s().running.contains(&thread.id);
         let show_live_status = running && !self.s().paused_for_card.contains(&thread.id);
         let Some(turn) = self.chat_turns.get(n) else {
-            if show_live_status && n == self.chat_turns.len() {
+            let pending_start = self.chat_turns.len();
+            if let Some(prompt) = self.chat_pending.get(n.saturating_sub(pending_start)) {
+                let pending_ix = n - pending_start;
+                if n == 0 {
+                    row = row.pt(layout::SPACE_6);
+                }
+                return row
+                    .child(
+                        div()
+                            .when(n > 0, |this| this.mt(px(40.)))
+                            .child(self.render_pending_user_message(thread.id, pending_ix, prompt, cx)),
+                    )
+                    .into_any_element();
+            }
+            if show_live_status && n == pending_start + self.chat_pending.len() {
                 let status = self
                     .s()
                     .notes
@@ -5260,6 +5453,14 @@ impl AgentPanel {
         };
         if n == 0 {
             row = row.pt(layout::SPACE_6);
+        }
+        if self.highlighted_turn == Some((thread.id, n)) {
+            let accent = cx.theme().primary;
+            row = row
+                .rounded(layout::RADIUS)
+                .bg(accent.opacity(0.07))
+                .border_l_2()
+                .border_color(accent);
         }
         let mut first = n == 0;
         if let Some(user) = turn.user {
@@ -7532,7 +7733,7 @@ impl AgentPanel {
                 .text_color(cx.theme().muted_foreground)
                 .dropdown_caret(true)
         } else {
-            let label = current.as_ref().map(|p| project_label(p)).unwrap_or_else(|| t("Chats only").into());
+            let label = current.as_ref().map(|p| project_label(p)).unwrap_or_else(|| t("No project").into());
             let icon = if current.is_some() { IconName::Folder } else { IconName::MessageCircle };
             Self::context_button("project-picker", icon, label, cx)
         };
@@ -8778,9 +8979,261 @@ impl AgentPanel {
         )
     }
 
+    /// Render a sent (in-flight or failed) prompt right in the transcript as a
+    /// user message bubble, with a loading spinner (or retry indicator) on its
+    /// left so it transitions smoothly into the committed `ChatItem::User`.
+    fn render_pending_user_message(
+        &self,
+        thread_id: u64,
+        pending_ix: usize,
+        prompt: &PendingPrompt,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use std::hash::{Hash as _, Hasher as _};
+        let theme = cx.theme().clone();
+        let message = &prompt.message;
+        let turn_id = prompt.turn_id.clone();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (thread_id, &turn_id).hash(&mut h);
+        let turn_hash = h.finish();
+
+        let has_text = !message.text.is_empty();
+        let has_images = !message.images.is_empty();
+        let failed_error = match &prompt.state {
+            PromptState::Failed(err) => Some(err.clone()),
+            _ => None,
+        };
+
+        let left_status: AnyElement = match &failed_error {
+            Some(error) => Button::new(("retry-pending-left", turn_hash))
+                .ghost()
+                .small()
+                .text_color(theme.danger)
+                .app_icon(IconName::CircleAlert)
+                .accessibility_label("Retry queued message")
+                .on_click(cx.listener({
+                    let turn_id = turn_id.clone();
+                    move |this, _, _, cx| this.retry_pending_prompt(thread_id, &turn_id, cx)
+                }))
+                .app_tooltip(tf("Retry send · {error}", &[("error", error.clone())]))
+                .into_any_element(),
+            None => div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Spinner::new()
+                        .with_size(crate::style::size::icon_pixels(cx))
+                        .color(theme.muted_foreground),
+                )
+                .into_any_element(),
+        };
+
+        let attachments = has_images.then(|| {
+            let (machine, _) = self.thread_location(thread_id);
+            let resolved = self.resolve_attachment_items(&message.images, machine.as_deref(), cx);
+            render_attachment_items(
+                "pending-user-image",
+                pending_ix,
+                &resolved,
+                true,
+                (360., 260.),
+                machine,
+                cx.entity().downgrade(),
+                &theme,
+            )
+        });
+
+        let text_bubble = has_text.then(|| {
+            div()
+                .max_w(relative(0.82))
+                .px(layout::SPACE_4)
+                .py(layout::SPACE_3)
+                .rounded(layout::BUBBLE_RADIUS)
+                .bg(theme.secondary)
+                .text_size(TEXT)
+                .line_height(relative(1.6))
+                .child(gpui_kit::base::SelectableText::new(
+                    ("pending-user-message", turn_hash),
+                    message.text.clone(),
+                ))
+        });
+
+        let mut left_status = Some(left_status);
+        let mut root = div()
+            .group("user-message")
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(layout::SPACE_2)
+            .when_some(
+                {
+                    let time = message.at.filter(|&at| at > 0).map(clock_time).filter(|s| !s.is_empty());
+                    if message.fresh {
+                        Some(match time {
+                            Some(time) => format!("{} · {time}", t("New session")),
+                            None => t("New session").to_string(),
+                        })
+                    } else if message.task.is_some() {
+                        time
+                    } else {
+                        None
+                    }
+                },
+                |this, label| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .mb(layout::SPACE_2)
+                            .flex()
+                            .items_center()
+                            .gap(layout::SPACE_3)
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(div().flex_1().h(px(1.)).bg(theme.border))
+                            .child(label)
+                            .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                    )
+                },
+            )
+            .when_some(message.task.clone(), |this, task| {
+                let title = self.s().store.tasks.iter().find(|t| t.id == task).map(|t| t.title.clone());
+                this.child(
+                    div()
+                        .id(("pending-user-task", turn_hash))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .hover(|this| this.text_color(theme.foreground))
+                        .child(Icon::new(IconName::CalendarClock).size(ICON))
+                        .child(match title {
+                            Some(title) => tf("Scheduled task · {title}", &[("title", title)]),
+                            None => t("Scheduled task (deleted)").to_string(),
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(AgentPanelEvent::OpenTask(task.clone())))),
+                )
+            });
+
+        if let Some(attachments) = attachments {
+            if has_text {
+                root = root.child(attachments);
+            } else {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(layout::SPACE_2)
+                        .children(left_status.take())
+                        .child(attachments),
+                );
+            }
+        }
+        if let Some(bubble) = text_bubble {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(layout::SPACE_2)
+                    .children(left_status.take())
+                    .child(bubble),
+            );
+        }
+
+        if let Some(error) = failed_error {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_1)
+                    .text_size(TEXT)
+                    .child(div().text_color(theme.danger).child(t("Send failed")))
+                    .child(
+                        Button::new(("retry-pending-prompt", turn_hash))
+                            .ghost()
+                            .small()
+                            .text_color(theme.muted_foreground)
+                            .app_icon(IconName::RefreshCw)
+                            .accessibility_label("Retry queued message")
+                            .on_click(cx.listener({
+                                let turn_id = turn_id.clone();
+                                move |this, _, _, cx| this.retry_pending_prompt(thread_id, &turn_id, cx)
+                            }))
+                            .app_tooltip(tf("Retry send · {error}", &[("error", error)])),
+                    )
+                    .child(
+                        Button::new(("remove-pending-prompt", turn_hash))
+                            .ghost()
+                            .small()
+                            .text_color(theme.muted_foreground)
+                            .app_icon(IconName::X)
+                            .accessibility_label("Remove queued message")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_pending_prompt(thread_id, &turn_id, cx)
+                            }))
+                            .app_tooltip(t("Remove queued message")),
+                    ),
+            );
+        } else if has_text || has_images {
+            let copied_key = (thread_id, usize::MAX - pending_ix);
+            let copied = self.copied == Some(copied_key);
+            let text = message.text.clone();
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(layout::SPACE_1)
+                    .invisible()
+                    .when(has_text, |this| {
+                        this.group_hover("user-message", |this| this.visible()).child(
+                            Button::new(("copy-pending-user-message", turn_hash))
+                                .ghost()
+                                .small()
+                                .text_color(theme.muted_foreground)
+                                .app_icon(if copied { IconName::Check } else { IconName::Copy })
+                                .accessibility_label(t("Copy"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    this.copied = Some(copied_key);
+                                    cx.notify();
+                                }))
+                                .app_tooltip(t("Copy")),
+                        )
+                    })
+                    .when(!has_text, |this| {
+                        // Reserve the same hover-bar height as `ChatItem::User`
+                        // so committing the prompt causes no vertical shift.
+                        this.child(
+                            Button::new(("pending-spacer", turn_hash))
+                                .ghost()
+                                .small()
+                                .app_icon(IconName::Copy),
+                        )
+                    }),
+            );
+        }
+
+        root.into_any_element()
+    }
+
     fn render_pending_prompts(&self, id: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shared = self.s();
         let prompts = shared.pending_prompts.get(&id)?;
+        let queued: Vec<(usize, &PendingPrompt)> = prompts
+            .iter()
+            .enumerate()
+            .filter(|(_, prompt)| !show_pending_in_transcript(&prompt.state))
+            .collect();
+        if queued.is_empty() {
+            return None;
+        }
         let theme = cx.theme().clone();
         let can_steer = self.can_steer(id);
         Some(
@@ -8795,7 +9248,7 @@ impl AgentPanel {
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.popover)
-                .children(prompts.iter().enumerate().map(|(index, prompt)| {
+                .children(queued.into_iter().enumerate().map(|(row_ix, (queue_ix, prompt))| {
                     let turn_id = prompt.turn_id.clone();
                     let text = prompt.message.text.lines().next().unwrap_or("");
                     let status = match &prompt.state {
@@ -8810,7 +9263,7 @@ impl AgentPanel {
                         .gap(layout::SPACE_2)
                         .px(layout::SPACE_3)
                         .py(layout::SPACE_1)
-                        .when(index > 0, |row| row.border_t_1().border_color(theme.border))
+                        .when(row_ix > 0, |row| row.border_t_1().border_color(theme.border))
                         .text_size(TEXT)
                         .children(prompt.message.images.iter().take(3).map(|path| {
                             if is_image_path(path) {
@@ -8844,7 +9297,7 @@ impl AgentPanel {
                                 }))
                                 .app_tooltip(tf("Retry send · {error}", &[("error", error.to_string())])),
                         ),
-                        PromptState::Waiting if index == 0 && can_steer => row.child(
+                        PromptState::Waiting if queue_ix == 0 && can_steer => row.child(
                             Button::new("steer-prompt")
                                 .ghost()
                                 .small()
@@ -8875,6 +9328,18 @@ impl AgentPanel {
                 .into_any_element(),
         )
     }
+}
+
+/// Whether a pending prompt renders directly in the transcript as a user
+/// message bubble (with a loading spinner or failed indicator on the left)
+/// rather than in the queued-messages bar above the composer.
+fn show_pending_in_transcript(state: &PromptState) -> bool {
+    matches!(
+        state,
+        PromptState::Sending
+            | PromptState::Accepted { queued: false }
+            | PromptState::Failed(_)
+    )
 }
 
 /// How the transcript lays out: single items, or runs of tool calls.
@@ -10544,6 +11009,16 @@ mod group_tests {
     use crate::threads::{ChatItem, ToolStatus};
 
     #[test]
+    fn pending_prompt_placement_shows_sending_and_failed_in_transcript() {
+        use super::{PromptState, show_pending_in_transcript};
+        assert!(show_pending_in_transcript(&PromptState::Sending));
+        assert!(show_pending_in_transcript(&PromptState::Accepted { queued: false }));
+        assert!(show_pending_in_transcript(&PromptState::Failed("network error".into())));
+        assert!(!show_pending_in_transcript(&PromptState::Waiting));
+        assert!(!show_pending_in_transcript(&PromptState::Accepted { queued: true }));
+    }
+
+    #[test]
     fn fit_image_dimensions_preserves_aspect_ratio_without_upscaling() {
         // Wide banner fits max_w with matching slim height (no vertical padding).
         assert_eq!(fit_image_dimensions((1600, 180), 360., 260.), (360., 41.));
@@ -11417,6 +11892,17 @@ fn project_menu(
         .separator()
         .item(crate::style::menu_item(t("Remove Project…")).on_click(move |_, window, cx| {
             remove.update(cx, |this, cx| this.confirm_remove_project(removed.clone(), window, cx)).ok();
+        }))
+    }
+}
+
+fn no_project_menu(
+    panel: WeakEntity<AgentPanel>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let new_thread = panel.clone();
+        menu.item(crate::style::menu_item(t("New Thread")).on_click(move |_, window, cx| {
+            new_thread.update(cx, |this, cx| this.new_thread_in_project(None, window, cx)).ok();
         }))
     }
 }

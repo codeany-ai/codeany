@@ -1923,7 +1923,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.theme.as_deref(), Some("daylight"));
-        assert!(store.sidebar_tabs.projects && !store.sidebar_tabs.chats && !store.sidebar_tabs.bots && !store.sidebar_tabs.terminal);
+        assert!(store.sidebar_tabs.projects && !store.sidebar_tabs.bots && !store.sidebar_tabs.terminal);
         assert_eq!(store.sidebar_layout, crate::threads::SidebarLayout::Left);
         assert!(!store.sidebar_usage);
         assert_eq!(store.threads.len(), 1);

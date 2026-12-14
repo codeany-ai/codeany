@@ -9,7 +9,8 @@ use gpui_kit::*;
 pub use codeany_core::{
     agl_bridge, browser_host, chat_tabs, command, db, desktop_devices, exec, fastclaw, git,
     grok_bot, i18n, ids, imc, live, paths, peer, power, project_logo, pty_host, remote, rt,
-    script_connect, serve, server_updater, service, ssh, ssh_migration, sync, tasks, themes, usage,
+    script_connect, serve, server_updater, service, ssh, ssh_migration, sync, tasks, themes,
+    thread_map, usage,
 };
 pub use codeany_cli::{connector_cli, peer_cli, task_cli, term_cli, thread_cli};
 pub use codeany_mcp as mcp;
@@ -477,6 +478,7 @@ actions!(
         CloseTab,
         ToggleSidebar,
         ToggleGitPanel,
+        ToggleThreadMap,
         ToggleTerminal,
         RefreshProject,
         OpenEditor,
@@ -537,6 +539,7 @@ pub fn set_app_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action(t("Toggle Sidebar"), ToggleSidebar),
             MenuItem::action(t("Toggle Git Changes"), ToggleGitPanel),
+            MenuItem::action(t("Toggle Thread Map"), ToggleThreadMap),
             MenuItem::action(t("Open a Surface…"), OpenSurface),
             MenuItem::action(t("Toggle Terminal"), ToggleTerminal),
             MenuItem::separator(),

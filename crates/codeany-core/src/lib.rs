@@ -48,6 +48,7 @@ pub mod sync;
 pub mod tasks;
 pub mod terminal_model;
 pub mod themes;
+pub mod thread_map;
 pub mod threads;
 pub mod turn_cards;
 pub mod ui_cards;

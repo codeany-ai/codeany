@@ -1738,13 +1738,11 @@ pub enum SidebarLayout {
     List,
 }
 
-/// Which sections appear in the Agent sidebar's bottom tabbar.
+/// Which sections appear in the Agent sidebar's tabbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebarTabs {
     #[serde(default = "default_true")]
     pub projects: bool,
-    #[serde(default = "default_true")]
-    pub chats: bool,
     #[serde(default = "default_true")]
     pub bots: bool,
     #[serde(default = "default_true")]
@@ -1755,7 +1753,6 @@ impl Default for SidebarTabs {
     fn default() -> Self {
         Self {
             projects: true,
-            chats: true,
             bots: true,
             terminal: true,
         }
@@ -1764,7 +1761,7 @@ impl Default for SidebarTabs {
 
 impl SidebarTabs {
     pub fn normalized(mut self) -> Self {
-        if !self.projects && !self.chats && !self.bots && !self.terminal {
+        if !self.projects && !self.bots && !self.terminal {
             self.projects = true;
         }
         self
@@ -1772,7 +1769,6 @@ impl SidebarTabs {
 
     pub fn enabled_count(self) -> usize {
         usize::from(self.projects)
-            + usize::from(self.chats)
             + usize::from(self.bots)
             + usize::from(self.terminal)
     }
@@ -1822,7 +1818,7 @@ pub struct Store {
     /// by agent id (Settings → Agents).
     #[serde(default)]
     pub agent_args: HashMap<String, Vec<String>>,
-    /// Which sidebar tabs (Projects, Chats, Bots) are shown.
+    /// Which sidebar tabs (Projects, Bots, Terminal) are shown.
     #[serde(default)]
     pub sidebar_tabs: SidebarTabs,
     /// Where the sidebar tabbar is placed, or whether sections stack in one list.

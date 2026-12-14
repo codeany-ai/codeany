@@ -342,11 +342,18 @@ impl TerminalWorkspace {
                 this.move_pane_to_tab(drag, &drop_pane_page_id, None, window, cx);
             }))
             .child(measure)
+            .child(
+                div()
+                    .w(px(8.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(collapsed && status_kind.is_some(), |this| {
+                        this.child(render_group_status_dot(status_kind, ix, cx))
+                    }),
+            )
             .child(title_el)
-            .when(collapsed && status_kind.is_some(), |this| {
-                let color = status_color(status_kind, &theme);
-                this.child(div().flex_none().size(px(6.)).rounded_full().bg(color))
-            })
             .when(!is_renaming, |row| {
                 let action_btn = |btn_id: &'static str, icon: IconName| {
                     chrome_button(btn_id)
@@ -357,35 +364,45 @@ impl TerminalWorkspace {
                 };
                 row.child(
                     div()
-                        .id(SharedString::from(format!("terminal-page-actions-{id}")))
-                        .w(layout::CONTROL * 2.)
-                        .h(layout::CONTROL)
                         .flex_none()
+                        .relative()
+                        .group_hover(row_group.clone(), |this| this.min_w(layout::CONTROL * 2.))
+                        .h_full()
                         .flex()
                         .items_center()
-                        .justify_end()
-                        .invisible()
-                        .group_hover(row_group, |this| this.visible())
                         .child(
-                            action_btn("terminal-page-menu", IconName::Ellipsis)
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .dropdown_menu(move |menu, _, _| {
-                                    build_page_menu(
-                                        menu,
-                                        ws_menu.clone(),
-                                        id_menu.clone(),
-                                        rename_menu.clone(),
-                                        has_cwd,
-                                    )
-                                }),
-                        )
-                        .child(
-                            action_btn("terminal-page-add", IconName::SquarePen)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.new_tab_in_page(&id_add, window, cx);
-                                }))
-                                .app_tooltip(t("New Terminal")),
+                            div()
+                                .id(SharedString::from(format!("terminal-page-actions-{id}")))
+                                .absolute()
+                                .right(px(0.))
+                                .top_0()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .invisible()
+                                .group_hover(row_group, |this| this.visible())
+                                .child(
+                                    action_btn("terminal-page-menu", IconName::Ellipsis)
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .dropdown_menu(move |menu, _, _| {
+                                            build_page_menu(
+                                                menu,
+                                                ws_menu.clone(),
+                                                id_menu.clone(),
+                                                rename_menu.clone(),
+                                                has_cwd,
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    action_btn("terminal-page-add", IconName::SquarePen)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.new_tab_in_page(&id_add, window, cx);
+                                        }))
+                                        .app_tooltip(t("New Terminal")),
+                                ),
                         ),
                 )
             })
@@ -673,6 +690,28 @@ fn status_color(status: Option<&'static str>, theme: &gpui_kit::component::Theme
         Some("error") => theme.danger,
         Some("done") => theme.primary,
         _ => theme.muted_foreground.opacity(0.35),
+    }
+}
+
+fn render_group_status_dot(status: Option<&'static str>, ix: usize, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let color = status_color(status, theme);
+    let dot = div()
+        .id(("terminal-page-status-dot", ix))
+        .size(px(7.))
+        .rounded_full()
+        .bg(color);
+    if status == Some("working") {
+        dot.with_animation(
+            ("terminal-page-status-dot-pulse", ix),
+            Animation::new(Duration::from_millis(1200))
+                .repeat()
+                .with_easing(pulsating_between(0.35, 1.)),
+            |dot, delta| dot.opacity(delta),
+        )
+        .into_any_element()
+    } else {
+        dot.into_any_element()
     }
 }
 

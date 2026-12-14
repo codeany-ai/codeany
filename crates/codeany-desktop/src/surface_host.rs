@@ -3,7 +3,7 @@
 
 use crate::style::AppButtonStyle as _;
 
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -34,6 +34,8 @@ pub enum SurfaceHostEvent {
     Navigate(bool),
     /// Submit an interactive Generative UI payload back to an agent thread.
     SubmitToThread { thread_id: u64, text: String },
+    /// Scroll a conversation to a specific turn index.
+    JumpToTurn { thread_id: u64, turn_ix: usize },
 }
 
 /// What the conversation's header offers at its left, which the expanded
@@ -74,8 +76,121 @@ struct OpenSurface {
     preview: Option<(Option<String>, PathBuf)>,
 }
 
+/// Maximum number of inactive project scopes kept warm in memory.
+const MAX_CACHED_SCOPES: usize = 8;
+
+/// Identifies which workspace/project owns a right-hand panel state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ScopeKey {
+    /// A project workspace on a device (`machine: None` = this device).
+    /// Keyed by the canonical project folder (`project_folder`, falling back
+    /// to `project`) so conversations and worktrees within the same project
+    /// share one panel state.
+    Project {
+        machine: Option<String>,
+        folder: PathBuf,
+    },
+    /// A private bot chat on a device.
+    Bot {
+        machine: Option<String>,
+        bot: String,
+    },
+    /// A group bot chat.
+    GroupChat {
+        machine: Option<String>,
+        thread: Option<u64>,
+    },
+    /// Plain chats without an associated project on a device.
+    PlainChat {
+        machine: Option<String>,
+    },
+}
+
+impl ScopeKey {
+    fn from_context(ctx: &SurfaceContext) -> Self {
+        if ctx.bot_chat {
+            if let Some(bot) = ctx.bot.as_ref() {
+                return Self::Bot {
+                    machine: ctx.machine.clone(),
+                    bot: bot.clone(),
+                };
+            }
+            return Self::GroupChat {
+                machine: ctx.machine.clone(),
+                thread: ctx.active_thread,
+            };
+        }
+        if let Some(folder) = ctx.project_folder.clone().or_else(|| ctx.project.clone()) {
+            return Self::Project {
+                machine: ctx.machine.clone(),
+                folder,
+            };
+        }
+        Self::PlainChat {
+            machine: ctx.machine.clone(),
+        }
+    }
+}
+
+struct ScopeState {
+    open: Vec<OpenSurface>,
+    active: Option<usize>,
+    closed: Vec<ClosedSurface>,
+    visible: bool,
+    launcher: bool,
+    expanded: bool,
+}
+
+impl ScopeState {
+    fn is_empty(&self) -> bool {
+        self.open.is_empty()
+            && self.closed.is_empty()
+            && !self.visible
+            && !self.launcher
+            && !self.expanded
+    }
+}
+
+struct ScopeCache<T> {
+    entries: HashMap<ScopeKey, T>,
+    lru: Vec<ScopeKey>,
+    capacity: usize,
+}
+
+impl<T> ScopeCache<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: Vec::new(),
+            capacity,
+        }
+    }
+
+    fn take(&mut self, key: &ScopeKey) -> Option<T> {
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.entries.remove(key)
+    }
+
+    fn insert(&mut self, key: ScopeKey, value: T) -> Option<(ScopeKey, T)> {
+        if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+            self.lru.remove(pos);
+        }
+        self.entries.insert(key.clone(), value);
+        self.lru.push(key);
+        if self.lru.len() > self.capacity {
+            let oldest = self.lru.remove(0);
+            return self.entries.remove(&oldest).map(|v| (oldest, v));
+        }
+        None
+    }
+}
+
 pub struct SurfaceHost {
     extensions: Vec<Rc<dyn Extension>>,
+    scope: ScopeKey,
+    scopes: ScopeCache<ScopeState>,
     open: Vec<OpenSurface>,
     active: Option<usize>,
     closed: Vec<ClosedSurface>,
@@ -104,15 +219,19 @@ impl SurfaceHost {
         if !include_files {
             extensions.retain(|extension| extension.manifest().id != "files");
         }
+        let ctx = SurfaceContext::default();
+        let scope = ScopeKey::from_context(&ctx);
         Self {
             extensions,
+            scope,
+            scopes: ScopeCache::new(MAX_CACHED_SCOPES),
             open: Vec::new(),
             active: None,
             closed: Vec::new(),
             visible: false,
             launcher: false,
             launcher_focus: cx.focus_handle(),
-            ctx: SurfaceContext::default(),
+            ctx,
             expanded: false,
             chrome: Chrome::default(),
             menu_id: 0,
@@ -140,7 +259,7 @@ impl SurfaceHost {
 
     fn extension_allowed(&self, id: &str) -> bool {
         if self.ctx.bot_chat {
-            return matches!(id, "terminal" | "files" | "preview" | "browser" | "generative_ui");
+            return matches!(id, "terminal" | "files" | "preview" | "browser" | "generative_ui" | "thread-map");
         }
         true
     }
@@ -157,30 +276,98 @@ impl SurfaceHost {
                 .is_none_or(|o| !self.extension_allowed(o.extension.manifest().id))
     }
 
-    /// Every surface follows the conversation to its folder and device.
+    /// Stash the current project's panel state and restore the target scope's
+    /// panel state (or an empty default state if never opened before).
+    fn switch_scope(&mut self, next_scope: ScopeKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scope == next_scope {
+            return;
+        }
+        // Deactivate all open surfaces in the outgoing scope so native
+        // webviews and screen mirrors hide cleanly before swapping.
+        for open in &self.open {
+            open.surface.set_active(false, window, cx);
+        }
+        let outgoing = ScopeState {
+            open: std::mem::take(&mut self.open),
+            active: self.active.take(),
+            closed: std::mem::take(&mut self.closed),
+            visible: std::mem::replace(&mut self.visible, false),
+            launcher: std::mem::replace(&mut self.launcher, false),
+            expanded: std::mem::replace(&mut self.expanded, false),
+        };
+        let prev_scope = std::mem::replace(&mut self.scope, next_scope.clone());
+        if !outgoing.is_empty() {
+            let _evicted = self.scopes.insert(prev_scope, outgoing);
+        }
+        if let Some(restored) = self.scopes.take(&next_scope) {
+            self.open = restored.open;
+            self.active = restored.active;
+            self.closed = restored.closed;
+            self.visible = restored.visible;
+            self.launcher = restored.launcher;
+            self.expanded = restored.expanded;
+        }
+    }
+
+    /// Every surface follows the conversation to its folder and device,
+    /// isolating panel tabs and visibility per project scope.
     pub fn set_location(&mut self, mut location: SurfaceContext, window: &mut Window, cx: &mut Context<Self>) {
+        let next_scope = ScopeKey::from_context(&location);
+        let scope_changed = next_scope != self.scope;
         let Some(device) = location.machine.clone() else {
             if !location.bot_chat {
                 location.git_root = location.project.as_deref().and_then(|p| git::toplevel(None, p));
             }
-            self.set_context(location, window, cx);
+            if scope_changed {
+                self.switch_scope(next_scope, window, cx);
+            }
+            self.set_context(location, scope_changed, window, cx);
             return;
         };
-        if self.ctx.machine == location.machine
+        if !scope_changed
+            && self.ctx.machine == location.machine
+            && self.ctx.project == location.project
+            && self.ctx.bot == location.bot
+            && self.ctx.thread == location.thread
+            && self.ctx.bot_chat == location.bot_chat
+            && self.ctx.active_thread == location.active_thread
+            && self.ctx.active_turn == location.active_turn
+        {
+            if self.ctx.project_folder != location.project_folder {
+                self.set_context(
+                    SurfaceContext { project_folder: location.project_folder, ..self.ctx.clone() },
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        // Only the active thread or viewport turn changed on a remote machine:
+        // preserve the already-resolved `git_root` instead of re-probing over SSH.
+        if !scope_changed
+            && self.ctx.machine == location.machine
             && self.ctx.project == location.project
             && self.ctx.bot == location.bot
             && self.ctx.thread == location.thread
             && self.ctx.bot_chat == location.bot_chat
         {
-            if self.ctx.project_folder != location.project_folder {
-                self.set_context(SurfaceContext { project_folder: location.project_folder, ..self.ctx.clone() }, window, cx);
-            }
+            let ctx = SurfaceContext {
+                project_folder: location.project_folder,
+                active_thread: location.active_thread,
+                active_turn: location.active_turn,
+                ..self.ctx.clone()
+            };
+            self.set_context(ctx, false, window, cx);
             return;
         }
         // Its work tree is a round trip away: surfaces open without it and
         // hear of it when it is known.
         let project = (!location.bot_chat).then(|| location.project.clone()).flatten();
-        self.set_context(location, window, cx);
+        if scope_changed {
+            self.switch_scope(next_scope, window, cx);
+        }
+        self.set_context(location, scope_changed, window, cx);
         let Some(project) = project else { return };
         cx.spawn_in(window, async move |this, cx| {
             let git_root = cx
@@ -198,7 +385,7 @@ impl SurfaceHost {
                     && git_root.is_some()
                 {
                     let ctx = SurfaceContext { git_root, ..this.ctx.clone() };
-                    this.set_context(ctx, window, cx);
+                    this.set_context(ctx, false, window, cx);
                 }
             })
             .ok();
@@ -206,11 +393,16 @@ impl SurfaceHost {
         .detach();
     }
 
-    fn set_context(&mut self, ctx: SurfaceContext, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_context(&mut self, ctx: SurfaceContext, reactivate: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.ctx = ctx.clone();
+        let occluded = self.is_occluded();
         for open in &self.open {
             open.surface.set_context(&ctx, window, cx);
+            if reactivate {
+                open.surface.set_occluded(occluded, window, cx);
+            }
         }
+        let mut switched_active = false;
         if let Some(ix) = self.active
             && let Some(open) = self.open.get(ix)
             && !self.extension_allowed(open.extension.manifest().id)
@@ -218,9 +410,18 @@ impl SurfaceHost {
             open.surface.set_active(false, window, cx);
             let next = self.open.iter().position(|o| self.extension_allowed(o.extension.manifest().id));
             self.active = next;
-            if let Some(next_ix) = next.filter(|_| self.visible && !self.launcher) {
-                self.open[next_ix].surface.set_occluded(self.is_occluded(), window, cx);
-                self.open[next_ix].surface.set_active(true, window, cx);
+            switched_active = true;
+        }
+        if (reactivate || switched_active)
+            && self.visible
+            && !self.showing_launcher()
+            && let Some(open) = self.active.and_then(|ix| self.open.get(ix))
+        {
+            open.surface.set_occluded(occluded, window, cx);
+            // Avoid stealing keyboard focus from the sidebar or composer when
+            // passively switching back to a project whose active tab is a terminal.
+            if !reactivate || open.extension.manifest().id != "terminal" {
+                open.surface.set_active(true, window, cx);
             }
         }
         cx.notify();
@@ -229,6 +430,21 @@ impl SurfaceHost {
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for open in &self.open {
             open.surface.refresh(window, cx);
+        }
+    }
+
+    /// Lightweight update when the user scrolls the conversation viewport to a
+    /// different turn, avoiding git/directory re-probing.
+    pub fn set_active_turn(&mut self, turn_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ctx.active_turn == Some(turn_ix) {
+            return;
+        }
+        self.ctx.active_turn = Some(turn_ix);
+        let ctx = self.ctx.clone();
+        for open in &self.open {
+            if open.extension.manifest().id == "thread-map" {
+                open.surface.set_context(&ctx, window, cx);
+            }
         }
     }
 
@@ -460,7 +676,7 @@ impl SurfaceHost {
         if self.ctx.machine != machine {
             let mut next = self.ctx.clone();
             next.machine = machine;
-            self.set_context(next, window, cx);
+            self.set_context(next, false, window, cx);
         }
         if self.open("browser", window, cx)
             && let Some(ix) = self.index_of("browser")
@@ -685,6 +901,9 @@ impl SurfaceHost {
             Request::SubmitToThread { thread_id, text } => {
                 cx.emit(SurfaceHostEvent::SubmitToThread { thread_id, text });
             }
+            Request::JumpToTurn { thread_id, turn_ix } => {
+                cx.emit(SurfaceHostEvent::JumpToTurn { thread_id, turn_ix });
+            }
         }
     }
 
@@ -705,7 +924,7 @@ impl SurfaceHost {
                         }
                         let manifest = extension.manifest();
                         let id = manifest.id;
-                        if !this.extension_allowed(id) || (ssh && !matches!(id, "terminal" | "browser")) {
+                        if !this.extension_allowed(id) || (ssh && !matches!(id, "terminal" | "browser" | "thread-map")) {
                             return menu;
                         }
                         if this.index_of(id).is_none() && extension.unavailable(&this.ctx).is_some() {
@@ -1030,5 +1249,96 @@ impl Render for SurfaceHost {
                     .overflow_hidden()
                     .when_some(content, |this, view| this.child(view)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::surfaces::SurfaceContext;
+
+    use super::{ScopeCache, ScopeKey};
+
+    #[test]
+    fn scope_key_groups_same_project_worktrees_and_separates_projects_and_devices() {
+        let main_ctx = SurfaceContext {
+            machine: None,
+            project: Some(PathBuf::from("/code/app")),
+            project_folder: Some(PathBuf::from("/code/app")),
+            ..Default::default()
+        };
+        let worktree_ctx = SurfaceContext {
+            machine: None,
+            project: Some(PathBuf::from("/code/app-wt")),
+            project_folder: Some(PathBuf::from("/code/app")),
+            ..Default::default()
+        };
+        let other_project_ctx = SurfaceContext {
+            machine: None,
+            project: Some(PathBuf::from("/code/thinkany")),
+            project_folder: Some(PathBuf::from("/code/thinkany")),
+            ..Default::default()
+        };
+        let remote_same_path_ctx = SurfaceContext {
+            machine: Some("mbp".into()),
+            project: Some(PathBuf::from("/code/app")),
+            project_folder: Some(PathBuf::from("/code/app")),
+            ..Default::default()
+        };
+
+        assert_eq!(ScopeKey::from_context(&main_ctx), ScopeKey::from_context(&worktree_ctx));
+        assert_ne!(ScopeKey::from_context(&main_ctx), ScopeKey::from_context(&other_project_ctx));
+        assert_ne!(ScopeKey::from_context(&main_ctx), ScopeKey::from_context(&remote_same_path_ctx));
+    }
+
+    #[test]
+    fn scope_key_separates_bots_group_chats_and_plain_chats() {
+        let bot_a = SurfaceContext {
+            bot_chat: true,
+            bot: Some("alice".into()),
+            ..Default::default()
+        };
+        let bot_b = SurfaceContext {
+            bot_chat: true,
+            bot: Some("bob".into()),
+            ..Default::default()
+        };
+        let group_1 = SurfaceContext {
+            bot_chat: true,
+            active_thread: Some(10),
+            ..Default::default()
+        };
+        let group_2 = SurfaceContext {
+            bot_chat: true,
+            active_thread: Some(20),
+            ..Default::default()
+        };
+        let plain = SurfaceContext::default();
+
+        assert_ne!(ScopeKey::from_context(&bot_a), ScopeKey::from_context(&bot_b));
+        assert_ne!(ScopeKey::from_context(&bot_a), ScopeKey::from_context(&group_1));
+        assert_ne!(ScopeKey::from_context(&group_1), ScopeKey::from_context(&group_2));
+        assert_ne!(ScopeKey::from_context(&group_1), ScopeKey::from_context(&plain));
+    }
+
+    #[test]
+    fn scope_cache_evicts_least_recently_used() {
+        let mut cache = ScopeCache::new(2);
+        let k1 = ScopeKey::Project { machine: None, folder: PathBuf::from("/a") };
+        let k2 = ScopeKey::Project { machine: None, folder: PathBuf::from("/b") };
+        let k3 = ScopeKey::Project { machine: None, folder: PathBuf::from("/c") };
+
+        assert!(cache.insert(k1.clone(), "a").is_none());
+        assert!(cache.insert(k2.clone(), "b").is_none());
+        // Touch k1 so k2 becomes least recently used.
+        assert_eq!(cache.take(&k1), Some("a"));
+        assert!(cache.insert(k1.clone(), "a").is_none());
+
+        let evicted = cache.insert(k3.clone(), "c");
+        assert_eq!(evicted, Some((k2.clone(), "b")));
+        assert_eq!(cache.take(&k2), None);
+        assert_eq!(cache.take(&k1), Some("a"));
+        assert_eq!(cache.take(&k3), Some("c"));
     }
 }

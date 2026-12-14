@@ -18,6 +18,7 @@ pub(crate) mod generative_ui;
 pub(crate) mod preview;
 mod pull_request;
 mod terminal;
+mod thread_map;
 
 pub(crate) use generative_ui::GenerativeUiSurface;
 pub(crate) use preview::PreviewSurface;
@@ -47,6 +48,10 @@ pub struct SurfaceContext {
     pub bot: Option<String>,
     /// The active plain chat thread id on another device, used to find its working directory.
     pub thread: Option<u64>,
+    /// The currently open conversation thread id (local, remote, or bot chat).
+    pub active_thread: Option<u64>,
+    /// The turn row currently near the top of the conversation viewport.
+    pub active_turn: Option<usize>,
 }
 
 /// Things a surface asks the host to do.
@@ -61,6 +66,8 @@ pub enum Request {
     OpenUrlOn { machine: Option<String>, url: String },
     /// Submit an interactive Generative UI payload back to an agent thread.
     SubmitToThread { thread_id: u64, text: String },
+    /// Scroll the active conversation to a specific turn row.
+    JumpToTurn { thread_id: u64, turn_ix: usize },
 }
 
 /// The host side of an extension: how a surface reaches the rest of the app.
@@ -205,6 +212,7 @@ pub fn builtin() -> Vec<Rc<dyn Extension>> {
         Rc::new(browser::Browser::default()),
         Rc::new(terminal::TerminalExt::default()),
         Rc::new(files::Files::default()),
+        Rc::new(thread_map::ThreadMapExt::default()),
         Rc::new(preview::PreviewExt::default()),
         Rc::new(generative_ui::GenerativeUiExt::default()),
         #[cfg(feature = "artifacts")]

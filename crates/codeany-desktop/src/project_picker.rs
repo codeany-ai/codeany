@@ -32,7 +32,7 @@ pub enum ProjectPickerSelection {
 }
 
 pub enum ProjectPickerEvent {
-    /// Work in this project; `None` works in none (Chats only).
+    /// Work in this project; `None` works without a project.
     Pick(Option<PathBuf>),
     /// Send the message to this bot's private chat.
     PickBot(String),
@@ -237,12 +237,12 @@ impl Render for ProjectPicker {
                 if rendered_any {
                     list = list.child(divider());
                 }
-                let chats_only = self.selected == ProjectPickerSelection::NoProject;
+                let no_project = self.selected == ProjectPickerSelection::NoProject;
                 list = list.child(
-                    row("no-project".into(), chats_only)
+                    row("no-project".into(), no_project)
                         .child(icon(IconName::MessageCircle))
-                        .child(div().flex_1().child(t("Chats only")))
-                        .when(chats_only, |this| {
+                        .child(div().flex_1().child(t("No project")))
+                        .when(no_project, |this| {
                             this.child(Icon::new(IconName::Check).size(ICON).flex_none().text_color(theme.primary))
                         })
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectPickerEvent::Pick(None)))),

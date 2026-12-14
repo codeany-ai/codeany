@@ -646,6 +646,7 @@ impl AgentPanel {
                     .gap(layout::SPACE_1)
                     .text_size(TEXT)
                     .text_color(theme.muted_foreground)
+                    .child(t("Bots"))
                     .when(collapsible, |d| {
                         d.cursor_pointer()
                             .hover(|d| d.text_color(theme.foreground))
@@ -663,8 +664,7 @@ impl AgentPanel {
                                 }
                                 cx.notify();
                             }))
-                    })
-                    .child(t("Bots")),
+                    }),
             )
             .child(
                 div()

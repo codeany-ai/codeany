@@ -85,6 +85,7 @@ pub static SHORTCUTS: &[Shortcut] = &[
     shortcut!("toggle-sidebar", "Toggle sidebar", Workspace, WS, ["cmd-b"], crate::ToggleSidebar),
     shortcut!("toggle-terminal", "Toggle terminal", Workspace, WS, ["cmd-j", "ctrl-`"], crate::ToggleTerminal),
     shortcut!("toggle-git", "Toggle git changes", Workspace, WS, ["cmd-shift-g"], crate::ToggleGitPanel),
+    shortcut!("toggle-thread-map", "Toggle thread map", Workspace, WS, ["cmd-shift-m"], crate::ToggleThreadMap),
     shortcut!("open-folder", "Open folder", General, WS, ["cmd-o"], crate::OpenFolder),
     shortcut!("save", "Save file", General, WS, ["cmd-s"], crate::Save),
     shortcut!("settings", "Settings", General, WS, ["cmd-,"], crate::OpenSettings),

@@ -26,7 +26,7 @@ use gpui_kit::assets::IconName;
 use crate::{
     CloseTab, NewTab, NewThread, NextTab, OpenFolder, PrevTab, ReopenTab, SelectLastTab,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, OpenSettings, OpenUsage, OpenSurface, RefreshProject, Save, Search,
-    OpenEditor, ToggleGitPanel, ToggleSidebar, ToggleTerminal,
+    OpenEditor, ToggleGitPanel, ToggleSidebar, ToggleTerminal, ToggleThreadMap,
     agent_panel::{AgentPanel, AgentPanelEvent, ChatTabIcon, GroupOverview, SidebarTab},
     search_palette::{self, SearchPalette, SearchPaletteEvent, Target},
     file_tree::{FileTree, FileTreeEvent},
@@ -187,6 +187,8 @@ pub struct Workspace {
     active_bot_chat: bool,
     /// The active plain chat thread id on another device.
     active_remote_chat_thread: Option<u64>,
+    /// The currently open conversation thread id (any local/remote/bot thread).
+    active_thread_id: Option<u64>,
     /// The main window shows the agent; an editor window, opened from it, the editor.
     mode: Mode,
     /// From the main window: its editor window, while open.
@@ -411,6 +413,12 @@ impl Workspace {
                     this.agent_panel
                         .update(cx, |panel, cx| panel.submit_from_surface(thread_id, text, cx));
                 }
+                SurfaceHostEvent::JumpToTurn { thread_id, turn_ix } => {
+                    let thread_id = *thread_id;
+                    let turn_ix = *turn_ix;
+                    this.agent_panel
+                        .update(cx, |panel, cx| panel.scroll_to_turn(thread_id, turn_ix, window, cx));
+                }
             }),
             cx.observe(&surfaces, |_, _, cx| cx.notify()),
             cx.subscribe_in(&terminal_workspace, window, |this, _, event: &TerminalWorkspaceEvent, window, cx| match event {
@@ -470,6 +478,7 @@ impl Workspace {
             active_bot: None,
             active_bot_chat: false,
             active_remote_chat_thread: None,
+            active_thread_id: None,
             renaming_tab: None,
             _rename_subscription: None,
             mode,
@@ -527,14 +536,19 @@ impl Workspace {
             return;
         }
         let (machine, dir) = self.conversation_location();
-        let (project, bot, thread, bot_chat) = match self.mode {
-            Mode::Agent => (
-                self.agent_panel.read(cx).conversation_project(),
-                self.active_bot.clone(),
-                self.active_remote_chat_thread,
-                self.active_bot_chat,
-            ),
-            Mode::Editor => (self.root.clone(), None, None, false),
+        let (project, bot, thread, bot_chat, active_thread, active_turn) = match self.mode {
+            Mode::Agent => {
+                let panel = self.agent_panel.read(cx);
+                (
+                    panel.conversation_project(),
+                    self.active_bot.clone(),
+                    self.active_remote_chat_thread,
+                    self.active_bot_chat,
+                    panel.active_thread_id(),
+                    Some(panel.active_turn_row()),
+                )
+            }
+            Mode::Editor => (self.root.clone(), None, None, false, None, None),
         };
         let location = crate::surfaces::SurfaceContext {
             machine,
@@ -543,6 +557,8 @@ impl Workspace {
             bot,
             thread,
             bot_chat,
+            active_thread,
+            active_turn,
             ..Default::default()
         };
         self.surfaces.update(cx, |surfaces, cx| surfaces.set_location(location, window, cx));
@@ -972,7 +988,7 @@ impl Workspace {
             self.sync_surfaces(window, cx);
             return;
         }
-        let (work_dir, remote, active_bot, active_remote_chat_thread, bot_chat) = {
+        let (work_dir, remote, active_bot, active_remote_chat_thread, bot_chat, active_thread_id) = {
             let panel = self.agent_panel.read(cx);
             (
                 panel.work_dir(),
@@ -980,6 +996,7 @@ impl Workspace {
                 panel.active_bot().map(|b| b.id),
                 panel.active_remote_chat_thread_id(),
                 panel.active_chat_has_bots(),
+                panel.active_thread_id(),
             )
         };
         let mut sync = false;
@@ -998,6 +1015,10 @@ impl Workspace {
             self.active_remote_chat_thread = active_remote_chat_thread;
             sync = true;
         }
+        if active_thread_id != self.active_thread_id {
+            self.active_thread_id = active_thread_id;
+            sync = true;
+        }
         if work_dir != self.work_dir {
             self.set_work_dir(work_dir, window, cx);
         } else if sync {
@@ -1008,6 +1029,11 @@ impl Workspace {
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_agent_surface_location(window, cx);
         self.surfaces.update(cx, |surfaces, cx| surfaces.toggle("terminal", window, cx));
+    }
+
+    fn toggle_thread_map(&mut self, _: &ToggleThreadMap, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_agent_surface_location(window, cx);
+        self.surfaces.update(cx, |surfaces, cx| surfaces.toggle("thread-map", window, cx));
     }
 
     fn open_surface(&mut self, _: &OpenSurface, window: &mut Window, cx: &mut Context<Self>) {
@@ -1348,6 +1374,21 @@ impl Workspace {
             }
             AgentPanelEvent::SwitchProject(project) => {
                 if *project != self.root {
+                    let (remote, active_bot, active_remote_chat_thread, bot_chat, active_thread_id) = {
+                        let panel = self.agent_panel.read(cx);
+                        (
+                            panel.remote_location(),
+                            panel.active_bot().map(|b| b.id),
+                            panel.active_remote_chat_thread_id(),
+                            panel.active_chat_has_bots(),
+                            panel.active_thread_id(),
+                        )
+                    };
+                    self.remote = remote;
+                    self.active_bot = active_bot;
+                    self.active_remote_chat_thread = active_remote_chat_thread;
+                    self.active_bot_chat = bot_chat;
+                    self.active_thread_id = active_thread_id;
                     self.set_root(project.clone(), window, cx);
                 }
             }
@@ -1462,6 +1503,10 @@ impl Workspace {
             AgentPanelEvent::TurnFinished => {
                 self.file_tree.update(cx, |tree, cx| tree.refresh(cx));
                 self.surfaces.update(cx, |surfaces, cx| surfaces.refresh(window, cx));
+            }
+            AgentPanelEvent::ScrollTurnChanged(top) => {
+                let top = *top;
+                self.surfaces.update(cx, |surfaces, cx| surfaces.set_active_turn(top, window, cx));
             }
         }
     }
@@ -1700,6 +1745,7 @@ impl Workspace {
             command("Toggle Sidebar", IconName::PanelLeft, Box::new(ToggleSidebar)),
             command("Toggle Terminal", IconName::SquareTerminal, Box::new(ToggleTerminal)),
             command("Toggle Git Changes", IconName::GitCompare, Box::new(ToggleGitPanel)),
+            command("Toggle Thread Map", IconName::GitBranch, Box::new(ToggleThreadMap)),
             command("Open a Surface…", IconName::PanelRight, Box::new(OpenSurface)),
             command("Save", IconName::Save, Box::new(Save)),
             command("Close Tab", IconName::X, Box::new(CloseTab)),
@@ -1720,7 +1766,7 @@ impl Workspace {
                 let mode = project.as_ref().map(|_| {
                     t(if thread.worktree.is_some() { "Worktree" } else { "Current folder" }).to_string()
                 });
-                let mut context = vec![device, project.unwrap_or_else(|| t("Chats only").into())];
+                let mut context = vec![device, project.unwrap_or_else(|| t("No project").into())];
                 context.extend(mode);
                 context.extend(panel.thread_branch(thread));
                 search_palette::thread_item(thread, context.join(" · "))
@@ -2240,12 +2286,10 @@ impl Workspace {
         let panel = self.agent_panel.read(cx);
         let current = panel.sidebar_tab();
         let show_projects = panel.is_sidebar_tab_visible(SidebarTab::Projects);
-        let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
         let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
         let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
         let show_usage = panel.sidebar_usage();
         let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
-        let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
         let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
         let terminal_badge = (self.terminal_workspace.read(cx).has_running_terminals(), false);
         let update = cx
@@ -2308,9 +2352,6 @@ impl Workspace {
             .gap(layout::SPACE_2)
             .when(show_projects, |this| {
                 this.child(rail_tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
-            })
-            .when(show_chats, |this| {
-                this.child(rail_tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
             })
             .when(show_bots, |this| {
                 this.child(rail_tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
@@ -2402,23 +2443,20 @@ impl Workspace {
             })
     }
 
-    /// Bottom pill navigation in the Agent sidebar: Projects / Chats / Bots
+    /// Bottom pill navigation in the Agent sidebar: Projects / Bots / Terminal
     /// on the left, Settings (and the optional app update) on the right.
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let panel = self.agent_panel.read(cx);
         let current = panel.sidebar_tab();
         let show_projects = panel.is_sidebar_tab_visible(SidebarTab::Projects);
-        let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
         let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
         let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
         let show_usage = panel.sidebar_usage();
         let visible_tab_count = usize::from(show_projects)
-            + usize::from(show_chats)
             + usize::from(show_bots)
             + usize::from(show_terminal);
         let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
-        let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
         let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
         let terminal_badge = (self.terminal_workspace.read(cx).has_running_terminals(), false);
         let update = cx
@@ -2494,9 +2532,6 @@ impl Workspace {
                         .min_w_0()
                         .when(show_projects, |this| {
                             this.child(tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
-                        })
-                        .when(show_chats, |this| {
-                            this.child(tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
                         })
                         .when(show_bots, |this| {
                             this.child(tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
@@ -4188,6 +4223,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_git_panel))
+            .on_action(cx.listener(Self::toggle_thread_map))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::open_surface))
             .on_action(cx.listener(Self::refresh_project))
