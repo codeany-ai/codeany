@@ -2534,17 +2534,57 @@ impl Store {
 /// offers: all of that device's conversations.
 pub const LEGACY_WORKSPACE: &str = "legacy:";
 
-/// The interface's font, as chosen in Settings.
+/// A preset maximum width for chat content or the message composer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidthPreset {
+    #[default]
+    Default,
+    Medium,
+    Wide,
+    Full,
+}
+
+impl WidthPreset {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Medium, Self::Wide, Self::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default (720 px)",
+            Self::Medium => "Medium (960 px)",
+            Self::Wide => "Wide (1200 px)",
+            Self::Full => "Full",
+        }
+    }
+
+    pub fn max_px(self) -> Option<f32> {
+        match self {
+            Self::Default => Some(720.),
+            Self::Medium => Some(960.),
+            Self::Wide => Some(1200.),
+            Self::Full => None,
+        }
+    }
+}
+
+/// The interface's font and layout widths, as chosen in Settings.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Typography {
     pub family: Option<String>,
     pub size: u8,
+    pub content_width: WidthPreset,
+    pub composer_width: WidthPreset,
 }
 
 impl Default for Typography {
     fn default() -> Self {
-        Self { family: None, size: 14 }
+        Self {
+            family: None,
+            size: 14,
+            content_width: WidthPreset::Default,
+            composer_width: WidthPreset::Default,
+        }
     }
 }
 

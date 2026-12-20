@@ -4947,7 +4947,7 @@ impl AgentPanel {
             .child(
                 div()
                     .w_full()
-                    .max_w(layout::CONTENT_MAX)
+                    .when_some(crate::style::composer_max(cx), |d, w| d.max_w(w))
                     .mx_auto()
                     .px(layout::SPACE_6)
                     .pb(layout::SPACE_4)
@@ -5108,7 +5108,9 @@ impl AgentPanel {
     /// beside its text column; drawing nothing.
     fn measure_rail_room(&self, cx: &mut Context<Self>) -> AnyElement {
         // The rail and a gap, on each side of the centered column.
-        let needed = layout::CONTENT_MAX + layout::SPACE_6 * 2.;
+        let needed = crate::style::content_max(cx)
+            .map(|w| w + layout::SPACE_6 * 2.)
+            .unwrap_or(px(f32::INFINITY));
         let panel = cx.entity().downgrade();
         let fits = self.rail_fits;
         div()
@@ -5405,7 +5407,7 @@ impl AgentPanel {
         let mut row = div()
             .w_full()
             .min_w_0()
-            .max_w(layout::CONTENT_MAX)
+            .when_some(crate::style::content_max(cx), |d, w| d.max_w(w))
             .mx_auto()
             .px(layout::SPACE_6)
             .flex()
@@ -6914,7 +6916,7 @@ impl AgentPanel {
                 div()
                     .mt(px(28.))
                     .w_full()
-                    .max_w(layout::NEW_CHAT_COMPOSER_MAX)
+                    .when_some(crate::style::composer_max(cx), |d, w| d.max_w(w))
                     .child(self.composer_view.clone()),
             )
             .into_any_element()
