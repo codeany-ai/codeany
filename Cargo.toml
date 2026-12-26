@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.51"
+version = "0.1.52"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/thinkany-ai/codeany"
