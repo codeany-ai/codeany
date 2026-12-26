@@ -1133,7 +1133,7 @@ impl AgentPanel {
         let mut container = div()
             .w_full()
             .min_w_0()
-            .max_w(layout::CONTENT_MAX)
+            .when_some(crate::style::content_max(cx), |d, w| d.max_w(w))
             .mx_auto()
             .px(layout::SPACE_6)
             .flex()
@@ -1364,7 +1364,7 @@ impl AgentPanel {
             .child(
                 div()
                     .w_full()
-                    .max_w(layout::CONTENT_MAX)
+                    .when_some(crate::style::composer_max(cx), |d, w| d.max_w(w))
                     .mx_auto()
                     .px(layout::SPACE_6)
                     .pb(layout::SPACE_4)

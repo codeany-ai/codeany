@@ -1554,9 +1554,48 @@ impl Settings {
                 menu
             });
 
+        let content_width_panel = self.agent_panel.clone();
+        let composer_width_panel = self.agent_panel.clone();
+        let content_width_picker = Button::new("appearance-content-width")
+            .w(px(160.))
+            .app_label(t(typography.content_width.label()))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let selected = style::typography(cx).content_width;
+                for preset in style::WidthPreset::ALL {
+                    let panel = content_width_panel.clone();
+                    menu = menu.item(style::menu_item(t(preset.label()).to_owned()).checked(preset == selected)
+                        .on_click(move |_, _, cx| {
+                            let mut typography = style::typography(cx);
+                            typography.content_width = preset;
+                            panel.update(cx, |panel, cx| panel.set_typography(typography, cx)).ok();
+                        }));
+                }
+                menu
+            });
+        let composer_width_picker = Button::new("appearance-composer-width")
+            .w(px(160.))
+            .app_label(t(typography.composer_width.label()))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let selected = style::typography(cx).composer_width;
+                for preset in style::WidthPreset::ALL {
+                    let panel = composer_width_panel.clone();
+                    menu = menu.item(style::menu_item(t(preset.label()).to_owned()).checked(preset == selected)
+                        .on_click(move |_, _, cx| {
+                            let mut typography = style::typography(cx);
+                            typography.composer_width = preset;
+                            panel.update(cx, |panel, cx| panel.set_typography(typography, cx)).ok();
+                        }));
+                }
+                menu
+            });
+
         let rows = div()
             .child(Self::row("Font", None, font_picker.into_any_element(), cx))
-            .child(Self::row("Text size", None, size_picker.into_any_element(), cx));
+            .child(Self::row("Text size", None, size_picker.into_any_element(), cx))
+            .child(Self::row("Content width", None, content_width_picker.into_any_element(), cx))
+            .child(Self::row("Input width", None, composer_width_picker.into_any_element(), cx));
         div().child(Self::subheading("Typography", cx).mt_0()).child(Self::card(rows, cx))
     }
 

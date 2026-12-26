@@ -58,8 +58,6 @@ pub mod layout {
     pub const SIDEBAR_ROW: Pixels = px(30.);
     pub const SIDEBAR_ROW_INSET: Pixels = px(10.);
     pub const SIDEBAR_NAV_ROW: Pixels = px(32.);
-    pub const CONTENT_MAX: Pixels = px(720.);
-    pub const NEW_CHAT_COMPOSER_MAX: Pixels = px(720.);
 }
 
 /// A borderless icon button in the window chrome; they all share one size.
@@ -72,7 +70,7 @@ pub fn chrome_button(id: &'static str) -> Button {
         .p_0()
 }
 
-pub use crate::threads::Typography;
+pub use crate::threads::{Typography, WidthPreset};
 
 #[derive(Clone, Default)]
 struct AppTypography(Typography);
@@ -89,6 +87,14 @@ fn apply_typography(t: &Typography, theme: &mut Theme) {
 
 pub fn typography(cx: &App) -> Typography {
     cx.try_global::<AppTypography>().map(|g| g.0.clone()).unwrap_or_default()
+}
+
+pub fn content_max(cx: &App) -> Option<Pixels> {
+    typography(cx).content_width.max_px().map(px)
+}
+
+pub fn composer_max(cx: &App) -> Option<Pixels> {
+    typography(cx).composer_width.max_px().map(px)
 }
 
 pub fn set_typography(value: Typography, cx: &mut App) {
