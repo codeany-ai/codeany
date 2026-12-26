@@ -1,6 +1,7 @@
-//! The workspace's unified browser-style tab bar: each tab shows a chat/project/bot
-//! thread, a new thread not sent yet, or a terminal canvas (with its own split panes
-//! and floating panes). Each workspace keeps one unified row of tabs.
+//! The workspace's unified top tab bar: shows at most one active tab at a time
+//! (a chat/project/bot thread, an unsent new thread, or a terminal canvas).
+//! Switching threads, bots, or terminals replaces the active tab instead of
+//! accumulating multiple tabs.
 
 use std::path::PathBuf;
 
@@ -90,63 +91,47 @@ impl TabSet {
         self.current_item().and_then(TabItem::terminal_id)
     }
 
-    /// Whether any tab shows a concrete thread or terminal (a lone empty new tab cannot be closed).
+    /// Whether the tab shows a concrete thread or terminal (a lone empty new tab cannot be closed).
     pub fn has_open_content(&self) -> bool {
-        self.tabs.iter().any(|t| !t.is_new_thread())
+        self.current_item().is_some_and(|t| !t.is_new_thread())
     }
 
-    /// Show thread `id` in the active tab, as following a link does, or switch to
-    /// the tab that already shows it. If the active tab is a terminal, opens a new
-    /// tab instead of replacing the terminal.
+    /// Show thread `id` in the single active tab.
     pub fn navigate(&mut self, id: u64) {
-        self.normalize();
-        if let Some(ix) = self.position_thread(id) {
-            self.active = ix;
-        } else if self.tabs[self.active].terminal_id().is_some() {
-            self.open(id);
-        } else {
-            self.tabs[self.active] = TabItem::Thread(Some(id));
-        }
+        self.open_item(TabItem::Thread(Some(id)));
     }
 
-    /// Show thread `id` in a tab of its own, unless one already shows it. An empty
-    /// active tab is used rather than opening another.
+    /// Show thread `id` in the single active tab.
     pub fn open(&mut self, id: u64) {
         self.open_item(TabItem::Thread(Some(id)));
     }
 
-    /// Show terminal `tab_id` in a tab of its own, unless one already shows it.
+    /// Show terminal `tab_id` in the single active tab.
     pub fn open_terminal(&mut self, tab_id: String) {
         self.open_item(TabItem::Terminal { terminal: tab_id });
     }
 
-    /// Show `item` in a tab of its own, unless one already shows it. An empty
-    /// active tab is reused rather than opening another.
+    /// Replace the active tab with `item`, keeping at most one tab open.
     pub fn open_item(&mut self, item: TabItem) {
-        self.normalize();
-        if let Some(ix) = self.tabs.iter().position(|t| *t == item) {
-            self.active = ix;
-        } else if self.tabs[self.active].is_new_thread() {
-            self.tabs[self.active] = item;
-        } else {
-            self.active += 1;
-            self.tabs.insert(self.active, item);
-        }
+        self.tabs.clear();
+        self.tabs.push(item);
+        self.active = 0;
     }
 
-    /// Open the tab for a new thread, always the last one; an empty tab
-    /// already open is reused.
+    /// Switch the single tab to an empty new thread.
     pub fn open_new(&mut self) {
-        self.normalize();
-        if !self.tabs.last().is_some_and(TabItem::is_new_thread) {
-            self.tabs.push(TabItem::Thread(None));
-        }
-        self.active = self.tabs.len() - 1;
+        self.open_item(TabItem::Thread(None));
     }
 
     /// Close tab `ix`, returning its item if it held concrete content. The last
     /// tab closed leaves an empty one, as a window always shows something.
     pub fn close(&mut self, ix: usize) -> Option<TabItem> {
+        let closed = self.remove_at(ix)?;
+        self.normalize();
+        (!closed.is_new_thread()).then_some(closed)
+    }
+
+    fn remove_at(&mut self, ix: usize) -> Option<TabItem> {
         if ix >= self.tabs.len() {
             return None;
         }
@@ -154,8 +139,7 @@ impl TabSet {
         if self.active > ix || (self.active == ix && ix == self.tabs.len()) {
             self.active = self.active.saturating_sub(1);
         }
-        self.normalize();
-        (!closed.is_new_thread()).then_some(closed)
+        Some(closed)
     }
 
     /// Close every tab but `ix`; returns the concrete items that were closed.
@@ -211,7 +195,7 @@ impl TabSet {
         while ix < self.tabs.len() {
             match self.tabs[ix] {
                 TabItem::Thread(Some(id)) if !keep(id) => {
-                    self.close(ix);
+                    self.remove_at(ix);
                 }
                 _ => ix += 1,
             }
@@ -225,7 +209,7 @@ impl TabSet {
         while ix < self.tabs.len() {
             let drop_it = matches!(&self.tabs[ix], TabItem::Terminal { terminal } if !keep(terminal));
             if drop_it {
-                self.close(ix);
+                self.remove_at(ix);
             } else {
                 ix += 1;
             }
@@ -233,14 +217,15 @@ impl TabSet {
         self.normalize();
     }
 
-    /// Merge tabs from a legacy per-project `TabSet` into this unified workspace `TabSet`.
-    pub fn merge_from(&mut self, other: TabSet) {
-        for item in other.tabs {
-            if !item.is_new_thread() && !self.tabs.contains(&item) {
-                self.tabs.push(item);
-            }
-        }
+    /// Merge a legacy per-project `TabSet` into this unified workspace `TabSet`,
+    /// keeping at most one active tab.
+    pub fn merge_from(&mut self, mut other: TabSet) {
         self.normalize();
+        other.normalize();
+        if self.tabs[0].is_new_thread() && !other.tabs[0].is_new_thread() {
+            self.tabs[0] = other.tabs.remove(0);
+        }
+        self.active = 0;
     }
 
     pub fn contains_thread(&self, id: u64) -> bool {
@@ -255,25 +240,23 @@ impl TabSet {
         self.tabs.iter().position(|t| *t == TabItem::Thread(Some(id)))
     }
 
-    fn normalize(&mut self) {
-        // The new thread's tab, if open, is the last one, and the only one.
-        if let Some(ix) = self.tabs.iter().position(TabItem::is_new_thread) {
-            if ix + 1 != self.tabs.len() || self.tabs.iter().filter(|t| t.is_new_thread()).count() > 1 {
-                let active = self.tabs.get(self.active).cloned();
-                self.tabs.retain(|t| !t.is_new_thread());
-                self.tabs.push(TabItem::Thread(None));
-                self.active = match active {
-                    Some(ref item) if !item.is_new_thread() => {
-                        self.tabs.iter().position(|t| t == item).unwrap_or(0)
-                    }
-                    _ => self.tabs.len() - 1,
-                };
-            }
-        }
+    /// Enforce the single-tab invariant: keep only the active tab, or an empty
+    /// new-thread tab when none exists.
+    pub fn normalize(&mut self) {
         if self.tabs.is_empty() {
             self.tabs.push(TabItem::Thread(None));
+            self.active = 0;
+            return;
         }
-        self.active = self.active.min(self.tabs.len() - 1);
+        if self.tabs.len() == 1 {
+            self.active = 0;
+            return;
+        }
+        let ix = self.active.min(self.tabs.len() - 1);
+        let active = self.tabs.swap_remove(ix);
+        self.tabs.clear();
+        self.tabs.push(active);
+        self.active = 0;
     }
 }
 
@@ -282,110 +265,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn behaves_like_browser_tabs() {
+    fn keeps_at_most_one_tab() {
         let mut set = TabSet::new(None, None);
         set.navigate(1);
-        assert_eq!(set.tabs, [TabItem::thread(1)]);
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(1)], 0));
         set.open_new();
-        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(1), TabItem::new_thread()], 1));
-        // A second new tab reuses the empty one.
-        set.open_new();
-        assert_eq!(set.tabs.len(), 2);
-        set.navigate(2);
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::new_thread()], 0));
+        set.open(2);
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(2)], 0));
         set.open(3);
-        assert_eq!(
-            (set.tabs.clone(), set.active),
-            (vec![TabItem::thread(1), TabItem::thread(2), TabItem::thread(3)], 2)
-        );
-        // An open thread is switched to, not opened twice.
-        set.navigate(1);
-        assert_eq!(set.active, 0);
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(3)], 0));
         set.cycle(-1);
-        assert_eq!(set.active, 2);
+        assert_eq!(set.active, 0);
         set.cycle(1);
         assert_eq!(set.active, 0);
 
-        assert_eq!(set.close(0), Some(TabItem::thread(1)));
-        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(2), TabItem::thread(3)], 0));
-        set.select(1);
-        set.close(1);
-        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(2)], 0));
-        set.close(0);
+        assert_eq!(set.close(0), Some(TabItem::thread(3)));
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::new_thread()], 0));
+        assert_eq!(set.close(0), None);
         assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::new_thread()], 0));
     }
 
     #[test]
-    fn mixes_threads_and_terminals() {
+    fn switches_between_threads_and_terminals_in_single_tab() {
         let mut set = TabSet::new(None, None);
         set.open(1);
         set.open_terminal("term-a".into());
         assert_eq!(
             (set.tabs.clone(), set.active),
-            (vec![TabItem::thread(1), TabItem::terminal("term-a")], 1)
+            (vec![TabItem::terminal("term-a")], 0)
         );
-        // Navigating to a thread while on a terminal opens a new tab instead of overwriting the terminal.
+        // Navigating to a thread replaces the active terminal tab in the top bar.
         set.navigate(2);
         assert_eq!(
             (set.tabs.clone(), set.active),
-            (vec![TabItem::thread(1), TabItem::terminal("term-a"), TabItem::thread(2)], 2)
+            (vec![TabItem::thread(2)], 0)
         );
-        // Retaining threads keeps terminals untouched; retaining terminals keeps threads untouched.
-        set.retain_threads(|id| id == 1);
-        assert_eq!(set.tabs, vec![TabItem::thread(1), TabItem::terminal("term-a")]);
+        set.open_terminal("term-a".into());
+        set.retain_threads(|_| false);
+        assert_eq!(set.tabs, vec![TabItem::terminal("term-a")]);
         set.retain_terminals(|id| id != "term-a");
-        assert_eq!(set.tabs, vec![TabItem::thread(1)]);
+        assert_eq!(set.tabs, vec![TabItem::new_thread()]);
     }
 
     #[test]
     fn serde_round_trips_legacy_and_terminal_tabs() {
-        let legacy = r#"{"project":null,"workspace":"ws","tabs":[1,null,2],"active":0}"#;
+        let legacy = r#"{"project":null,"workspace":"ws","tabs":[1,null,2],"active":2}"#;
         let mut set: TabSet = serde_json::from_str(legacy).unwrap();
-        assert_eq!(set.tabs, vec![TabItem::thread(1), TabItem::new_thread(), TabItem::thread(2)]);
+        set.normalize();
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(2)], 0));
         set.open_terminal("t1".into());
         let json = serde_json::to_string(&set).unwrap();
         let back: TabSet = serde_json::from_str(&json).unwrap();
         assert_eq!(back, set);
-    }
-
-    #[test]
-    fn the_new_tab_is_always_last() {
-        let mut set = TabSet {
-            project: None,
-            workspace: None,
-            tabs: vec![TabItem::thread(1), TabItem::new_thread(), TabItem::thread(2)],
-            active: 0,
-        };
-        set.open_new();
-        assert_eq!(
-            (set.tabs.clone(), set.active),
-            (vec![TabItem::thread(1), TabItem::thread(2), TabItem::new_thread()], 2)
-        );
-        set.select(0);
-        set.open(3);
-        assert_eq!(
-            (set.tabs.clone(), set.active),
-            (
-                vec![TabItem::thread(1), TabItem::thread(3), TabItem::thread(2), TabItem::new_thread()],
-                1
-            )
-        );
-        set.open_new();
-        assert_eq!(set.active, 3);
-    }
-
-    #[test]
-    fn closes_others_and_to_the_right() {
-        let mut set = TabSet {
-            project: None,
-            workspace: None,
-            tabs: vec![TabItem::thread(1), TabItem::thread(2), TabItem::new_thread(), TabItem::thread(3)],
-            active: 3,
-        };
-        assert_eq!(set.close_right(1), vec![TabItem::thread(3)]);
-        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(1), TabItem::thread(2)], 1));
-        assert_eq!(set.close_others(1), vec![TabItem::thread(1)]);
-        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(2)], 0));
-        assert!(set.close_right(0).is_empty());
     }
 
     #[test]
@@ -397,7 +329,8 @@ mod tests {
             active: 3,
         };
         set.retain_threads(|id| id != 2 && id != 3);
-        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::thread(1), TabItem::new_thread()], 1));
+        assert_eq!((set.tabs.clone(), set.active), (vec![TabItem::new_thread()], 0));
+        set.open(1);
         set.retain_threads(|_| false);
         assert_eq!(set.tabs, [TabItem::new_thread()]);
     }

@@ -1708,12 +1708,11 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> (String, Option<String
     (title.to_string(), detail, path)
 }
 
-/// The order of the sidebar's projects when threads are grouped by project.
+/// Sidebar order within each group: projects with visible threads, then empty ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectSort {
-    /// As they were added, the newest first: a project stays where it is
-    /// whatever its threads do.
+    /// Newest added first, unless manually reordered.
     #[default]
     Added,
     Name,
@@ -1939,6 +1938,38 @@ impl Workspace {
         }
     }
 
+    /// Record `current_order` as this workspace's project order (excluding any
+    /// removed projects), then move `project` to `target_ix`.
+    pub fn move_project(
+        &mut self,
+        current_order: &[PathBuf],
+        project: &std::path::Path,
+        target_ix: usize,
+    ) -> bool {
+        let mut ordered: Vec<PathBuf> = Vec::with_capacity(current_order.len().max(self.projects.len()));
+        for path in current_order {
+            if !self.removed(path) && !ordered.contains(path) {
+                ordered.push(path.clone());
+            }
+        }
+        for path in &self.projects {
+            if !self.removed(path) && !ordered.contains(path) {
+                ordered.push(path.clone());
+            }
+        }
+        let Some(from_ix) = ordered.iter().position(|p| p == project) else {
+            return false;
+        };
+        let to_ix = target_ix.min(ordered.len().saturating_sub(1));
+        if from_ix == to_ix {
+            return false;
+        }
+        let moved = ordered.remove(from_ix);
+        ordered.insert(to_ix, moved);
+        self.projects = ordered;
+        true
+    }
+
     /// Take `project` off the list, with the name it was given. Its
     /// conversations stay, out of sight until it is added again.
     pub fn remove_project(&mut self, project: &std::path::Path) {
@@ -2029,13 +2060,17 @@ impl Store {
     }
 
     /// Collapse legacy per-project tab sets belonging to the same workspace
-    /// into one unified workspace-level tab bar (preserving active tabs).
+    /// into one single-tab workspace record (preserving the active tab).
     pub fn merge_workspace_tabs(&mut self) -> bool {
         let mut merged: Vec<crate::chat_tabs::TabSet> = Vec::with_capacity(self.tabs.len());
         let mut changed = false;
         for mut set in std::mem::take(&mut self.tabs) {
             if set.project.is_some() {
                 set.project = None;
+                changed = true;
+            }
+            if set.tabs.len() != 1 || set.active != 0 {
+                set.normalize();
                 changed = true;
             }
             if let Some(existing) = merged.iter_mut().find(|m| m.workspace == set.workspace) {
@@ -2792,6 +2827,7 @@ mod handoff_tests {
             turn_id: "t".into(),
             outcome: "completed".into(),
             error: None,
+            error_code: None,
             usage: None,
             timing: None,
             text: None,
@@ -2955,6 +2991,31 @@ mod project_tests {
         assert_eq!(names[std::path::Path::new("/srv/site")], "Site");
         assert_eq!(folder_label(&folder), "api-server");
     }
+
+    #[test]
+    fn move_project_reorders_and_materializes_implicit_projects() {
+        let a = PathBuf::from("/code/alpha");
+        let b = PathBuf::from("/code/beta");
+        let c = PathBuf::from("/code/gamma");
+        let removed = PathBuf::from("/code/removed");
+
+        let mut ws = Workspace::new("mbp".into(), None, None, None);
+        ws.projects = vec![a.clone(), b.clone()];
+        ws.removed_projects = vec![removed.clone()];
+
+        // Implicit project `c` (from threads) is included in current_order and
+        // becomes persisted when reordered; removed projects are ignored.
+        let current = vec![a.clone(), b.clone(), c.clone(), removed.clone()];
+        assert!(ws.move_project(&current, &c, 0));
+        assert_eq!(ws.projects, vec![c.clone(), a.clone(), b.clone()]);
+
+        // Moving to the same index is a no-op.
+        assert!(!ws.move_project(&ws.projects.clone(), &a, 1));
+
+        // Moving past the end clamps to the last index.
+        assert!(ws.move_project(&ws.projects.clone(), &c, 99));
+        assert_eq!(ws.projects, vec![a, b, c]);
+    }
 }
 
 #[cfg(test)]
@@ -3059,9 +3120,9 @@ mod workspace_tests {
         store.drop_foreign_tabs();
         assert_eq!(
             (store.tabs[0].tabs.clone(), store.tabs[0].active),
-            (vec![TabItem::thread(1), TabItem::new_thread()], 1)
+            (vec![TabItem::new_thread()], 0)
         );
-        assert_eq!(store.tabs[1].tabs, [TabItem::thread(2), TabItem::thread(3)]);
+        assert_eq!(store.tabs[1].tabs, [TabItem::thread(2)]);
     }
 
     #[test]
@@ -3089,11 +3150,7 @@ mod workspace_tests {
         store.tabs.push(TabSet { project: None, workspace: None, tabs: vec![TabItem::thread(group_chat)], active: 0 });
         store.close_hidden_chat_tabs();
         for set in &store.tabs[..2] {
-            if cfg!(feature = "bot-groups") {
-                assert_eq!(set.tabs, [TabItem::thread(group_chat), TabItem::thread(bot_chat)]);
-            } else {
-                assert_eq!(set.tabs, [TabItem::thread(bot_chat)]);
-            }
+            assert_eq!(set.tabs, [TabItem::thread(bot_chat)]);
             assert_eq!(set.current(), Some(bot_chat));
         }
         let lone = &store.tabs[2];
@@ -3113,6 +3170,7 @@ mod context_tests {
             turn_id: "t".into(),
             outcome: "completed".into(),
             error: None,
+            error_code: None,
             usage: Some(usage),
             timing: None,
             text: None,

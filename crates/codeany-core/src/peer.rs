@@ -649,6 +649,12 @@ pub fn find(device: &str) -> Option<Peer> {
     STATE.lock().unwrap().file.peers.iter().find(|p| !p.pending && p.is(device)).cloned()
 }
 
+/// Whether two route ids (e.g. a paired `peer:…` id and its linked relay
+/// `dev_…` id) refer to the same trusted paired device.
+pub fn same_device(a: &str, b: &str) -> bool {
+    a == b || STATE.lock().unwrap().file.peers.iter().any(|p| !p.pending && p.is(a) && p.is(b))
+}
+
 /// Remember which account device a code-connected one is, so the two show
 /// as one and its connections stay end-to-end encrypted.
 pub fn link_nex(public_key: &str, nex_id: &str) {

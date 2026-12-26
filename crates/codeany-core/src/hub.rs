@@ -628,6 +628,7 @@ impl Shared {
     pub fn machine_gone(&self, machine: &str) -> bool {
         !crate::ssh::is_ssh(machine)
             && !agl_bridge::is_connected(machine)
+            && crate::live::reach(machine) != crate::live::Reach::Connected
             && !self.hosts.iter().any(|h| h.id == machine)
             && !crate::remote::cached_devices().iter().any(|d| d.id == machine)
     }
@@ -642,6 +643,105 @@ impl Shared {
         let before = self.store.workspaces.len();
         self.store.workspaces.retain(|w| w.device.as_deref() != Some(machine));
         self.store.workspaces.len() != before
+    }
+
+    /// Whether `machine` is the active route for a thread currently tagged with
+    /// another non-SSH route `old` (e.g. a workspace already moved from `peer:…`
+    /// to `dev_…`, or the two routes are the same paired device and `old` no
+    /// longer owns any workspace here).
+    fn route_owned_by(&self, old: &str, machine: &str, thread_workspace: Option<&str>) -> bool {
+        if old == machine || crate::ssh::is_ssh(old) || crate::ssh::is_ssh(machine) {
+            return false;
+        }
+        if let Some(ws_id) = thread_workspace
+            && self.store.workspaces.iter().any(|w| w.id == ws_id && w.device.as_deref() == Some(machine))
+        {
+            return true;
+        }
+        if !crate::peer::same_device(old, machine) {
+            return false;
+        }
+        let old_owns_ws = self.store.workspaces.iter().any(|w| w.device.as_deref() == Some(old));
+        let new_owns_ws = self.store.workspaces.iter().any(|w| w.device.as_deref() == Some(machine));
+        !old_owns_ws
+            && (new_owns_ws
+                || crate::remote::cached_devices()
+                    .iter()
+                    .any(|d| d.id == machine && !d.is_self))
+    }
+
+    /// Re-home mirrored records from superseded route `from` onto `to` so
+    /// existing threads, bots, groups, and tasks remain attached to their
+    /// workspace when a device switches between `peer:…` and `dev_…`.
+    /// Returns `(migrated_thread_ids, tasks_changed)`.
+    fn migrate_route(&mut self, from: &str, to: &str, to_name: Option<&str>) -> (Vec<u64>, bool) {
+        if from == to || crate::ssh::is_ssh(from) {
+            return (Vec::new(), false);
+        }
+        let mut moved_threads = Vec::new();
+        for thread in &mut self.store.threads {
+            if thread.machine.as_deref() == Some(from) {
+                thread.machine = Some(to.to_string());
+                if let Some(name) = to_name {
+                    thread.machine_name = Some(name.to_string());
+                }
+                live::migrate(from, to, thread.id);
+                moved_threads.push(thread.id);
+            }
+        }
+        let existing_bots: HashSet<String> = self
+            .store
+            .bots
+            .iter()
+            .filter(|b| b.device.as_deref() == Some(to))
+            .map(|b| b.id.clone())
+            .collect();
+        self.store
+            .bots
+            .retain(|b| !(b.device.as_deref() == Some(from) && existing_bots.contains(&b.id)));
+        for bot in &mut self.store.bots {
+            if bot.device.as_deref() == Some(from) {
+                bot.device = Some(to.to_string());
+            }
+        }
+        let existing_groups: HashSet<String> = self
+            .store
+            .groups
+            .iter()
+            .filter(|g| g.device.as_deref() == Some(to))
+            .map(|g| g.id.clone())
+            .collect();
+        self.store
+            .groups
+            .retain(|g| !(g.device.as_deref() == Some(from) && existing_groups.contains(&g.id)));
+        for group in &mut self.store.groups {
+            if group.device.as_deref() == Some(from) {
+                group.device = Some(to.to_string());
+            }
+        }
+        let existing_tasks: HashSet<String> = self
+            .store
+            .tasks
+            .iter()
+            .filter(|t| t.device.as_deref() == Some(to))
+            .map(|t| t.id.clone())
+            .collect();
+        let tasks_before = self.store.tasks.len();
+        self.store
+            .tasks
+            .retain(|t| !(t.device.as_deref() == Some(from) && existing_tasks.contains(&t.id)));
+        let mut tasks_changed = self.store.tasks.len() != tasks_before;
+        for task in &mut self.store.tasks {
+            if task.device.as_deref() == Some(from) {
+                task.device = Some(to.to_string());
+                task.context.machine = Some(to.to_string());
+                if let Some(name) = to_name {
+                    task.context.machine_name = Some(name.to_string());
+                }
+                tasks_changed = true;
+            }
+        }
+        (moved_threads, tasks_changed)
     }
 
     /// A machine's name: as the relay lists it, else as it was when a
@@ -1857,6 +1957,7 @@ impl Engine {
                         turn_id,
                         outcome,
                         error,
+                        error_code: None,
                         usage: None,
                         timing: Some(serde_json::json!({ "total_ms": elapsed_ms })),
                         text: None,
@@ -2011,6 +2112,7 @@ impl Engine {
                         turn_id,
                         outcome,
                         error,
+                        error_code: None,
                         usage: None,
                         timing: Some(serde_json::json!({ "total_ms": elapsed_ms })),
                         text: None,
@@ -2757,14 +2859,36 @@ impl Engine {
             return;
         }
         let mut s = self.sm();
-        // The same thread through a route to its device that is gone: this
-        // route takes its place.
-        let stale = s.thread(id).and_then(|t| t.machine.clone()).filter(|old| *old != machine && s.machine_gone(old));
+        // The same thread through a route to its device that is gone, or
+        // superseded by this route: this route takes its place. Never steal a
+        // thread whose workspace is currently owned by `old`, so `thread.machine`
+        // and `ws.device` never diverge.
+        let thread_ws = update
+            .meta
+            .as_ref()
+            .and_then(|t| t.workspace.as_deref())
+            .or_else(|| s.thread(id).and_then(|t| t.workspace.as_deref()));
+        let stale = s.thread(id).and_then(|t| t.machine.clone()).filter(|old| {
+            if *old == machine {
+                return false;
+            }
+            if s.route_owned_by(old, &machine, thread_ws) {
+                return true;
+            }
+            let old_owns_ws = thread_ws.is_some_and(|ws_id| {
+                s.store
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == ws_id && w.device.as_deref() == Some(old.as_str()))
+            });
+            !old_owns_ws && s.machine_gone(old)
+        });
         let mut route_dropped = false;
         if let Some(old) = &stale {
             if let Some(existing) = s.thread_mut(id) {
                 existing.machine = Some(machine.clone());
             }
+            live::migrate(old, &machine, id);
             route_dropped = s.drop_route(old);
         }
         let name = s.machine_name(&machine, None);
@@ -5379,6 +5503,7 @@ impl Engine {
             Incoming::Workspaces { machine, name, list } => {
                 let mut s = self.sm();
                 let mut changed = false;
+                let mut migrated_routes: Vec<String> = Vec::new();
                 // The device says which workspaces are its own: one shown
                 // under another id it went by (a direct link, the relay) is
                 // the same workspace, reached now as `machine`.
@@ -5386,10 +5511,20 @@ impl Engine {
                     if ws.device.as_deref().is_some_and(|d| d != machine && !crate::ssh::is_ssh(d))
                         && list.iter().any(|r| r.id == ws.id)
                     {
-                        ws.device = Some(machine.clone());
+                        if let Some(old) = ws.device.replace(machine.clone())
+                            && !migrated_routes.contains(&old)
+                        {
+                            migrated_routes.push(old);
+                        }
                         ws.device_name = Some(name.clone());
                         changed = true;
                     }
+                }
+                let routes_migrated = !migrated_routes.is_empty();
+                let mut tasks_migrated = false;
+                for old in &migrated_routes {
+                    let (_, moved_tasks) = s.migrate_route(old, &machine, Some(&name));
+                    tasks_migrated |= moved_tasks;
                 }
                 for ws in s.store.workspaces.iter_mut().filter(|w| w.device.as_deref() == Some(machine.as_str())) {
                     if let Some(theirs) = list.iter().find(|r| r.id == ws.id) {
@@ -5434,9 +5569,12 @@ impl Engine {
                     s.store.ensure_workspaces(&remote::this_name());
                     s.store.save();
                     drop(s);
-                    if gone {
-                        // The windows showing one that went move on.
+                    if gone || routes_migrated {
+                        // Tell attached windows so workspaces and migrated thread routes refresh together.
                         self.announce(HubEvent::WorkspacesChanged, cx);
+                    }
+                    if tasks_migrated {
+                        self.announce(HubEvent::TasksChanged, cx);
                     }
                     cx.notify();
                 }
@@ -8014,6 +8152,170 @@ mod bot_tests {
                 let queue = s.pending_prompts.get(&claude_id).unwrap();
                 assert_eq!(queue.len(), 1);
                 assert_eq!(queue[0].message.text, "/compact");
+            });
+        });
+    }
+
+    #[test]
+    fn route_switch_migrates_remote_threads_without_orphaning_workspace() {
+        use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc};
+        use super::{ChatItem, Engine, Shared, Store, Thread, live, rt};
+        use crate::{sync::Incoming, threads::Workspace};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let old_route = "peer:deadbeef12345678";
+            let new_route = "dev_afbca35d85bba7ddbbfc9254";
+            let ws_id = "03176d7db3cd4c3baaecf33c53beca21";
+            let project = PathBuf::from("/Users/idoubi/code/douchat-tanstack");
+
+            let mut ws = Workspace::new("mini".into(), Some("🦊".into()), Some(old_route.into()), Some("mini".into()));
+            ws.id = ws_id.into();
+            ws.projects = vec![project.clone()];
+
+            let mut existing = Thread::new(Some(project.clone()), "antigravity".into(), "full".into());
+            existing.id = 95_001;
+            existing.title = "yesterday thread".into();
+            existing.workspace = Some(ws_id.into());
+            existing.machine = Some(old_route.into());
+            existing.machine_name = Some("mini".into());
+            existing.items = vec![ChatItem::User("hi".into()), ChatItem::Assistant("hello".into())];
+            let hash = crate::sync::content_hash(&existing.items);
+
+            let mut store = Store::default();
+            store.workspaces = vec![ws.clone()];
+            store.threads = vec![existing.clone()];
+
+            let mut shared = Shared::new(store);
+            // Keep `old_route` in `hosts` so `machine_gone(old_route)` is false,
+            // reproducing an active old connection when the new route takes over.
+            shared.hosts.push(crate::remote::Device {
+                id: old_route.into(),
+                name: "mini".into(),
+                app: None,
+                is_self: false,
+                via_account: false,
+                account_online: false,
+                shares: true,
+                peer: None,
+                requires_pairing: false,
+                direct: None,
+                relay_rtt: None,
+                last_seen_at: None,
+                ssh: false,
+                version: None,
+                self_update: false,
+                server: false,
+            });
+
+            let spawner: rt::Spawner = Rc::new(|fut| {
+                tokio::task::spawn_local(fut);
+            });
+            let engine = rt::Model::new(spawner, |_| {}, |_| Engine {
+                shared: Rc::new(RefCell::new(shared)),
+                publishing: false,
+                migrating_servers: HashSet::new(),
+            });
+
+            // 1. Incoming::Workspaces switches the workspace to `new_route`: existing
+            //    threads must migrate too so `workspace_of` still matches.
+            let mut remote_ws = ws.clone();
+            remote_ws.device = None;
+            remote_ws.device_name = None;
+            engine.update(|e, cx| {
+                e.apply_incoming(
+                    Incoming::Workspaces {
+                        machine: new_route.into(),
+                        name: "mini".into(),
+                        list: vec![remote_ws],
+                    },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                let t = s.thread(95_001).unwrap();
+                assert_eq!(t.machine.as_deref(), Some(new_route));
+                assert_eq!(s.store.workspace_of(t).map(|w| w.id.as_str()), Some(ws_id));
+            });
+
+            // 2. Updates arriving on `new_route` are accepted; a stale unload or update
+            //    from `old_route` does not delete or steal the migrated thread back.
+            let mut updated_meta = existing.meta_clone();
+            updated_meta.title = "updated on new route".into();
+            engine.update(|e, cx| {
+                e.apply_update(
+                    new_route.into(),
+                    live::Update {
+                        id: 95_001,
+                        deleted: false,
+                        meta: Some(updated_meta),
+                        from: 2,
+                        items: Vec::new(),
+                        len: 2,
+                        content: hash,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+                let mut stale_meta = existing.meta_clone();
+                stale_meta.title = "stale from old route".into();
+                e.apply_update(
+                    old_route.into(),
+                    live::Update {
+                        id: 95_001,
+                        deleted: false,
+                        meta: Some(stale_meta),
+                        from: 2,
+                        items: Vec::new(),
+                        len: 2,
+                        content: hash,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+                e.unload_machine(old_route, cx);
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                let t = s.thread(95_001).expect("migrated thread must survive old route unload");
+                assert_eq!(t.machine.as_deref(), Some(new_route));
+                assert_eq!(t.title, "updated on new route");
+                assert_eq!(s.store.workspace_of(t).map(|w| w.id.as_str()), Some(ws_id));
+            });
+
+            // 3. Even if a thread was still tagged with `old_route` while its workspace
+            //    already lives on `new_route` and `old_route` is not gone, `apply_update`
+            //    on `new_route` migrates it instead of silently dropping the update.
+            engine.update(|e, cx| {
+                e.sm().thread_mut(95_001).unwrap().machine = Some(old_route.into());
+                let mut meta = existing.meta_clone();
+                meta.title = "recovered via apply_update".into();
+                e.apply_update(
+                    new_route.into(),
+                    live::Update {
+                        id: 95_001,
+                        deleted: false,
+                        meta: Some(meta),
+                        from: 2,
+                        items: Vec::new(),
+                        len: 2,
+                        content: hash,
+                        live: live::Live::default(),
+                        more: false,
+                    },
+                    cx,
+                );
+            });
+            engine.update(|e, _| {
+                let s = e.s();
+                let t = s.thread(95_001).unwrap();
+                assert_eq!(t.machine.as_deref(), Some(new_route));
+                assert_eq!(t.title, "recovered via apply_update");
+                assert_eq!(s.store.workspace_of(t).map(|w| w.id.as_str()), Some(ws_id));
             });
         });
     }

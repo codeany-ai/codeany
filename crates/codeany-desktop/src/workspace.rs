@@ -1684,6 +1684,7 @@ impl Workspace {
             icon,
             label: t(label).into(),
             agent: None,
+            bot_avatar: None,
             detail: None,
             shortcut: Kbd::binding_for_action(action.as_ref(), Some("Workspace"), window),
             target: Target::Action(action),
@@ -1693,6 +1694,7 @@ impl Workspace {
             label,
             icon,
             agent: None,
+            bot_avatar: None,
             detail: None,
             shortcut: None,
             target,
@@ -1719,6 +1721,7 @@ impl Workspace {
                 icon,
                 label: t(label).into(),
                 agent: None,
+                bot_avatar: None,
                 detail: None,
                 shortcut: Kbd::binding_for_action(action.as_ref(), Some("TerminalWorkspace"), window),
                 target: Target::Action(action),
@@ -1753,10 +1756,18 @@ impl Workspace {
         ]);
         let threads = panel.threads();
         let local_device = crate::remote::this_name();
+        let workspace_projects = panel.device_projects();
+        let projects: Vec<PathBuf> = if workspace_projects.is_empty() {
+            panel.recent_projects().to_vec()
+        } else {
+            workspace_projects
+        };
+        let project_count = projects.len();
+        let bot_items = panel.search_bot_items();
         let others = threads
             .iter()
-            // A bot's work in a chat is opened from the chat.
-            .filter(|thread| thread.member_of.is_none() && !thread.is_group_chat() && panel.is_visible_thread(thread))
+            // Bot private chats, group chats, and member work live under the Bots tab.
+            .filter(|thread| thread.member_of.is_none() && !thread.is_bot_space() && panel.is_visible_thread(thread))
             .map(|thread| {
                 let device = match thread.machine.as_deref() {
                     Some(id) => panel.machine_name(id, thread.machine_name.as_deref()),
@@ -1771,7 +1782,13 @@ impl Workspace {
                 context.extend(panel.thread_branch(thread));
                 search_palette::thread_item(thread, context.join(" · "))
             })
-            .chain(panel.recent_projects().iter().map(search_palette::project_item))
+            .chain(
+                projects
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, path)| search_palette::project_item(&path, (project_count - ix) as u64)),
+            )
+            .chain(bot_items)
             .chain(
                 self.terminal_workspace
                     .read(cx)
@@ -1841,7 +1858,7 @@ impl Workspace {
                     .into_iter()
                     .filter(|path| Some(path) != current.as_ref())
                     .map(|path| {
-                        let mut item = search_palette::project_item(&path);
+                        let mut item = search_palette::project_item(&path, 0);
                         item.target = Target::NewThreadInProject(Some(path));
                         item
                     })
@@ -1849,6 +1866,7 @@ impl Workspace {
                 let new_project = search_palette::Item {
                     icon: IconName::FolderPlus,
                     agent: None,
+                    bot_avatar: None,
                     label: t("New project").into(),
                     detail: None,
                     shortcut: None,
@@ -1888,11 +1906,34 @@ impl Workspace {
                         .update(cx, |panel, cx| panel.select_thread(id, window, cx));
                 }),
             },
-            Target::Project(path) => {
-                if self.root.as_ref() != Some(&path) {
-                    self.set_root(Some(path), window, cx);
+            Target::Project(path) => match self.mode {
+                Mode::Agent => self.agent_panel.update(cx, |panel, cx| {
+                    panel.new_thread_in_project(Some(path), window, cx);
+                }),
+                Mode::Editor => {
+                    if self.root.as_ref() != Some(&path) {
+                        self.set_root(Some(path), window, cx);
+                    }
                 }
-            }
+            },
+            Target::Bot(id) => match self.mode {
+                Mode::Agent => self
+                    .agent_panel
+                    .update(cx, |panel, cx| panel.open_bot(&id, window, cx)),
+                Mode::Editor => self.with_main_window(cx, move |main, window, cx| {
+                    main.agent_panel
+                        .update(cx, |panel, cx| panel.open_bot(&id, window, cx));
+                }),
+            },
+            Target::Group(id) => match self.mode {
+                Mode::Agent => self
+                    .agent_panel
+                    .update(cx, |panel, cx| panel.select_thread(id, window, cx)),
+                Mode::Editor => self.with_main_window(cx, move |main, window, cx| {
+                    main.agent_panel
+                        .update(cx, |panel, cx| panel.select_thread(id, window, cx));
+                }),
+            },
             Target::OpenTerminalMode => {
                 self.enter_terminal_mode(window, cx);
             }
@@ -2897,9 +2938,7 @@ impl Workspace {
                                 })
                                 .detach();
                             }
-                            let (rename, dup_ws, close, others, right, reopen) = (
-                                workspace.clone(),
-                                workspace.clone(),
+                            let (rename, dup_ws, close, reopen) = (
                                 workspace.clone(),
                                 workspace.clone(),
                                 workspace.clone(),
@@ -2927,20 +2966,6 @@ impl Workspace {
                                 close
                                     .update(cx, |this, cx| {
                                         this.agent_panel.update(cx, |panel, cx| panel.close_tab(Some(ix), window, cx))
-                                    })
-                                    .ok();
-                            }))
-                            .item(crate::style::menu_item(t("Close Other Tabs")).disabled(count < 2).on_click(move |_, window, cx| {
-                                others
-                                    .update(cx, |this, cx| {
-                                        this.agent_panel.update(cx, |panel, cx| panel.close_other_tabs(ix, window, cx))
-                                    })
-                                    .ok();
-                            }))
-                            .item(crate::style::menu_item(t("Close Tabs to the Right")).disabled(ix + 1 >= count).on_click(move |_, window, cx| {
-                                right
-                                    .update(cx, |this, cx| {
-                                        this.agent_panel.update(cx, |panel, cx| panel.close_tabs_to_right(ix, window, cx))
                                     })
                                     .ok();
                             }))

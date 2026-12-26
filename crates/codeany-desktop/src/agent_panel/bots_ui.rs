@@ -612,6 +612,35 @@ impl AgentPanel {
         entries
     }
 
+    /// Bots and group chats in the active workspace, formatted for the search palette.
+    pub(crate) fn search_bot_items(&self) -> Vec<crate::search_palette::Item> {
+        self.bot_entries()
+            .into_iter()
+            .map(|entry| match entry {
+                BotEntry::Bot(bot, _, preview, updated) => {
+                    let detail = {
+                        let desc = markdown_preview_text(&bot.description);
+                        if !desc.is_empty() {
+                            Some(desc)
+                        } else {
+                            preview
+                        }
+                    };
+                    crate::search_palette::bot_item(&bot, detail, updated)
+                }
+                BotEntry::Group(thread_id, title, members, preview, updated) => {
+                    let names: Vec<&str> = members.iter().map(|b| b.name.as_str()).collect();
+                    let detail = if !names.is_empty() {
+                        Some(names.join(t(", ")))
+                    } else {
+                        preview
+                    };
+                    crate::search_palette::group_item(thread_id, title, detail, updated)
+                }
+            })
+            .collect()
+    }
+
     /// The Bots section of the sidebar (standalone tab or collapsible section in unified List layout).
     pub(crate) fn render_bots_section(
         &self,

@@ -882,6 +882,7 @@ pub async fn devices() -> Result<Vec<Device>> {
         Err(_) => None,
     };
     let peers = peer::peers();
+    let relay_failed = matches!(relay, Some(Err(_)));
     let mut out = Vec::new();
     let mut matched = HashSet::new();
     match relay {
@@ -976,9 +977,10 @@ pub async fn devices() -> Result<Vec<Device>> {
             server: crate::is_server_mode(),
         });
     }
+    let previous = DEVICES.lock().unwrap().clone();
     for p in peers.into_iter().filter(|p| !matched.contains(&p.public_key)) {
         let direct = peer::direct_status(&p.public_key);
-        let id = p.id();
+        let id = fallback_peer_id(&p, relay_failed, &previous, &out);
         let (version, self_update) = crate::sync::device_meta(&id).unwrap_or((None, false));
         let server = if self_update {
             peer::mark_server(&id);
@@ -1010,6 +1012,33 @@ pub async fn devices() -> Result<Vec<Device>> {
     }
     *DEVICES.lock().unwrap() = out.clone();
     Ok(out)
+}
+
+/// Choose the route id for a paired peer that did not match a relay device in
+/// this refresh. On a transient relay error, preserve the peer's previously
+/// used route id (or linked `nex_device_id` on cold start) so its workspaces
+/// and mirrored threads do not flip between `dev_…` and `peer:…`.
+fn fallback_peer_id(
+    peer: &peer::Peer,
+    relay_failed: bool,
+    previous: &[Device],
+    existing: &[Device],
+) -> String {
+    if relay_failed {
+        if let Some(prev) = previous.iter().find(|d| {
+            d.peer.as_ref().is_some_and(|p| p.public_key == peer.public_key)
+                && !existing.iter().any(|e| e.id == d.id)
+        }) {
+            return prev.id.clone();
+        }
+        if !peer.pending
+            && let Some(nex_id) = peer.nex_device_id.as_deref()
+            && !existing.iter().any(|e| e.id == nex_id)
+        {
+            return nex_id.to_string();
+        }
+    }
+    peer.id()
 }
 
 /// Round trip through the relay to every online device, like a ping.
@@ -1684,5 +1713,57 @@ mod login_tests {
             state,
         )
         .is_err());
+    }
+
+    #[test]
+    fn fallback_peer_id_preserves_route_id_across_transient_relay_errors() {
+        use super::{Device, fallback_peer_id};
+        use crate::peer::Peer;
+
+        let make_peer = |pk: &str, nex_id: Option<&str>| Peer {
+            public_key: pk.into(),
+            name: "mini".into(),
+            endpoints: Vec::new(),
+            nex_device_id: nex_id.map(str::to_string),
+            added_at: 0,
+            pending: false,
+            alias: None,
+        };
+        let make_device = |id: &str, peer: Option<Peer>| Device {
+            id: id.into(),
+            name: "mini".into(),
+            app: None,
+            is_self: false,
+            via_account: true,
+            account_online: true,
+            shares: true,
+            peer,
+            requires_pairing: false,
+            direct: None,
+            relay_rtt: None,
+            last_seen_at: None,
+            ssh: false,
+            version: None,
+            self_update: false,
+            server: false,
+        };
+
+        let mini = make_peer("nexpk1.mini", Some("dev_mini"));
+        let paired_only = make_peer("nexpk1.other", Some("dev_other_account"));
+
+        // Warm cache: transient relay error keeps each peer's previously used route id.
+        let previous = vec![
+            make_device("dev_mini", Some(mini.clone())),
+            make_device(&paired_only.id(), Some(paired_only.clone())),
+        ];
+        assert_eq!(fallback_peer_id(&mini, true, &previous, &[]), "dev_mini");
+        assert_eq!(fallback_peer_id(&paired_only, true, &previous, &[]), paired_only.id());
+
+        // Cold start with transient relay error: reuse linked nex_device_id.
+        assert_eq!(fallback_peer_id(&mini, true, &[], &[]), "dev_mini");
+
+        // When relay succeeded (or signed out), unmatched peers stay on their peer: id.
+        assert_eq!(fallback_peer_id(&mini, false, &previous, &[]), mini.id());
+        assert_eq!(fallback_peer_id(&paired_only, false, &previous, &[]), paired_only.id());
     }
 }

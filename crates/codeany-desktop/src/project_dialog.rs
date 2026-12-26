@@ -34,6 +34,9 @@ pub enum ProjectDialogEvent {
 
 pub struct ProjectDialog {
     name: Entity<InputState>,
+    /// The project name auto-filled from the chosen folder, so clearing or
+    /// swapping folders only replaces it when the user has not edited it.
+    auto_name: Option<String>,
     /// The project being renamed; `None` while making one.
     renaming: Option<PathBuf>,
     icon: Option<ProjectIcon>,
@@ -71,7 +74,11 @@ impl ProjectDialog {
             InputEvent::PressEnter { .. } => this.submit(cx),
             // The button and folder-name suggestion only depend on empty vs non-empty.
             InputEvent::Change => {
-                let is_empty = input.read(cx).value().trim().is_empty();
+                let value = input.read(cx).value();
+                if this.auto_name.as_deref() != Some(value.as_ref()) {
+                    this.auto_name = None;
+                }
+                let is_empty = value.trim().is_empty();
                 if is_empty != was_empty {
                     was_empty = is_empty;
                     cx.notify();
@@ -81,6 +88,7 @@ impl ProjectDialog {
         });
         Self {
             name,
+            auto_name: None,
             icon: renaming.as_ref().and_then(|(_, _, icon)| icon.clone()),
             importing_icon: false,
             icon_error: false,
@@ -126,6 +134,28 @@ impl ProjectDialog {
         }
     }
 
+    fn set_folder(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let suggested = folder_label(&dir);
+        let current = self.name.read(cx).value().to_string();
+        let should_fill = current.trim().is_empty() || self.auto_name.as_deref() == Some(current.as_str());
+        self.folder = Some(dir);
+        if should_fill {
+            self.auto_name = Some(suggested.clone());
+            self.name.update(cx, |input, cx| input.set_value(suggested, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn clear_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.name.read(cx).value().to_string();
+        let was_auto = self.auto_name.take().as_deref() == Some(current.as_str());
+        self.folder = None;
+        if was_auto {
+            self.name.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
     /// Pick the project's folder in a dialog of its own: the system's here,
     /// one that lists the device's folders elsewhere.
     fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -136,9 +166,10 @@ impl ProjectDialog {
                 window.close_dialog(cx);
                 this.picker = None;
                 if let FolderPickerEvent::Pick(dir) = event {
-                    this.folder = Some(dir.clone());
+                    this.set_folder(dir.clone(), window, cx);
+                } else {
+                    cx.notify();
                 }
-                cx.notify();
             });
             self.picker = Some((picker.clone(), subscription));
             window.open_dialog(cx, move |dialog, _, _| {
@@ -161,9 +192,8 @@ impl ProjectDialog {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            this.update(cx, |this, cx| {
-                this.folder = Some(path);
-                cx.notify();
+            this.update_in(cx, |this, window, cx| {
+                this.set_folder(path, window, cx);
             })
             .ok();
         })
@@ -264,9 +294,8 @@ impl ProjectDialog {
                         .ghost()
                         .small()
                         .app_icon(IconName::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.folder = None;
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_folder(window, cx);
                         })),
                 )
                 .into_any_element();

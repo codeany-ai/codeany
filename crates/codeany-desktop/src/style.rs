@@ -523,23 +523,44 @@ fn render_code_block_card(
                 .app_tooltip(if copied { crate::i18n::t("Copied") } else { crate::i18n::t("Copy") }),
         );
 
-    let body_style = StyleRefinement::default()
-        .text_size(size::TEXT)
-        .border_0()
-        .rounded_none()
-        .bg(gpui_kit::transparent_black())
-        .px(px(14.))
-        .pt(px(10.))
-        .pb(px(12.));
-    let block_state = CodeBlockMarkdownCache::get_or_insert(
-        block_key,
-        owner_hash,
-        SharedString::from(node.as_markdown().to_string()),
-        cx,
-    );
-    let body = TextView::new(&block_state)
-        .style(TextViewStyle::default().code_block(body_style))
-        .code_block_actions(|_, _, _| div());
+    let build_source_body = |cx: &mut App| {
+        let body_style = StyleRefinement::default()
+            .text_size(size::TEXT)
+            .border_0()
+            .rounded_none()
+            .bg(gpui_kit::transparent_black())
+            .px(px(14.))
+            .pt(px(10.))
+            .pb(px(12.));
+        let block_state = CodeBlockMarkdownCache::get_or_insert(
+            block_key,
+            owner_hash,
+            SharedString::from(node.as_markdown().to_string()),
+            cx,
+        );
+        TextView::new(&block_state)
+            .style(TextViewStyle::default().code_block(body_style))
+            .code_block_actions(|_, _, _| div())
+            .into_any_element()
+    };
+
+    let copy_button = if block.lang.eq_ignore_ascii_case("mermaid") {
+        match crate::mermaid_view::try_render_mermaid_card(
+            block_key,
+            block.code.as_ref(),
+            copy_button.into_any_element(),
+            &build_source_body,
+            window,
+            cx,
+        ) {
+            Ok(mermaid_card) => return mermaid_card,
+            Err(copy_btn) => copy_btn,
+        }
+    } else {
+        copy_button.into_any_element()
+    };
+
+    let body = build_source_body(cx);
 
     let radius = theme.semantic_tokens().radius.md;
     div()
@@ -575,16 +596,20 @@ fn render_code_block_card(
         .into_any_element()
 }
 
-/// Repair CommonMark `**bold**` runs that fail flanking rules when CJK/word
-/// characters directly touch punctuation at bold boundaries (e.g.
-/// `这是**（推荐）**方案`, `**已暂停：**每天`, `` 调用**`Compact`**小芯片 ``).
+/// Repair CommonMark `**bold**` / `***bold italic***` runs that fail flanking
+/// rules when CJK/word characters directly touch punctuation at boundaries (e.g.
+/// `这是**（推荐）**方案`, `**已暂停：**每天`, `` 调用**`Compact`**小芯片 ``),
+/// and escape unescaped currency `$` in prose blocks that also contain inline
+/// Markdown delimiters so `gpui-base`'s always-on `math_text` parser does not
+/// swallow closing `**` across dollar signs (e.g. `**$10 / $15 / $20** (年付 $8)`).
 ///
-/// Code blocks, inline code, raw HTML, and link/image URLs are left untouched.
+/// Code blocks, display math blocks (`$$...$$`), inline code, raw HTML, and
+/// link/image URLs are left untouched.
 pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
     use markdown::{ParseOptions, mdast::Node, to_mdast};
     use std::sync::LazyLock;
 
-    if !text.contains("**") {
+    if !text.contains("**") && !text.contains('$') {
         return text.into();
     }
 
@@ -678,17 +703,26 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
     struct StarRun {
         start: usize,
         end: usize,
+        len: usize,
         can_open: bool,
         can_close: bool,
         needs_space_before_open: bool,
         needs_space_after_close: bool,
     }
 
-    fn scan_block(text: &str, block_start: usize, block_end: usize, protected: &[(usize, usize)], insertions: &mut Vec<usize>) {
+    fn scan_block(
+        text: &str,
+        block_start: usize,
+        block_end: usize,
+        protected: &[(usize, usize)],
+        insertions: &mut Vec<(usize, char)>,
+    ) {
         let bytes = text.as_bytes();
         let mut i = block_start;
         let mut prot_ix = 0;
         let mut open: Option<StarRun> = None;
+        let mut dollar_offsets: Vec<usize> = Vec::new();
+        let mut has_inline_markup = false;
 
         while i < block_end {
             while prot_ix < protected.len() && protected[prot_ix].1 <= i {
@@ -701,7 +735,23 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
                 i = p_end;
                 continue;
             }
-            if bytes[i] != b'*' {
+            let b = bytes[i];
+            if b == b'$' {
+                let backslashes = bytes[block_start..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&ch| ch == b'\\')
+                    .count();
+                if backslashes % 2 == 0 {
+                    dollar_offsets.push(i);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'*' | b'_' | b'~' | b'[' | b'<') {
+                has_inline_markup = true;
+            }
+            if b != b'*' {
                 i += 1;
                 continue;
             }
@@ -713,13 +763,14 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
                 i += 1;
             }
             let run_end = i;
-            if run_end - run_start != 2 {
+            let run_len = run_end - run_start;
+            if run_len != 2 && run_len != 3 {
                 continue;
             }
             let backslashes = bytes[block_start..run_start]
                 .iter()
                 .rev()
-                .take_while(|&&b| b == b'\\')
+                .take_while(|&&ch| ch == b'\\')
                 .count();
             if backslashes % 2 == 1 {
                 continue;
@@ -730,6 +781,7 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
             let run = StarRun {
                 start: run_start,
                 end: run_end,
+                len: run_len,
                 can_open: next_char.is_some_and(|c| !c.is_whitespace()),
                 can_close: prev_char.is_some_and(|c| !c.is_whitespace()),
                 needs_space_before_open: prev_char.is_some_and(is_word_char)
@@ -739,12 +791,12 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
             };
 
             if let Some(opener) = open {
-                if run.can_close {
+                if run.can_close && opener.len == run.len {
                     if opener.needs_space_before_open {
-                        insertions.push(opener.start);
+                        insertions.push((opener.start, ' '));
                     }
                     if run.needs_space_after_close {
-                        insertions.push(run.end);
+                        insertions.push((run.end, ' '));
                     }
                     open = None;
                 } else if run.can_open {
@@ -754,9 +806,17 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
                 open = Some(run);
             }
         }
+
+        // Prevent `gpui-base`'s always-on `math_text` parser from pairing currency
+        // `$` signs across inline markup delimiters (e.g. `**$10 / $15 / $20** (年付 $8)`).
+        if has_inline_markup && dollar_offsets.len() >= 2 {
+            for pos in dollar_offsets {
+                insertions.push((pos, '\\'));
+            }
+        }
     }
 
-    fn walk(node: &Node, text: &str, insertions: &mut Vec<usize>) {
+    fn walk(node: &Node, text: &str, insertions: &mut Vec<(usize, char)>) {
         match node {
             Node::Paragraph(_) | Node::Heading(_) | Node::TableCell(_) => {
                 let Some(pos) = node.position() else {
@@ -764,7 +824,11 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
                 };
                 let start = pos.start.offset.min(text.len());
                 let end = pos.end.offset.min(text.len());
-                if start >= end || !text[start..end].contains("**") {
+                if start >= end {
+                    return;
+                }
+                let slice = &text[start..end];
+                if !slice.contains("**") && !slice.contains('$') {
                     return;
                 }
                 let mut protected = Vec::new();
@@ -786,7 +850,7 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
                 }
                 scan_block(text, start, end, &merged, insertions);
             }
-            Node::Code(_) | Node::Html(_) | Node::Definition(_) => {}
+            Node::Code(_) | Node::Html(_) | Node::Definition(_) | Node::Math(_) => {}
             _ => {
                 if let Some(children) = node.children() {
                     for child in children {
@@ -797,7 +861,10 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
         }
     }
 
-    let Ok(root) = to_mdast(text, &ParseOptions::gfm()) else {
+    let mut parse_opts = ParseOptions::gfm();
+    // Preserve standalone `$$ ... $$` display math blocks as `Node::Math` so they stay untouched.
+    parse_opts.constructs.math_flow = true;
+    let Ok(root) = to_mdast(text, &parse_opts) else {
         return text.into();
     };
     let mut insertions = Vec::new();
@@ -810,9 +877,9 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
 
     let mut normalized = String::with_capacity(text.len() + insertions.len());
     let mut start = 0;
-    for end in insertions {
+    for (end, ch) in insertions {
         normalized.push_str(&text[start..end]);
-        normalized.push(' ');
+        normalized.push(ch);
         start = end;
     }
     normalized.push_str(&text[start..]);
@@ -822,7 +889,7 @@ pub(crate) fn normalize_markdown_bold(text: &str) -> std::borrow::Cow<'_, str> {
 /// Cached wrapper around [`normalize_markdown_bold`] so repeated renders
 /// during scrolling do not re-parse unchanged messages with `markdown::to_mdast`.
 pub(crate) fn normalize_markdown_bold_cached(text: SharedString) -> SharedString {
-    if !text.contains("**") {
+    if !text.contains("**") && !text.contains('$') {
         return text;
     }
 
@@ -1503,6 +1570,11 @@ mod code_block_tests {
                     .unwrap_or(0)
         }
 
+        // Match `gpui-base`'s exact parse options (GFM + math_text + math_flow).
+        let mut gpui_opts = ParseOptions::gfm();
+        gpui_opts.constructs.math_text = true;
+        gpui_opts.constructs.math_flow = true;
+
         for (source, expected_strongs) in [
             ("- **已暂停：**每天检查\n- **周一 09:00 可能有两个任务：**10 月 26 日创建", 2),
             ("这是**（推荐）**方案", 1),
@@ -1513,14 +1585,20 @@ mod code_block_tests {
             ("确认**自动归档（7天）**生效", 1),
             ("点击[**（这里）**查看](https://example.com/**raw**)", 1),
             ("**自动归档**(前面那版方案): 默认是 **7 天** 还是 **默认关闭**?", 3),
+            ("这是***（重要）***提示", 1),
+            ("月付**$10**，年付**$8**", 2),
+            (
+                "| 档位 | 月付价格 | 每月积分 |\n| --- | --- | --- |\n| **Starter** | **$10 / $15 / $20** (年付 $8 / $12 / $16) | **3,000 / 4,500 / 6,000** |\n| **Pro (推荐)** | **$25 / $50 / $75**(年付 $20 / $40 / $60) | **9,000 / 18,000 / 27,000** |",
+                6,
+            ),
         ] {
             let normalized = normalize_markdown_bold(source);
-            let root = to_mdast(&normalized, &ParseOptions::gfm()).expect("valid markdown");
+            let root = to_mdast(&normalized, &gpui_opts).expect("valid markdown");
             let mut texts = Vec::new();
             collect_text_nodes(&root, &mut texts);
             assert!(
-                texts.iter().all(|t| !t.contains("**")),
-                "leftover literal ** in {source:?} -> {normalized:?}: {texts:?}"
+                texts.iter().all(|t| !t.contains("**") && !t.contains(r"\$")),
+                "leftover literal ** or \\$ in {source:?} -> {normalized:?}: {texts:?}"
             );
             assert_eq!(
                 count_strong(&root),
@@ -1529,15 +1607,20 @@ mod code_block_tests {
             );
         }
 
-        // Code, escaped markers, link URLs, and already-valid bold stay untouched.
+        // Code, escaped markers, link URLs, plain currency without markup, and display math stay untouched.
         for untouched in [
             "`**已暂停：**每天`",
+            "`**$10 / $15**`",
             "```text\n**已暂停：**每天\n```",
+            "```bash\necho $FOO **$BAR**\n```",
             r"\**已暂停：**每天",
             "**已暂停：** 每天",
             "**自动归档**(前面那版方案)",
             "https://example.com/**foo**bar",
+            "https://example.com/$a/$b?x=*1*",
             "a ** b ** c",
+            "300 积分 /$ (年付 375/$)",
+            "$$\na * b = c\n$$",
         ] {
             assert_eq!(normalize_markdown_bold(untouched), untouched);
         }

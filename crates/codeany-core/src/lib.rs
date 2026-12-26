@@ -30,6 +30,7 @@ pub mod im_bridge;
 pub mod imc;
 pub mod live;
 pub mod mcp_launch;
+pub mod mermaid;
 pub mod paths;
 pub mod peer;
 pub mod power;

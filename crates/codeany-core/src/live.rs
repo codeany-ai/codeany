@@ -573,7 +573,17 @@ pub fn follow(machine: String) {
 }
 
 fn reachable(machine: &str) -> bool {
-    crate::remote::cached_devices().iter().any(|d| d.id == machine && !d.is_self && d.usable())
+    let devices = crate::remote::cached_devices();
+    // If this paired device is now addressed under another route id (e.g.
+    // `dev_…` instead of `peer:…`), stop following the superseded route even
+    // while its old socket has not timed out yet.
+    if devices
+        .iter()
+        .any(|d| d.id != machine && !d.is_self && crate::peer::same_device(&d.id, machine))
+    {
+        return false;
+    }
+    devices.iter().any(|d| d.id == machine && !d.is_self && d.usable())
         || agl_bridge::is_connected(machine)
         || crate::ssh::server_of(machine).is_some_and(|s| s.core)
 }
@@ -803,6 +813,22 @@ pub fn forget(machine: &str, id: u64) {
     let key = (machine.to_string(), id);
     state.known.remove(&key);
     state.patches.remove(&key);
+}
+
+/// The hub moved thread `id` from superseded route `from` to `to`.
+pub fn migrate(from: &str, to: &str, id: u64) {
+    if from == to {
+        return;
+    }
+    let mut state = FOLLOWING.lock().unwrap();
+    let old_key = (from.to_string(), id);
+    let new_key = (to.to_string(), id);
+    if let Some(known) = state.known.remove(&old_key) {
+        state.known.entry(new_key.clone()).or_insert(known);
+    }
+    if let Some(patch) = state.patches.remove(&old_key) {
+        state.patches.entry(new_key).or_insert(patch);
+    }
 }
 
 /// Saved here: what changed on a thread `machine` owns goes to it.

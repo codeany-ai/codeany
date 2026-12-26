@@ -3615,6 +3615,7 @@ mod antigravity_compat_tests {
             latest_version: None,
             update: None,
             capabilities: Vec::new(),
+            auth_actions: Vec::new(),
         }
     }
 

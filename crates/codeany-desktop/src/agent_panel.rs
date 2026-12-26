@@ -66,6 +66,7 @@ use crate::style::{
 
 /// Threads listed per project before "Show more".
 const THREADS_PER_PROJECT: usize = 8;
+const SIDEBAR_PROJECT_LIMIT: usize = 5;
 
 /// Whether an error string represents a user-initiated interruption rather than
 /// a model/agent failure.
@@ -240,6 +241,52 @@ pub(crate) enum BotModelState {
         effort: Option<String>,
         running: bool,
     },
+}
+
+/// Keep the chosen order within each group. A visible thread counts even
+/// when its timestamp is zero. Return the first empty project's index.
+fn prioritize_projects_with_threads(
+    projects: &mut [PathBuf],
+    latest_activity: &HashMap<PathBuf, u64>,
+) -> usize {
+    projects.sort_by_key(|path| !latest_activity.contains_key(path));
+    projects.partition_point(|path| latest_activity.contains_key(path))
+}
+
+/// Drag preview for reordering a project row in the left sidebar.
+#[derive(Clone)]
+struct DraggedProject {
+    path: PathBuf,
+    name: SharedString,
+    icon: Option<crate::threads::ProjectIcon>,
+}
+
+impl Render for DraggedProject {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .h(layout::SIDEBAR_NAV_ROW)
+            .max_w(px(220.))
+            .px_3()
+            .rounded(px(10.))
+            .bg(theme.popover.opacity(0.95))
+            .border_1()
+            .border_color(theme.primary.opacity(0.45))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(TEXT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground)
+            .child(ProjectAvatar {
+                project: self.path.clone(),
+                name: self.name.clone(),
+                icon: self.icon.clone(),
+                size: None,
+            })
+            .child(div().min_w_0().truncate().child(self.name.clone()))
+    }
 }
 
 pub enum AgentPanelEvent {
@@ -425,6 +472,12 @@ pub struct AgentPanel {
     no_project_expanded: bool,
     /// Projects showing all their threads, not only the latest few.
     long_projects: HashSet<Option<PathBuf>>,
+    /// Project currently being dragged to reorder in the sidebar.
+    dragging_project: Option<PathBuf>,
+    /// Last painted bounds of each visible project row, for drag-reorder hit testing.
+    project_bounds: Rc<RefCell<HashMap<PathBuf, Bounds<Pixels>>>>,
+    /// Whether live drag-reordering changed the workspace's project order since last save.
+    project_order_dirty: bool,
     expanded: HashSet<(u64, usize)>,
     /// Tool groups the user opened (true) or closed (false), by first item.
     groups: HashMap<(u64, usize), bool>,
@@ -818,6 +871,9 @@ impl AgentPanel {
             expanded_projects: HashSet::new(),
             no_project_expanded: false,
             long_projects: HashSet::new(),
+            dragging_project: None,
+            project_bounds: Rc::new(RefCell::new(HashMap::new())),
+            project_order_dirty: false,
             project: None,
             active: None,
             agents: None,
@@ -976,6 +1032,7 @@ impl AgentPanel {
                     }
                 },
             };
+            tabs[ix].normalize();
             &mut tabs[ix]
         })
     }
@@ -1033,15 +1090,18 @@ impl AgentPanel {
         self.tab_set().is_some_and(|s| s.has_open_content())
     }
 
-    /// The workspace's unified tabs, and the active one.
+    /// The workspace's active tab (at most one tab open at a time).
     pub fn tab_items(&self) -> (Vec<ChatTab>, usize) {
-        let (tabs, active) = match self.tab_set() {
-            Some(set) => (set.tabs.clone(), set.active),
-            None => (vec![TabItem::Thread(self.active)], 0),
+        let item = match self.tab_set() {
+            Some(set) => set
+                .current_item()
+                .or_else(|| set.tabs.first())
+                .cloned()
+                .unwrap_or_else(TabItem::new_thread),
+            None => TabItem::Thread(self.active),
         };
         let s = self.s();
-        let items = tabs.iter().map(|item| ChatTab::from_item(item, &s)).collect();
-        (items, active)
+        (vec![ChatTab::from_item(&item, &s)], 0)
     }
 
     /// Give a thread a title of the user's own.
@@ -1055,20 +1115,6 @@ impl AgentPanel {
         }
         self.s().store.save();
         cx.notify();
-    }
-
-    /// Close every tab but `ix`; threads and terminals stay alive in the sidebar.
-    pub fn close_other_tabs(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let closed = self.tab_set_mut().close_others(ix);
-        self.closed_tabs.extend(closed);
-        self.show_active_tab(window, cx);
-    }
-
-    /// Close the tabs after `ix`; threads and terminals stay alive in the sidebar.
-    pub fn close_tabs_to_right(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let closed = self.tab_set_mut().close_right(ix);
-        self.closed_tabs.extend(closed);
-        self.show_active_tab(window, cx);
     }
 
     /// Show what the active tab holds (a thread, an empty new thread, or a terminal canvas).
@@ -1153,22 +1199,6 @@ impl AgentPanel {
     pub fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_set_mut().cycle(delta);
         self.show_active_tab(window, cx);
-    }
-
-    /// Open `id` in a tab of its own (⌘-click, middle-click), or switch to
-    /// the tab already showing it.
-    fn open_in_new_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.s();
-        let Some(thread) = s.thread(id).filter(|t| t.can_open_chat()) else {
-            return;
-        };
-        let elsewhere = s.store.workspace_of(thread).map(|w| &w.id) != self.workspace.as_ref();
-        drop(s);
-        if !elsewhere {
-            self.tab_set_mut().open(id);
-        }
-        self.select_thread(id, window, cx);
-        self.s().store.save();
     }
 
     /// Whether a tab of its workspace shows `id`.
@@ -1333,19 +1363,12 @@ impl AgentPanel {
         if remote && self.project.is_some() {
             cx.emit(AgentPanelEvent::SwitchProject(None));
             self.project = None;
-            self.tab_set_mut().open(id);
         } else if !remote && project != self.project {
             cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
             self.project = project;
-            // Another project's thread gets a tab there, beside its others.
-            self.tab_set_mut().open(id);
-        } else if switched {
-            // So does another workspace's.
-            self.tab_set_mut().open(id);
-        } else {
-            // Like following a link: the active tab shows it.
-            self.tab_set_mut().navigate(id);
         }
+        // Keep at most one tab open: show this thread in the active tab.
+        self.tab_set_mut().navigate(id);
         self.report();
         self.sync_machine(cx);
         self.pin_to_bottom(cx);
@@ -3488,10 +3511,213 @@ impl AgentPanel {
         self.name_project(id, &dir, &name, cx);
         self.s().store.save();
         self.set_sidebar_tab(SidebarTab::Projects, cx);
+        self.reveal_added_projects(std::slice::from_ref(&dir));
         self.expanded_projects.insert(dir.clone());
         self.new_thread_in_project(Some(dir), window, cx);
         cx.refresh_windows();
         cx.notify();
+    }
+
+    /// Add one or more local folders dropped onto the sidebar's Projects area.
+    fn add_dropped_projects(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        // External OS paths only belong to this local machine.
+        if self.machine.is_some() {
+            return;
+        }
+        let dirs = droppable_project_dirs(paths);
+        if dirs.is_empty() {
+            return;
+        }
+        let id = self.workspace.clone();
+        {
+            let mut s = self.sm();
+            // Insert in reverse to preserve drop order within each group.
+            for dir in dirs.iter().rev() {
+                if let Some(ws) = s.store.workspaces.iter_mut().find(|w| Some(&w.id) == id.as_ref()) {
+                    ws.add_project(dir);
+                }
+                s.store.projects.retain(|p| p != dir);
+                s.store.projects.insert(0, dir.clone());
+            }
+        }
+        for dir in &dirs {
+            self.expanded_projects.insert(dir.clone());
+        }
+        self.collapsed_sections.remove(&SidebarTab::Projects);
+        if self.shown_project != ProjectSelection::All {
+            self.shown_project = ProjectSelection::All;
+        }
+        self.reveal_added_projects(&dirs);
+        self.s().store.save();
+        self.set_sidebar_tab(SidebarTab::Projects, cx);
+        if let Some(first) = dirs.first().cloned() {
+            self.new_thread_in_project(Some(first), window, cx);
+        }
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    fn reveal_added_projects(&mut self, dirs: &[PathBuf]) {
+        if !self.all_projects && self.shown_project == ProjectSelection::All {
+            let (ordered, _) = self.ordered_sidebar_projects_with(&self.s());
+            self.all_projects = ordered.iter().skip(SIDEBAR_PROJECT_LIMIT).any(|p| dirs.contains(p));
+        }
+    }
+
+    /// Sidebar order and number of projects with visible threads, before
+    /// filtering to a single project or applying the display limit.
+    fn ordered_sidebar_projects_with(&self, shared: &Shared) -> (Vec<PathBuf>, usize) {
+        let mut latest_activity: HashMap<PathBuf, u64> = HashMap::new();
+        for t in shared.store.threads.iter().filter(|t| {
+            !t.settled
+                && !t.is_bot_space()
+                && shared.is_visible_thread(t)
+                && self.in_active_workspace(t)
+        }) {
+            if let Some(project) = &t.project {
+                let entry = latest_activity.entry(project.clone()).or_insert(0);
+                *entry = (*entry).max(t.updated_at);
+            }
+        }
+        let mut projects: Vec<PathBuf> = shared
+            .store
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.workspace.as_ref())
+            .map(|w| w.projects.clone())
+            .unwrap_or_default();
+        let mut extra: Vec<PathBuf> = latest_activity
+            .keys()
+            .filter(|p| !projects.contains(p))
+            .cloned()
+            .collect();
+        extra.sort();
+        projects.extend(extra);
+        if let Some(ws) = shared
+            .store
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.workspace.as_ref())
+        {
+            projects.retain(|p| !ws.removed(p));
+        }
+        // Establish the order within each group. The path breaks ties.
+        match shared.store.project_sort {
+            crate::threads::ProjectSort::Added => {}
+            crate::threads::ProjectSort::Name => projects.sort_by(|a, b| {
+                project_label(a)
+                    .to_lowercase()
+                    .cmp(&project_label(b).to_lowercase())
+                    .then_with(|| a.cmp(b))
+            }),
+            crate::threads::ProjectSort::Recent => projects.sort_by(|a, b| {
+                let rank = |p: &PathBuf| {
+                    std::cmp::Reverse(
+                        latest_activity
+                            .get(p)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(u64::from(shared.store.projects.contains(p))),
+                    )
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            }),
+        }
+        let with_threads = prioritize_projects_with_threads(&mut projects, &latest_activity);
+        (projects, with_threads)
+    }
+
+    fn persist_project_order(&mut self, cx: &mut Context<Self>) {
+        if !self.project_order_dirty {
+            return;
+        }
+        self.project_order_dirty = false;
+        let remote_ws = self
+            .s()
+            .store
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.workspace.as_ref())
+            .and_then(|ws| ws.device.clone().map(|machine| (machine, ws.clone())));
+        self.s().store.save();
+        if let Some((machine, ws)) = remote_ws {
+            let put = crate::sync::put_workspace(machine, ws);
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = put.await {
+                        eprintln!("codeany: reordering projects on its device failed: {err:#}");
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn clear_stale_project_drag(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_active_drag() {
+            self.dragging_project = None;
+            self.persist_project_order(cx);
+        }
+    }
+
+    fn reorder_project_at(&mut self, project: &PathBuf, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        self.dragging_project = Some(project.clone());
+        let (ordered, with_threads) = self.ordered_sidebar_projects_with(&self.s());
+        let Some(current_ix) = ordered.iter().position(|p| p == project) else {
+            return;
+        };
+        let bounds_map = self.project_bounds.borrow();
+        let mut target_ix = current_ix;
+        for (ix, path) in ordered.iter().enumerate() {
+            // Only persist moves within the dragged project's group.
+            if ix == current_ix || (ix < with_threads) != (current_ix < with_threads) {
+                continue;
+            }
+            let Some(bounds) = bounds_map.get(path) else {
+                continue;
+            };
+            let mid = bounds.center().y;
+            if ix > current_ix && pointer.y > mid + px(2.) {
+                target_ix = ix;
+            } else if ix < current_ix && pointer.y < mid - px(2.) {
+                target_ix = ix;
+                break;
+            }
+        }
+        drop(bounds_map);
+
+        if target_ix == current_ix {
+            return;
+        }
+        let active_ws = self.workspace.clone();
+        let moved = {
+            let mut s = self.sm();
+            let moved = s
+                .store
+                .workspaces
+                .iter_mut()
+                .find(|w| Some(&w.id) == active_ws.as_ref())
+                .is_some_and(|ws| ws.move_project(&ordered, project, target_ix));
+            if moved && s.store.project_sort != crate::threads::ProjectSort::Added {
+                s.store.project_sort = crate::threads::ProjectSort::Added;
+            }
+            moved
+        };
+        if moved {
+            self.project_order_dirty = true;
+            cx.notify();
+        }
+    }
+
+    fn finish_project_reorder(&mut self, cx: &mut Context<Self>) {
+        let had_drag = self.dragging_project.take().is_some();
+        let was_dirty = self.project_order_dirty;
+        if was_dirty {
+            self.persist_project_order(cx);
+            cx.refresh_windows();
+        }
+        if had_drag || was_dirty {
+            cx.notify();
+        }
     }
 
     pub(crate) fn new_thread_in_project(&mut self, project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3726,17 +3952,8 @@ impl AgentPanel {
                         ),
                 )
             })
-            // A click shows the thread in the active tab; ⌘-click or a
-            // middle-click opens it in a new one, as links do in a browser.
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.modifiers().platform {
-                    this.open_in_new_tab(id, window, cx);
-                } else {
-                    this.select_thread(id, window, cx);
-                }
-            }))
-            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
-                this.open_in_new_tab(id, window, cx);
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.select_thread(id, window, cx);
             }))
             .context_menu(thread_menu(cx.entity().downgrade(), id, settled))
             .into_any_element()
@@ -4265,6 +4482,7 @@ impl AgentPanel {
         self.report();
         self.follow_workspace_device();
         self.ensure_tasks_tick(cx);
+        self.clear_stale_project_drag(cx);
         if let Some(notice) = self.render_device_notice(true, cx) {
             return notice;
         }
@@ -4294,12 +4512,6 @@ impl AgentPanel {
                 }
             }
 
-            fn updated(&self) -> u64 {
-                match self {
-                    Entry::Thread(t) => t.updated_at,
-                }
-            }
-
             fn id(&self) -> u64 {
                 match self {
                     Entry::Thread(t) => t.id,
@@ -4324,6 +4536,7 @@ impl AgentPanel {
 
         // One project picked in the filter menu: only it, opened.
         let selection = &self.shown_project;
+        let is_local_workspace = self.machine.is_none();
         let mut list = div()
             .id(if unified {
                 "unified-sidebar-list"
@@ -4342,7 +4555,32 @@ impl AgentPanel {
             .pb(layout::SPACE_2)
             .flex()
             .flex_col()
-            ;
+            .when(show_projects, |this| {
+                this.on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedProject>, _, cx| {
+                    let drag = event.drag(cx).clone();
+                    this.reorder_project_at(&drag.path, event.event.position, cx);
+                }))
+                .on_drop(cx.listener(|this, _: &DraggedProject, _, cx| {
+                    this.finish_project_reorder(cx);
+                }))
+            })
+            .when(show_projects && !unified, |this| {
+                this.border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .can_drop(move |drag, _, _| {
+                        drag.is::<DraggedProject>()
+                            || (is_local_workspace && can_drop_project_folder(drag))
+                    })
+                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                        let theme = cx.theme();
+                        style
+                            .bg(theme.primary.opacity(0.08))
+                            .border_color(theme.primary.opacity(0.65))
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.add_dropped_projects(paths.paths(), window, cx);
+                    }))
+            });
 
         // The entries of one group, capped unless asked for all.
         let push_entries = |this: &Self,
@@ -4444,15 +4682,36 @@ impl AgentPanel {
 
         if show_projects {
         let projects_collapsed = self.collapsed_sections.contains(&SidebarTab::Projects);
-        list = list.child(
-            section_header(self, "projects-section", "Projects", SidebarTab::Projects, true, section_count > 0, cx)
-                .child(self.render_project_filter(cx))
-                .child(
-                    icon_button("add-project", IconName::FolderPlus)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_project_dialog(None, window, cx)))
-                        .app_tooltip(t("Open Folder (⌘O)")),
-                ),
-        );
+        let mut projects_section = div()
+            .id("projects-drop-zone")
+            .flex_none()
+            .flex()
+            .flex_col()
+            .when(unified, |this| {
+                this.mx(px(-1.))
+                    .rounded(layout::RADIUS)
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .can_drop(move |drag, _, _| is_local_workspace && can_drop_project_folder(drag))
+                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                        let theme = cx.theme();
+                        style
+                            .bg(theme.primary.opacity(0.08))
+                            .border_color(theme.primary.opacity(0.65))
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.add_dropped_projects(paths.paths(), window, cx);
+                    }))
+            })
+            .child(
+                section_header(self, "projects-section", "Projects", SidebarTab::Projects, true, section_count > 0, cx)
+                    .child(self.render_project_filter(cx))
+                    .child(
+                        icon_button("add-project", IconName::FolderPlus)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_project_dialog(None, window, cx)))
+                            .app_tooltip(t("Open Folder (⌘O)")),
+                    ),
+            );
         section_count += 1;
 
         if !projects_collapsed {
@@ -4469,10 +4728,10 @@ impl AgentPanel {
             entries.sort_by_key(|thread| (std::cmp::Reverse(thread.effective_created_at()), thread.id));
             let entries: Vec<_> = entries.into_iter().map(Entry::Thread).collect();
             if entries.is_empty() {
-                list = list.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
+                projects_section = projects_section.child(div().px(layout::SIDEBAR_ROW_INSET).py_1().text_size(TEXT)
                     .text_color(theme.muted_foreground).child(t("No threads yet")));
             }
-            list = push_entries(self, list, None, &entries, false, true, cx);
+            projects_section = push_entries(self, projects_section, None, &entries, false, true, cx);
         } else {
             // Ordered, so equal timestamps never reshuffle from one frame to the next.
             let mut groups: std::collections::BTreeMap<Option<PathBuf>, Vec<Entry>> = Default::default();
@@ -4485,37 +4744,7 @@ impl AgentPanel {
                 });
             }
 
-            // The workspace's own as they were added, then the folders its
-            // threads work in.
-            let mut projects: Vec<PathBuf> = self.s().store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()).map(|w| w.projects.clone()).unwrap_or_default();
-            for project in groups.keys().flatten() {
-                if !projects.contains(project) {
-                    projects.push(project.clone());
-                }
-            }
-            // Not the ones removed from the list, whatever threads worked there.
-            if let Some(ws) = self.s().store.workspaces.iter().find(|w| Some(&w.id) == self.workspace.as_ref()) {
-                projects.retain(|p| !ws.removed(p));
-            }
-            let activity = |p: &PathBuf| {
-                groups
-                    .get(&Some(p.clone()))
-                    .and_then(|entries| entries.iter().map(Entry::updated).max())
-                    .unwrap_or(0)
-            };
-            // Left as added unless asked otherwise, so a project stays put
-            // while its threads run. The path breaks ties: without it the
-            // list reorders on every hover.
-            match shared.store.project_sort {
-                crate::threads::ProjectSort::Added => {}
-                crate::threads::ProjectSort::Name => projects.sort_by(|a, b| {
-                    project_label(a).to_lowercase().cmp(&project_label(b).to_lowercase()).then_with(|| a.cmp(b))
-                }),
-                crate::threads::ProjectSort::Recent => projects.sort_by(|a, b| {
-                    let rank = |p: &PathBuf| std::cmp::Reverse(activity(p).max(u64::from(shared.store.projects.contains(p))));
-                    rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
-                }),
-            }
+            let (mut projects, _) = self.ordered_sidebar_projects_with(&shared);
             match selection {
                 ProjectSelection::All => {}
                 ProjectSelection::NoProject => projects.clear(),
@@ -4529,14 +4758,17 @@ impl AgentPanel {
             let hidden_projects = if self.all_projects || *selection != ProjectSelection::All {
                 0
             } else {
-                projects.len().saturating_sub(5)
+                projects.len().saturating_sub(SIDEBAR_PROJECT_LIMIT)
             };
             projects.truncate(projects.len() - hidden_projects);
+            self.project_bounds.borrow_mut().clear();
+            let can_reorder = *selection == ProjectSelection::All && projects.len() > 1;
 
             for project in &projects {
                 let key = Some(project.clone());
                 let entries: &[Entry] = groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
                 let name: SharedString = project_label(project).into();
+                let icon = self.project_icon(project);
                 let expanded = *selection != ProjectSelection::All || self.expanded_projects.contains(project);
                 let current = self.project.as_ref() == Some(project) && !self.is_terminal_tab_active();
                 let live = entries.iter().any(|e| match e {
@@ -4544,10 +4776,29 @@ impl AgentPanel {
                 });
                 let count = entries.len();
                 let path = project.clone();
-                list = list.child(
+                let is_being_dragged = self.dragging_project.as_ref() == Some(project);
+                let project_bounds = self.project_bounds.clone();
+                let measure_path = project.clone();
+                let measure = canvas(
+                    move |bounds, _, _| {
+                        project_bounds.borrow_mut().insert(measure_path.clone(), bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0();
+                let drag_payload = DraggedProject {
+                    path: project.clone(),
+                    name: name.clone(),
+                    icon: icon.clone(),
+                };
+                let drag_path = project.clone();
+                let panel_drag = cx.entity().downgrade();
+                projects_section = projects_section.child(
                     div()
                         .id(SharedString::from(format!("project-{}", project.display())))
                         .group("project")
+                        .relative()
                         .mt(layout::SPACE_1)
                         .h(layout::SIDEBAR_NAV_ROW)
                         .flex_none()
@@ -4557,14 +4808,41 @@ impl AgentPanel {
                         .items_center()
                         .gap(layout::SPACE_2)
                         .rounded(layout::RADIUS)
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
                         .cursor_pointer()
                         .text_size(TEXT)
-                        .when(current && self.active.is_none(), |this| this.bg(theme.list_active))
-                        .hover(|this| this.bg(theme.list_hover))
+                        .when(is_being_dragged, |this| {
+                            this.opacity(0.38)
+                                .bg(theme.primary.opacity(0.08))
+                                .border_color(theme.primary.opacity(0.35))
+                        })
+                        .when(!is_being_dragged && current && self.active.is_none(), |this| {
+                            this.bg(theme.list_active)
+                        })
+                        .when(!is_being_dragged, |this| this.hover(|this| this.bg(theme.list_hover)))
+                        .when(can_reorder, |this| {
+                            this.on_drag(drag_payload, move |drag, _, _, cx| {
+                                let _ = panel_drag.update(cx, |this, cx| {
+                                    this.dragging_project = Some(drag_path.clone());
+                                    cx.notify();
+                                });
+                                let drag_view = cx.new(|_| drag.clone());
+                                let panel_release = panel_drag.clone();
+                                cx.observe_release(&drag_view, move |_, cx| {
+                                    let _ = panel_release.update(cx, |this, cx| {
+                                        this.finish_project_reorder(cx);
+                                    });
+                                })
+                                .detach();
+                                drag_view
+                            })
+                        })
+                        .child(measure)
                         .child(ProjectAvatar {
                             project: project.clone(),
                             name: name.clone(),
-                            icon: self.project_icon(project),
+                            icon,
                             size: None,
                         })
                         .child(
@@ -4578,12 +4856,9 @@ impl AgentPanel {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(name),
                         )
-                        .when(live, |this| {
-                            this.child(div().flex_none().size(px(6.)).rounded_full().bg(theme.success))
-                        })
                         .child(
-                            // The count, and over it on hover: the project's
-                            // menu and a new thread in it.
+                            // The live dot and count, and over them on hover:
+                            // the project's menu and a new thread in it.
                             div()
                                 .relative()
                                 .w(layout::CONTROL * 2.)
@@ -4592,14 +4867,38 @@ impl AgentPanel {
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .when(count > 0 && !expanded, |this| {
+                                .when(live || (count > 0 && !expanded), |this| {
+                                    let show_count = count > 0 && !expanded;
                                     this.child(
-                                        div().id("project-thread-count")
-                                            .w(layout::CONTROL)
-                                            .text_center()
-                                            .text_color(theme.muted_foreground)
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
                                             .group_hover("project", |this| this.invisible())
-                                            .child(count.to_string()),
+                                            .when(live, |this| {
+                                                let dot = div().flex_none().size(px(6.)).rounded_full().bg(theme.success);
+                                                if show_count {
+                                                    this.child(dot)
+                                                } else {
+                                                    this.child(
+                                                        div()
+                                                            .w(layout::CONTROL)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(dot),
+                                                    )
+                                                }
+                                            })
+                                            .when(show_count, |this| {
+                                                this.child(
+                                                    div().id("project-thread-count")
+                                                        .w(layout::CONTROL)
+                                                        .text_center()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(count.to_string()),
+                                                )
+                                            }),
                                     )
                                 })
                                 .child(
@@ -4622,11 +4921,11 @@ impl AgentPanel {
                         .context_menu(project_menu(cx.entity().downgrade(), project.clone())),
                 );
                 if expanded {
-                    list = push_entries(self, list, key, entries, true, false, cx);
+                    projects_section = push_entries(self, projects_section, key, entries, true, false, cx);
                 }
             }
             if hidden_projects > 0 {
-                list = list.child(
+                projects_section = projects_section.child(
                     div()
                         .id("show-more-projects")
                         .h(layout::SIDEBAR_ROW)
@@ -4663,7 +4962,7 @@ impl AgentPanel {
                     .items_center()
                     .justify_center()
                     .child(crate::icons::chat().size(size * 0.6).text_color(theme.muted_foreground));
-                list = list.child(
+                projects_section = projects_section.child(
                     div()
                         .id("project-none")
                         .group("project")
@@ -4692,9 +4991,6 @@ impl AgentPanel {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(t("No project")),
                         )
-                        .when(live, |this| {
-                            this.child(div().flex_none().size(px(6.)).rounded_full().bg(theme.success))
-                        })
                         .child(
                             div()
                                 .relative()
@@ -4704,14 +5000,38 @@ impl AgentPanel {
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .when(count > 0 && !expanded, |this| {
+                                .when(live || (count > 0 && !expanded), |this| {
+                                    let show_count = count > 0 && !expanded;
                                     this.child(
-                                        div().id("no-project-thread-count")
-                                            .w(layout::CONTROL)
-                                            .text_center()
-                                            .text_color(theme.muted_foreground)
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
                                             .group_hover("project", |this| this.invisible())
-                                            .child(count.to_string()),
+                                            .when(live, |this| {
+                                                let dot = div().flex_none().size(px(6.)).rounded_full().bg(theme.success);
+                                                if show_count {
+                                                    this.child(dot)
+                                                } else {
+                                                    this.child(
+                                                        div()
+                                                            .w(layout::CONTROL)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(dot),
+                                                    )
+                                                }
+                                            })
+                                            .when(show_count, |this| {
+                                                this.child(
+                                                    div().id("no-project-thread-count")
+                                                        .w(layout::CONTROL)
+                                                        .text_center()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(count.to_string()),
+                                                )
+                                            }),
                                     )
                                 })
                                 .child(
@@ -4733,7 +5053,7 @@ impl AgentPanel {
                 );
                 if expanded {
                     if entries.is_empty() {
-                        list = list.child(
+                        projects_section = projects_section.child(
                             div()
                                 .pl(layout::SIDEBAR_ROW_INSET + size + layout::SPACE_2)
                                 .py_1()
@@ -4742,12 +5062,13 @@ impl AgentPanel {
                                 .child(t("No threads yet")),
                         );
                     } else {
-                        list = push_entries(self, list, None, entries, true, false, cx);
+                        projects_section = push_entries(self, projects_section, None, entries, true, false, cx);
                     }
                 }
             }
         }
         }
+        list = list.child(projects_section);
         }
 
         if show_bots {
@@ -11443,6 +11764,74 @@ mod group_tests {
     }
 
     #[test]
+    fn sidebar_projects_with_threads_come_first_and_keep_relative_order() {
+        use super::{HashMap, PathBuf, prioritize_projects_with_threads};
+
+        let mut projects = ["a", "z", "c", "b", "e", "f", "d"].map(PathBuf::from);
+        let activity = HashMap::from([("z".into(), 0), ("b".into(), 50), ("d".into(), 100)]);
+        assert_eq!(prioritize_projects_with_threads(&mut projects, &activity), 3);
+        assert_eq!(projects, ["z", "b", "d", "a", "c", "e", "f"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn sidebar_projects_follow_first_and_last_visible_thread() {
+        use super::{HashMap, PathBuf, prioritize_projects_with_threads};
+
+        let order = ["a", "b"].map(PathBuf::from);
+        let mut activity = HashMap::new();
+        let sorted = |activity: &HashMap<PathBuf, u64>| {
+            let mut projects = order.clone();
+            let count = prioritize_projects_with_threads(&mut projects, activity);
+            (projects, count)
+        };
+        assert_eq!(sorted(&activity), (order.clone(), 0));
+        activity.insert("b".into(), 1);
+        assert_eq!(sorted(&activity), (["b", "a"].map(PathBuf::from), 1));
+        activity.insert("a".into(), 2);
+        assert_eq!(sorted(&activity), (order.clone(), 2));
+        activity.remove(&PathBuf::from("a"));
+        assert_eq!(sorted(&activity), (["b", "a"].map(PathBuf::from), 1));
+    }
+
+    #[test]
+    fn external_project_drop_accepts_only_dirs() {
+        use super::{can_drop_project_folder, droppable_project_dirs};
+        use gpui_kit::ExternalPaths;
+
+        let dir = std::env::temp_dir().join(format!("codeany-project-drop-test-{}", uuid::Uuid::new_v4()));
+        let folder_a = dir.join("alpha");
+        let folder_b = dir.join("beta");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let file_a = dir.join("notes.txt");
+        let missing = dir.join("missing");
+        std::fs::write(&file_a, b"hi").unwrap();
+
+        assert_eq!(
+            droppable_project_dirs(&[
+                file_a.clone(),
+                folder_a.clone(),
+                missing.clone(),
+                folder_a.clone(),
+                folder_b.clone(),
+            ]),
+            vec![folder_a.clone(), folder_b.clone()],
+        );
+        assert!(droppable_project_dirs(&[file_a.clone(), missing.clone()]).is_empty());
+
+        let only_file = ExternalPaths(smallvec::smallvec![file_a.clone()]);
+        assert!(!can_drop_project_folder(&only_file));
+
+        let mixed = ExternalPaths(smallvec::smallvec![file_a, folder_a]);
+        assert!(can_drop_project_folder(&mixed));
+
+        let unrelated = "not a folder";
+        assert!(!can_drop_project_folder(&unrelated));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn generation_scope_only_surfaces_files_and_images_created_in_this_turn() {
         use super::{TurnGenerationScope, extract_generated_links, generated_tool_images};
 
@@ -11708,6 +12097,23 @@ fn can_drop_composer_attachment(drag: &dyn std::any::Any) -> bool {
             .is_some_and(|paths| paths.paths().iter().any(|path| path.is_file()))
 }
 
+/// Keep unique directories from a list of externally dropped paths, in drop order.
+fn droppable_project_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for path in paths {
+        if path.is_dir() && !dirs.contains(path) {
+            dirs.push(path.clone());
+        }
+    }
+    dirs
+}
+
+/// Whether an external drop payload contains at least one directory that can become a project.
+fn can_drop_project_folder(drag: &dyn std::any::Any) -> bool {
+    drag.downcast_ref::<ExternalPaths>()
+        .is_some_and(|paths| paths.paths().iter().any(|path| path.is_dir()))
+}
+
 /// Decide whether the bot composer stays in its single-line pill or expands
 /// into a multi-line card with the toolbar underneath.
 fn next_bot_composer_expanded(
@@ -11913,12 +12319,8 @@ fn thread_menu(
     settled: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let (new_tab, settle, delete) = (panel.clone(), panel.clone(), panel.clone());
-        menu.item(crate::style::menu_item(t("Open in New Tab")).on_click(move |_, window, cx| {
-            new_tab.update(cx, |this, cx| this.open_in_new_tab(id, window, cx)).ok();
-        }))
-        .separator()
-        .item(
+        let (settle, delete) = (panel.clone(), panel.clone());
+        menu.item(
             crate::style::menu_item(t(if settled { "Unarchive" } else { "Archive" })).on_click(move |_, _, cx| {
                 settle.update(cx, |this, cx| this.set_settled(id, !settled, cx)).ok();
             }),

@@ -3968,8 +3968,8 @@ impl Settings {
 
         let (title, subtitle): (String, String) = match &status {
             Some(status) => (
-                status.account.clone().unwrap_or_else(|| status.server.clone()),
-                tf("Signed in · {server}", &[("server", status.server.clone())]),
+                status.account.clone().unwrap_or_else(|| "codeany.ai".to_string()),
+                t("Signed in").to_string(),
             ),
             None if pending_login => (
                 "codeany.ai".to_string(),

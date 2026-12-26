@@ -107,6 +107,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("No changes", "没有更改"),
     // Search palette.
     ("Run a command, or search threads and projects…", "运行命令，或搜索对话和项目…"),
+    ("Run a command, or search threads, projects, and bots…", "运行命令，或搜索对话、项目和 Bot…"),
     ("(untitled)", "（无标题）"),
     ("COMMANDS", "命令"),
     ("No matches for \"{query}\".", "没有与“{query}”匹配的结果。"),
@@ -229,6 +230,7 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("No changes", "沒有變更"),
     // Search palette.
     ("Run a command, or search threads and projects…", "執行指令，或搜尋對話和專案…"),
+    ("Run a command, or search threads, projects, and bots…", "執行指令，或搜尋對話、專案和 Bot…"),
     ("(untitled)", "（未命名）"),
     ("COMMANDS", "指令"),
     ("No matches for \"{query}\".", "沒有符合「{query}」的結果。"),
@@ -351,6 +353,7 @@ pub const JA: &[(&str, &str)] = &[
     ("No changes", "変更はありません"),
     // Search palette.
     ("Run a command, or search threads and projects…", "コマンドを実行、またはスレッドとプロジェクトを検索…"),
+    ("Run a command, or search threads, projects, and bots…", "コマンドを実行、または会話・プロジェクト・Bot を検索…"),
     ("(untitled)", "（無題）"),
     ("COMMANDS", "コマンド"),
     ("No matches for \"{query}\".", "「{query}」に一致する結果はありません。"),
@@ -473,6 +476,7 @@ pub const KO: &[(&str, &str)] = &[
     ("No changes", "변경 사항 없음"),
     // Search palette.
     ("Run a command, or search threads and projects…", "명령을 실행하거나 스레드와 프로젝트 검색…"),
+    ("Run a command, or search threads, projects, and bots…", "명령을 실행하거나 대화, 프로젝트, Bot 검색…"),
     ("(untitled)", "(제목 없음)"),
     ("COMMANDS", "명령"),
     ("No matches for \"{query}\".", "\"{query}\"와(과) 일치하는 결과가 없습니다."),
